@@ -1,0 +1,16 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+authors = ["1gcat"]
+license = "GPL-3.0-only"
+repository = "https://github.com/1gcat/Hare"
+description = "Build and packaging automation for Hare"
+publish = false
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["full"] }
+anyhow = "1.0.105"
+zip = "9.9.0"
+serde_json = "1.0.157"

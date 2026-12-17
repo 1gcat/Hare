@@ -1,0 +1,45 @@
+[plugin]
+id = "com.example.inline-smart-demo"
+name = "plugin.com.example.inline-smart-demo.meta.name"
+version = "0.1.0"
+protocolVersion = "3.0"
+description = "plugin.com.example.inline-smart-demo.meta.description"
+author = "Hare Contributors"
+license = "Apache-2.0"
+homepage = "https://github.com/1gcat/Hare"
+mode = "inline"
+triggerKeywords = ["smart"]
+triggerDescription = "plugin.com.example.inline-smart-demo.meta.triggerDescription"
+supportedOs = ["windows", "linux", "macos"]
+priority = 110
+
+[[plugin.matchRules]]
+kind = "regex"
+id = "hex-color"
+label = "plugin.com.example.inline-smart-demo.rule.hexColor"
+description = "plugin.com.example.inline-smart-demo.rule.hexColorDesc"
+pattern = "^#[0-9a-fA-F]{6}$"
+ambiguous = false
+minLength = 7
+maxLength = 7
+refine = "preview"
+
+[[plugin.matchRules]]
+kind = "keyword"
+id = "doc-lookup"
+label = "plugin.com.example.inline-smart-demo.rule.docLookup"
+description = "plugin.com.example.inline-smart-demo.rule.docLookupDesc"
+keywords = ["haredocs", "rustdocs"]
+refine = "preview"
+
+[runtime]
+command = "./bin/inline-smart-demo.exe"
+startupTimeout = 10
+autoRestart = true
+maxRestart = 3
+
+[components]
+provides = ["plugin"]
+
+[permissions]
+allow = ["clipboard", "shell"]

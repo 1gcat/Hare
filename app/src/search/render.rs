@@ -1,0 +1,1231 @@
+//! 搜索主窗口的 GPUI 渲染（纯墨灰阶 × 朱砂红，G2 曲率连续圆角轮廓，支持 `appearance-config` 独立配色与背景图）。
+
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{h_flex, v_flex, Icon, IconName, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    canvas, div, img, point, px, size, AnyElement, Bounds, DispatchPhase, FontWeight, ImageSource,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement, Render, StatefulInteractiveElement as _, Styled, StyledImage as _,
+    Window, WindowControlArea,
+};
+
+use hare_core::core::config::exclusion_settings::ExclusionKind;
+use hare_core::core::host::Host as _;
+use hare_core::state::app_state::AppState;
+
+use crate::platform;
+use crate::squircle::{self, DEFAULT_SMOOTHING};
+
+use super::drag::should_arm_input_slot_drag;
+use super::input::format_shortcut_for_display;
+use super::model::{ActionInfo, PanelInputMatch, ParamState, SearchItem};
+use super::translator::render_translator_panel;
+use super::view::{tr, SearchView};
+use super::Mode;
+
+impl Render for SearchView {
+    fn render(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> impl IntoElement {
+        let palette = self.palette;
+        let immersive = self.mode == Mode::PluginImmersive;
+        let collapsed = self.is_collapsed();
+        let show_footer = !immersive && !collapsed && self.should_show_footer();
+        let footer_height = self.metrics.footer_height;
+        let radius = self.metrics.corner_radius;
+
+        let bg_fit = self.metrics.bg_object_fit();
+        let bg_opacity = self.metrics.bg_opacity;
+        let track_drag_events = self.drag_enabled || self.needs_drag_pointer_tracking();
+        let drag_view = cx.weak_entity();
+
+        let backdrop = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                if let Some(path) =
+                    squircle::build_g2_fill_path(bounds, radius, DEFAULT_SMOOTHING, true, true)
+                {
+                    window.paint_path(path, palette.bg_primary);
+                }
+                if show_footer && footer_height > 0.0 {
+                    let w = (f32::from(bounds.size.width) - 2.0).max(0.0);
+                    let h = footer_height.min((f32::from(bounds.size.height) - 2.0).max(0.0));
+                    if w > 0.0 && h > 0.0 {
+                        let y =
+                            f32::from(bounds.origin.y) + f32::from(bounds.size.height) - 1.0 - h;
+                        let footer_bounds = Bounds::new(
+                            point(px(f32::from(bounds.origin.x) + 1.0), px(y)),
+                            size(px(w), px(h)),
+                        );
+                        if let Some(footer_path) = squircle::build_g2_fill_path(
+                            footer_bounds,
+                            (radius - 1.0).max(0.0),
+                            DEFAULT_SMOOTHING,
+                            false,
+                            true,
+                        ) {
+                            window.paint_path(footer_path, palette.bg_secondary);
+                        }
+                    }
+                }
+                if track_drag_events {
+                    // 注册无悬停门控的窗口级指针捕获监听，避免 X11 快速拖离 60px 搜索栏或 4px 起手越界时停滞。
+                    let move_view = drag_view.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let Some(entity) = move_view.upgrade() else {
+                            return;
+                        };
+                        if !entity.read(cx).needs_drag_pointer_tracking() {
+                            return;
+                        }
+                        let stop = entity.update(cx, |this, cx| {
+                            this.handle_drag_mouse_move(event, window, cx)
+                        });
+                        if stop {
+                            cx.stop_propagation();
+                        }
+                    });
+
+                    let up_view = drag_view;
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                            return;
+                        }
+                        let Some(entity) = up_view.upgrade() else {
+                            return;
+                        };
+                        if !entity.read(cx).needs_drag_pointer_tracking() {
+                            return;
+                        }
+                        entity.update(cx, |this, cx| {
+                            this.handle_drag_mouse_up(event, window, cx);
+                        });
+                    });
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        let border_overlay = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                if let Some(path) =
+                    squircle::build_g2_stroke_path(bounds, radius, DEFAULT_SMOOTHING, 1.0)
+                {
+                    window.paint_path(path, palette.border);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        div()
+            .id("search-root")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_hidden()
+            .text_color(palette.text_primary)
+            .capture_key_down(cx.listener(Self::handle_key))
+            .child(backdrop)
+            .when_some(self.bg_image.clone(), move |this, image| {
+                this.child(
+                    img(ImageSource::Image(image))
+                        .absolute()
+                        .inset(px(1.0))
+                        .rounded(px((radius - 1.0).max(0.0)))
+                        .object_fit(bg_fit)
+                        .opacity(bg_opacity),
+                )
+            })
+            .child(
+                v_flex()
+                    .relative()
+                    .size_full()
+                    .min_h_0()
+                    .p(px(1.0))
+                    .when(immersive, |this| this.child(self.render_immersive(cx)))
+                    .when(!immersive, |this| {
+                        this.child(self.render_search_bar(!collapsed, window, cx))
+                            .when(!collapsed, |this| {
+                                this.child(self.render_body(cx))
+                                    .child(self.render_footer(window, cx))
+                            })
+                    }),
+            )
+            .child(border_overlay)
+    }
+}
+
+impl SearchView {
+    /// 顶部输入区：搜索图标、触发词或锁入插件胶囊、精确垂直居中无框输入框、错误或等宽计数。
+    fn render_search_bar(
+        &self,
+        has_body: bool,
+        window: &Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let search_font = self.metrics.search_bar_font_family.clone();
+        let font_size = self.metrics.search_bar_font_size;
+        let line_height = self.metrics.search_bar_line_height;
+        let drag_enabled = self.drag_window_enabled();
+        let hit_test_drag = drag_enabled && platform::supports_hit_test_drag(window);
+        let non_hit_test_drag = drag_enabled && !hit_test_drag;
+        let inline_capsule = (self.mode == Mode::InlineParam)
+            .then(|| self.inline.as_ref().map(|s| s.trigger_keyword.clone()))
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .map(|label| (label, false));
+        let locked_capsule = (inline_capsule.is_none() && self.mode != Mode::PluginImmersive)
+            .then(|| match self.panel_input_match.as_ref() {
+                Some(PanelInputMatch::Locked { plugin_name }) => {
+                    let label = tr(&self.state, plugin_name);
+                    (!label.is_empty()).then_some((label, true))
+                }
+                _ => None,
+            })
+            .flatten();
+        let active_capsule = inline_capsule.or(locked_capsule);
+        let count_text = (self.mode == Mode::Search
+            && self.exclude.is_none()
+            && !self.results.is_empty()
+            && self.status.is_none())
+        .then(|| self.results.len().to_string());
+
+        let search_input = gpui_kit::Styled::h(
+            Input::new(&self.input)
+                .appearance(false)
+                .cleanable(false)
+                .text_size(px(font_size))
+                .line_height(px(line_height))
+                .text_color(palette.text_primary)
+                .px_0()
+                .py_0()
+                .w_full(),
+            px(line_height),
+        );
+
+        h_flex()
+            .h(px(self.metrics.search_bar_height))
+            .flex_shrink_0()
+            .px(px(16.0))
+            .gap(px(12.0))
+            .items_center()
+            .when(has_body, |this| {
+                this.border_b_1().border_color(palette.border)
+            })
+            .map(|this| {
+                apply_drag_zone(
+                    this,
+                    drag_enabled,
+                    hit_test_drag,
+                    non_hit_test_drag,
+                    false,
+                    cx,
+                )
+            })
+            .child(
+                div()
+                    .id("search-bar-leading-icon")
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(20.0))
+                    .text_color(palette.text_secondary)
+                    .map(|this| {
+                        apply_drag_zone(
+                            this,
+                            drag_enabled,
+                            hit_test_drag,
+                            non_hit_test_drag,
+                            true,
+                            cx,
+                        )
+                    })
+                    .when(!drag_enabled, |this| {
+                        this.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.focus_input(window, cx);
+                            }),
+                        )
+                    })
+                    .child(Icon::new(IconName::Search).size(px(16.0))),
+            )
+            .when_some(active_capsule, |this, (label, is_locked)| {
+                this.child(
+                    div()
+                        .id("search-bar-capsule")
+                        .flex_shrink_0()
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(palette.bg_secondary)
+                        .border_1()
+                        .border_color(palette.border)
+                        .when(!is_locked, |this| this.font_family("Consolas"))
+                        .text_size(px(12.0))
+                        .text_color(palette.text_primary)
+                        .when(hit_test_drag, |this| this.occlude())
+                        .when(drag_enabled && !is_locked, |this| this.cursor_default())
+                        .when(non_hit_test_drag && !is_locked, |this| {
+                            this.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                        })
+                        .when(is_locked, |this| {
+                            this.cursor_pointer()
+                                .hover(move |style| style.bg(palette.hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.exit_plugin_panel(window, cx);
+                                        if this.drag_enabled {
+                                            cx.stop_propagation();
+                                        }
+                                    }),
+                                )
+                        })
+                        .child(label),
+                )
+            })
+            .child(
+                div()
+                    .id("search-bar-input-slot")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .text_color(palette.text_primary)
+                    .when(!search_font.is_empty(), |this| {
+                        this.font_family(search_font)
+                    })
+                    .when(hit_test_drag, |this| this.occlude())
+                    .capture_any_mouse_down(cx.listener(
+                        |this, event: &MouseDownEvent, window, cx| {
+                            if this.drag_enabled
+                                && event.button == MouseButton::Left
+                                && event.modifiers.alt
+                            {
+                                this.begin_window_drag(window, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            if should_arm_input_slot_drag(
+                                this.drag_enabled,
+                                &this.query,
+                                event.modifiers.alt,
+                            ) {
+                                if event.modifiers.alt {
+                                    this.begin_window_drag(window, cx);
+                                } else {
+                                    this.pending_drag_origin = Some((
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                    ));
+                                    this.focus_input(window, cx);
+                                }
+                            } else {
+                                this.focus_input(window, cx);
+                            }
+                            if this.drag_enabled {
+                                cx.stop_propagation();
+                            }
+                        }),
+                    )
+                    .child(search_input),
+            )
+            .when_some(self.status.clone(), |this, status| {
+                this.child(
+                    div()
+                        .max_w(px(240.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(palette.danger)
+                        .child(status),
+                )
+            })
+            .when(
+                self.status.is_none()
+                    && self
+                        .panel
+                        .as_ref()
+                        .is_some_and(|panel| panel.panel_type.starts_with("third-party:"))
+                    && self.panel_loading(),
+                |this| {
+                    this.child(
+                        div()
+                            .id("search-bar-plugin-loading")
+                            .flex_shrink_0()
+                            .text_color(palette.text_secondary)
+                            .child(Spinner::new().small()),
+                    )
+                },
+            )
+            .when_some(count_text, |this, count| {
+                this.child(
+                    div()
+                        .id("search-bar-count")
+                        .flex_shrink_0()
+                        .font_family("Consolas")
+                        .text_size(px(11.5))
+                        .text_color(palette.text_secondary)
+                        .map(|this| {
+                            apply_drag_zone(
+                                this,
+                                drag_enabled,
+                                hit_test_drag,
+                                non_hit_test_drag,
+                                true,
+                                cx,
+                            )
+                        })
+                        .child(count),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// 主内容区：排除选择器 / 参数面板 / 插件面板 / 行内参数提示 / 结果列表。
+    fn render_body(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        if let Some(exclude) = &self.exclude {
+            return self.render_exclude(exclude, cx);
+        }
+        if let Some(params) = &self.params {
+            return self.render_params(params, cx);
+        }
+        if let Some(panel) = &self.panel {
+            return self.render_panel(panel, cx);
+        }
+        if let Some(inline) = &self.inline {
+            if self.mode == Mode::InlineParam {
+                return self.render_inline_hint(inline, cx);
+            }
+        }
+        self.render_results(cx)
+    }
+
+    /// 行内参数输入提示区。
+    fn render_inline_hint(
+        &self,
+        inline: &super::model::InlineState,
+        _cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let hint = tr(&self.state, "search.paramCountHint")
+            .replace("{n}", &inline.user_arg_count.to_string());
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .px(px(16.0))
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(palette.text_secondary)
+                    .child(hint),
+            )
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(11.5))
+                    .text_color(palette.text_secondary)
+                    .child("Enter  ·  Esc"),
+            )
+            .into_any_element()
+    }
+
+    /// 渲染候选列表。
+    fn render_results(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        if self.results.is_empty() {
+            let message = if self.query.is_empty() {
+                tr(&self.state, "search.typeToSearch")
+            } else {
+                tr(&self.state, "search.noResults")
+            };
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(16.0))
+                .text_size(px(13.0))
+                .text_color(palette.text_secondary)
+                .child(message)
+                .into_any_element();
+        }
+
+        let rows: Vec<AnyElement> = self
+            .results
+            .iter()
+            .enumerate()
+            .map(|(index, item)| self.render_item(index, item, cx))
+            .collect();
+        div()
+            .id("results-scroll")
+            .flex_1()
+            .min_h_0()
+            .p(px(6.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .v_flex()
+            .gap(px(2.0))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// 单条候选：真实图标、标题/副标题、中性选中底与右侧等宽 `Enter` 提示。
+    fn render_item(
+        &self,
+        index: usize,
+        item: &SearchItem,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let selected = index == self.selected;
+        let icon_size = px(self.metrics.icon_size);
+        let item_font = self.metrics.result_item_font_family.clone();
+        let show_subtitle = self.metrics.show_subtitle && !item.subtitle.is_empty();
+
+        let icon = item
+            .icon
+            .clone()
+            .map(|image| {
+                img(ImageSource::Image(image))
+                    .size(icon_size)
+                    .rounded(px(5.0))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            })
+            .unwrap_or_else(|| {
+                let letter = item.title.chars().next().unwrap_or('?').to_string();
+                div()
+                    .size(icon_size)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .bg(palette.bg_secondary)
+                    .border_1()
+                    .border_color(palette.border)
+                    .text_color(palette.text_secondary)
+                    .text_size(px((self.metrics.icon_size * 0.44).clamp(11.0, 15.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(letter)
+                    .into_any_element()
+            });
+
+        let source_badge = item
+            .source_badge
+            .as_ref()
+            .filter(|badge| !badge.is_empty())
+            .cloned();
+        let selected_action_label = (selected && item.plugin_trigger.is_some())
+            .then(|| {
+                item.selected_action(self.selected_action)
+                    .map(|action| action.label.as_str())
+                    .filter(|label| !label.is_empty())
+                    .map(str::to_string)
+            })
+            .flatten();
+
+        h_flex()
+            .id(("result", index))
+            .h(px(self.metrics.item_height))
+            .px(px(10.0))
+            .gap(px(12.0))
+            .items_center()
+            .rounded(px(6.0))
+            .when(!item_font.is_empty(), |this| this.font_family(item_font))
+            .when(selected, |this| {
+                this.bg(palette.hover_bg).text_color(palette.text_primary)
+            })
+            .when(!selected, |this| {
+                this.text_color(palette.text_primary)
+                    .hover(move |style| style.bg(palette.row_hover))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.confirm_selected_row(index, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, window, cx| {
+                    if this.list_plugin_id.is_none()
+                        && this
+                            .results
+                            .get(index)
+                            .is_some_and(|item| item.plugin_trigger.is_none())
+                    {
+                        this.selected = index;
+                        this.open_exclude(window, cx);
+                    }
+                }),
+            )
+            .child(icon)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.0))
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(self.metrics.title_size))
+                                    .font_weight(if selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(item.title.clone()),
+                            )
+                            .when_some(source_badge, |this, badge| {
+                                this.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(palette.bg_secondary)
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .text_size(px(10.5))
+                                        .text_color(palette.text_secondary)
+                                        .child(badge),
+                                )
+                            }),
+                    )
+                    .when(show_subtitle, |this| {
+                        this.child(
+                            div()
+                                .truncate()
+                                .text_size(px(self.metrics.subtitle_size))
+                                .text_color(palette.text_secondary)
+                                .child(item.subtitle.clone()),
+                        )
+                    }),
+            )
+            .when(selected, |this| {
+                this.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(palette.text_secondary)
+                        .when_some(selected_action_label, |this, label| {
+                            this.child(div().child(label))
+                                .child(div().font_family("Consolas").child("·"))
+                        })
+                        .child(div().font_family("Consolas").child("Enter")),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// 参数面板：逐字段输入与提交提示。
+    fn render_params(&self, params: &ParamState, _cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let hint = if params.invalid {
+            tr(&self.state, "search.paramIncomplete")
+        } else if params.fields.len() > 1 {
+            tr(&self.state, "search.paramHintMulti")
+        } else {
+            tr(&self.state, "search.paramHint")
+        };
+        div()
+            .id("params-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .px(px(16.0))
+            .py(px(12.0))
+            .gap(px(10.0))
+            .overflow_y_scroll()
+            .when(!params.candidate_title.is_empty(), |this| {
+                this.child(
+                    div()
+                        .pb(px(8.0))
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(params.candidate_title.clone()),
+                )
+            })
+            .children(params.fields.iter().enumerate().map(|(index, field)| {
+                let invalid = index == params.focused && params.invalid;
+                v_flex()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(palette.text_secondary)
+                            .child(field.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .h(px(34.0))
+                            .rounded(px(4.0))
+                            .when(invalid, |this| this.border_1().border_color(palette.danger))
+                            .child(Input::new(&field.input).w_full()),
+                    )
+            }))
+            .child(
+                div()
+                    .pt(px(2.0))
+                    .text_size(px(11.5))
+                    .text_color(if params.invalid {
+                        palette.danger
+                    } else {
+                        palette.text_secondary
+                    })
+                    .child(hint),
+            )
+            .into_any_element()
+    }
+
+    /// 隐藏方式选择面板。
+    fn render_exclude(
+        &self,
+        exclude: &super::model::ExcludeState,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let kinds = super::model::available_exclude_kinds(&exclude.options);
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .px(px(16.0))
+            .py(px(12.0))
+            .gap(px(8.0))
+            .child(
+                div()
+                    .pb(px(8.0))
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.text_primary)
+                    .child(format!(
+                        "{}: {}",
+                        tr(&self.state, "search.hideResult"),
+                        exclude.title
+                    )),
+            )
+            .child(
+                v_flex()
+                    .gap(px(2.0))
+                    .children(kinds.into_iter().map(|kind| {
+                        let selected = kind == exclude.kind;
+                        let label = exclude_kind_label(kind, &self.state);
+                        h_flex()
+                            .id(format!("exclude-kind-{}", exclusion_key(&kind)))
+                            .h(px(34.0))
+                            .px(px(10.0))
+                            .rounded(px(5.0))
+                            .items_center()
+                            .justify_between()
+                            .when(selected, |this| {
+                                this.bg(palette.hover_bg)
+                                    .text_color(palette.text_primary)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!selected, |this| {
+                                this.text_color(palette.text_secondary)
+                                    .hover(move |style| style.bg(palette.row_hover))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_exclude_kind(kind, window, cx);
+                            }))
+                            .child(div().text_size(px(13.0)).child(label))
+                            .when(selected, |this| {
+                                this.child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(11.5))
+                                        .text_color(palette.accent)
+                                        .child("✓"),
+                                )
+                            })
+                    })),
+            )
+            .when(exclude.kind == ExclusionKind::Contains, |this| {
+                this.child(
+                    div()
+                        .h(px(34.0))
+                        .child(Input::new(&exclude.keyword).w_full()),
+                )
+            })
+            .child(
+                h_flex()
+                    .pt(px(4.0))
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_secondary)
+                            .child(tr(&self.state, "search.excludeAdvancedHint")),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family("Consolas")
+                            .text_size(px(11.0))
+                            .text_color(palette.text_secondary)
+                            .child("Enter · Esc"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 插件面板容器：内置 calculator/translator 做克制排版，第三方宿主视图纯净挂载。
+    fn render_panel(
+        &self,
+        panel: &super::model::PanelState,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .when(self.mode == Mode::PluginImmersive, |this| {
+                this.child(
+                    h_flex()
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .gap(px(8.0))
+                        .items_center()
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .bg(palette.bg_secondary)
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(panel.panel_type.clone()),
+                        )
+                        .when_some(panel.plugin_id.clone(), |this, plugin_id| {
+                            this.child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(11.0))
+                                    .text_color(palette.text_secondary)
+                                    .child(plugin_id),
+                            )
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .id("panel-body")
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(16.0))
+                    .py(px(14.0))
+                    .overflow_y_scroll()
+                    .child(self.render_panel_data(panel, cx)),
+            )
+            .when(!panel.actions.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .h(px(36.0))
+                        .flex_shrink_0()
+                        .px(px(14.0))
+                        .gap(px(14.0))
+                        .items_center()
+                        .border_t_1()
+                        .border_color(palette.border)
+                        .bg(palette.bg_secondary)
+                        .children(panel.actions.iter().enumerate().map(|(index, action)| {
+                            let selected = index == self.selected_action;
+                            let action_id = action.id.clone();
+                            h_flex()
+                                .id(format!("panel-action-{}", action.id))
+                                .gap(px(5.0))
+                                .items_center()
+                                .text_size(px(12.0))
+                                .when(selected, |this| {
+                                    this.text_color(palette.text_primary)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                })
+                                .when(!selected, |this| {
+                                    this.text_color(palette.text_secondary)
+                                        .hover(move |style| style.text_color(palette.text_primary))
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.confirm_panel_action(action_id.clone(), window, cx);
+                                }))
+                                .child(action.label.clone())
+                                .when(!action.shortcut_key.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(11.0))
+                                            .text_color(palette.text_secondary)
+                                            .child(format_shortcut_for_display(
+                                                &action.shortcut_key,
+                                            )),
+                                    )
+                                })
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// 插件面板正文。
+    fn render_panel_data(
+        &self,
+        panel: &super::model::PanelState,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        if let Some(view) = &self.plugin_view {
+            if panel.plugin_id.as_deref() == Some(view.plugin_id.as_str()) {
+                return div()
+                    .size_full()
+                    .child(view.view.clone())
+                    .into_any_element();
+            }
+        }
+        if panel.panel_type.starts_with("third-party:") {
+            if let Some(error) = &self.plugin_view_error {
+                return v_flex()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tr(&self.state, "search.pluginPanelLoadFailed")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(palette.danger)
+                            .child(error.clone()),
+                    )
+                    .into_any_element();
+            }
+            if self.panel_loading() && panel.data.is_null() {
+                return h_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .text_size(px(12.5))
+                    .text_color(palette.text_secondary)
+                    .child(Spinner::new().small())
+                    .child(tr(&self.state, "search.pluginLoading"))
+                    .into_any_element();
+            }
+        }
+        if panel.panel_type == "calculator" {
+            let expression = panel
+                .data
+                .get("expression")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            let result = panel
+                .data
+                .get("result")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            let error = panel
+                .data
+                .get("error")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            return v_flex()
+                .gap(px(8.0))
+                .when(!expression.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(13.0))
+                            .text_color(palette.text_secondary)
+                            .child(expression.to_string()),
+                    )
+                })
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(28.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if !error.is_empty() {
+                            palette.danger
+                        } else {
+                            palette.text_primary
+                        })
+                        .child(if !error.is_empty() {
+                            error.to_string()
+                        } else if !result.is_empty() {
+                            format!("= {result}")
+                        } else {
+                            expression.to_string()
+                        }),
+                )
+                .into_any_element();
+        }
+        if panel.panel_type == "translator" {
+            return render_translator_panel(
+                &panel.data,
+                self.panel_loading(),
+                palette,
+                &self.state,
+                cx,
+            );
+        }
+        if panel.data.is_null() {
+            return div().into_any_element();
+        }
+        let text =
+            serde_json::to_string_pretty(&panel.data).unwrap_or_else(|_| panel.data.to_string());
+        let text = text.chars().take(2000).collect::<String>();
+        div()
+            .font_family("Consolas")
+            .text_size(px(12.0))
+            .text_color(palette.text_secondary)
+            .child(text)
+            .into_any_element()
+    }
+
+    /// 沉浸式插件容器：无搜索栏，占满窗口。
+    fn render_immersive(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        if let Some(panel) = &self.panel {
+            return self.render_panel(panel, cx);
+        }
+        div()
+            .flex_1()
+            .p_4()
+            .text_color(self.palette.text_secondary)
+            .child(tr(&self.state, "search.ready"))
+            .into_any_element()
+    }
+
+    /// 底栏：纯文本动作 + 等宽快捷键提示 + 右侧设置入口（背景色带由外层 G2 画布绘制，避免方角溢出）。
+    fn render_footer(&self, window: &Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        if !self.should_show_footer() {
+            return div().into_any_element();
+        }
+        let palette = self.palette;
+        let footer_font = self.metrics.footer_font_family.clone();
+        let footer_size = px(self.metrics.footer_font_size);
+        let drag_enabled = self.drag_window_enabled();
+        let hit_test_drag = drag_enabled && platform::supports_hit_test_drag(window);
+        let non_hit_test_drag = drag_enabled && !hit_test_drag;
+        let actions: Vec<ActionInfo> = self
+            .results
+            .get(self.selected)
+            .map(|item| item.actions.clone())
+            .unwrap_or_default();
+
+        h_flex()
+            .h(px(self.metrics.footer_height))
+            .flex_shrink_0()
+            .px(px(16.0))
+            .gap(px(14.0))
+            .items_center()
+            .border_t_1()
+            .border_color(palette.border)
+            .text_size(footer_size)
+            .when(!footer_font.is_empty(), |this| {
+                this.font_family(footer_font)
+            })
+            .map(|this| {
+                apply_drag_zone(
+                    this,
+                    drag_enabled,
+                    hit_test_drag,
+                    non_hit_test_drag,
+                    false,
+                    cx,
+                )
+            })
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(14.0))
+                    .items_center()
+                    .children(actions.iter().enumerate().map(|(index, action)| {
+                        let selected = index == self.selected_action;
+                        let action_id = action.id.clone();
+                        h_flex()
+                            .id(("footer-action", index))
+                            .gap(px(5.0))
+                            .items_center()
+                            .map(|this| {
+                                exclude_clickable_from_drag(
+                                    this,
+                                    drag_enabled,
+                                    hit_test_drag,
+                                    non_hit_test_drag,
+                                )
+                            })
+                            .when(selected, |this| {
+                                this.text_color(palette.text_primary)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!selected, |this| {
+                                this.text_color(palette.text_secondary)
+                                    .hover(move |style| style.text_color(palette.text_primary))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.confirm_with_action(action_id.clone(), window, cx);
+                            }))
+                            .child(action.label.clone())
+                            .when(!action.shortcut_key.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(11.0))
+                                        .text_color(palette.text_secondary)
+                                        .child(format_shortcut_for_display(&action.shortcut_key)),
+                                )
+                            })
+                    })),
+            )
+            .child(
+                h_flex()
+                    .id("footer-settings")
+                    .flex_shrink_0()
+                    .gap(px(5.0))
+                    .items_center()
+                    .map(|this| {
+                        exclude_clickable_from_drag(
+                            this,
+                            drag_enabled,
+                            hit_test_drag,
+                            non_hit_test_drag,
+                        )
+                    })
+                    .text_color(palette.text_secondary)
+                    .hover(move |style| style.text_color(palette.text_primary))
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.host.show_settings_window();
+                    }))
+                    .child(tr(&self.state, "footer.settings"))
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(11.0))
+                            .child("^,"),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+/// 为静态拖动热区附加抓手光标与平台拖窗绑定（Windows 用 `WindowControlArea::Drag`，Linux 用左键拖动）。
+/// 参数：element - 目标元素；drag_enabled - 是否启用拖窗；hit_test_drag - 是否走 OS hit-test 拖动；
+///       non_hit_test_drag - 是否走指针按下拖动；stop_propagation - 非 hit-test 平台下是否阻止冒泡到父容器。
+/// 返回：配置后的元素。
+fn apply_drag_zone<E: InteractiveElement + Styled>(
+    mut element: E,
+    drag_enabled: bool,
+    hit_test_drag: bool,
+    non_hit_test_drag: bool,
+    stop_propagation: bool,
+    cx: &mut gpui_kit::Context<SearchView>,
+) -> E {
+    if !drag_enabled {
+        return element;
+    }
+    element = element.cursor_grab();
+    if hit_test_drag {
+        element = element.window_control_area(WindowControlArea::Drag);
+    } else if non_hit_test_drag {
+        element = element.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                this.begin_window_drag(window, cx);
+                if stop_propagation {
+                    cx.stop_propagation();
+                }
+            }),
+        );
+    }
+    element
+}
+
+/// 将可点击按钮显式排除出父容器拖窗热区（Windows 阻断 hit-test，Linux 阻断左键按下冒泡）。
+/// 参数：element - 可点击子控件；drag_enabled/hit_test_drag/non_hit_test_drag - 当前拖动模式标志。
+/// 返回：配置后的元素。
+fn exclude_clickable_from_drag<E: InteractiveElement + Styled>(
+    mut element: E,
+    drag_enabled: bool,
+    hit_test_drag: bool,
+    non_hit_test_drag: bool,
+) -> E {
+    if !drag_enabled {
+        return element;
+    }
+    element = element.cursor_pointer();
+    if hit_test_drag {
+        element = element.occlude();
+    } else if non_hit_test_drag {
+        element = element.on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        });
+    }
+    element
+}
+
+/// 隐藏方式的可读标签。
+fn exclude_kind_label(kind: ExclusionKind, state: &AppState) -> String {
+    let key = match kind {
+        ExclusionKind::Exact => "search.excludeExactLabel",
+        ExclusionKind::PathPrefix => "search.excludeFolderLabel",
+        ExclusionKind::Contains => "search.excludeKeywordLabel",
+    };
+    tr(state, key)
+}
+
+/// 隐藏方式用于稳定元素 ID 的键。
+fn exclusion_key(kind: &ExclusionKind) -> &'static str {
+    match kind {
+        ExclusionKind::Exact => "exact",
+        ExclusionKind::PathPrefix => "path-prefix",
+        ExclusionKind::Contains => "contains",
+    }
+}

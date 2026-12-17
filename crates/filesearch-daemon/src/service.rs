@@ -1,0 +1,1342 @@
+// Derived from `mustafaahci/goz` (MIT License). See `LICENSE-MIT` in this crate root.
+
+//! Windows 服务控制管理器（SCM）生命周期与特权安装/卸载集成。
+//!
+//! 职责边界：
+//! - `install`：校验提权与降级保护后，将当前可执行文件复制到 `<KnownProgramFiles>\Hare\FileSearch\hare-fs-daemon.exe`，
+//!   加固 `<KnownProgramData>\Hare\FileSearch\` 目录并写入 `service.json`，按需登记便携版 HKLM 卸载项，最后注册并启动 `HareFileSearch` 服务；
+//! - `uninstall`：校验提权（交互模式支持 UAC 自提权）与 `--only-if-owner` 归属过滤后，停止并删除服务、移除注册表项与程序/数据目录；
+//! - `status`：非特权只读查询 SCM 状态与 `service.json` 元数据；
+//! - `run`：Windows SCM 服务分发器入口，在管道服务端就绪后上报 `Running`，停机时收尾多卷监管器并在 3 秒硬预算内刷写脏快照。
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use filesearch_core::proto::PROTOCOL_VERSION;
+use filesearch_winfs::{SERVICE_DISPLAY_NAME, SERVICE_NAME, ServiceOwner};
+use tokio::sync::watch;
+use windows_service::service::{
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
+    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+};
+use windows_service::service_control_handler::{
+    self, ServiceControlHandlerResult, ServiceStatusHandle,
+};
+use windows_service::service_dispatcher;
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+
+use crate::server::PipeServer;
+use crate::service_meta::{
+    self, ServiceMeta, read_service_meta_at, remove_portable_uninstall_entry, service_meta_path,
+    write_portable_uninstall_entry, write_service_meta_at,
+};
+use crate::supervisor;
+
+/// Windows 服务描述文本（展示于 `services.msc`）。
+const DESCRIPTION: &str =
+    "Indexes fixed NTFS volumes (MFT + USN journal) for instant Hare file search.";
+/// 独立进程型 Win32 服务类型。
+const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
+/// 启动/停机过程中向 SCM 发送进度心跳的周期（2 秒）。
+const PENDING_HEARTBEAT: Duration = Duration::from_secs(2);
+/// SCM Pending 状态等待提示时长（至少两倍心跳，防止慢盘误判超时）。
+const PENDING_WAIT_HINT: Duration = Duration::from_secs(4);
+/// Win32 文件重解析点属性掩码（`FILE_ATTRIBUTE_REPARSE_POINT`）。
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// Win32 错误码：服务不存在（用于幂等卸载/查询）。
+const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+/// Win32 错误码：服务已在运行（用于幂等启动）。
+const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
+
+/// 构造向 SCM 注册服务时使用的 [`ServiceInfo`]（无子命令参数启动直接进入 [`run`]）。
+///
+/// 参数：`exe` 为已复制至受保护 `ProgramFiles` 目录的 `hare-fs-daemon.exe` 绝对路径。
+fn service_info(exe: &Path) -> ServiceInfo {
+    ServiceInfo {
+        name: OsString::from(SERVICE_NAME),
+        display_name: OsString::from(SERVICE_DISPLAY_NAME),
+        service_type: SERVICE_TYPE,
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: exe.to_path_buf(),
+        launch_arguments: vec![],
+        dependencies: vec![],
+        account_name: None, // LocalSystem
+        account_password: None,
+    }
+}
+
+/// 构造待安装二进制的暂存文件名（同目录下 `.exe.new`，先写后原子替换）。
+fn staged_path(installed: &Path) -> PathBuf {
+    installed.with_extension("exe.new")
+}
+
+/// 构造自卸载场景下正在运行中可执行文件的退避改名路径（同目录下 `.exe.old`）。
+fn retired_path(installed: &Path) -> PathBuf {
+    installed.with_extension("exe.old")
+}
+
+/// 判断两个路径是否指向同一个已存在的磁盘文件。
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// 检查路径自身（若存在）是否为普通真实目录，拒绝任何重解析点/符号链接/目录联接。
+fn ensure_real_dir_if_exists(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                bail!(
+                    "refusing to operate on non-directory or reparse point: {}",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("inspecting path {}", path.display())),
+    }
+}
+
+/// 默认卸载文件删除重试次数（15 次 × 100 ms ≈ 1.5 秒，平滑等待已停机服务进程释放可执行文件映射）。
+const REMOVE_MAX_RETRIES: usize = 15;
+/// 默认卸载文件删除重试间隔。
+const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// 卸载阶段移除受保护二进制文件的结果状态，仅限 `service.rs` 内部清理流程使用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoveOutcome {
+    /// 目标文件已立即删除（或原本就不存在），可直接清理所在空目录。
+    Removed,
+    /// 目标文件在重试预算内仍被占用，已改名退避为 `.exe.old` 并登记重启延迟删除。
+    Deferred,
+}
+
+/// 校验 `target` 位于 `root` 之下且 `root` 到 `target` 之间所有已存在的组件均不含 `..` 或重解析点。
+///
+/// 参数：
+/// - `root`：受信任的基路径（如 `<KnownProgramData>` 或 `<KnownProgramFiles>`）；
+/// - `target`：待读取或清理的子路径（可以是目录或文件，如 `FileSearch` 或 `service.json`）。
+///
+/// 若 `target` 含父目录遍历、脱离 `root`、经过重解析点/符号链接/目录联接或中间组件不是目录，返回错误。
+pub(crate) fn ensure_ancestors_no_reparse_if_exists(root: &Path, target: &Path) -> Result<()> {
+    if target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!(
+            "refusing parent directory traversal in {}",
+            target.display()
+        );
+    }
+    let rel = target.strip_prefix(root).with_context(|| {
+        format!(
+            "refusing path {} outside trusted root {}",
+            target.display(),
+            root.display()
+        )
+    })?;
+
+    let mut cur = root.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(comp) = components.next() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                let meta = match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("inspecting path {}", cur.display()));
+                    }
+                };
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    bail!(
+                        "refusing to traverse or modify reparse point: {}",
+                        cur.display()
+                    );
+                }
+                if components.peek().is_some() && !meta.is_dir() {
+                    bail!(
+                        "refusing non-directory intermediate path component: {}",
+                        cur.display()
+                    );
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("refusing unsafe path component in {}", target.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 从 `<KnownRoot>\Hare\FileSearch` 解析受信任的上级基路径（`<KnownRoot>`）。
+pub(crate) fn trusted_known_base(leaf_root: &Path) -> Result<&Path> {
+    leaf_root
+        .parent()
+        .and_then(Path::parent)
+        .with_context(|| format!("resolving trusted parent root for {}", leaf_root.display()))
+}
+
+/// 判断删除错误是否属于进程正在退出的瞬时锁/共享冲突。
+fn is_transient_lock_error(err: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED_WIN: i32 = 5;
+    const ERROR_SHARING_VIOLATION_WIN: i32 = 32;
+    const ERROR_LOCK_VIOLATION_WIN: i32 = 33;
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED_WIN | ERROR_SHARING_VIOLATION_WIN | ERROR_LOCK_VIOLATION_WIN)
+        )
+}
+
+/// 将仍被占用的可执行文件退避改名为 `retired` 并通过 `defer_fn` 登记下次重启删除。
+fn retire_and_defer_with<R, M, D>(
+    path: &Path,
+    retired: &Path,
+    mut remove_fn: R,
+    mut rename_fn: M,
+    mut defer_fn: D,
+) -> Result<RemoveOutcome>
+where
+    R: FnMut(&Path) -> std::io::Result<()>,
+    M: FnMut(&Path, &Path) -> std::io::Result<()>,
+    D: FnMut(&Path) -> Result<()>,
+{
+    let _ = remove_fn(retired);
+    match rename_fn(path, retired) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RemoveOutcome::Removed),
+        Err(e) => return Err(e).with_context(|| format!("moving {} aside", path.display())),
+    }
+    defer_fn(retired)?;
+    Ok(RemoveOutcome::Deferred)
+}
+
+/// 带重解析点祖先校验的卸载数据目录清理包装函数（便于单元测试直接注入假 `ProgramData` 根目录）。
+fn remove_privileged_data_dir_under(root: &Path, data_dir: &Path) -> Result<()> {
+    ensure_ancestors_no_reparse_if_exists(root, data_dir)?;
+    remove_privileged_data_dir(data_dir)
+}
+
+/// 带瞬时锁退避重试的文件删除辅助函数；重试耗尽则改名为 `retired` 并回调 `defer_fn` 登记重启延迟删除。
+fn remove_file_with_retry_or_defer_with<R, M, D>(
+    path: &Path,
+    retired: &Path,
+    max_retries: usize,
+    retry_delay: Duration,
+    mut remove_fn: R,
+    rename_fn: M,
+    defer_fn: D,
+) -> Result<RemoveOutcome>
+where
+    R: FnMut(&Path) -> std::io::Result<()>,
+    M: FnMut(&Path, &Path) -> std::io::Result<()>,
+    D: FnMut(&Path) -> Result<()>,
+{
+    for attempt in 0..=max_retries {
+        match remove_fn(path) {
+            Ok(()) => return Ok(RemoveOutcome::Removed),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RemoveOutcome::Removed);
+            }
+            Err(e) if is_transient_lock_error(&e) && attempt < max_retries => {
+                if !retry_delay.is_zero() {
+                    std::thread::sleep(retry_delay);
+                }
+            }
+            Err(e) if is_transient_lock_error(&e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    attempts = attempt + 1,
+                    "installed binary remained locked after service stop; retiring and deferring removal"
+                );
+                return retire_and_defer_with(path, retired, remove_fn, rename_fn, defer_fn);
+            }
+            Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+        }
+    }
+    unreachable!("retry loop always returns before exiting")
+}
+
+/// 对 `path` 执行带瞬时锁退避重试的真实磁盘删除；重试耗尽则改名为 `retired` 并调用 `defer_fn`。
+fn remove_file_with_retry_or_defer(
+    path: &Path,
+    retired: &Path,
+    max_retries: usize,
+    retry_delay: Duration,
+    defer_fn: impl FnMut(&Path) -> Result<()>,
+) -> Result<RemoveOutcome> {
+    remove_file_with_retry_or_defer_with(
+        path,
+        retired,
+        max_retries,
+        retry_delay,
+        |p| std::fs::remove_file(p),
+        |from, to| std::fs::rename(from, to),
+        defer_fn,
+    )
+}
+
+/// 逐级校验并创建目录树，确保沿途不存在任意重解析点。
+fn ensure_directory_tree_no_reparse(dir: &Path) -> Result<()> {
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                bail!("refusing parent directory traversal in {}", dir.display());
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                ensure_real_dir_if_exists(&cur)?;
+                if matches!(
+                    std::fs::symlink_metadata(&cur),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    match std::fs::create_dir(&cur) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => {
+                            return Err(e).with_context(|| format!("creating {}", cur.display()));
+                        }
+                    }
+                    ensure_real_dir_if_exists(&cur)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 将一行面向 CLI 调用方的结果消息写入标准输出（代替 `println!`）。
+fn write_stdout_line(msg: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{msg}");
+    let _ = out.flush();
+}
+
+/// 安装或升级受保护的 `HareFileSearch` Windows 服务并立即启动。
+///
+/// 参数：
+/// - `owner`：声明接管该单实例服务的所有者（`installer` 或 `portable`）；
+/// - `silent`：为 `true` 时抑制标准输出提示信息（适用于安装包与后台提权调用）；
+/// - `force`：为 `true` 时允许低版本覆盖高版本并忽略已损坏的 `service.json`。
+pub(crate) fn install(owner: ServiceOwner, silent: bool, force: bool) -> Result<()> {
+    if !filesearch_winfs::is_elevated() {
+        bail!("installing Windows service requires administrator privileges");
+    }
+
+    let installed = filesearch_winfs::program_files_daemon_path()
+        .context("resolving protected ProgramFiles daemon path")?;
+    let install_dir = filesearch_winfs::program_files_root()
+        .context("resolving protected ProgramFiles directory")?;
+    let data_dir = filesearch_winfs::program_data_root()
+        .context("resolving protected ProgramData directory")?;
+    let data_base = trusted_known_base(&data_dir)?.to_path_buf();
+    let meta_path = data_dir.join("service.json");
+
+    // 1. 先检查路径无重解析点与降级保护，再停止已有服务或改动磁盘文件。
+    ensure_ancestors_no_reparse_if_exists(&data_base, &meta_path)?;
+    let existing_meta = match read_service_meta_at(&meta_path) {
+        Ok(meta) => meta,
+        Err(e) if force => {
+            tracing::warn!(error = %e, "ignoring unreadable service.json because --force was set");
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let current_version = env!("CARGO_PKG_VERSION");
+    service_meta::check_upgrade_allowed(existing_meta.as_ref(), current_version, force)?;
+
+    // 2. 创建并安全检查 ProgramFiles 安装目录与 ProgramData 受保护数据目录。
+    ensure_directory_tree_no_reparse(&install_dir)?;
+    filesearch_winfs::ensure_privileged_data_dir(&data_dir)
+        .context("hardening privileged ProgramData directory")?;
+
+    // 3. 打开 SCM 并停止旧实例（若当前可执行文件与安装目标不同）。
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )
+    .context("opening Windows Service Control Manager (elevation required)")?;
+
+    let current = std::env::current_exe().context("resolving current hare-fs-daemon.exe path")?;
+    let access = ServiceAccess::CHANGE_CONFIG
+        | ServiceAccess::START
+        | ServiceAccess::STOP
+        | ServiceAccess::QUERY_STATUS;
+
+    let existing_service = match manager.open_service(SERVICE_NAME, access) {
+        Ok(service) => Some(service),
+        Err(windows_service::Error::Winapi(e))
+            if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
+        {
+            None
+        }
+        Err(e) => return Err(e).context("opening existing HareFileSearch service"),
+    };
+
+    if !same_file(&current, &installed) {
+        if let Some(service) = &existing_service {
+            stop_and_wait(service);
+        }
+        if let Err(e) = copy_binary(&current, &installed) {
+            if let Some(service) = &existing_service {
+                let _ = start_if_stopped(service);
+            }
+            return Err(e);
+        }
+    }
+
+    // 4. 创建或更新 SCM 服务配置。
+    let info = service_info(&installed);
+    let service = match existing_service {
+        Some(service) => {
+            service
+                .change_config(&info)
+                .context("updating HareFileSearch service configuration")?;
+            service
+        }
+        None => manager
+            .create_service(&info, access)
+            .context("creating HareFileSearch service")?,
+    };
+    let _ = service.set_description(DESCRIPTION);
+    let _ = set_failure_actions(&service);
+
+    // 5. 先于启动写入所有权元数据与便携版 HKLM 卸载登记，保证状态单一权威一致。
+    let meta = ServiceMeta {
+        installed_by: owner,
+        version: current_version.to_string(),
+        protocol_version: PROTOCOL_VERSION,
+    };
+    write_service_meta_at(&meta_path, &meta)?;
+
+    match owner {
+        ServiceOwner::Portable => {
+            write_portable_uninstall_entry(&installed, current_version)?;
+        }
+        ServiceOwner::Installer => {
+            // 若此前由便携版注册过独立卸载项，安装版接管后同步移除，避免出现重复条目。
+            remove_portable_uninstall_entry()?;
+        }
+    }
+
+    // 6. 启动服务使索引立即可用。
+    start_if_stopped(&service).context("starting HareFileSearch service")?;
+
+    tracing::info!(
+        owner = owner.as_str(),
+        version = current_version,
+        path = %installed.display(),
+        "HareFileSearch service installed and started"
+    );
+    if !silent {
+        write_stdout_line(&format!(
+            "{SERVICE_NAME} v{current_version} ({}) installed at {} and started.",
+            owner.as_str(),
+            installed.display()
+        ));
+    }
+    Ok(())
+}
+
+/// 将 `from` 原子复制覆盖至 `to`：先写同目录 `.exe.new` 再替换，保证失败不损毁旧二进制。
+fn copy_binary(from: &Path, to: &Path) -> Result<()> {
+    let dir = to
+        .parent()
+        .context("install path has no parent directory")?;
+    ensure_directory_tree_no_reparse(dir)?;
+    let staged = staged_path(to);
+    std::fs::copy(from, &staged)
+        .with_context(|| format!("staging hare-fs-daemon.exe at {}", staged.display()))?;
+    std::fs::rename(&staged, to)
+        .with_context(|| {
+            format!(
+                "replacing {} (is an existing hare-fs-daemon.exe still running?)",
+                to.display()
+            )
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&staged);
+        })
+}
+
+/// 停止并卸载 `HareFileSearch` 服务，按需检查 `--only-if-owner`，并清理登记表及双目录残留。
+///
+/// 参数：
+/// - `only_if_owner`：若指定，仅当 `service.json` 归属于该所有者时执行卸载；
+/// - `silent`：为 `true` 时不向标准输出打印文案；
+/// - `interactive`：为 `true` 且当前进程未提权时，通过 UAC 自提权继续完成卸载。
+pub(crate) fn uninstall(
+    only_if_owner: Option<ServiceOwner>,
+    silent: bool,
+    interactive: bool,
+) -> Result<()> {
+    if !filesearch_winfs::is_elevated() {
+        if interactive {
+            let current =
+                std::env::current_exe().context("resolving current hare-fs-daemon.exe path")?;
+            let code = filesearch_winfs::run_daemon_elevated(
+                &current,
+                filesearch_winfs::ServiceOp::Uninstall { only_if_owner },
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if code != 0 {
+                bail!("elevated uninstall exited with code {code}");
+            }
+            return Ok(());
+        }
+        bail!("uninstalling Windows service requires administrator privileges");
+    }
+
+    let data_dir = filesearch_winfs::program_data_root()
+        .context("resolving protected ProgramData directory")?;
+    let data_base = trusted_known_base(&data_dir)?.to_path_buf();
+    let meta_path = data_dir.join("service.json");
+    let install_dir = filesearch_winfs::program_files_root()
+        .context("resolving protected ProgramFiles directory")?;
+    let install_base = trusted_known_base(&install_dir)?.to_path_buf();
+    let installed_exe = filesearch_winfs::program_files_daemon_path()
+        .context("resolving protected ProgramFiles daemon path")?;
+
+    ensure_ancestors_no_reparse_if_exists(&data_base, &meta_path)?;
+    let existing_meta = match read_service_meta_at(&meta_path) {
+        Ok(meta) => meta,
+        Err(e) if only_if_owner.is_none() => {
+            tracing::warn!(
+                error = %e,
+                "ignoring unreadable service.json during unconditional uninstall"
+            );
+            None
+        }
+        Err(e) => return Err(e),
+    };
+
+    if !service_meta::should_uninstall(existing_meta.as_ref(), only_if_owner) {
+        let actual_owner = existing_meta
+            .as_ref()
+            .map_or("none", |m| m.installed_by.as_str());
+        tracing::info!(
+            expected = ?only_if_owner,
+            actual = actual_owner,
+            "preserving service because --only-if-owner does not match"
+        );
+        if !silent {
+            write_stdout_line(&format!(
+                "{SERVICE_NAME} preserved (installed_by={actual_owner}, requested={}).",
+                only_if_owner.map_or("any", |o| o.as_str())
+            ));
+        }
+        return Ok(());
+    }
+
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .context("opening Windows Service Control Manager")?;
+
+    match manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
+    ) {
+        Ok(service) => {
+            stop_and_wait(&service);
+            service
+                .delete()
+                .context("deleting HareFileSearch service from SCM")?;
+            tracing::info!("HareFileSearch service stopped and deleted");
+            if !silent {
+                write_stdout_line(&format!("{SERVICE_NAME} stopped and deleted."));
+            }
+        }
+        Err(windows_service::Error::Winapi(e))
+            if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
+        {
+            tracing::info!("HareFileSearch service was not registered in SCM");
+            if !silent {
+                write_stdout_line(&format!("{SERVICE_NAME} is not installed."));
+            }
+        }
+        Err(e) => return Err(e).context("opening HareFileSearch service"),
+    }
+
+    remove_portable_uninstall_entry()?;
+    remove_installed_files(&install_base, &install_dir, &installed_exe, silent)?;
+    remove_privileged_data_dir_under(&data_base, &data_dir)?;
+    Ok(())
+}
+
+/// 清理 `<KnownProgramFiles>\Hare\FileSearch\` 中的服务二进制及空目录。
+///
+/// 清理前逐级校验无重解析点；删除 `hare-fs-daemon.exe` 时带瞬时锁退避重试，若进程刚停机仍未释放句柄或从自身运行，则退避改名为 `.exe.old` 并登记重启延迟删除。
+fn remove_installed_files(root: &Path, dir: &Path, installed: &Path, silent: bool) -> Result<()> {
+    ensure_ancestors_no_reparse_if_exists(root, installed)?;
+    ensure_real_dir_if_exists(dir)?;
+    let _ = std::fs::remove_file(staged_path(installed));
+    let retired = retired_path(installed);
+    let _ = std::fs::remove_file(&retired);
+
+    let defer_at_reboot = |p: &Path| {
+        filesearch_winfs::remove_at_reboot(p)
+            .with_context(|| format!("scheduling reboot removal of {}", p.display()))
+    };
+
+    let installed_present = match std::fs::symlink_metadata(installed) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting path {}", installed.display()));
+        }
+    };
+
+    if installed_present {
+        let current =
+            std::env::current_exe().context("resolving current hare-fs-daemon.exe path")?;
+        let outcome = if same_file(&current, installed) {
+            retire_and_defer_with(
+                installed,
+                &retired,
+                |p| std::fs::remove_file(p),
+                |from, to| std::fs::rename(from, to),
+                defer_at_reboot,
+            )?
+        } else {
+            remove_file_with_retry_or_defer(
+                installed,
+                &retired,
+                REMOVE_MAX_RETRIES,
+                REMOVE_RETRY_DELAY,
+                defer_at_reboot,
+            )?
+        };
+        match outcome {
+            RemoveOutcome::Deferred => {
+                let _ = filesearch_winfs::remove_at_reboot(dir);
+                if !silent {
+                    write_stdout_line(&format!(
+                        "{} scheduled for removal on next reboot.",
+                        dir.display()
+                    ));
+                }
+                return Ok(());
+            }
+            RemoveOutcome::Removed => {
+                if !silent {
+                    write_stdout_line(&format!("Removed {}.", installed.display()));
+                }
+            }
+        }
+    }
+
+    if std::fs::symlink_metadata(dir).is_ok() {
+        let _ = std::fs::remove_dir(dir);
+    }
+    if let Some(company_dir) = dir.parent()
+        && std::fs::symlink_metadata(company_dir).is_ok()
+    {
+        let _ = std::fs::remove_dir(company_dir);
+    }
+    Ok(())
+}
+
+/// 安全移除 `<KnownProgramData>\Hare\FileSearch\` 及空白父公司目录。
+fn remove_privileged_data_dir(data_dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(data_dir) {
+        Ok(meta) => {
+            if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                bail!(
+                    "refusing to operate on non-directory or reparse point: {}",
+                    data_dir.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting path {}", data_dir.display()));
+        }
+    }
+    std::fs::remove_dir_all(data_dir)
+        .with_context(|| format!("removing protected data directory {}", data_dir.display()))?;
+    if let Some(company_dir) = data_dir.parent()
+        && std::fs::symlink_metadata(company_dir).is_ok()
+    {
+        let _ = std::fs::remove_dir(company_dir);
+    }
+    Ok(())
+}
+
+/// 向标准输出打印当前 `HareFileSearch` 服务状态及元数据归属（无需管理员权限）。
+pub(crate) fn status() -> Result<()> {
+    let state = filesearch_winfs::service_state(SERVICE_NAME)
+        .map_err(|e| anyhow::anyhow!("querying {SERVICE_NAME} state: {e}"))?;
+    let meta = service_meta_path().ok().and_then(|path| {
+        let base = trusted_known_base(path.parent()?).ok()?.to_path_buf();
+        ensure_ancestors_no_reparse_if_exists(&base, &path).ok()?;
+        read_service_meta_at(&path).ok().flatten()
+    });
+
+    match meta {
+        Some(meta) => {
+            write_stdout_line(&format!(
+                "{SERVICE_NAME}: {state:?} (installed_by={}, version={}, protocol_version={})",
+                meta.installed_by.as_str(),
+                meta.version,
+                meta.protocol_version
+            ));
+        }
+        None => {
+            write_stdout_line(&format!("{SERVICE_NAME}: {state:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// 请求并等待服务进入 `Stopped` 状态（有界等待约 10 秒）。
+fn stop_and_wait(service: &windows_service::service::Service) {
+    if let Ok(status) = service.query_status()
+        && status.current_state != ServiceState::Stopped
+    {
+        let _ = service.stop();
+        wait_for_stopped(service);
+    }
+}
+
+/// 配置 SCM 崩溃自恢复策略（5 秒、30 秒、60 秒退避重启，24 小时后清零失败计数）。
+fn set_failure_actions(service: &windows_service::service::Service) -> Result<()> {
+    let actions = ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(5),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(30),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(60),
+            },
+        ]),
+    };
+    service.update_failure_actions(actions)?;
+    service.set_failure_actions_on_non_crash_failures(true)?;
+    Ok(())
+}
+
+/// 若服务尚未运行或正在启动，则请求 SCM 启动之。
+fn start_if_stopped(service: &windows_service::service::Service) -> Result<()> {
+    let already_up = service
+        .query_status()
+        .map(|s| {
+            matches!(
+                s.current_state,
+                ServiceState::Running | ServiceState::StartPending
+            )
+        })
+        .unwrap_or(false);
+    if already_up {
+        return Ok(());
+    }
+    match service.start::<&std::ffi::OsStr>(&[]) {
+        Ok(()) => Ok(()),
+        Err(windows_service::Error::Winapi(e))
+            if e.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// 轮询等待服务停止，最多等待 10 秒。
+fn wait_for_stopped(service: &windows_service::service::Service) {
+    for _ in 0..50 {
+        match service.query_status() {
+            Ok(s) if s.current_state == ServiceState::Stopped => return,
+            Ok(_) => std::thread::sleep(Duration::from_millis(200)),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Windows SCM 服务调度器入口；由系统以服务身份启动 `hare-fs-daemon.exe` 时调用并阻塞至服务停止。
+pub(crate) fn run() -> Result<()> {
+    service_dispatcher::start(SERVICE_NAME, ffi_service_main).context(
+        "starting Windows service dispatcher (use 'hare-fs-daemon run --console' for foreground mode)",
+    )?;
+    Ok(())
+}
+
+windows_service::define_windows_service!(ffi_service_main, service_main);
+
+/// 由 `windows_service` 宏生成的分发器在专用线程中调用的主回调函数。
+fn service_main(_args: Vec<OsString>) {
+    if let Err(e) = run_service() {
+        tracing::error!(error = %e, "HareFileSearch service exited with error");
+    }
+}
+
+/// 运行期服务主状态机：`StartPending` 心跳 → `Running` → `StopPending` 心跳 → `Stopped`。
+fn run_service() -> Result<()> {
+    init_service_tracing();
+    tracing::info!("HareFileSearch service starting");
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+
+    let handle_cell: Arc<OnceLock<ServiceStatusHandle>> = Arc::new(OnceLock::new());
+    let handler_cell = handle_cell.clone();
+
+    let stopping = Arc::new(AtomicBool::new(false));
+    let checkpoint = Arc::new(AtomicU32::new(0));
+    let handler_stopping = stopping.clone();
+    let handler_checkpoint = checkpoint.clone();
+    let engine_stopping = stopping.clone();
+
+    let event_handler = move |control: ServiceControl| -> ServiceControlHandlerResult {
+        match control {
+            ServiceControl::Stop | ServiceControl::Shutdown => {
+                handler_stopping.store(true, Ordering::Release);
+                if let Some(handle) = handler_cell.get() {
+                    let _ = handle.set_service_status(stop_pending(&handler_checkpoint));
+                }
+                let _ = stop_tx.send(true);
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        }
+    };
+
+    let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)
+        .context("registering service control handler")?;
+    let _ = handle_cell.set(status_handle);
+
+    status_handle.set_service_status(status_report(
+        ServiceState::StartPending,
+        ServiceControlAccept::empty(),
+        1,
+        PENDING_WAIT_HINT,
+    ))?;
+
+    let engine_thread = std::thread::spawn(move || -> Result<()> {
+        let served = serve(stop_rx, &ready_tx, &engine_stopping);
+        if let Err(e) = &served {
+            let _ = ready_tx.send(Err(format!("{e:#}")));
+        }
+        served
+    });
+
+    let mut start_checkpoint = 1u32;
+    let ready = loop {
+        match ready_rx.recv_timeout(PENDING_HEARTBEAT) {
+            Ok(result) => break result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                start_checkpoint += 1;
+                status_handle.set_service_status(status_report(
+                    ServiceState::StartPending,
+                    ServiceControlAccept::empty(),
+                    start_checkpoint,
+                    PENDING_WAIT_HINT,
+                ))?;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err("engine thread exited before signaling ready".to_string());
+            }
+        }
+    };
+
+    match ready {
+        Ok(()) => {
+            tracing::info!("service running; serving queries while volumes index");
+            status_handle.set_service_status(status_report(
+                ServiceState::Running,
+                ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                0,
+                Duration::default(),
+            ))?;
+        }
+        Err(msg) => {
+            tracing::error!(reason = %msg, "HareFileSearch service failed to start");
+            status_handle
+                .set_service_status(stopped_report(ServiceExitCode::ServiceSpecific(1)))?;
+            let _ = engine_thread.join();
+            return Err(anyhow::anyhow!(msg));
+        }
+    }
+
+    wait_for_engine(&ready_rx, &stopping, PENDING_HEARTBEAT, || {
+        let _ = status_handle.set_service_status(stop_pending(&checkpoint));
+    });
+    let exit_code = service_exit_code(engine_thread.join());
+    tracing::info!(?exit_code, "HareFileSearch service stopped");
+    status_handle.set_service_status(stopped_report(exit_code))?;
+    Ok(())
+}
+
+/// 启动多卷引擎与加固命名管道服务端；停机时关闭追平线程并在 3 秒硬预算内刷写脏快照。
+fn serve(
+    stop: watch::Receiver<bool>,
+    ready: &mpsc::Sender<Result<(), String>>,
+    stopping: &AtomicBool,
+) -> Result<()> {
+    let engine = supervisor::start_engine()?;
+    let volumes = engine.volumes.clone();
+    let ready = ready.clone();
+    let served = PipeServer::run(volumes, stop, false, move || {
+        let _ = ready.send(Ok(()));
+    });
+    stopping.store(true, Ordering::Release);
+    engine.shutdown();
+    served
+}
+
+/// 阻塞等待引擎线程结束；当停机标记已置位时按心跳周期回调上报 `StopPending` 检查点。
+fn wait_for_engine<T>(
+    ended: &mpsc::Receiver<T>,
+    stopping: &AtomicBool,
+    heartbeat: Duration,
+    mut report: impl FnMut(),
+) {
+    loop {
+        match ended.recv_timeout(heartbeat) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stopping.load(Ordering::Acquire) {
+                    report();
+                }
+            }
+        }
+    }
+}
+
+/// 构造递增检查点的 `StopPending` 状态报告。
+fn stop_pending(checkpoint: &AtomicU32) -> ServiceStatus {
+    status_report(
+        ServiceState::StopPending,
+        ServiceControlAccept::empty(),
+        checkpoint.fetch_add(1, Ordering::Relaxed) + 1,
+        PENDING_WAIT_HINT,
+    )
+}
+
+/// 将引擎线程的结束状态映射为 SCM 退出码（仅正常受控停机返回 `NO_ERROR`）。
+fn service_exit_code(engine: std::thread::Result<Result<()>>) -> ServiceExitCode {
+    match engine {
+        Ok(Ok(())) => ServiceExitCode::NO_ERROR,
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "pipe server failed");
+            ServiceExitCode::ServiceSpecific(1)
+        }
+        Err(_) => {
+            tracing::error!("engine thread panicked");
+            ServiceExitCode::ServiceSpecific(1)
+        }
+    }
+}
+
+/// 构建中间状态或运行状态 [`ServiceStatus`]。
+fn status_report(
+    state: ServiceState,
+    controls_accepted: ServiceControlAccept,
+    checkpoint: u32,
+    wait_hint: Duration,
+) -> ServiceStatus {
+    ServiceStatus {
+        service_type: SERVICE_TYPE,
+        current_state: state,
+        controls_accepted,
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint,
+        wait_hint,
+        process_id: None,
+    }
+}
+
+/// 构建终止态 [`ServiceStatus`]。
+fn stopped_report(exit_code: ServiceExitCode) -> ServiceStatus {
+    ServiceStatus {
+        service_type: SERVICE_TYPE,
+        current_state: ServiceState::Stopped,
+        controls_accepted: ServiceControlAccept::empty(),
+        exit_code,
+        checkpoint: 0,
+        wait_hint: Duration::default(),
+        process_id: None,
+    }
+}
+
+/// 为服务模式初始化尽力而为的日志文件输出（`%SystemRoot%\Logs\Hare\hare-fs-daemon.log`）。
+///
+/// 日志不写往普通用户可预先创建联接目录的公共文件夹，防止 `LocalSystem` 写文件被重定向劫持。
+fn init_service_tracing() {
+    let Ok(system_root) = std::env::var("SystemRoot") else {
+        return;
+    };
+    let dir = Path::new(&system_root).join("Logs").join("Hare");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("hare-fs-daemon.log"))
+    else {
+        return;
+    };
+    let file = Arc::new(file);
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(move || FileWriter(file.clone()))
+        .try_init();
+}
+
+/// 将 `Arc<File>` 适配为 `tracing_subscriber` 所需的 `MakeWriter` 写入目标。
+///
+/// 仅限 [`init_service_tracing`] 内部使用。
+struct FileWriter(
+    /// 共享追加打开的日志文件句柄。
+    Arc<std::fs::File>,
+);
+
+impl Write for FileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Write::write(&mut &*self.0, buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Write::flush(&mut &*self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PENDING_HEARTBEAT, PENDING_WAIT_HINT, RemoveOutcome, copy_binary,
+        ensure_ancestors_no_reparse_if_exists, remove_file_with_retry_or_defer,
+        remove_file_with_retry_or_defer_with, remove_installed_files,
+        remove_privileged_data_dir_under, retired_path, same_file, service_exit_code, staged_path,
+        stop_pending, wait_for_engine,
+    };
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+    use windows_service::service::{ServiceControlAccept, ServiceExitCode, ServiceState};
+
+    /// 在测试临时目录内创建 NTFS 目录联接（Junction），不跟随或破坏联接目标。
+    fn create_test_junction(link: &Path, target: &Path) {
+        let status = Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .stdout(Stdio::null())
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J {} failed", link.display());
+    }
+
+    /// 临时测试目录守卫，退出作用域时自动删除。
+    struct Scratch(
+        /// 临时目录路径。
+        std::path::PathBuf,
+    );
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after 1970")
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("hare-fs-svc-{tag}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir(&dir).expect("create scratch dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn staged_and_retired_paths_sit_next_to_installed_binary() {
+        let installed = Path::new(r"C:\Program Files\Hare\FileSearch\hare-fs-daemon.exe");
+        assert_eq!(
+            staged_path(installed),
+            Path::new(r"C:\Program Files\Hare\FileSearch\hare-fs-daemon.exe.new")
+        );
+        assert_eq!(
+            retired_path(installed),
+            Path::new(r"C:\Program Files\Hare\FileSearch\hare-fs-daemon.exe.old")
+        );
+    }
+
+    #[test]
+    fn same_file_sees_through_spelling() {
+        let scratch = Scratch::new("same-file");
+        let file = scratch.0.join("hare-fs-daemon.exe");
+        std::fs::write(&file, b"x").expect("write file");
+        let other_case = scratch.0.join(".").join("HARE-FS-DAEMON.EXE");
+        assert!(same_file(&file, &other_case));
+        assert!(!same_file(&file, &scratch.0.join("missing.exe")));
+        assert!(!same_file(
+            &scratch.0.join("missing.exe"),
+            &scratch.0.join("missing.exe")
+        ));
+    }
+
+    #[test]
+    fn copy_binary_creates_folder_and_replaces_existing() {
+        let scratch = Scratch::new("copy-binary");
+        let from = scratch.0.join("built.exe");
+        let to = scratch
+            .0
+            .join("Program Files")
+            .join("Hare")
+            .join("FileSearch")
+            .join("hare-fs-daemon.exe");
+        std::fs::write(&from, b"v1").expect("write v1");
+        copy_binary(&from, &to).expect("copy v1");
+        assert_eq!(std::fs::read(&to).expect("read v1"), b"v1");
+        std::fs::write(&from, b"v2").expect("write v2");
+        copy_binary(&from, &to).expect("copy v2");
+        assert_eq!(std::fs::read(&to).expect("read v2"), b"v2");
+        assert!(!staged_path(&to).exists());
+    }
+
+    #[test]
+    fn stop_reports_progress_until_engine_ends() {
+        let heartbeat = Duration::from_millis(20);
+        let (tx, ended) = mpsc::channel::<()>();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let engine_stopping = stopping.clone();
+        let engine = std::thread::spawn(move || {
+            std::thread::sleep(heartbeat * 5);
+            engine_stopping.store(true, Ordering::Release);
+            std::thread::sleep(heartbeat * 10);
+            drop(tx);
+        });
+        let mut reports = 0;
+        wait_for_engine(&ended, &stopping, heartbeat, || {
+            assert!(stopping.load(Ordering::Acquire));
+            reports += 1;
+        });
+        engine.join().expect("engine thread");
+        assert!(reports >= 3, "got only {reports} reports");
+    }
+
+    #[test]
+    fn stop_pending_checkpoints_grow_inside_wait_hint() {
+        assert!(PENDING_WAIT_HINT >= PENDING_HEARTBEAT * 2);
+        let checkpoint = AtomicU32::new(0);
+        let first = stop_pending(&checkpoint);
+        let second = stop_pending(&checkpoint);
+        assert_eq!(first.current_state, ServiceState::StopPending);
+        assert_eq!(first.controls_accepted, ServiceControlAccept::empty());
+        assert_eq!(first.wait_hint, PENDING_WAIT_HINT);
+        assert!(first.checkpoint > 0);
+        assert!(second.checkpoint > first.checkpoint);
+    }
+
+    #[test]
+    fn only_requested_stop_exits_zero() {
+        assert_eq!(service_exit_code(Ok(Ok(()))), ServiceExitCode::NO_ERROR);
+        let failed = service_exit_code(Ok(Err(anyhow::anyhow!("pipe connect"))));
+        assert_ne!(failed, ServiceExitCode::NO_ERROR);
+        let panicked = std::thread::spawn(|| -> anyhow::Result<()> { panic!("engine") }).join();
+        assert_ne!(service_exit_code(panicked), ServiceExitCode::NO_ERROR);
+    }
+
+    #[test]
+    fn uninstall_rejects_ancestor_junction_without_touching_target() {
+        let scratch = Scratch::new("uninstall-junction");
+        let fake_root = scratch.0.join("ProgramData");
+        std::fs::create_dir(&fake_root).expect("create fake ProgramData");
+
+        let target = scratch.0.join("victim");
+        let target_leaf = target.join("FileSearch");
+        std::fs::create_dir_all(&target_leaf).expect("create victim target");
+        let sentinel = target_leaf.join("keep.txt");
+        std::fs::write(&sentinel, b"must-survive").expect("write sentinel");
+
+        let ancestor_junction = fake_root.join("Hare");
+        create_test_junction(&ancestor_junction, &target);
+
+        let evil_data_dir = ancestor_junction.join("FileSearch");
+        let evil_meta_path = evil_data_dir.join("service.json");
+
+        assert!(ensure_ancestors_no_reparse_if_exists(&fake_root, &evil_meta_path).is_err());
+        assert!(remove_privileged_data_dir_under(&fake_root, &evil_data_dir).is_err());
+        assert!(
+            remove_installed_files(
+                &fake_root,
+                &evil_data_dir,
+                &evil_data_dir.join("hare-fs-daemon.exe"),
+                true
+            )
+            .is_err()
+        );
+        assert!(sentinel.exists(), "junction target must never be deleted");
+
+        // `..` 路径逃逸也必须被拒绝
+        let escape = fake_root.join("Hare").join("..").join("victim");
+        assert!(ensure_ancestors_no_reparse_if_exists(&fake_root, &escape).is_err());
+
+        // 正常真实目录树应通过校验并安全删除数据目录与安装目录
+        let clean_root = scratch.0.join("CleanProgramData");
+        let clean_data_dir = clean_root.join("Hare").join("FileSearch");
+        std::fs::create_dir_all(&clean_data_dir).expect("create clean data dir");
+        std::fs::write(clean_data_dir.join("service.json"), b"{}").expect("write meta");
+        assert!(
+            ensure_ancestors_no_reparse_if_exists(
+                &clean_root,
+                &clean_data_dir.join("service.json")
+            )
+            .is_ok()
+        );
+        remove_privileged_data_dir_under(&clean_root, &clean_data_dir)
+            .expect("clean directory removes safely");
+        assert!(!clean_root.join("Hare").exists());
+
+        let clean_pf_root = scratch.0.join("CleanProgramFiles");
+        let clean_pf_dir = clean_pf_root.join("Hare").join("FileSearch");
+        std::fs::create_dir_all(&clean_pf_dir).expect("create clean pf dir");
+        let clean_exe = clean_pf_dir.join("hare-fs-daemon.exe");
+        std::fs::write(&clean_exe, b"bin").expect("write clean exe");
+        remove_installed_files(&clean_pf_root, &clean_pf_dir, &clean_exe, true)
+            .expect("clean installed files remove safely");
+        assert!(!clean_pf_root.join("Hare").exists());
+    }
+
+    #[test]
+    fn remove_file_with_retry_succeeds_after_transient_lock() {
+        let scratch = Scratch::new("retry-transient-lock");
+        let exe = scratch.0.join("hare-fs-daemon.exe");
+        let retired = retired_path(&exe);
+        std::fs::write(&exe, b"binary-bytes").expect("write mock exe");
+
+        // 1. 真实 Win32 FILE_SHARE_READ 共享冲突锁（释放后重试成功删除）
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only (no FILE_SHARE_DELETE)
+            .open(&exe)
+            .expect("open lock handle");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(locked);
+        });
+
+        let mut deferred = false;
+        let outcome =
+            remove_file_with_retry_or_defer(&exe, &retired, 30, Duration::from_millis(25), |_| {
+                deferred = true;
+                Ok(())
+            })
+            .expect("transient lock should succeed after handle closes");
+        releaser.join().expect("join releaser");
+        assert_eq!(outcome, RemoveOutcome::Removed);
+        assert!(!deferred);
+        assert!(!exe.exists());
+
+        // 2. 确定性计数器验证前 3 次 PermissionDenied 后第 4 次成功
+        let exe2 = scratch.0.join("hare-fs-daemon-2.exe");
+        std::fs::write(&exe2, b"v2").expect("write exe2");
+        let mut attempts = 0usize;
+        let mut deferred2 = false;
+        let outcome2 = remove_file_with_retry_or_defer_with(
+            &exe2,
+            &retired_path(&exe2),
+            5,
+            Duration::from_millis(1),
+            |p| {
+                attempts += 1;
+                if attempts <= 3 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "transient lock",
+                    ))
+                } else {
+                    std::fs::remove_file(p)
+                }
+            },
+            |from, to| std::fs::rename(from, to),
+            |_| {
+                deferred2 = true;
+                Ok(())
+            },
+        )
+        .expect("should succeed on 4th attempt");
+        assert_eq!(attempts, 4);
+        assert_eq!(outcome2, RemoveOutcome::Removed);
+        assert!(!deferred2);
+    }
+
+    #[test]
+    fn remove_file_with_retry_falls_back_to_rename_and_defer_on_persistent_lock() {
+        let scratch = Scratch::new("retry-persistent-lock");
+        let exe = scratch.0.join("hare-fs-daemon.exe");
+        let retired = retired_path(&exe);
+        std::fs::write(&exe, b"locked-binary").expect("write locked exe");
+
+        let mut attempts = 0usize;
+        let mut deferred_paths = Vec::new();
+        let outcome = remove_file_with_retry_or_defer_with(
+            &exe,
+            &retired,
+            3,
+            Duration::from_millis(1),
+            |p| {
+                // `.exe.old` 的预清理允许 NotFound，仅对目标主文件模拟持续锁死
+                if p == exe {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    std::fs::remove_file(p)
+                }
+            },
+            |from, to| std::fs::rename(from, to),
+            |p| {
+                deferred_paths.push(p.to_path_buf());
+                Ok(())
+            },
+        )
+        .expect("persistent lock should fall back to rename + defer");
+
+        assert_eq!(attempts, 4);
+        assert_eq!(outcome, RemoveOutcome::Deferred);
+        assert!(!exe.exists());
+        assert!(retired.exists());
+        assert_eq!(deferred_paths, vec![retired]);
+    }
+}

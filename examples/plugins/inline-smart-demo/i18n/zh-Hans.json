@@ -1,0 +1,19 @@
+{
+  "meta": {
+    "name": "智能行内演示插件",
+    "description": "演示 3.0 matchRules(preview)、[permissions] 授权与 HostError 匹配",
+    "triggerDescription": "输入 smart <文本>、#RRGGBB 十六进制颜色或 haredocs"
+  },
+  "rule": {
+    "hexColor": "颜色转换",
+    "hexColorDesc": "解析十六进制颜色并一键复制 RGB",
+    "docLookup": "打开开发文档",
+    "docLookupDesc": "快速打开 Hare 或 Rust 文档链接"
+  },
+  "action": {
+    "copyRgb": "复制 RGB 值",
+    "inspectColor": "展开颜色详情",
+    "copyText": "复制到剪贴板",
+    "openDocs": "在浏览器中打开"
+  }
+}

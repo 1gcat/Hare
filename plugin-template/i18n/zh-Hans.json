@@ -1,0 +1,12 @@
+{
+  "greeting": "你好，来自 Hare 3.0 插件模板",
+  "action": {
+    "ping": "发送通知"
+  },
+  "settings": {
+    "prefix": {
+      "label": "结果前缀",
+      "description": "拼接在回显标题前的自定义文本"
+    }
+  }
+}

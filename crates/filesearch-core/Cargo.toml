@@ -1,0 +1,33 @@
+[package]
+name = "filesearch-core"
+description = "Pure OS-agnostic core file search engine for Hare: deduplicated name/path index, Everything 1.5 query engine, USN/layout parsers, VolumeSource contract, and v1 wire protocol"
+version.workspace = true
+edition = "2024"
+authors.workspace = true
+license = "MIT"
+repository.workspace = true
+publish = false
+
+[dependencies]
+bincode-next.workspace = true
+blake3.workspace = true
+hashbrown.workspace = true
+memchr.workspace = true
+rayon.workspace = true
+regex.workspace = true
+regex-syntax.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true
+zerocopy.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "million_files"
+harness = false

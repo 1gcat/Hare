@@ -1,0 +1,22 @@
+[package]
+name = "filesearch-local"
+description = "OS-agnostic unprivileged local directory collector (jwalk + notify) for Hare file search fallback"
+version.workspace = true
+edition = "2024"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+filesearch-core = { path = "../filesearch-core" }
+blake3.workspace = true
+chrono.workspace = true
+jwalk.workspace = true
+notify.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

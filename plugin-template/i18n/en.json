@@ -1,0 +1,12 @@
+{
+  "greeting": "Hello from Hare 3.0 plugin template",
+  "action": {
+    "ping": "Send notification"
+  },
+  "settings": {
+    "prefix": {
+      "label": "Result prefix",
+      "description": "Custom text prepended to echoed result titles"
+    }
+  }
+}

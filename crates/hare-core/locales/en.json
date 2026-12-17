@@ -1,0 +1,2240 @@
+{
+  "common": {
+    "add": "Add",
+    "delete": "Delete",
+    "actions": "Actions",
+    "search": "Search",
+    "edit": "Edit",
+    "cancel": "Cancel",
+    "save": "Save",
+    "selectItem": "Select an item",
+    "confirm": "Confirm",
+    "notAvailable": "—",
+    "secondsShort": "s",
+    "ready": "Ready",
+    "open": "Open",
+    "openFolder": "Open Containing Folder",
+    "runAsAdmin": "Run as Administrator",
+    "activateWindow": "Activate Window",
+    "run": "Run",
+    "name": "Name",
+    "expand": "Expand",
+    "collapse": "Collapse",
+    "back": "Back"
+  },
+  "search": {
+    "placeholder": "Type to search...",
+    "noResults": "No results",
+    "pluginPanelLoadFailed": "Plugin script UI failed to load",
+    "pluginUninstalled": "Plugin uninstalled",
+    "pluginUnavailable": "Plugin is currently unavailable",
+    "pluginLoading": "Loading plugin...",
+    "ready": "Ready",
+    "candidates": "{count} candidates",
+    "translationStarted": "Translation started, please wait...",
+    "paramLabel": "Parameter {n}",
+    "paramPlaceholder": "Enter parameter {n}",
+    "paramHint": "Fill in the parameters and press Enter to run",
+    "paramHintMulti": "Press Enter to move to the next field; Enter on the last field runs",
+    "paramIncomplete": "Fill in all parameters first",
+    "paramCountHint": "Enter {n} parameters (space-separated; a backslash escapes spaces)",
+    "typeToSearch": "Type to start searching",
+    "refreshDatabase": "Refresh database",
+    "refreshDone": "Database refreshed",
+    "openSettings": "Open settings",
+    "hideResult": "Don't show again",
+    "excludeExactLabel": "Hide this item only",
+    "excludeExactDesc": "Excludes just this target; same-named programs in other folders are unaffected",
+    "excludeFolderLabel": "Hide its folder",
+    "excludeFolderDesc": "Excludes everything in this folder and its subfolders",
+    "excludeKeywordLabel": "Hide by keyword",
+    "excludeKeywordDesc": "Excludes every candidate whose target or name contains the keyword",
+    "excludeKeywordPlaceholder": "Enter a keyword",
+    "excludeFolderUnavailable": "This candidate has no folder",
+    "excludeAdvancedHint": "For finer control, configure the data source settings"
+  },
+  "translator": {
+    "title": "Translate",
+    "usageHint": "Usage examples:",
+    "usageAutoDetect": "Auto-detect source language",
+    "usageSpecifyTarget": "Specify target language",
+    "usageSpecifyBoth": "Specify source and target language",
+    "pressEnterToTranslate": "Press Enter to translate",
+    "pressEnterToRetry": "Press Enter to retry",
+    "translating": "Translating…",
+    "moreSenses": "More senses",
+    "autoDetect": "Auto",
+    "translateFailed": "Translation failed, please try again later",
+    "computerSense": "Computer",
+    "sectionBasic": "Basic",
+    "translateTrigger": "Translate trigger",
+    "triggerHint": "Live: translate as you type; Enter: request only after confirmation, saves tokens",
+    "defaultTargetLanguage": "Default target language",
+    "timeoutMs": "Timeout (ms)",
+    "liveDebounceSecs": "Live translation debounce (seconds)",
+    "liveDebounceHint": "Debounce wait after typing in live mode, reduces redundant requests",
+    "sectionEngine": "Engine",
+    "modelId": "Translation model",
+    "modelIdPlaceholder": "Select a host model",
+    "modelIdHint": "Select a chat model configured in the host \"Models\" management",
+    "modelLoadFailed": "Failed to load model list",
+    "modelLoadRetry": "Retry",
+    "apply": "Apply",
+    "modeLive": "Translate live",
+    "modeOnEnter": "Translate on Enter",
+    "defaultTargetInvalid": "The saved default target language is not in the available options, please select again"
+  },
+  "calculator": {
+    "emptyExpression": "Type an expression…"
+  },
+  "file-search": {
+    "service": {
+      "resolveExeFailed": "Failed to resolve current executable path",
+      "daemonNotFound": "Indexing daemon hare-fs-daemon.exe was not found next to the executable",
+      "scmTaskPanicked": "Service status task panicked: {error}",
+      "state": {
+        "notInstalled": "Not installed",
+        "disabled": "Disabled",
+        "stopped": "Stopped",
+        "starting": "Starting",
+        "running": "Running",
+        "stopping": "Stopping",
+        "paused": "Paused"
+      },
+      "elevatedTaskFailed": "Elevated service task failed: {error}",
+      "installSuccess": "NTFS indexing service installed and started",
+      "installNonZero": "Service installation exited with code {code}",
+      "installCancelled": "Administrator elevation cancelled; service was not installed",
+      "installFailed": "Service installation failed: {error}",
+      "windowsOnly": "NTFS indexing service is only supported on Windows",
+      "uninstallSuccess": "NTFS indexing service uninstalled",
+      "uninstallNonZero": "Service uninstallation exited with code {code}",
+      "uninstallCancelled": "Administrator elevation cancelled; service unchanged",
+      "uninstallFailed": "Service uninstallation failed: {error}"
+    },
+    "fallback": {
+      "engineUnavailable": "Local fallback engine is unavailable and the NTFS daemon is not connected",
+      "disabledSkipped": "File search plugin is disabled; local fallback rebuild skipped",
+      "rebuildTriggered": "Local fallback directory index rebuild triggered",
+      "rebuildFailed": "Fallback index rebuild failed: {error}",
+      "label": "Local fallback"
+    },
+    "daemon": {
+      "upgradeHint": "Daemon upgrade available (daemon v{daemon_version}, host v{host_version}); reinstall/upgrade the NTFS service in Settings",
+      "rescanTriggered": "Full rescan triggered on NTFS indexing daemon",
+      "rescanDeclined": "Daemon declined rescan request (60s cooldown may be active)"
+    },
+    "guidance": {
+      "daemonSyncingTitle": "NTFS index is syncing ({entries} entries so far; results may be incomplete)",
+      "daemonSyncingSubtitle": "Type a filename, extension, or filter; background indexing continues",
+      "daemonReadyTitle": "NTFS index ready · {volumes} volumes · {entries} entries",
+      "daemonReadySubtitle": "Type keywords or Everything-style filters to search your volumes",
+      "daemonConnectedTitle": "Connected to NTFS daemon ({server})",
+      "daemonConnectedSubtitle": "Enter filename or path keywords to search",
+      "protocolMismatchTitle": "NTFS daemon protocol mismatch; degraded safely",
+      "untrustedPipeTitle": "Named pipe failed security trust verification",
+      "fallbackSyncingTitle": "Local fallback index syncing · {dirs} dirs · {entries} entries",
+      "fallbackSyncingSubtitle": "Running unprivileged directory fallback; install the NTFS daemon in Settings -> Plugins -> File Search",
+      "fallbackReadyTitle": "Local fallback index ready · {dirs} dirs · {entries} entries",
+      "fallbackReadySubtitle": "Type keywords or Everything filters for configured directories (install NTFS service for full-disk speed)",
+      "offlineTitle": "NTFS full-disk indexing service is not running",
+      "offlineSubtitle": "Install/start the service in Settings -> Plugins -> File Search, or start typing for local directory fallback",
+      "syntaxTitle": "Search syntax quick guide"
+    },
+    "unavailable": {
+      "protocolMismatchTitle": "NTFS daemon protocol mismatch; please update or reinstall the service",
+      "untrustedPipeTitle": "Refused untrusted named pipe endpoint",
+      "offlineTitle": "File search service is offline (no local fallback results yet)",
+      "offlineSubtitle": "Open Settings -> Plugins -> File Search to install or check the NTFS service"
+    },
+    "incomplete": {
+      "title": "Index is still bootstrapping or rescanning (results may be incomplete)",
+      "subtitle": "Full results will appear once background sync catches up ({matched} matched)"
+    },
+    "status": {
+      "scmQueryFailed": "SCM query failed: {error}",
+      "nonWindowsScm": "Non-Windows platform (no SCM service)",
+      "scmLabel": "SCM Service State",
+      "daemonLabel": "Daemon",
+      "totalEntriesLabel": "Total indexed entries",
+      "daemonUpgradeAvailable": "NTFS daemon active (upgrade available: daemon v{daemon_version}, host v{host_version}) · {entries} entries",
+      "daemonSyncing": "NTFS daemon connected; indexing in progress ({entries} entries)",
+      "daemonHealthy": "NTFS daemon healthy · {volumes} volumes · {entries} entries",
+      "daemonNoSnapshot": "Connected to NTFS daemon, but status snapshot was unavailable",
+      "protocolMismatch": "NTFS daemon protocol mismatch; please update or reinstall the service",
+      "pipeUntrusted": "Pipe owner trust verification failed (Fail-Closed)",
+      "pipeOfflineDetail": "Pipe offline: hare-fs-daemon service is not installed or not running",
+      "daemonOffline": "NTFS daemon is offline ({scm})"
+    },
+    "query": {
+      "invalidSyntaxTitle": "Invalid search syntax"
+    }
+  },
+  "footer": {
+    "settings": "Settings",
+    "about": "About",
+    "exit": "Exit"
+  },
+  "settings": {
+    "title": "Settings",
+    "assistant": {
+      "title": "Ask AI",
+      "subtitle": "Ask about settings, jump directly to pages, or apply setting changes and controls after your confirmation",
+      "empty": "Ask anything: where a setting lives, take me to Appearance, or help me turn off result subtitles.",
+      "sample1": "How do I turn off the subtitle?",
+      "sample2": "How do I change the summon shortcut?",
+      "sample3": "Where do I tune the BM25 parameters?",
+      "placeholder": "Type your question…",
+      "send": "Send",
+      "enterHint": "Enter to send, Shift+Enter for a new line",
+      "thinking": "Thinking (the first call loads the model and may take a while)…",
+      "noModel": "The AI assistant has no model configured",
+      "failed": "The AI assistant could not answer. Please try again later",
+      "configure": "Configure",
+      "modelToolHint": "Pick a model that supports tool calling, or every question fails",
+      "directJump": "Jump to",
+      "clear": "Clear chat",
+      "copy": "Copy answer",
+      "copied": "Copied to clipboard",
+      "copyFailed": "Copy failed",
+      "unreachable": "This setting isn't reachable from the settings page (try Plugins)",
+      "newChat": "New chat",
+      "searchPlaceholder": "Search chats…",
+      "historyEmpty": "No conversation history yet",
+      "searchNoMatches": "No matching chats",
+      "rename": "Rename",
+      "pin": "Pin",
+      "unpin": "Unpin",
+      "delete": "Delete",
+      "moreActions": "More actions",
+      "clearAll": "Clear history",
+      "clearAllConfirmTitle": "Clear all conversation history?",
+      "clearAllConfirmDesc": "This cannot be undone and will permanently delete all saved Ask AI conversations.",
+      "clearAllConfirmOk": "Clear",
+      "collapseSidebar": "Hide history",
+      "expandSidebar": "Show history",
+      "stop": "Stop",
+      "stopping": "Stopping…",
+      "stoppedNote": "Generation stopped",
+      "intermediatesToggle": "Thinking steps ({count})",
+      "historySaveFailed": "Failed to save conversation: {message}",
+      "historySaveFailedTitle": "Couldn’t save conversation",
+      "toolRunningGetSettings": "Reading settings…",
+      "toolRunningReadWiki": "Reading help docs…",
+      "toolRunningOpenIssue": "Preparing issue draft…",
+      "toolRunningNavigate": "Navigating…",
+      "toolRunningProposeSettings": "Preparing settings change…",
+      "toolRunningProposeAction": "Preparing action confirmation…",
+      "confirmDialogTitleSettings": "Confirm AI Settings Change",
+      "confirmDialogTitleAction": "Confirm AI Action",
+      "confirmDialogCancel": "Cancel",
+      "confirmDialogApply": "Apply",
+      "confirmDialogExecute": "Confirm",
+      "confirmDialogReset": "Reset",
+      "confirmDialogComponent": "Component",
+      "confirmDialogReason": "Reason",
+      "confirmDialogChanges": "Changes",
+      "confirmActionEnablePlugin": "Enable plugin \"{name}\"",
+      "confirmActionDisablePlugin": "Disable plugin \"{name}\"",
+      "confirmActionEnableComponent": "Enable component \"{name}\"",
+      "confirmActionDisableComponent": "Disable component \"{name}\"",
+      "confirmActionResetComponent": "Reset \"{name}\" to defaults",
+      "confirmActionRefreshCandidates": "Refresh search candidate index",
+      "confirmActionShowSearch": "Show search window",
+      "actionApplied": "AI action applied",
+      "actionFailed": "Failed to apply AI action: {message}",
+      "actionFailedTitle": "Couldn’t apply AI action",
+      "streamDisconnectedTitle": "Response interrupted",
+      "timeJustNow": "Just now",
+      "timeMinutesAgo": "{n}m ago",
+      "timeHoursAgo": "{n}h ago",
+      "timeYesterday": "Yesterday",
+      "timeDate": "{month}-{day}"
+    },
+    "sidebar": {
+      "general": "General Settings",
+      "appearance": "Appearance",
+      "models": "Model Management",
+      "pipeline": "Search Pipeline",
+      "plugins": "Plugins",
+      "debug": "Debug Tools",
+      "about": "About",
+      "assistant": "Ask AI",
+      "groupCore": "Core",
+      "groupExtensions": "Extensions",
+      "groupSystem": "System"
+    },
+    "models": {
+      "title": "Models",
+      "saving": "Saving…",
+      "saved": "Saved",
+      "saveFailedTitle": "Couldn’t save model settings",
+      "followDefaultWithModel": "Follow global default ({model})",
+      "followDefaultUnset": "Follow global default (not set)",
+      "presets": {
+        "openai": "OpenAI",
+        "deepseek": "DeepSeek",
+        "openrouter": "OpenRouter",
+        "siliconflow": "SiliconFlow",
+        "zhipu": "Zhipu AI",
+        "dashscope": "Alibaba DashScope",
+        "moonshot": "Moonshot (Kimi)",
+        "lmstudio": "LM Studio",
+        "ollama": "Ollama"
+      },
+      "protocols": {
+        "openaiCompatible": "OpenAI-compatible",
+        "ollama": "Ollama"
+      },
+      "defaults": {
+        "title": "Global defaults",
+        "chatLabel": "Default chat model",
+        "embeddingLabel": "Default embedding model",
+        "unset": "Not set",
+        "unavailableTag": "Unavailable",
+        "unavailableSuffix": " (unavailable)",
+        "staleWarning": "The selected default model or its provider is disabled, so consumers cannot use it.",
+        "clear": "Clear",
+        "noModelsHint": "Add and enable a model to set a default"
+      },
+      "empty": {
+        "title": "No model providers yet",
+        "desc": "Pick a preset provider to get started, or add a custom OpenAI-compatible or Ollama endpoint.",
+        "moreCustom": "More / Custom…"
+      },
+      "providers": {
+        "filterPlaceholder": "Filter providers…",
+        "noMatches": "No matching providers",
+        "disabledTag": "Disabled",
+        "summary": "{protocol} · {enabled}/{total}",
+        "summaryDisabled": "{protocol} · Disabled",
+        "enableToggle": "Enable provider",
+        "addButton": "Add provider…",
+        "enable": "Enable",
+        "disable": "Disable",
+        "rename": "Rename…",
+        "resetUrl": "Reset preset URL",
+        "delete": "Delete provider…",
+        "selectPrompt": "Select a provider from the list to configure it",
+        "moreActions": "More actions"
+      },
+      "detail": {
+        "disabledBanner": "This provider is disabled. Its models are hidden from defaults and consumers until re-enabled."
+      },
+      "connection": {
+        "title": "Connection",
+        "baseUrlLabel": "API URL",
+        "ollamaUrlLabel": "Server URL",
+        "baseUrlPlaceholder": "https://api.example.com/v1",
+        "ollamaUrlPlaceholder": "http://localhost:11434",
+        "apiKeyLabel": "API Key",
+        "apiKeyPlaceholder": "Optional for local endpoints",
+        "test": "Test connection",
+        "testing": "Testing…",
+        "testSuccess": "Connected · {count} models · {latency} ms",
+        "testFailed": "Connection failed: {error}"
+      },
+      "list": {
+        "title": "Models ({enabled}/{total})",
+        "filterAll": "All",
+        "filterChat": "Chat",
+        "filterEmbedding": "Embedding",
+        "searchPlaceholder": "Filter models…",
+        "fetchButton": "Fetch models…",
+        "manualAddButton": "Add manually…",
+        "empty": "No models yet. Fetch from the server or add one manually.",
+        "noMatches": "No matching models",
+        "defaultChatTag": "Default chat",
+        "defaultEmbeddingTag": "Default embedding",
+        "setDefaultChat": "Set as default chat",
+        "setDefaultEmbedding": "Set as default embedding",
+        "editAction": "Edit model…",
+        "editTooltip": "Edit model settings",
+        "removeAction": "Remove",
+        "moreActions": "More actions",
+        "enableToggle": "Enable model",
+        "dimensionsShort": "{dimensions}d"
+      },
+      "kinds": {
+        "chat": "Chat",
+        "embedding": "Embedding"
+      },
+      "efforts": {
+        "none": "None",
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High"
+      },
+      "similarities": {
+        "cosine": "Cosine",
+        "dot_product": "Dot product",
+        "euclidean": "Euclidean"
+      },
+      "capabilities": {
+        "toolsShort": "Tools",
+        "reasoningShort": "Reasoning",
+        "outputDimensionsShort": "Output dimensions"
+      },
+      "dialogs": {
+        "cancel": "Cancel",
+        "save": "Save",
+        "add": "Add",
+        "addProvider": {
+          "title": "Add model provider",
+          "presetsLabel": "Choose a preset or custom protocol",
+          "customOpenAi": "Custom OpenAI-compatible",
+          "customOllama": "Custom Ollama",
+          "nameLabel": "Display name",
+          "namePlaceholder": "e.g. DeepSeek, Internal Proxy",
+          "protocolLabel": "Protocol",
+          "baseUrlLabel": "Base URL",
+          "baseUrlPlaceholder": "https://api.example.com/v1",
+          "nameRequired": "Enter a provider name.",
+          "urlInvalid": "Enter a valid URL starting with http:// or https://."
+        },
+        "fetchModels": {
+          "title": "Fetch models from “{name}”",
+          "loading": "Fetching available models…",
+          "retry": "Retry",
+          "failed": "Couldn’t fetch models: {error}",
+          "empty": "No models were returned by this endpoint.",
+          "searchPlaceholder": "Search models…",
+          "selectAll": "Select all",
+          "clearSelection": "Clear selection",
+          "addedTag": "Added",
+          "noMatches": "No matching models",
+          "confirm": "Add selected ({count})",
+          "syncMetadata": "Sync metadata"
+        },
+        "manualAdd": {
+          "title": "Add model manually",
+          "idLabel": "Model ID",
+          "idPlaceholder": "e.g. deepseek-chat, anthropic/claude-3.5-sonnet",
+          "displayNameLabel": "Display name (optional)",
+          "displayNamePlaceholder": "Leave blank to use the model ID",
+          "kindLabel": "Model kind",
+          "idRequired": "Enter a model ID.",
+          "idDuplicate": "This model ID already exists under this provider."
+        },
+        "editModel": {
+          "title": "Edit model",
+          "modelIdLabel": "Model ID",
+          "routeIdLabel": "Global model ID",
+          "displayNameLabel": "Display name",
+          "displayNamePlaceholder": "Leave blank to use the model ID",
+          "kindLabel": "Model kind",
+          "capabilitiesLabel": "Capabilities",
+          "reasoningCap": "Reasoning",
+          "toolsCap": "Tool calling",
+          "outputDimensionsCap": "Output dimension truncation",
+          "temperatureLabel": "Temperature",
+          "temperaturePlaceholder": "Server default (0–2)",
+          "maxTokensLabel": "Max output tokens",
+          "maxTokensPlaceholder": "Unlimited (≥ 1)",
+          "topPLabel": "Top-p",
+          "topPPlaceholder": "Server default (0–1)",
+          "reasoningEffortLabel": "Reasoning effort",
+          "reasoningEffortDisabledHint": "Requires Reasoning capability",
+          "similarityLabel": "Similarity metric",
+          "dimensionsLabel": "Native dimensions",
+          "dimensionsPlaceholder": "Native model default (≥ 1)",
+          "contextLengthLabel": "Context window",
+          "contextLengthUnset": "Not fetched (populated from Ollama metadata)",
+          "resetDefaults": "Reset parameters",
+          "invalidTemperature": "Temperature must be a number between 0 and 2.",
+          "invalidMaxTokens": "Max output tokens must be an integer ≥ 1.",
+          "invalidTopP": "Top-p must be a number between 0 and 1.",
+          "invalidDimensions": "Dimensions must be an integer ≥ 1."
+        },
+        "renameProvider": {
+          "title": "Rename provider",
+          "nameLabel": "Display name",
+          "nameRequired": "Enter a provider name."
+        },
+        "deleteProvider": {
+          "title": "Delete “{name}”?",
+          "bodyBase": "This removes the provider and its {count} model configurations. This cannot be undone.",
+          "bodyWithDefaults": "This removes the provider, its {count} model configurations, and clears affected global defaults ({slots}). This cannot be undone.",
+          "confirm": "Delete"
+        }
+      }
+    },
+    "filterPlaceholder": "Filter settings…",
+    "unsavedIndicator": "Unsaved changes",
+    "themeShort": {
+      "system": "System",
+      "light": "Light",
+      "dark": "Dark"
+    },
+    "general": "General",
+    "searchPipeline": "Search Pipeline",
+    "plugins": "Plugins",
+    "appearance": "Appearance",
+    "aboutPage": {
+      "tagline": "Extremely fast, lightweight and pure Windows application launcher",
+      "stackLabel": "Tech Stack",
+      "stackValue": "Rust + GPUI",
+      "licenseLabel": "License",
+      "licenseValue": "GPL-3.0",
+      "authorLabel": "Author",
+      "authorValue": "1gcat",
+      "website": "Website",
+      "github": "GitHub",
+      "gitee": "Gitee",
+      "wiki": "Wiki",
+      "issues": "Issues",
+      "copyright": "© 2026 1gcat",
+      "openFailed": "Failed to open link",
+      "logsTitle": "Logs",
+      "exportLogs": "Export logs…",
+      "exportLogsHint": "Package logs to attach to issue reports",
+      "exportLogsFilter": "Zip archive",
+      "exportLogsSuccess": "Logs exported to {path}",
+      "exportLogsSuccessTitle": "Logs exported",
+      "exportLogsFailed": "Failed to export logs: {message}",
+      "exportLogsFailedTitle": "Couldn’t export logs"
+    },
+    "save": "Apply",
+    "searchPlaceholder": "Search settings",
+    "searchNoResults": "No matching settings",
+    "discard": "Discard changes",
+    "loading": "Loading…",
+    "add": "Add",
+    "delete": "Delete",
+    "noEntries": "No entries",
+    "itemCount": "{count} items",
+    "pathSelectDirectory": "Select folder",
+    "toggleFailed": "Failed to toggle enabled state",
+    "invalidNumber": "Invalid number",
+    "invalidInteger": "Invalid integer",
+    "cancel": "Cancel",
+    "reset": "Reset to Default",
+    "autoSave": "Changes are saved automatically",
+    "unsupportedSchemaVersion": "The frontend does not support schema version {version}",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "dataSource": "Data Sources",
+    "keywordOptimizer": "Keyword Optimizers",
+    "searchEngine": "Search Engines",
+    "scoreBooster": "Score Boosters",
+    "actionExecutor": "Action Executors",
+    "noComponents": "No available components",
+    "noConfigurableFields": "This component has no configurable settings",
+    "fieldFilterBanner": "Focused setting: {field}",
+    "showAllFields": "Show all settings",
+    "selectComponent": "Select a component from the left to view settings",
+    "core": "Core",
+    "saveSuccess": "Settings saved",
+    "resetSuccess": "Reset to defaults",
+    "saveFailed": "Failed to save settings",
+    "colorInvalid": "Invalid color format (supports #RGB, #RRGGBB, #RRGGBBAA, rgb(), rgba())",
+    "closeConfirm": {
+      "title": "Unsaved changes",
+      "body": "Current changes have not been saved and will be lost on close. Discard changes and close?",
+      "cancel": "Cancel",
+      "discard": "Discard and close"
+    },
+    "navConfirm": {
+      "title": "Discard unsaved changes?",
+      "body": "Leaving this page will lose your unsaved changes. Discard them and switch?",
+      "invalidTitle": "Discard invalid input?",
+      "invalidBody": "This page contains invalid input that cannot be saved. Discard it and switch?",
+      "discard": "Discard changes"
+    },
+    "copyDetails": "Copy details",
+    "discardSuccess": "Unsaved changes discarded",
+    "retry": "Retry",
+    "refresh": "Refresh",
+    "clear": "Clear",
+    "noOptions": "No options",
+    "selectPlaceholder": "Select…",
+    "entryExists": "Entry already added",
+    "actionSuccess": "Action {label} completed",
+    "actionFailed": "Action {label} failed: {message}",
+    "actionFailedTitle": "“{label}” failed",
+    "actionFailedDefault": "The action reported failure",
+    "selectPath": "Select Path",
+    "pathNotSelected": "Not selected",
+    "drop": {
+      "usePath": "Drop to use this path",
+      "addEntries": "Drop to add scan directories",
+      "kindMismatch": "Only {kind} can be dropped here",
+      "directory": "folders",
+      "file": "files",
+      "added": "Added {count}",
+      "updated": "Merged {count} patterns",
+      "skipped": "Already present, skipped {count}",
+      "unreadable": "{count} paths unreadable",
+      "limitReached": "Item limit reached"
+    },
+    "imageSelect": "Select Image",
+    "imageReselect": "Re-select",
+    "imageClear": "Clear",
+    "imageLoadFailed": "Image load failed",
+    "imageUploadFailed": "Image upload failed",
+    "imageUploadSuccess": "Image uploaded",
+    "imageSet": "Set",
+    "fontFollowSystem": "Follow system",
+    "fontLoadFailed": "Failed to load font list",
+    "hotkeyPressToRecord": "Press a key combination…",
+    "hotkeyPlaceholder": "Click then press keys to record",
+    "hotkeyNeedModifier": "A global hotkey must include Ctrl / Alt / Shift / Win",
+    "unsupportedSchema": "Field \"{field}\" cannot be rendered: {reason}",
+    "schemaBuildFailed": "The field schema could not be built: {error}",
+    "unsupportedArray": "Array field \"{field}\" cannot be rendered: {reason}",
+    "arrayItemsMissing": "The array schema is missing its items definition",
+    "unsupportedWidget": "{schemaType} schema does not support the {widget} widget",
+    "unknownSchemaType": "Unknown schema type: {type}",
+    "arrayUnknownItemType": "Unknown array item schema type: {type}",
+    "arrayTagsStringOnly": "The tags widget only supports string arrays",
+    "arrayObjectOnly": "The {widget} widget only supports object arrays",
+    "arraySearchObjectOnly": "The searchTable widget only supports object arrays",
+    "detailActionUnsupportedArray": "The detailAction is only supported by the masterDetail widget",
+    "searchActionMissing": "The array field has no search action",
+    "searchActionFailed": "Search failed: {message}",
+    "searchActionInvalid": "The search action returned non-array data",
+    "searchValueRequired": "The search result has no value required by the schema",
+    "searchMaxItems": "The array has reached its maximum item count",
+    "icon": "Icon",
+    "editEntry": "Edit {label}",
+    "schemaValidationFailed": "The settings do not match the schema: {path}",
+    "enableComponent": "Enable {name}",
+    "enableComponentHint": "Pauses this component without losing saved settings",
+    "resetSectionTitle": "Reset to defaults",
+    "resetSectionDesc": "Restore all settings for {name} to their defaults",
+    "resetConfirmTitle": "Reset settings",
+    "resetConfirmContent": "Restore all settings for this component to their defaults?",
+    "resetConfirmAction": "Confirm Reset",
+    "resetConfirmPositive": "Reset",
+    "resetConfirmNegative": "Cancel",
+    "unsavedTitle": "Unsaved changes",
+    "unsavedContent": "Current settings have not been saved. Discard them?",
+    "unsavedDiscard": "Discard",
+    "resetFailed": "Failed to reset settings",
+    "detailSearchPlaceholder": "Search...",
+    "detailCustomLabel": "Custom",
+    "detailNoMatches": "No matching results",
+    "detailNoData": "No data",
+    "detailEditOverride": "Edit override",
+    "detailUrl": "URL",
+    "detailOriginalTitle": "Original title",
+    "detailCustomTitle": "Custom title",
+    "detailCustomTitlePlaceholder": "Leave blank to use the original title",
+    "detailExcluded": "Exclude",
+    "thirdPartyPlugins": {
+      "title": "Plugins",
+      "intro": "Plugin Guide",
+      "introWhatTitle": "What is a plugin",
+      "introWhatBody": "Hare can be extended with plugins that run alongside the host. Plugins come from two sources: built-in plugins ship with the app (e.g. Calculator, Translator); third-party plugins are developed separately — drop a .zip package onto this page or install from a local folder. By UI form, plugins come in two kinds: inline and standalone.",
+      "introFormTitle": "The two plugin forms",
+      "inlineName": "Inline plugin",
+      "panelName": "Standalone plugin",
+      "introInlineBody": "A lightweight plugin that lives with the search bar. Type \"trigger keyword + space + content\" (e.g. fy hello for Translator) and it activates automatically — no manual selection — with results/panels shown below the search bar. Best for instant, single-purpose tasks.",
+      "introPanelBody": "A plugin with full control over the UI. You wake it manually first: pick it from the candidate list, or press its declared global hotkey (e.g. the Everything file-search plugin). Once open, it takes over the whole search window and customizes the interface and interaction entirely.",
+      "introDiffTitle": "How they differ",
+      "diffWake": "Wake-up",
+      "diffUi": "Interface",
+      "diffUse": "Best for",
+      "diffWakeInline": "Type trigger keyword + space + content",
+      "diffWakePanel": "Pick the candidate or press the plugin's global hotkey",
+      "diffUiInline": "Panel embedded in the search window, search bar kept",
+      "diffUiPanel": "Takes over the whole search window, UI customized by the plugin",
+      "diffUseInline": "Lightweight instant single tasks (e.g. Calculator, Translator)",
+      "diffUsePanel": "Complex UI and heavy workflows (e.g. Everything file search)",
+      "introSeeDetail": "A plugin's form is shown in its Details on this page.",
+      "fieldMode": "Plugin Form",
+      "modeInlineHint": "Activates from a trigger keyword; the panel stays inside the search window (search bar kept).",
+      "modePanelHint": "Opened via candidate selection or a global hotkey; takes over the whole search window.",
+      "installFromFile": "Install from local file",
+      "installDialogTitle": "Install Plugin",
+      "dropHint": "Drop a .zip plugin package or plugin directory here",
+      "chooseFile": "Choose file / directory",
+      "chooseDir": "Select plugin directory",
+      "zipFilterLabel": "Plugin packages",
+      "inspectFailed": "Failed to read plugin info",
+      "retry": "Retry",
+      "installConfirmPositive": "Install",
+      "installConfirmNegative": "Cancel",
+      "installRiskTitle": "Security Notice",
+      "installRiskContent": "Third-party plugins run with the same privileges as this app, and their UI executes inside the host window (styles are isolated only). Only install plugins from sources you trust.",
+      "empty": "No plugins",
+      "config": "Configure",
+      "noConfig": "No configuration",
+      "loadListFailed": "Failed to load plugin list",
+      "installSuccess": "Plugin installed successfully",
+      "installFailed": "Install failed",
+      "alreadyInstalled": "This plugin is already installed",
+      "overwriteDialogTitle": "Overwrite Install",
+      "overwriteConfirmContent": "Plugin {name} is already installed. Overwrite with the new version?",
+      "overwriteConfirmPositive": "Overwrite",
+      "upgradeDialogTitle": "Overwrite & upgrade plugin",
+      "upgradeVersionHint": "Installed {old}; will overwrite and upgrade to {new} (user settings preserved).",
+      "upgradeConfirmAction": "Overwrite & upgrade ({old} → {new})",
+      "fieldPluginId": "Plugin ID",
+      "fieldAuthor": "Author",
+      "fieldHomepage": "Homepage",
+      "fieldComponents": "Components",
+      "permissionsTitle": "Requested host permissions",
+      "noHighRiskPermissions": "No high-risk host permissions requested (basic isolated capabilities only).",
+      "riskCritical": "Critical",
+      "riskHigh": "High",
+      "riskMedium": "Medium",
+      "permissionShellName": "Shell & command execution",
+      "permissionShellDesc": "Can open files, folders, external URLs, and run local system commands.",
+      "permissionElevationName": "Administrator elevation (UAC)",
+      "permissionElevationDesc": "Can request elevated administrator execution with full system privileges.",
+      "permissionModelName": "AI model access",
+      "permissionModelDesc": "Can call configured host AI models for chat, embeddings, and similarity (may incur usage costs).",
+      "permissionClipboardName": "Clipboard & context",
+      "permissionClipboardDesc": "Can write to the clipboard and resolve clipboard or selected-text parameters.",
+      "permissionWindowName": "Window control",
+      "permissionWindowDesc": "Can locate and activate other application windows by process name, PID, or title.",
+      "permissionAppsName": "Installed apps",
+      "permissionAppsDesc": "Can enumerate installed applications and launch them.",
+      "permissionEventsName": "Global hotkeys & system events",
+      "permissionEventsDesc": "Can register global hotkeys and subscribe to focus and installation events.",
+      "permissionPathExternalName": "External user paths",
+      "permissionPathExternalDesc": "Can resolve external user directories (Desktop, Documents, etc.), shortcuts, and localized names.",
+      "scriptUiNoticeTitle": "Includes custom script UI",
+      "scriptUiNoticeBody": "This plugin declares custom UI script entries ({entries}) rendered inside the host window's restricted script runtime.",
+      "scriptUiPanelLabel": "Panel UI",
+      "scriptUiSettingsLabel": "Settings page",
+      "componentPlugin": "Plugin",
+      "componentDataSource": "Data source",
+      "componentActionExecutor": "Action executor",
+      "componentSearchEngine": "Search engine",
+      "componentScoreBooster": "Score booster",
+      "componentKeywordOptimizer": "Content processor",
+      "componentKeywordInjector": "Keyword injector",
+      "componentIdCollision": "Component ID conflicts with an already registered component",
+      "reloadSuccess": "Plugin reloaded",
+      "reloadFailed": "Reload failed",
+      "uninstallSuccess": "Plugin uninstalled",
+      "uninstallFailed": "Uninstall failed",
+      "uninstallConfirmTitle": "Uninstall plugin",
+      "uninstallConfirmContent": "Plugin {name} will be stopped and its original install directory deleted. This cannot be undone.",
+      "toggleEnabledSuccess": "Plugin enabled",
+      "toggleDisabledSuccess": "Plugin disabled",
+      "toggleFailed": "Failed to toggle state",
+      "onlyZipOrDir": "Only .zip files or plugin directories are supported",
+      "singleFileOnly": "Only one plugin per install; extra files were ignored",
+      "logsTitle": "Plugin Logs",
+      "logFor": "Plugin: {name}",
+      "noLogs": "No logs",
+      "loadLogsFailed": "Failed to load logs",
+      "copyLogs": "Copy Logs",
+      "copyLogsSuccess": "Logs copied to clipboard",
+      "copyLogsFailed": "Failed to copy logs",
+      "colName": "Name",
+      "colVersion": "Version",
+      "colAuthor": "Author",
+      "colState": "State",
+      "colSmartTrigger": "Smart Trigger",
+      "colEnabled": "Enabled",
+      "colActions": "Actions",
+      "smartTriggerEnabled": "Smart trigger enabled",
+      "smartTriggerDisabled": "Smart trigger disabled",
+      "smartTriggerToggleFailed": "Failed to toggle smart trigger",
+      "smartTriggerRulesPrefix": "Smart trigger",
+      "stateRunning": "Running",
+      "stateEnabled": "Enabled",
+      "stateDisabled": "Disabled",
+      "installFromDir": "Install from Directory",
+      "settings": "Settings",
+      "settingsLoadFailed": "Failed to load plugin settings UI",
+      "settingsClosedUnavailable": "Plugin became unavailable; closed script settings",
+      "windowHotkeyPrefix": "Window hotkey",
+      "hotkeyConflictHint": "Conflicts with {winner} (inactive)",
+      "schemaFallback": "No script settings UI; showing schema form",
+      "noSettings": "This plugin has no configurable settings",
+      "shellUnavailable": "Plugin script host is unavailable",
+      "logs": "Logs",
+      "reload": "Reload",
+      "uninstall": "Uninstall",
+      "details": "Details",
+      "detailTitle": "Plugin Details",
+      "loadDetailFailed": "Failed to load plugin details",
+      "fieldTriggerKeywords": "Trigger Keywords",
+      "noTriggerKeywords": "No trigger keywords",
+      "fieldTriggerDescription": "Trigger condition",
+      "fieldDescription": "Description",
+      "fieldPluginId": "Plugin ID",
+      "fieldLicense": "License",
+      "fieldSupportedOs": "Supported OS",
+      "fieldHomepage": "Homepage",
+      "fieldProvides": "Capabilities",
+      "fieldPriority": "Priority",
+      "fieldRuntimeState": "Runtime State",
+      "fieldRuntime": "Runtime",
+      "fieldCommand": "Command",
+      "fieldArgs": "Arguments",
+      "fieldAutoRestart": "Auto Restart",
+      "fieldStartupTimeout": "Startup Timeout (s)",
+      "fieldMaxRestart": "Max Restarts",
+      "rawManifest": "View raw manifest",
+      "builtin": "Built-in",
+      "openHomepageFailed": "Failed to open homepage",
+      "stateStarting": "Starting",
+      "stateStopped": "Stopped",
+      "stateCrashed": "Crashed",
+      "stateDisabled": "Disabled",
+      "stateError": "Startup Error",
+      "stateUnknown": "Unknown",
+      "invalidHomepageUrl": "Invalid homepage URL: only http/https links are allowed",
+      "modeInline": "Inline",
+      "modePanel": "Panel",
+      "refreshLogs": "Refresh",
+      "openLogFile": "Open Log File",
+      "openLogFileFailed": "Failed to open log file",
+      "diagPid": "PID",
+      "diagRestarts": "Restarts",
+      "diagLastError": "Last Error",
+      "diagRestartShort": "Restarts: {count}",
+      "installPackageBtn": "Install package…",
+      "installPackageTip": "Install from a local .zip plugin archive",
+      "installDirBtn": "Install from folder…",
+      "installDirTip": "Install from a built plugin folder containing manifest.toml",
+      "uninstallConfirmDialogTitle": "Uninstall “{name}”?",
+      "errorDialogInspectTitle": "Cannot install plugin",
+      "errorDialogInstallTitle": "Plugin installation failed",
+      "errorFieldSource": "Selected path",
+      "errorFieldDetails": "Technical details",
+      "errorActionReselect": "Choose again…",
+      "errorActionClose": "Close",
+      "errorActionViewLogs": "View logs",
+      "errorActionCopyDetails": "Copy details",
+      "errorActionBackToPlugins": "Back to plugins",
+      "errorSummaryMissingManifestDir": "No manifest.toml was found in the selected folder.",
+      "errorHintMissingManifestDir": "Select the plugin's root folder containing manifest.toml. To install a .zip archive, choose “Install package…” instead.",
+      "errorSummaryMissingManifestZip": "No manifest.toml was found in the selected archive.",
+      "errorHintMissingManifestZip": "Verify that this is a valid Hare plugin archive with manifest.toml at the archive root or inside a single top-level folder.",
+      "errorSummaryMissingExecutable": "The declared executable {command} was not found in this plugin package.",
+      "errorHintMissingExecutable": "Source projects must be built first. Run “hare plugins pack <plugin-dir> --build” to compile and package it, or place the built binary at {command}.",
+      "errorSummaryFileNotFound": "The selected plugin file or folder could not be found. It may have been moved or deleted.",
+      "errorSummaryUnsupportedFormat": "This file format is not supported.",
+      "errorHintUnsupportedFormat": "Choose a .zip plugin archive or a local plugin folder containing manifest.toml.",
+      "errorSummaryAlreadyInstalled": "Plugin {id} is already installed.",
+      "errorSummaryInvalidPackage": "This plugin package failed format, manifest, or security validation.",
+      "errorSummaryCollision": "Component ID “{id}” conflicts with an already registered component.",
+      "errorSummaryInstallGeneric": "An error occurred while installing or starting the plugin. If you were upgrading, the previous version has been restored.",
+      "errorSummaryInspectGeneric": "Could not read plugin package metadata."
+    },
+    "contentProcessor": "Content Processors",
+    "keywordInjector": "Keyword Injectors",
+    "biasRule": "Fixed Bias",
+    "exclusionRule": "Result Exclusion",
+    "pipelineFlow": {
+      "title": "Search pipeline flow",
+      "steps": {
+        "dataSource": "Provides candidates",
+        "contentProcessor": "Processes query terms",
+        "keywordInjector": "Injects aliases",
+        "biasRule": "Preset weight offsets",
+        "exclusionRule": "Filters candidates",
+        "searchEngine": "Scores and shortlists",
+        "scoreBooster": "Adjusts and ranks",
+        "actionExecutor": "Runs on Enter"
+      }
+    }
+  },
+  "error": {
+    "invalidQuery": "Invalid Query",
+    "componentNotFound": "Component Not Found",
+    "validationFailed": "Validation Failed",
+    "actionFailed": "Action Failed",
+    "pluginError": "Plugin Error",
+    "configError": "Config Error",
+    "networkError": "Network Error",
+    "internalError": "Internal Error",
+    "copy": "Copy",
+    "copied": "Copied to clipboard",
+    "copyFailed": "Failed to copy"
+  },
+  "inspector": {
+    "title": "Plugin Inspector",
+    "refresh": "Refresh",
+    "disabledTag": "Inspector disabled (enable debug mode in settings)",
+    "pluginsTitle": "Registered Plugins ({count})",
+    "queriesTitle": "Recent Queries ({count} / {total})",
+    "colId": "ID",
+    "colName": "Name",
+    "colType": "Type",
+    "colStatus": "Status",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "emptyPlugins": "No registered plugins",
+    "emptyQueries": "No query records",
+    "time": "Time",
+    "query": "Query",
+    "mode": "Mode",
+    "resultCount": "Results",
+    "durationMs": "Duration (ms)",
+    "owner": "Owner",
+    "colKind": "Kind",
+    "colState": "State",
+    "colPid": "PID",
+    "colRestarts": "Restarts",
+    "kindBuiltin": "Built-in",
+    "kindThirdParty": "Third-party",
+    "traceId": "Trace",
+    "confidence": "Confidence",
+    "triggers": "Triggers"
+  },
+  "debug": {
+    "title": "Debug Tools",
+    "queryFailed": "Query failed, please try again",
+    "descSearchTime": "Measure the duration and candidate scale of a search query",
+    "descIndexTime": "Measure the duration of candidate re-collection and indexing",
+    "descKeywordGen": "Inspect how the keyword optimizer breaks down a name",
+    "descSearchDetail": "Inspect result ranking and score breakdown details",
+    "searchTime": "Search Performance Test",
+    "searchTimePlaceholder": "Enter query...",
+    "run": "Run",
+    "duration": "Duration",
+    "totalCandidates": "Total Candidates",
+    "resultCount": "Result Count",
+    "indexTime": "Index Performance Test",
+    "runIndex": "Run Index",
+    "keywordGen": "Keyword Generation",
+    "namePlaceholder": "Enter program name...",
+    "generate": "Generate",
+    "searchDetail": "Search Detail",
+    "search": "Search",
+    "copy": "Copy",
+    "copied": "Copied to clipboard",
+    "noResult": "No results to copy",
+    "colRank": "#",
+    "colId": "ID",
+    "colName": "Name",
+    "colScore": "Total Score",
+    "colType": "Type",
+    "colTarget": "Target",
+    "colKeywords": "Keywords",
+    "scoreWeight": "× {weight}",
+    "agentTrace": "AI Assistant Traces",
+    "descAgentTrace": "Inspect the context sent to the model and the tool results of recent AI assistant questions",
+    "refresh": "Refresh",
+    "agentEmpty": "No records yet — ask a question in Ask AI first",
+    "agentContext": "Context",
+    "agentTools": "Available tools",
+    "agentRound": "Round {n}",
+    "agentNoToolCalls": "No tool calls this round",
+    "agentToolCall": "Call {name}",
+    "agentToolResult": "Result",
+    "agentError": "Failed"
+  },
+  "tray": {
+    "showSettings": "Settings",
+    "refreshDatabase": "Refresh Database",
+    "reregisterHotkeys": "Reregister Hotkeys",
+    "gameMode": "Game Mode",
+    "exitProgram": "Exit"
+  },
+  "components": {
+    "appearance-config": {
+      "name": "Appearance",
+      "description": "Customize the theme, colors, background image and the sizes and fonts of each part of the search window (the UI language is under General)",
+      "groups": {
+        "theme": "Theme",
+        "searchBar": "Search Bar",
+        "resultList": "Result List",
+        "footer": "Footer",
+        "window": "Window",
+        "colorsLight": "Light Colors",
+        "colorsDark": "Dark Colors",
+        "background": "Background Image"
+      },
+      "options": {
+        "theme": {
+          "system": "Follow System",
+          "light": "Light",
+          "dark": "Dark"
+        },
+        "bg_size": {
+          "cover": "Cover (fill)",
+          "contain": "Contain (fit)",
+          "auto": "Original size"
+        }
+      },
+      "fields": {
+        "theme": {
+          "label": "Theme",
+          "desc": "Choose light, dark or follow system theme"
+        },
+        "search_bar_height": {
+          "label": "Search bar height",
+          "desc": "Height of the search bar (px)",
+          "note": "The search bar font size is this height × the ratio"
+        },
+        "search_bar_font_ratio": {
+          "label": "Search bar font ratio",
+          "desc": "Font size = search bar height × this ratio"
+        },
+        "search_bar_font_family": {
+          "label": "Search bar font",
+          "desc": "Select from installed system fonts; empty follows system",
+          "note": "Click \"List system fonts\" to the right of the field first, then pick one"
+        },
+        "search_bar_placeholder": {
+          "label": "Search bar placeholder",
+          "desc": "The grey hint text shown while the search bar is empty",
+          "note": "Only shown for normal search; entering parameter mode replaces it with a fixed parameter hint"
+        },
+        "result_item_height": {
+          "label": "Result item height",
+          "desc": "Height of a single result (px)",
+          "note": "The title, subtitle and icon sizes are all this height × their ratios"
+        },
+        "result_item_font_ratio": {
+          "label": "Title font ratio",
+          "desc": "Title font size = result item height × this ratio",
+          "note": "This font size is also used for candidate names in the parameter panel and section headings on the settings page"
+        },
+        "result_item_subtitle_font_ratio": {
+          "label": "Subtitle font ratio",
+          "desc": "Subtitle font size = result item height × this ratio",
+          "note": "The trigger keyword chips in the search bar use this size too"
+        },
+        "result_item_icon_ratio": {
+          "label": "Icon size ratio",
+          "desc": "Icon size = result item height × this ratio",
+          "note": "Changes do not apply to already shown results; search again to see them"
+        },
+        "result_item_font_family": {
+          "label": "Result list font",
+          "desc": "Select from installed system fonts; empty follows system",
+          "note": "Click \"List system fonts\" to the right of the field first, then pick one"
+        },
+        "max_visible_results": {
+          "label": "Max visible results",
+          "desc": "Maximum results shown without scrolling"
+        },
+        "show_subtitle": {
+          "label": "Show subtitle",
+          "desc": "Show the subtitle in result items (program path, URL or the raw command)",
+          "note": "Once off, long paths no longer show a hover tooltip with the full value; search again for the change to take effect"
+        },
+        "footer_height": {
+          "label": "Footer height",
+          "desc": "Footer height (px)",
+          "note": "Even when very small, the footer row still keeps a bit of height and the settings button; the footer height is also the base for global small text, so setting it to 0 makes the small text in the context menu, parameter panel, plugin panel and settings page invisible"
+        },
+        "footer_font_ratio": {
+          "label": "Footer font ratio",
+          "desc": "Global small-text ratio (small text = footer height × this ratio)",
+          "note": "The context menu, result action buttons, parameter panel hints, plugin panel and settings page descriptions all use this size"
+        },
+        "footer_font_family": {
+          "label": "Footer font",
+          "desc": "Select from installed system fonts; empty follows system",
+          "note": "Click \"List system fonts\" to the right of the field first, then pick one"
+        },
+        "window_width": {
+          "label": "Window width",
+          "desc": "Width of the search window (px)",
+          "note": "In logical pixels, scaled by the system DPI; a window wider than the screen overflows both sides"
+        },
+        "window_corner_radius": {
+          "label": "Window corner radius",
+          "desc": "Window corner radius (px)"
+        },
+        "vertical_position_ratio": {
+          "label": "Vertical position ratio",
+          "desc": "Vertical ratio of the window's top edge on the screen (0 hugs the top, 1 falls off the screen)",
+          "note": "Has no effect when window dragging is on and a position has already been remembered"
+        },
+        "bg_primary": {
+          "label": "Primary background",
+          "desc": "Primary background color in light mode"
+        },
+        "bg_secondary": {
+          "label": "Secondary background",
+          "desc": "Secondary background color in light mode"
+        },
+        "text_primary": {
+          "label": "Primary text",
+          "desc": "Primary text color in light mode"
+        },
+        "text_secondary": {
+          "label": "Secondary text",
+          "desc": "Secondary text color in light mode"
+        },
+        "border_color": {
+          "label": "Border",
+          "desc": "Border color in light mode"
+        },
+        "accent_color": {
+          "label": "Accent",
+          "desc": "Accent color in light mode (buttons, links, selection highlight)",
+          "note": "Use #RRGGBB or rgb()/rgba(); a color name (e.g. red) makes the selection and highlight backgrounds fall back to the default blue"
+        },
+        "hover_color": {
+          "label": "Hover",
+          "desc": "Background of the selected item and mouse hover in the result list",
+          "note": "The footer, plugin panel and other hover backgrounds use this color too"
+        },
+        "dark_bg_primary": {
+          "label": "Primary background",
+          "desc": "Primary background color in dark mode"
+        },
+        "dark_bg_secondary": {
+          "label": "Secondary background",
+          "desc": "Secondary background color in dark mode"
+        },
+        "dark_text_primary": {
+          "label": "Primary text",
+          "desc": "Primary text color in dark mode"
+        },
+        "dark_text_secondary": {
+          "label": "Secondary text",
+          "desc": "Secondary text color in dark mode"
+        },
+        "dark_border_color": {
+          "label": "Border",
+          "desc": "Border color in dark mode"
+        },
+        "dark_accent_color": {
+          "label": "Accent",
+          "desc": "Accent/link color in dark mode",
+          "note": "Use #RRGGBB or rgb()/rgba(); a color name (e.g. red) makes the selection and highlight backgrounds fall back to the default blue"
+        },
+        "dark_hover_color": {
+          "label": "Hover",
+          "desc": "Background of the selected item and mouse hover in dark mode"
+        },
+        "bg_image": {
+          "label": "Background image",
+          "desc": "Background image of the search window; a locally picked image is copied into app data, empty disables it",
+          "note": "Deleting the original file has no effect; supports png/jpg/jpeg/webp/ico, up to 20MB each"
+        },
+        "bg_image_dark": {
+          "label": "Dark background image",
+          "desc": "Background image in dark mode; empty falls back to the light one"
+        },
+        "bg_size": {
+          "label": "Background size",
+          "desc": "How the background image is scaled",
+          "note": "Cover crops the edges, contain may leave blank space; has no effect without a background image"
+        },
+        "bg_opacity": {
+          "label": "Background opacity",
+          "desc": "Background image opacity (0 fully transparent ~ 1 opaque)"
+        }
+      },
+      "actions": {
+        "list_fonts": {
+          "label": "List system fonts",
+          "description": "Scan fonts installed on this computer"
+        }
+      }
+    },
+    "auto-refresh-config": {
+      "name": "Auto Refresh",
+      "description": "Refresh the search index at a fixed interval (0 disables)",
+      "groups": {
+        "scheduledRefresh": "Scheduled Refresh"
+      },
+      "fields": {
+        "auto_refresh_interval_mins": {
+          "label": "Auto refresh interval (min)",
+          "desc": "Refresh the search index at a fixed interval; 0 disables scheduled refresh",
+          "note": "The timer restarts after the install monitor fires or a manual refresh"
+        }
+      }
+    },
+    "bias-config": {
+      "name": "Fixed Offset",
+      "description": "Set fixed weight offsets for programs to adjust their position in search results",
+      "groups": {
+        "fixedOffset": "Fixed Offset"
+      },
+      "fields": {
+        "entries": {
+          "label": "Fixed offsets",
+          "desc": "Set a fixed weight offset for programs: positive boosts, negative lowers",
+          "note": "Use the search picker inside an entry to choose a program; only affects ranking, not names or icons"
+        },
+        "target": {
+          "label": "Program",
+          "desc": "Target program, filled in by the search picker"
+        },
+        "bias": {
+          "label": "Offset",
+          "desc": "Positive boosts ranking, negative lowers it"
+        },
+        "note": {
+          "label": "Note",
+          "desc": "Optional note"
+        }
+      }
+    },
+    "exclusion-config": {
+      "name": "Result Exclusion",
+      "description": "Exclude search results uniformly by exact target, directory or keyword, covering all data sources and plugin candidates",
+      "groups": {
+        "exclusion": "Exclusion Rules"
+      },
+      "fields": {
+        "rules": {
+          "label": "Exclusion rules",
+          "desc": "Matching candidates never appear in search results; hides from the context menu and manually added rules share this list",
+          "note": "Exact excludes only that item, Directory also covers subdirectories, and Contains matches text in the target or the name"
+        },
+        "kind": {
+          "label": "Match mode",
+          "desc": "Exact = this target only; Directory = the directory and its subdirectories; Contains = target or name contains the keyword"
+        },
+        "target": {
+          "label": "Rule value",
+          "desc": "Rule value: the picked target for Exact and Directory, any text for Contains"
+        },
+        "note": {
+          "label": "Note",
+          "desc": "Optional note"
+        }
+      },
+      "options": {
+        "kind": {
+          "exact": "Exact match",
+          "path_prefix": "Directory (with subdirectories)",
+          "contains": "Keyword contains"
+        }
+      }
+    },
+    "candidate-registry-config": {
+      "name": "Candidate Registry",
+      "description": "Provides indexed program data to the \"Search programs\" entry in settings and has no configurable fields itself",
+      "actions": {
+        "search_candidates": {
+          "label": "Search programs",
+          "description": "Search indexed programs by name or path"
+        }
+      }
+    },
+    "general-config": {
+      "name": "General",
+      "description": "General app behavior, including debug mode",
+      "groups": {
+        "general": "General"
+      },
+      "fields": {
+        "language": {
+          "label": "UI Language",
+          "desc": "UI display language",
+          "note": "The UI, tray menu and settings window title change immediately, no restart needed"
+        },
+        "is_auto_start": {
+          "label": "Start on boot",
+          "desc": "Start Hare automatically when the current user logs in",
+          "note": "Implemented as a scheduled task (lowest privileges); the task records the current program path, so after moving the program folder, toggle it off and on once to point at the new location"
+        },
+        "is_debug_mode": {
+          "label": "Debug mode",
+          "desc": "When enabled, a Debug page appears in settings for durations and score details",
+          "note": "The Debug page also shows keyword generation results and AI assistant traces; turning it off removes all these entries and does not affect normal search"
+        },
+        "log_level": {
+          "label": "Log level",
+          "desc": "Controls the verbosity of log output",
+          "note": "Applies immediately, no restart needed; only affects this app's own log file, not third-party plugin processes"
+        },
+        "reset_session_on_wake": {
+          "label": "Reset session on wake",
+          "desc": "When enabled, each launcher show restores the initial search UI (parameter panel and inline parameter mode always reset). When disabled, plugin panel state persists across hide/show."
+        },
+        "is_show_tray_icon": {
+          "label": "Show tray icon",
+          "desc": "When enabled, show the Hare icon in the system tray. When disabled, the icon is hidden (settings can still be opened from the search bar's right-click menu)."
+        },
+        "enable_cli_server": {
+          "label": "Local CLI service",
+          "desc": "Let the hare command-line tool query search sessions, plugins and settings over a read-only HTTP interface on 127.0.0.1 (random port only)",
+          "note": "Read-only interface; the connection token is written to cli-token.json in the data directory. Changes apply immediately, no restart needed."
+        }
+      }
+    },
+    "model-config": {
+      "name": "Model Management",
+      "description": "Configure global default models and multiple OpenAI-compatible or Ollama model providers",
+      "groups": {
+        "defaults": "Global defaults",
+        "providers": "Model providers"
+      },
+      "fields": {
+        "defaults": {
+          "label": "Global defaults",
+          "desc": "Default chat and embedding models used by plugins and features without a dedicated override",
+          "chat_model": {
+            "label": "Default chat model",
+            "desc": "Global default chat model ID (provider_id/model_name; empty means unset)"
+          },
+          "embedding_model": {
+            "label": "Default embedding model",
+            "desc": "Global default embedding model ID (provider_id/model_name; empty means unset)"
+          }
+        },
+        "providers": {
+          "label": "Providers",
+          "desc": "Configured OpenAI-compatible and Ollama service instances and their managed models",
+          "id": {
+            "label": "Provider ID",
+            "desc": "Stable unique identifier (lowercase ASCII letters, digits, _ or -; used as the global model ID prefix)"
+          },
+          "name": {
+            "label": "Display name",
+            "desc": "Provider label shown in model pickers and settings"
+          },
+          "protocol": {
+            "label": "Protocol",
+            "desc": "API protocol used by this provider (OpenAI-compatible or native Ollama)"
+          },
+          "base_url": {
+            "label": "Base URL",
+            "desc": "Service root URL (include the version path such as /v1 for OpenAI-compatible endpoints)"
+          },
+          "api_key": {
+            "label": "API Key",
+            "desc": "Authentication key (sensitive field; leave empty for Ollama or local keyless servers)"
+          },
+          "enabled": {
+            "label": "Enabled",
+            "desc": "Disabling hides all models from this provider while keeping its settings intact"
+          },
+          "models": {
+            "label": "Models",
+            "desc": "Chat and embedding model entries managed under this provider"
+          }
+        },
+        "models": {
+          "name": {
+            "label": "Model ID",
+            "desc": "Model identifier recognized by the provider, e.g. deepseek-chat or anthropic/claude-3.5-sonnet"
+          },
+          "display_name": {
+            "label": "Display name",
+            "desc": "Optional display alias; leave empty to show the model ID"
+          },
+          "kind": {
+            "label": "Model kind",
+            "desc": "Chat for text generation; Embedding for vectorization"
+          },
+          "enabled": {
+            "label": "Enabled",
+            "desc": "Disabling hides the model from consumers while keeping tuned parameters"
+          },
+          "temperature": {
+            "label": "Temperature",
+            "desc": "Sampling randomness (0–2); leave empty to omit and follow server defaults"
+          },
+          "max_tokens": {
+            "label": "Max output tokens",
+            "desc": "Per-response output token limit (≥ 1); leave empty for no client cap"
+          },
+          "top_p": {
+            "label": "Top-p",
+            "desc": "Nucleus sampling threshold (0–1); leave empty to omit and follow server defaults"
+          },
+          "reasoning_effort": {
+            "label": "Reasoning effort",
+            "desc": "Thinking effort level (omitted from requests when set to None)"
+          },
+          "chat_capabilities": {
+            "label": "Chat capabilities",
+            "desc": "Request capabilities supported by this model (reasoning effort and tool calling)"
+          },
+          "context_length": {
+            "label": "Context window",
+            "desc": "Maximum context length reported by the server (populated from Ollama metadata; read-only)"
+          },
+          "dimensions": {
+            "label": "Native dimensions",
+            "desc": "Native embedding vector dimensions (≥ 1); leave empty to follow server defaults"
+          },
+          "similarity": {
+            "label": "Similarity metric",
+            "desc": "Metric used to compare embedding vectors (must match how the model was trained)"
+          },
+          "embedding_capabilities": {
+            "label": "Embedding capabilities",
+            "desc": "Vector capabilities supported by this model (such as output dimension truncation)"
+          }
+        }
+      },
+      "protocols": {
+        "openai_compatible": "OpenAI-compatible",
+        "ollama": "Ollama"
+      },
+      "kinds": {
+        "chat": "Chat",
+        "embedding": "Embedding"
+      },
+      "efforts": {
+        "none": "None",
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High"
+      },
+      "similarities": {
+        "cosine": "Cosine",
+        "dot_product": "Dot product",
+        "euclidean": "Euclidean"
+      },
+      "capabilities": {
+        "reasoning": "Reasoning",
+        "tools": "Tool calling",
+        "output_dimensions": "Output dimension truncation"
+      }
+    },
+    "help-agent-config": {
+      "name": "AI Assistant",
+      "description": "Ask about settings in natural language: the assistant answers from the settings manual plus your current configuration, and assists with navigation or confirmed changes",
+      "groups": {
+        "assistant": "Assistant"
+      },
+      "fields": {
+        "model_id": {
+          "label": "Assistant model",
+          "desc": "Chat model used by the AI assistant; leave empty to follow the global default chat model in Model Management",
+          "note": "The selected model must support tool calling; if neither a global default nor an override is active, the assistant is unavailable"
+        }
+      },
+      "actions": {
+        "list_chat_models": {
+          "label": "Refresh model list",
+          "description": "Re-read the selectable chat models from the host model list"
+        }
+      }
+    },
+    "hotkey-config": {
+      "name": "Hotkey Config",
+      "description": "Configure global wake hotkeys and search window navigation and action shortcuts",
+      "groups": {
+        "globalHotkeys": "Global Hotkeys",
+        "navigationHotkeys": "List Navigation Shortcuts",
+        "actionHotkeys": "Result Action Shortcuts"
+      },
+      "fields": {
+        "open_search_bar": {
+          "label": "Open search bar",
+          "desc": "Click then press a key combination to record it; leave empty to set no global hotkey",
+          "note": "Prefer combinations with Ctrl/Alt; a single key (e.g. A or Space) steals everyday typing, and combinations taken by other apps may fail to register. On pure Wayland, global-hotkey is X11-only so global hotkeys are unavailable (use XWayland, or wait for the XDG GlobalShortcuts portal)"
+        },
+        "double_click_ctrl": {
+          "label": "Double-click Ctrl to open",
+          "desc": "When enabled, quickly double-pressing Ctrl opens the search bar",
+          "note": "Coexists with the \"Open search bar\" hotkey; on Linux it works only under X11 (including XWayland). Pure Wayland forbids global key listening for normal clients; XDG GlobalShortcuts / libei also do not cover double-tap modifiers, so this stays degraded"
+        },
+        "move_up_key": {
+          "label": "Move selection up key",
+          "desc": "Moves the selection up (default Ctrl+K, works in search and param panels); clear to keep arrow keys only"
+        },
+        "move_down_key": {
+          "label": "Move selection down key",
+          "desc": "Moves the selection down (default Ctrl+J, works in search and param panels); clear to keep arrow keys only"
+        },
+        "open_folder_key": {
+          "label": "Open containing folder",
+          "desc": "Reveal or open the containing folder for the selected item (default Ctrl+Enter; clear to disable)",
+          "note": "Applies only inside the search window; clearing the shortcut keeps the action available via Tab or Ctrl+1..9"
+        },
+        "activate_window_key": {
+          "label": "Activate existing window",
+          "desc": "Switch to an already-open window of the target app (default Shift+Enter; clear to disable)",
+          "note": "Applies only inside the search window; on Linux Wayland, compositors restrict cross-app window activation so it falls back per Window Behavior settings"
+        },
+        "run_as_admin_key": {
+          "label": "Run as administrator",
+          "desc": "Launch the selected executable with elevated privileges (default Alt+Enter; clear to disable)",
+          "note": "Applies only inside the search window; triggers UAC on Windows and pkexec or graphical sudo -A on Linux"
+        },
+        "copy_path_key": {
+          "label": "Copy full path",
+          "desc": "Copy the full path of the selected item in file search (f) results (default Ctrl+Shift+C; clear to disable)",
+          "note": "Applies to built-in file search (f) results; clearing the shortcut keeps the action available via Tab or Ctrl+1..9"
+        }
+      }
+    },
+    "icon-override-config": {
+      "name": "Icon Override",
+      "description": "Replace icons for specific programs",
+      "groups": {
+        "iconOverride": "Icon Override"
+      },
+      "fields": {
+        "entries": {
+          "label": "Icon overrides",
+          "desc": "First find the program in the search box above and click edit, then pick a new icon file in the dialog",
+          "note": "Supports .exe/.lnk/.png/.ico; the choice is written to the icon cache immediately and the file path is not stored"
+        },
+        "target": {
+          "label": "Program",
+          "desc": "Target program path"
+        },
+        "target_type": {
+          "label": "Target type",
+          "desc": "Target type, determined automatically by the icon override flow"
+        },
+        "icon_request_json": {
+          "label": "Icon request",
+          "desc": "The raw icon request, written automatically by the icon override flow"
+        },
+        "custom_icon_path": {
+          "label": "Icon file",
+          "desc": "Choose a new icon file (.exe, .lnk, .png, .ico, etc.)"
+        },
+        "note": {
+          "label": "Note",
+          "desc": "Optional note"
+        }
+      },
+      "actions": {
+        "apply_override": {
+          "label": "Apply icon",
+          "description": "Immediately process the chosen icon file into the cache without saving the path"
+        }
+      }
+    },
+    "installation-monitor-config": {
+      "name": "Installation Monitor",
+      "description": "Monitor software installs and auto-update the search index",
+      "groups": {
+        "installationMonitor": "Installation Monitor"
+      },
+      "fields": {
+        "enable_installation_monitor": {
+          "label": "Enable install monitor",
+          "desc": "When enabled, watch filesystem changes (e.g. Start Menu) to detect program installs and uninstalls",
+          "note": "On by default; the toggle takes effect immediately, no restart needed"
+        },
+        "monitor_debounce_secs": {
+          "label": "Debounce wait (seconds)",
+          "desc": "Rescan the index only after changes stop and stay quiet for this long",
+          "note": "Any further change restarts the timer; only effective when the install monitor is enabled"
+        },
+        "monitor_watch_paths": {
+          "label": "Watch paths",
+          "desc": "Directories to watch, one per line; empty uses the system Start Menu",
+          "note": "When empty, the common and current-user Start Menus are used; missing paths are skipped; only effective when the install monitor is enabled"
+        }
+      }
+    },
+    "window-behavior-config": {
+      "name": "Window Behavior",
+      "description": "Customize search window open, hide and focus behavior",
+      "groups": {
+        "windowBehavior": "Window Behavior",
+        "windowPosition": "Window Position"
+      },
+      "fields": {
+        "is_esc_hide_window_priority": {
+          "label": "ESC hides window first",
+          "desc": "When enabled, pressing ESC hides the window directly instead of clearing input first",
+          "note": "Only applies to the search list; ESC in inline parameters and the parameter panel still exits that panel"
+        },
+        "space_is_enter": {
+          "label": "Space acts as Enter",
+          "desc": "When enabled, Space launches the selected item directly (only effective in the search list)",
+          "note": "The trade-off is that you cannot type spaces in the search box, so multi-word search and entering parameter mode with \"trigger + space\" both stop working"
+        },
+        "is_wake_on_fullscreen": {
+          "label": "Allow popup in fullscreen",
+          "desc": "When enabled, the search bar can still pop up over a fullscreen foreground app"
+        },
+        "launch_new_on_failure": {
+          "label": "Launch new instance on activation failure",
+          "desc": "When enabled, launch a new program instance if the wake attempt fails (shared by Enter and Shift+Enter)"
+        },
+        "wake_existing_first": {
+          "label": "Enter behaves like Shift+Enter",
+          "desc": "When enabled, Enter wakes the running instance first and falls back exactly like Shift+Enter. When disabled, Enter launches a new instance directly"
+        },
+        "is_show_home_on_empty_query": {
+          "label": "Show frequent items on empty query",
+          "desc": "When enabled, an empty search box (window wake or cleared input) shows frequently used candidates ranked by launch history; Enter or click launches directly"
+        },
+        "is_enable_drag_window": {
+          "label": "Enable window dragging",
+          "desc": "When enabled, the search bar window can be dragged and its position remembered for next wake",
+          "note": "Restores position across wakes on Windows and Linux X11; on Linux Wayland, dragging works only during the current session because the protocol does not expose or restore global window coordinates"
+        },
+        "show_pos_follow_mouse": {
+          "label": "Follow mouse display",
+          "desc": "When enabled, the search bar appears on the display under the mouse on wake (multi-display). Lower priority than window dragging.",
+          "note": "When window dragging is on but no position has been dragged yet, the window returns to the center of the primary display"
+        },
+        "window_position_x": {
+          "label": "Window position X",
+          "desc": "Horizontal window position remembered from dragging (read-only, written by dragging)",
+          "note": "Only used as the window position when \"Enable window dragging\" is on"
+        },
+        "window_position_y": {
+          "label": "Window position Y",
+          "desc": "Vertical window position remembered from dragging (read-only, written by dragging)",
+          "note": "Only used as the window position when \"Enable window dragging\" is on"
+        }
+      }
+    },
+    "bookmark-source": {
+      "name": "Bookmark Source",
+      "description": "Search URLs from browser bookmarks",
+      "fields": {
+        "sources": {
+          "label": "Bookmark sources",
+          "desc": "Browser bookmark sources to index; click \"Auto-detect browsers\" to scan and add them",
+          "note": "Every detected entry is off by default and must be checked to enable"
+        },
+        "name": {
+          "label": "Browser name",
+          "desc": "Browser and profile name (filled by auto-detect, cannot be edited)"
+        },
+        "bookmarks_path": {
+          "label": "Bookmark file path",
+          "desc": "Bookmark file path (filled by auto-detect, cannot be edited)",
+          "note": "Only Bookmarks JSON files such as Chrome/Edge are supported; Firefox's places.sqlite is not"
+        },
+        "enabled": {
+          "label": "Enabled",
+          "desc": "Whether this bookmark source is enabled"
+        },
+        "overrides": {
+          "label": "Override configs",
+          "desc": "Exclusions and custom titles for individual bookmarks",
+          "note": "Select a source in the bookmark source list, click \"Read bookmarks\", then check or edit bookmarks one by one in the list"
+        },
+        "url": {
+          "label": "URL",
+          "desc": "Bookmark URL to match (whole-string exact match, ignoring case and trailing slashes)",
+          "note": "Filled in automatically by \"Read bookmarks\"; a fragment alone will not match"
+        },
+        "excluded": {
+          "label": "Excluded",
+          "desc": "Whether to exclude this bookmark"
+        },
+        "custom_title": {
+          "label": "Custom title",
+          "desc": "Custom title replacing the original; empty keeps the original"
+        }
+      },
+      "actions": {
+        "detectBrowsers": {
+          "label": "Auto-detect browsers",
+          "desc": "Scans installed browsers for bookmark file paths"
+        },
+        "readBookmarks": {
+          "label": "Read bookmarks",
+          "desc": "Reads every bookmark from the given browser bookmark file"
+        }
+      },
+      "groups": {
+        "bookmarkSource": "Bookmark Sources"
+      }
+    },
+    "command-source": {
+      "name": "Custom Command Source",
+      "description": "Execute user-defined quick commands",
+      "fields": {
+        "commands": {
+          "label": "Custom commands",
+          "desc": "Custom command list",
+          "note": "Both name and command are required, and an entry with either empty is skipped; the name is also the result text and the default trigger keyword"
+        },
+        "name": {
+          "label": "Name",
+          "desc": "Display name of the command"
+        },
+        "command": {
+          "label": "Command",
+          "desc": "Command line passed to cmd.exe",
+          "note": "Can be a program path plus arguments, or shell syntax like cd and &&; curly-brace placeholders in the command receive the arguments (clip, hwnd and selection are built-in placeholders too), and values are split on spaces when substituted, so quote paths that contain spaces yourself; it runs silently in the background with no visible output, and the working directory is where the app started"
+        },
+        "triggerKeywords": {
+          "label": "Trigger keywords",
+          "desc": "Comma-separated trigger keywords; type a trigger plus a space to enter parameter mode",
+          "note": "Do not separate with spaces; empty defaults to the name as the trigger"
+        }
+      },
+      "groups": {
+        "commandConfig": "Command Config"
+      }
+    },
+    "program-source": {
+      "name": "Path Program Source",
+      "description": "Scan applications in user-specified paths",
+      "fields": {
+        "directories": {
+          "label": "Scan directories",
+          "desc": "Program directory rules to scan",
+          "note": "A few entries for the Start Menu and Desktop are preset; saving the changes triggers a rescan immediately, no restart needed"
+        },
+        "root_path": {
+          "label": "Directory path",
+          "desc": "Root directory to scan",
+          "note": "An empty value makes this rule scan nothing"
+        },
+        "max_depth": {
+          "label": "Scan depth",
+          "desc": "Subdirectory recursion depth",
+          "note": "1 means only files in the root directory; larger numbers scan deeper"
+        },
+        "pattern": {
+          "label": "File patterns",
+          "desc": "File types to match, e.g. *.exe, *.lnk",
+          "note": "Matched against the file name only, not its directory"
+        },
+        "pattern_type": {
+          "label": "Match mode",
+          "desc": "File pattern syntax: wildcard or regular expression",
+          "note": "Both syntaxes apply to the file name only"
+        },
+        "excluded_keywords": {
+          "label": "Excluded keywords",
+          "desc": "Skip file names containing these keywords",
+          "note": "Only the file name is compared, not its directory; use \"Forbidden paths\" to skip whole directories"
+        },
+        "forbidden_paths": {
+          "label": "Forbidden paths",
+          "desc": "These directories and their subdirectories are not scanned",
+          "note": "Enter full paths; non-existent paths never match"
+        },
+        "symlink_mode": {
+          "label": "Symlink mode",
+          "desc": "How symlinks are handled",
+          "note": ".symlink-suffix-only mode does not follow real symlinks; auto mode includes real symlinks as well"
+        }
+      },
+      "groups": {
+        "directoryScan": "Directory Scan"
+      }
+    },
+    "url-source": {
+      "name": "Web Page Source",
+      "description": "Open preset web pages with keywords",
+      "fields": {
+        "web_pages": {
+          "label": "Indexed web pages",
+          "desc": "Web page shortcut list",
+          "note": "Both name and URL are required, and an entry with either empty is skipped; the name is also the search basis and the default trigger"
+        },
+        "name": {
+          "label": "Name",
+          "desc": "Display name of the web page"
+        },
+        "url": {
+          "label": "URL",
+          "desc": "Full URL; must include http:// or https://",
+          "note": "Without a protocol it is treated as a local file and will not open; curly-brace placeholders in the URL receive the arguments, and the built-in clip, hwnd and selection placeholders are supported too"
+        },
+        "triggerKeywords": {
+          "label": "Trigger keywords",
+          "desc": "Comma-separated trigger keywords; type a trigger plus a space to enter parameter mode",
+          "note": "Do not separate with spaces; empty defaults to the name as the trigger"
+        }
+      },
+      "groups": {
+        "webIndex": "Web Index"
+      }
+    },
+    "alias-optimizer": {
+      "name": "Alias",
+      "description": "Add a few alias keywords to specific programs so typing an alias finds them",
+      "groups": {
+        "alias": "Alias"
+      },
+      "fields": {
+        "entries": {
+          "label": "Alias config",
+          "desc": "Alias config",
+          "note": "Pick the target program with the search box first, then type aliases one by one (Enter to confirm); aliases take part in fuzzy matching and ranking just like the program name"
+        },
+        "target": {
+          "label": "Program",
+          "desc": "Target program (picked with the search box, no manual editing)"
+        },
+        "aliases": {
+          "label": "Aliases",
+          "desc": "Aliases for this program; add several, pressing Enter to confirm each",
+          "note": "Matched with the same fuzzy matching as the program name; very short aliases tend to drag in other programs"
+        },
+        "note": {
+          "label": "Note",
+          "desc": "Optional note"
+        }
+      }
+    },
+    "first-letter-extractor": {
+      "name": "First-letter Extractor",
+      "description": "Extract the first letter of each keyword segment as an abbreviation to support fuzzy matching like qyl",
+      "fields": {
+        "priority": {
+          "label": "Priority",
+          "desc": "Optimizer execution priority; smaller runs first",
+          "note": "Equal values leave the order undetermined, so give different values to fix the order; when consuming another optimizer's output, the referenced one must have a smaller value or this one gets no input"
+        },
+        "input_source": {
+          "label": "Input source",
+          "desc": "Which keyword layer to draw words from",
+          "note": "Original name = the program name with its original casing, processed once; Normalized lowercase base = the name after removing version numbers and collapsing runs of spaces into one, lowercased; Refined keyword pool = every keyword generated so far, processed one by one; Another optimizer's output = the keywords produced by the optimizer set as Producer. A wrong layer makes this optimizer produce no keywords"
+        },
+        "producer_id": {
+          "label": "Producer",
+          "desc": "component_id of the producer optimizer, e.g. pinyin-converter",
+          "note": "Only needed when the input source is \"Another optimizer's output\", and its value must be smaller (runs earlier); empty falls back to the refined keyword pool, and a non-existent id leaves this optimizer with no input and no keywords produced"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "Original name",
+          "normalized_base": "Normalized lowercase base",
+          "refined": "Refined keyword pool",
+          "optimizer_output": "Another optimizer's output"
+        }
+      }
+    },
+    "pinyin-converter": {
+      "name": "Pinyin Converter",
+      "description": "Convert Chinese characters in keywords to toneless pinyin for pinyin search",
+      "fields": {
+        "priority": {
+          "label": "Priority",
+          "desc": "Optimizer execution priority; smaller runs first",
+          "note": "Equal values leave the order undetermined, so give different values to fix the order; when consuming another optimizer's output, the referenced one must have a smaller value or this one gets no input"
+        },
+        "input_source": {
+          "label": "Input source",
+          "desc": "Which keyword layer to draw words from",
+          "note": "Original name = the program name with its original casing, processed once; Normalized lowercase base = the name after removing version numbers and collapsing runs of spaces into one, lowercased; Refined keyword pool = every keyword generated so far, processed one by one; Another optimizer's output = the keywords produced by the optimizer set as Producer. A wrong layer makes this optimizer produce no keywords"
+        },
+        "producer_id": {
+          "label": "Producer",
+          "desc": "component_id of the producer optimizer, e.g. pinyin-converter",
+          "note": "Only needed when the input source is \"Another optimizer's output\", and its value must be smaller (runs earlier); empty falls back to the refined keyword pool, and a non-existent id leaves this optimizer with no input and no keywords produced"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "Original name",
+          "normalized_base": "Normalized lowercase base",
+          "refined": "Refined keyword pool",
+          "optimizer_output": "Another optimizer's output"
+        }
+      }
+    },
+    "space-normalizer": {
+      "name": "Space Normalizer",
+      "description": "Trim leading/trailing spaces and collapse runs of spaces into one (the default source is already collapsed; switch to the refined keyword pool to process it again)",
+      "fields": {
+        "priority": {
+          "label": "Priority",
+          "desc": "Optimizer execution priority; smaller runs first",
+          "note": "Equal values leave the order undetermined, so give different values to fix the order; when consuming another optimizer's output, the referenced one must have a smaller value or this one gets no input"
+        },
+        "input_source": {
+          "label": "Input source",
+          "desc": "Which keyword layer to draw words from",
+          "note": "Original name = the program name with its original casing, processed once; Normalized lowercase base = the name after removing version numbers and collapsing runs of spaces into one, lowercased; Refined keyword pool = every keyword generated so far, processed one by one; Another optimizer's output = the keywords produced by the optimizer set as Producer. A wrong layer makes this optimizer produce no keywords"
+        },
+        "producer_id": {
+          "label": "Producer",
+          "desc": "component_id of the producer optimizer, e.g. pinyin-converter",
+          "note": "Only needed when the input source is \"Another optimizer's output\", and its value must be smaller (runs earlier); empty falls back to the refined keyword pool, and a non-existent id leaves this optimizer with no input and no keywords produced"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "Original name",
+          "normalized_base": "Normalized lowercase base",
+          "refined": "Refined keyword pool",
+          "optimizer_output": "Another optimizer's output"
+        }
+      }
+    },
+    "space-remover": {
+      "name": "Space Remover",
+      "description": "Remove spaces for compact matching",
+      "fields": {
+        "priority": {
+          "label": "Priority",
+          "desc": "Optimizer execution priority; smaller runs first",
+          "note": "Equal values leave the order undetermined, so give different values to fix the order; when consuming another optimizer's output, the referenced one must have a smaller value or this one gets no input"
+        },
+        "input_source": {
+          "label": "Input source",
+          "desc": "Which keyword layer to draw words from",
+          "note": "Original name = the program name with its original casing, processed once; Normalized lowercase base = the name after removing version numbers and collapsing runs of spaces into one, lowercased; Refined keyword pool = every keyword generated so far, processed one by one; Another optimizer's output = the keywords produced by the optimizer set as Producer. A wrong layer makes this optimizer produce no keywords"
+        },
+        "producer_id": {
+          "label": "Producer",
+          "desc": "component_id of the producer optimizer, e.g. pinyin-converter",
+          "note": "Only needed when the input source is \"Another optimizer's output\", and its value must be smaller (runs earlier); empty falls back to the refined keyword pool, and a non-existent id leaves this optimizer with no input and no keywords produced"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "Original name",
+          "normalized_base": "Normalized lowercase base",
+          "refined": "Refined keyword pool",
+          "optimizer_output": "Another optimizer's output"
+        }
+      }
+    },
+    "symbol-remover": {
+      "name": "Symbol Remover",
+      "description": "Keep only letters and digits in keywords to produce a compact form",
+      "fields": {
+        "priority": {
+          "label": "Priority",
+          "desc": "Optimizer execution priority; smaller runs first",
+          "note": "Equal values leave the order undetermined, so give different values to fix the order; when consuming another optimizer's output, the referenced one must have a smaller value or this one gets no input"
+        },
+        "input_source": {
+          "label": "Input source",
+          "desc": "Which keyword layer to draw words from",
+          "note": "Original name = the program name with its original casing, processed once; Normalized lowercase base = the name after removing version numbers and collapsing runs of spaces into one, lowercased; Refined keyword pool = every keyword generated so far, processed one by one; Another optimizer's output = the keywords produced by the optimizer set as Producer. A wrong layer makes this optimizer produce no keywords"
+        },
+        "producer_id": {
+          "label": "Producer",
+          "desc": "component_id of the producer optimizer, e.g. pinyin-converter",
+          "note": "Only needed when the input source is \"Another optimizer's output\", and its value must be smaller (runs earlier); empty falls back to the refined keyword pool, and a non-existent id leaves this optimizer with no input and no keywords produced"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "Original name",
+          "normalized_base": "Normalized lowercase base",
+          "refined": "Refined keyword pool",
+          "optimizer_output": "Another optimizer's output"
+        }
+      }
+    },
+    "upper-case-letter-extractor": {
+      "name": "Uppercase Letter Extractor",
+      "description": "Extract uppercase letters from the program name as abbreviation keywords (produces nothing when the name contains non-ASCII characters)",
+      "fields": {
+        "priority": {
+          "label": "Priority",
+          "desc": "Optimizer execution priority; smaller runs first",
+          "note": "Equal values leave the order undetermined, so give different values to fix the order; when consuming another optimizer's output, the referenced one must have a smaller value or this one gets no input"
+        },
+        "input_source": {
+          "label": "Input source",
+          "desc": "Which keyword layer to draw words from",
+          "note": "Original name = the program name with its original casing, processed once; Normalized lowercase base = the name after removing version numbers and collapsing runs of spaces into one, lowercased; Refined keyword pool = every keyword generated so far, processed one by one; Another optimizer's output = the keywords produced by the optimizer set as Producer. A wrong layer makes this optimizer produce no keywords"
+        },
+        "producer_id": {
+          "label": "Producer",
+          "desc": "component_id of the producer optimizer, e.g. pinyin-converter",
+          "note": "Only needed when the input source is \"Another optimizer's output\", and its value must be smaller (runs earlier); empty falls back to the refined keyword pool, and a non-existent id leaves this optimizer with no input and no keywords produced"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "Original name",
+          "normalized_base": "Normalized lowercase base",
+          "refined": "Refined keyword pool",
+          "optimizer_output": "Another optimizer's output"
+        }
+      }
+    },
+    "version-number-remover": {
+      "name": "Version Number Remover",
+      "description": "Remove version numbers from keywords (the default source is already stripped; only takes effect when switched to the original name)",
+      "fields": {
+        "priority": {
+          "label": "Priority",
+          "desc": "Optimizer execution priority; smaller runs first",
+          "note": "Equal values leave the order undetermined, so give different values to fix the order; when consuming another optimizer's output, the referenced one must have a smaller value or this one gets no input"
+        },
+        "input_source": {
+          "label": "Input source",
+          "desc": "Which keyword layer to draw words from",
+          "note": "Original name = the program name with its original casing, processed once; Normalized lowercase base = the name after removing version numbers and collapsing runs of spaces into one, lowercased; Refined keyword pool = every keyword generated so far, processed one by one; Another optimizer's output = the keywords produced by the optimizer set as Producer. A wrong layer makes this optimizer produce no keywords"
+        },
+        "producer_id": {
+          "label": "Producer",
+          "desc": "component_id of the producer optimizer, e.g. pinyin-converter",
+          "note": "Only needed when the input source is \"Another optimizer's output\", and its value must be smaller (runs earlier); empty falls back to the refined keyword pool, and a non-existent id leaves this optimizer with no input and no keywords produced"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "Original name",
+          "normalized_base": "Normalized lowercase base",
+          "refined": "Refined keyword pool",
+          "optimizer_output": "Another optimizer's output"
+        }
+      }
+    },
+    "history-booster": {
+      "name": "History Booster",
+      "description": "Boost frequently-used candidates by historical selection frequency",
+      "groups": {
+        "weight": "Weight",
+        "decay": "Decay"
+      },
+      "fields": {
+        "history_weight": {
+          "label": "History weight",
+          "desc": "Weight of the total historical launch count; larger means stronger influence",
+          "note": "0 turns this term off"
+        },
+        "recent_habit_weight": {
+          "label": "Recent habit weight",
+          "desc": "Weight of launch habits in the last 7 days; larger means stronger influence",
+          "note": "0 turns this term off"
+        },
+        "temporal_weight": {
+          "label": "Short-term heat weight",
+          "desc": "Weight of short-term heat; larger means stronger influence",
+          "note": "Based only on how long since the last launch, so never-launched items have no such term; 0 turns it off"
+        },
+        "temporal_decay": {
+          "label": "Heat decay constant (s)",
+          "desc": "Decay time constant of short-term heat; larger decays more slowly"
+        }
+      }
+    },
+    "query-affinity-booster": {
+      "name": "Query Affinity Booster",
+      "description": "Remembers which query launched which program before, and boosts a program when the current input equals that query or is a prefix of it",
+      "groups": {
+        "weight": "Weight",
+        "decay": "Decay",
+        "cooldown": "Cooldown"
+      },
+      "fields": {
+        "query_affinity_weight": {
+          "label": "Query affinity weight",
+          "desc": "Weight of query affinity; larger means stronger influence",
+          "note": "Only programs previously launched with the same query have this score; 0 turns it off"
+        },
+        "query_affinity_time_decay": {
+          "label": "Affinity decay constant (s)",
+          "desc": "Time decay constant of affinity; larger decays more slowly"
+        },
+        "query_affinity_cooldown": {
+          "label": "Affinity cooldown (s)",
+          "desc": "For a given program and query pair, repeat launches within this window are not counted again"
+        }
+      }
+    },
+    "standard-search-model": {
+      "groups": {
+        "bm25": "BM25 matching"
+      },
+      "fields": {
+        "bm25_k1": {
+          "label": "Term frequency saturation k1",
+          "desc": "Higher values saturate term frequency later; classic value is 1.2"
+        },
+        "bm25_b": {
+          "label": "Length normalization b",
+          "desc": "0 disables length normalization, higher values penalize long keywords more; default 0.3 (below the classic 0.75 because keywords are short and length is already penalized twice)"
+        }
+      }
+    },
+    "translator": {
+      "name": "Translate",
+      "description": "Translate in the search bar: type fy (or tr, 翻译) then a space and the content",
+      "groups": {
+        "basic": "Basic",
+        "engine": "Engines"
+      },
+      "fields": {
+        "translate_mode": {
+          "label": "Trigger mode",
+          "desc": "Instant: translate on input; Enter: request only after confirm to save tokens"
+        },
+        "default_target": {
+          "label": "Default target language",
+          "desc": "Target language when no code is given (source auto-detected; falls back to another common language if equal to source)"
+        },
+        "request_timeout_ms": {
+          "label": "Timeout (ms)",
+          "desc": "Timeout for the whole translation request",
+          "note": "A timeout reports a translation timeout directly and does not retry with another engine"
+        },
+        "live_debounce_secs": {
+          "label": "Live debounce (s)",
+          "desc": "Debounce wait after input in instant mode to reduce redundant requests"
+        },
+        "model_id": {
+          "label": "Translation model",
+          "desc": "Chat model used for translation; leave empty to follow the global default chat model in Model Management",
+          "note": "Configure a global default in Model Management, or pick a dedicated model here"
+        }
+      },
+      "options": {
+        "translate_mode": {
+          "live": "Instant",
+          "on_enter": "Enter"
+        }
+      },
+      "row": {
+        "copyResult": "Copy Translation"
+      },
+      "trigger": {
+        "label": "Translate text",
+        "desc": "Send the input text to the translator panel"
+      },
+      "actions": {
+        "listModels": {
+          "label": "Refresh model list",
+          "desc": "Retrieves the chat models configured in the host through the plugin handle"
+        }
+      }
+    },
+    "calculator": {
+      "name": "Calculator",
+      "description": "Do math in the search bar: type an expression for an instant preview, or type = followed by a space to open the calculator panel",
+      "row": {
+        "copyResult": "Copy Result"
+      },
+      "trigger": {
+        "label": "Quick calculate",
+        "desc": "Preview math expression results inline and press Enter to copy",
+        "copyResult": "Copy Result",
+        "openPanel": "Open Calculator"
+      }
+    },
+    "cmd-run": {
+      "name": "Run in cmd",
+      "description": "Type > followed by a command line; Enter runs it in a cmd window",
+      "fields": {
+        "close_after_run": {
+          "label": "Close window after run",
+          "desc": "When on, the window closes as soon as the command finishes; when off it stays open so you can read the output and keep typing"
+        }
+      },
+      "row": {
+        "actionRun": "Run",
+        "subtitleKeepOpen": "Runs in cmd; the window stays open",
+        "subtitleCloseAfterRun": "Runs in cmd; the window closes after the run"
+      }
+    },
+    "path-detect": {
+      "name": "Path detection",
+      "description": "Offers open and open-containing-folder actions directly in the candidate list when the input looks like a local path",
+      "triggerDescription": "Appears automatically as the first candidate when the input looks like a local path — no trigger keyword needed",
+      "trigger": {
+        "label": "Open local path",
+        "desc": "Open the detected file or folder, or reveal its containing folder",
+        "open": "Open",
+        "openFolder": "Open containing folder"
+      }
+    },
+    "url-detect": {
+      "name": "URL detection",
+      "description": "Offers a browser-open action directly in the candidate list when the input looks like a URL",
+      "triggerDescription": "Appears automatically as the first candidate when the input looks like a URL — no trigger keyword needed",
+      "trigger": {
+        "label": "Open in browser",
+        "desc": "Open the detected URL directly in your default browser",
+        "open": "Open"
+      },
+      "fields": {
+        "bare_domain_enabled": {
+          "label": "Recognize bare domains",
+          "desc": "When enabled, inputs like github.com are treated as URLs",
+          "note": "File names (e.g. main.rs) and two-segment inputs with rare suffixes are not treated as URLs; inputs with http:// are always recognized"
+        }
+      }
+    },
+    "smart-trigger-config": {
+      "name": "Smart Trigger",
+      "description": "Manage plugins disabled from first-candidate smart triggering (short keywords and global hotkeys still work)",
+      "groups": {
+        "smartTrigger": "First-candidate smart trigger"
+      },
+      "fields": {
+        "disabled_plugins": {
+          "label": "Plugins with smart trigger disabled",
+          "desc": "Plugins listed here will not auto-surface as the first candidate in the search bar, but remain reachable via trigger keywords or hotkeys"
+        }
+      }
+    },
+    "file-search": {
+      "name": "File search",
+      "description": "Type f followed by a space to search local files and folders; supports Everything-style filters, an optional NTFS indexing service, and per-user fallback directories",
+      "groups": {
+        "search": "Search behavior",
+        "service": "NTFS Indexing Service (Windows)",
+        "fallback": "Local Fallback Directories"
+      },
+      "fields": {
+        "max_results": {
+          "label": "Max results",
+          "desc": "Maximum number of file hits shown in the result list per query (10 - 200)"
+        },
+        "debounce_ms": {
+          "label": "Input debounce (ms)",
+          "desc": "Delay after typing stops before sending a file search query (0 - 300 ms)"
+        },
+        "enable_pinyin": {
+          "label": "Enable Chinese pinyin matching",
+          "desc": "Match Chinese filenames by full pinyin (e.g. baogao) or initials (e.g. bg) with zero memory overhead for ASCII-only names; automatically bypassed for case:, diacritics:, and regex: queries"
+        },
+        "action_check_status": {
+          "label": "Check index status",
+          "desc": "Inspect Windows SCM service state, named-pipe connectivity, and indexed volume entry counts"
+        },
+        "action_install_service": {
+          "label": "Install or upgrade NTFS service",
+          "desc": "Request administrator UAC elevation to install and start the NTFS full-disk indexing daemon",
+          "note": "This optional service indexes fixed NTFS metadata (names, paths, sizes, timestamps — never file contents) locally for interactive desktop users; on shared machines you can leave it uninstalled to use per-user fallback directories only"
+        },
+        "action_uninstall_service": {
+          "label": "Uninstall NTFS service",
+          "desc": "Request administrator UAC elevation to stop and remove the background NTFS indexing service and protected data directories"
+        },
+        "action_rebuild_index": {
+          "label": "Rebuild index now",
+          "desc": "Trigger a rescan on the active NTFS indexing daemon or local fallback engine"
+        },
+        "fallback_directories": {
+          "label": "Fallback directories",
+          "desc": "Personal folders indexed per user when the NTFS indexing service is not installed or unavailable",
+          "note": "Defaults to Desktop, Documents, and Downloads for the signed-in user"
+        },
+        "fallback_exclude_dirs": {
+          "label": "Excluded folder names",
+          "desc": "Directory names skipped automatically during local fallback scanning and watching"
+        }
+      },
+      "actions": {
+        "check_status": {
+          "label": "Check status",
+          "desc": "Probe the Windows service state, pipe health, and per-volume entry counts"
+        },
+        "install_service": {
+          "label": "Install / upgrade service",
+          "desc": "Install and start the HareFileSearch Windows service via UAC"
+        },
+        "uninstall_service": {
+          "label": "Uninstall service",
+          "desc": "Stop and remove the HareFileSearch Windows service via UAC"
+        },
+        "rebuild_index": {
+          "label": "Rebuild index",
+          "desc": "Request a full index rescan on the active file search backend"
+        }
+      },
+      "row": {
+        "open": "Open",
+        "reveal": "Open containing folder",
+        "copy_path": "Copy full path",
+        "run_as_admin": "Run as administrator"
+      }
+    }
+  },
+  "pluginPanel": {
+    "unavailable": {
+      "title": "Plugin panel unavailable",
+      "desc": "The plugin does not provide a panel UI (manifest.toml is missing [ui].panelEntry), so the panel cannot be rendered.",
+      "type": "Type: {type}"
+    },
+    "loadError": "Panel load failed: {message}"
+  },
+  "pluginSettings": {
+    "loadError": "Settings panel load failed: {message}"
+  }
+}

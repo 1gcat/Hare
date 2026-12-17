@@ -1,0 +1,1073 @@
+//! GPUI 宿主实现：把内核的窗口、通知与事件出口接到 GPUI/Win32 外壳。
+
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use gpui_kit::SendForegroundExecutor;
+use hare_core::core::host::Host;
+use hare_core::core::i18n::I18nManager;
+use hare_core::core::session_state::SessionStateEvent;
+use hare_plugin_api::services::window::MonitorInfo;
+use hare_plugin_api::{CandidateId, PluginRuntimeState};
+use tokio::sync::broadcast;
+use tokio::sync::mpsc;
+
+use crate::platform;
+use crate::shell::Surface;
+use crate::tray::{Tray, TrayLabels};
+
+/// 系统通知使用的 AppUserModelID；与安装程序注册的应用标识一致。
+#[cfg(windows)]
+const APP_ID: &str = "com.hare.app";
+
+/// 视图/应用线程需要执行的宿主命令。
+#[derive(Debug)]
+pub enum HostCommand {
+    /// 退出应用事件循环。
+    Exit,
+    /// Wayland：重建并显示搜索主窗口（xdg_toplevel 无 unset_minimized，只能销毁后新建）。
+    OpenMainWindow,
+    /// Wayland：重建并显示设置窗口。
+    OpenSettingsWindow,
+}
+
+/// 内核推给 GPUI 视图的宿主事件。
+#[derive(Debug, Clone)]
+pub enum HostEvent {
+    /// 会话投影变化（强类型事件载荷）。
+    SessionState(SessionStateEvent),
+    /// 候选项缓存预热完成。
+    CandidatesReady,
+    /// 搜索主窗口已显示，视图应恢复输入焦点。
+    MainWindowShown,
+    /// 配置组件变更。
+    ConfigChanged {
+        /// 组件 id。
+        component_id: String,
+        /// 组件类型（DataSource / ExclusionRule 等）。
+        component_type: String,
+    },
+    /// 查询结果图标异步回填。
+    IconUpdated {
+        /// 图标所属候选缓存世代。
+        candidate_generation: u64,
+        /// 候选 id。
+        id: CandidateId,
+        /// 图标 data URL。
+        icon: String,
+    },
+    /// 插件安装完成。
+    PluginInstalled {
+        /// 插件 id。
+        plugin_id: String,
+        /// 插件显示名。
+        name: String,
+        /// 插件版本。
+        version: String,
+    },
+    /// 插件卸载完成。
+    PluginUninstalled {
+        /// 插件 id。
+        plugin_id: String,
+    },
+    /// 插件运行态或启用态变化（崩溃、重启、启停、加载失败）。
+    PluginStateChanged {
+        /// 插件 id。
+        plugin_id: String,
+        /// 最新运行状态。
+        state: PluginRuntimeState,
+        /// 最新启用状态。
+        enabled: bool,
+    },
+    /// 插件脚本请求在当前窗口展示受控轻提示。
+    PluginToast {
+        /// 触发轻提示的脚本界面（面板或设置页）。
+        surface: Surface,
+        /// 插件 id。
+        plugin_id: String,
+        /// 轻提示文案。
+        message: String,
+    },
+    /// 检查器状态变化。
+    InspectorStateUpdated,
+    /// Windows 系统深浅色主题变化。
+    SystemThemeChanged,
+    /// Wayland 下请求销毁搜索窗（false）或在仍存活时激活（true）。
+    /// 真正的显示靠重建 toplevel（HostCommand::OpenMainWindow），因
+    /// xdg_toplevel.set_minimized 没有对应的 unset，activate 也需要用户交互 serial。
+    ApplyMainWindowVisibility(bool),
+    /// Wayland 下请求销毁设置窗（false）或在仍存活时激活（true）。
+    ApplySettingsWindowVisibility(bool),
+}
+
+/// GPUI 宿主：窗口操作经 GPUI 前台执行器延迟到主线程执行，跨线程事件走广播通道。
+pub struct GpuiHost {
+    /// 交给 GPUI 前台任务执行的命令通道。
+    commands: mpsc::UnboundedSender<HostCommand>,
+    /// 线程安全的 GPUI 主线程执行器；用于把 Win32 窗口调用排到当前 App 借用结束之后执行。
+    foreground: SendForegroundExecutor,
+    /// 推送给视图的宿主事件广播。
+    events: broadcast::Sender<HostEvent>,
+    /// 顶层窗口句柄；未绑定前为 0。
+    hwnd: Arc<AtomicIsize>,
+    /// 设置窗口句柄；未绑定前为 0。
+    settings_hwnd: Arc<AtomicIsize>,
+    /// 设置窗口标题；窗口绑定前暂存，绑定后立即应用。
+    settings_title: Mutex<Option<String>>,
+    /// 最近一次显示的可见状态。
+    visible: Arc<AtomicBool>,
+    /// 设置窗最近一次期望的可见状态（供 X11 延后 Unmap 重试对照）。
+    settings_visible: Arc<AtomicBool>,
+    /// 显示后短暂忽略失焦隐藏（毫秒时间戳，0 表示未抑制）。
+    ignore_deactivate_until_ms: AtomicU64,
+    /// 搜索主窗口是否为原生 Wayland（无 X11 hwnd）。
+    wayland_main: AtomicBool,
+    /// 设置窗口是否为原生 Wayland（无 X11 hwnd）。
+    wayland_settings: AtomicBool,
+    /// 搜索主窗口的 GPUI 窗口是否仍存在（Wayland 隐藏会 remove_window）。
+    main_alive: AtomicBool,
+    /// 设置窗口的 GPUI 窗口是否仍存在。
+    settings_alive: AtomicBool,
+    /// 当前是否处于深色模式（新窗口绑定时自动同步 DWM 深色属性）。
+    dark_mode: Arc<AtomicBool>,
+    /// 系统托盘；初始化前或图标创建失败时为 None。
+    tray: Mutex<Option<Tray>>,
+    /// 托盘图标路径；托盘按需重建时复用。
+    tray_icon: Mutex<String>,
+    /// 当前游戏模式状态；托盘按需重建时复用。
+    game_mode: AtomicBool,
+    /// 后端翻译服务；用于托盘菜单文案。
+    i18n: Mutex<Option<Arc<I18nManager>>>,
+}
+
+impl GpuiHost {
+    /// 创建宿主。
+    /// 参数：commands - 交给视图线程执行的宿主命令通道；foreground - GPUI 主线程执行器。
+    /// 返回：可安装到 AppState 的宿主实例。
+    pub fn new(
+        commands: mpsc::UnboundedSender<HostCommand>,
+        foreground: SendForegroundExecutor,
+    ) -> Self {
+        let (events, _) = broadcast::channel(512);
+        Self {
+            commands,
+            foreground,
+            events,
+            hwnd: Arc::new(AtomicIsize::new(0)),
+            settings_hwnd: Arc::new(AtomicIsize::new(0)),
+            settings_title: Mutex::new(None),
+            visible: Arc::new(AtomicBool::new(false)),
+            settings_visible: Arc::new(AtomicBool::new(false)),
+            ignore_deactivate_until_ms: AtomicU64::new(0),
+            wayland_main: AtomicBool::new(false),
+            wayland_settings: AtomicBool::new(false),
+            main_alive: AtomicBool::new(false),
+            settings_alive: AtomicBool::new(false),
+            dark_mode: Arc::new(AtomicBool::new(false)),
+            tray: Mutex::new(None),
+            tray_icon: Mutex::new(String::new()),
+            game_mode: AtomicBool::new(false),
+            i18n: Mutex::new(None),
+        }
+    }
+
+    /// 把 Win32 窗口操作投递到 GPUI 主线程队列。
+    /// 参数：task - 需在无 App 可变借用时执行的窗口操作。
+    /// 返回：无；保证按投递顺序在主线程执行，避免同步重入 WndProc 触发 RefCell 冲突。
+    fn run_on_foreground(&self, task: impl FnOnce() + Send + 'static) {
+        self.foreground
+            .spawn(async move {
+                task();
+            })
+            .detach();
+    }
+
+    /// 搜索主窗口 GPUI 实体是否仍存活。
+    pub fn is_main_window_alive(&self) -> bool {
+        self.main_alive.load(Ordering::Acquire)
+    }
+
+    /// 设置窗口 GPUI 实体是否仍存活。
+    pub fn is_settings_window_alive(&self) -> bool {
+        self.settings_alive.load(Ordering::Acquire)
+    }
+
+    /// 标记搜索主窗口已销毁（Wayland remove_window 前调用）。
+    pub fn mark_main_window_closed(&self) {
+        self.main_alive.store(false, Ordering::Release);
+        self.hwnd.store(0, Ordering::Release);
+    }
+
+    /// 标记设置窗口已销毁（Wayland remove_window 前调用）。
+    pub fn mark_settings_window_closed(&self) {
+        self.settings_alive.store(false, Ordering::Release);
+        self.settings_hwnd.store(0, Ordering::Release);
+    }
+
+    /// 搜索窗是否已校准为原生 Wayland（以 RawWindowHandle 为准；销毁后标志仍保留）。
+    pub fn is_wayland_main(&self) -> bool {
+        self.wayland_main.load(Ordering::Acquire)
+    }
+
+    /// 设置窗是否已校准为原生 Wayland。
+    pub fn is_wayland_settings(&self) -> bool {
+        self.wayland_settings.load(Ordering::Acquire)
+    }
+
+    /// 搜索主窗口期望可见标志（同步读取宿主标志位，不探测原生窗口是否 mapped）。
+    ///
+    /// 返回：宿主当前期望搜索主窗口处于可见态时返回 `true`。
+    pub fn is_main_window_visible_flag(&self) -> bool {
+        self.visible.load(Ordering::Acquire)
+    }
+
+    /// 设置窗期望可见标志（不探测原生是否 mapped）。
+    pub fn is_settings_window_visible_flag(&self) -> bool {
+        self.settings_visible.load(Ordering::Acquire)
+    }
+
+    /// 通知搜索视图主窗口已显示（重建后补焦点）。
+    pub fn publish_main_window_shown(&self) {
+        self.publish(HostEvent::MainWindowShown);
+    }
+
+    /// 绑定已创建的 GPUI 窗口。
+    /// 参数：hwnd - 顶层 X11 窗口句柄（Wayland 为 0）；visible - 是否按当前显示状态初始化；
+    /// wayland - 是否为原生 Wayland 窗口（以 RawWindowHandle 为准）。
+    /// 返回：无。
+    pub fn attach(&self, hwnd: isize, visible: bool, wayland: bool) {
+        self.hwnd.store(hwnd, Ordering::Release);
+        self.visible.store(visible, Ordering::Release);
+        self.wayland_main.store(wayland, Ordering::Release);
+        self.main_alive.store(true, Ordering::Release);
+        if wayland {
+            tracing::info!("搜索窗绑定为 Wayland 后端：显隐将销毁/重建 toplevel");
+            return;
+        }
+        self.run_on_foreground(move || {
+            platform::configure_launcher(hwnd);
+            platform::center_window_on_active_monitor(hwnd);
+        });
+    }
+
+    /// 绑定设置窗口句柄。
+    /// 参数：hwnd - 设置窗口顶层 X11 句柄（Wayland 为 0）；wayland - 是否为原生 Wayland 窗口。
+    /// 返回：无；若标题或应用图标已由宿主初始化则投递到主线程应用。
+    pub fn attach_settings(&self, hwnd: isize, wayland: bool) {
+        self.settings_hwnd.store(hwnd, Ordering::Release);
+        self.wayland_settings.store(wayland, Ordering::Release);
+        self.settings_alive.store(true, Ordering::Release);
+        tracing::info!(hwnd, wayland, "绑定设置窗");
+        if wayland {
+            tracing::info!("设置窗绑定为 Wayland 后端：显隐将销毁/重建 toplevel");
+            return;
+        }
+        let title = self
+            .settings_title
+            .lock()
+            .expect("settings title lock poisoned")
+            .clone();
+        let icon_path = self
+            .tray_icon
+            .lock()
+            .expect("host tray icon lock poisoned")
+            .clone();
+        let dark = self.dark_mode.load(Ordering::Acquire);
+        self.run_on_foreground(move || {
+            platform::set_window_dark_mode(hwnd, dark);
+            platform::center_window_on_active_monitor(hwnd);
+            if !icon_path.is_empty() {
+                platform::set_window_icon(hwnd, &icon_path);
+            }
+            if let Some(title) = title {
+                platform::set_window_title(hwnd, &title);
+            }
+        });
+    }
+
+    /// 广播系统深浅色主题变化事件。
+    pub fn notify_system_theme_changed(&self) {
+        self.publish(HostEvent::SystemThemeChanged);
+    }
+
+    /// 异步同步进程级 Win32 原生菜单深浅色主题（含托盘右键菜单）及设置窗的 DWM 深色模式属性
+    /// （搜索窗已禁用 DWM 非客户区渲染）。
+    /// 参数：dark - 当前是否处于深色模式。
+    /// 返回：无；所有 Win32 调用均投递至前景队列以避免 WndProc 重入。
+    pub fn sync_window_dark_mode(&self, dark: bool) {
+        self.dark_mode.store(dark, Ordering::Release);
+        let settings_hwnd = self.settings_hwnd.clone();
+        let dark_state = self.dark_mode.clone();
+        self.run_on_foreground(move || {
+            let is_dark = dark_state.load(Ordering::Acquire);
+            platform::set_app_dark_mode(is_dark);
+            platform::set_window_dark_mode(settings_hwnd.load(Ordering::Acquire), is_dark);
+        });
+    }
+
+    /// 读取搜索主窗口所在显示器。
+    /// 返回：显示器信息；主窗口尚未绑定时 None。
+    pub fn main_window_monitor(&self) -> Option<MonitorInfo> {
+        platform::window_monitor_info(self.hwnd())
+    }
+
+    /// 订阅宿主事件。
+    /// 返回：广播接收端；视图在生命周期内持续消费。
+    pub fn subscribe(&self) -> broadcast::Receiver<HostEvent> {
+        self.events.subscribe()
+    }
+
+    fn hwnd(&self) -> isize {
+        self.hwnd.load(Ordering::Acquire)
+    }
+
+    /// 发布插件脚本受控轻提示事件。
+    /// 参数：surface - 面板/设置页；plugin_id - 插件 id；message - 轻提示文案。
+    /// 返回：无。
+    pub fn plugin_toast(&self, surface: Surface, plugin_id: &str, message: String) {
+        self.publish(HostEvent::PluginToast {
+            surface,
+            plugin_id: plugin_id.to_string(),
+            message,
+        });
+    }
+
+    /// 安装后端翻译服务；托盘文案随语言变化时使用。
+    /// 参数：i18n - 内核的翻译管理器。
+    /// 返回：无。
+    pub fn set_i18n(&self, i18n: Arc<I18nManager>) {
+        *self.i18n.lock().expect("host i18n lock poisoned") = Some(i18n);
+    }
+
+    /// 创建系统托盘。
+    /// 参数：icon_path - 托盘图标路径；visible - 是否显示；game - 游戏模式初始状态。
+    /// 返回：无；创建失败只记录日志，不影响搜索窗口。
+    pub fn init_tray(&self, icon_path: String, visible: bool, game: bool) {
+        *self.tray_icon.lock().expect("host tray icon lock poisoned") = icon_path.clone();
+        self.game_mode.store(game, Ordering::Release);
+        let labels = self.tray_labels();
+        match Tray::new(icon_path, labels, visible, game) {
+            Ok(tray) => *self.tray.lock().expect("host tray lock poisoned") = Some(tray),
+            Err(error) => tracing::warn!("启动系统托盘线程失败: {error}"),
+        }
+    }
+
+    /// 当前语言对应的托盘文案。
+    /// 返回：完整菜单文案；翻译服务尚未安装时回退为 i18n key。
+    fn tray_labels(&self) -> TrayLabels {
+        TrayLabels {
+            show_settings: self.tray_text("tray.showSettings"),
+            refresh: self.tray_text("tray.refreshDatabase"),
+            reregister: self.tray_text("tray.reregisterHotkeys"),
+            game_mode: self.tray_text("tray.gameMode"),
+            exit: self.tray_text("tray.exitProgram"),
+        }
+    }
+
+    /// 读取一条托盘译文。
+    /// 参数：key - i18n key。
+    /// 返回：当前语言译文；无翻译服务时返回 key。
+    fn tray_text(&self, key: &str) -> String {
+        let i18n = self.i18n.lock().expect("host i18n lock poisoned").clone();
+        match i18n {
+            Some(i18n) => {
+                let language = i18n.current_language();
+                i18n.t(&language, key)
+            }
+            None => key.to_string(),
+        }
+    }
+
+    /// 刷新托盘菜单文案。
+    /// 返回：无；托盘尚未创建时忽略。
+    fn refresh_tray_labels(&self) {
+        let labels = self.tray_labels();
+        if let Some(tray) = self.tray.lock().expect("host tray lock poisoned").as_ref() {
+            tray.set_labels(labels);
+        }
+    }
+
+    /// 显示或拖窗启动后的短暂失焦抑制，避免 Map 或 OS 接管瞬间被 on_deactivated 立刻隐藏；
+    /// 仅延长截止时间，不会缩短既有的更晚保护窗口。
+    /// 参数：ms - 自当前时刻起需要继续抑制失焦隐藏的毫秒数。
+    /// 返回：无。
+    pub fn arm_deactivate_guard(&self, ms: u64) {
+        let target = unix_now_ms().saturating_add(ms);
+        self.ignore_deactivate_until_ms
+            .fetch_max(target, Ordering::AcqRel);
+    }
+
+    /// 立即解除失焦隐藏抑制（例如拖窗完成后恢复正常失焦关闭）。
+    /// 返回：无。
+    pub fn disarm_deactivate_guard(&self) {
+        self.ignore_deactivate_until_ms.store(0, Ordering::Release);
+    }
+
+    /// 失焦隐藏是否处于抑制窗口内。
+    pub fn should_ignore_deactivate(&self) -> bool {
+        let until = self.ignore_deactivate_until_ms.load(Ordering::Acquire);
+        if until == 0 {
+            return false;
+        }
+        unix_now_ms() < until
+    }
+
+    /// 广播一条宿主事件。
+    /// 参数：event - 推送给视图的事件。
+    /// 返回：无；无订阅者时忽略。
+    fn publish(&self, event: HostEvent) {
+        let _ = self.events.send(event);
+    }
+}
+
+impl Host for GpuiHost {
+    fn hide_main_window(&self) {
+        self.visible.store(false, Ordering::Release);
+        self.disarm_deactivate_guard();
+        if self.wayland_main.load(Ordering::Acquire) {
+            if self.main_alive.load(Ordering::Acquire) {
+                tracing::info!("hide_main_window: Wayland remove_window");
+                self.publish(HostEvent::ApplyMainWindowVisibility(false));
+            }
+            return;
+        }
+        let hwnd = self.hwnd.clone();
+        let visible = self.visible.clone();
+        self.run_on_foreground(move || {
+            if !visible.load(Ordering::Acquire) {
+                let h = hwnd.load(Ordering::Acquire);
+                platform::hide_window(h);
+            }
+        });
+        // GPUI 可能在首帧/MapNotify 之后再次 map override-redirect PopUp，按绝对时间点补隐藏。
+        #[cfg(target_os = "linux")]
+        {
+            let hwnd = self.hwnd.clone();
+            let visible = self.visible.clone();
+            let foreground = self.foreground.clone();
+            std::thread::spawn(move || {
+                let start = std::time::Instant::now();
+                for at_ms in [50_u64, 150, 400, 1000, 2500] {
+                    let elapsed = start.elapsed().as_millis() as u64;
+                    if elapsed < at_ms {
+                        std::thread::sleep(std::time::Duration::from_millis(at_ms - elapsed));
+                    }
+                    if visible.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let h = hwnd.load(Ordering::Acquire);
+                    let visible = visible.clone();
+                    foreground
+                        .spawn(async move {
+                            if !visible.load(Ordering::Acquire) {
+                                platform::hide_window(h);
+                            }
+                        })
+                        .detach();
+                }
+            });
+        }
+    }
+
+    fn show_main_window(&self) {
+        self.visible.store(true, Ordering::Release);
+        self.arm_deactivate_guard(600);
+        if self.wayland_main.load(Ordering::Acquire) {
+            if self.main_alive.load(Ordering::Acquire) {
+                tracing::info!("show_main_window: Wayland 窗口仍存活，请求 activate");
+                self.publish(HostEvent::ApplyMainWindowVisibility(true));
+            } else {
+                tracing::info!("show_main_window: Wayland 重建搜索窗");
+                let _ = self.commands.send(HostCommand::OpenMainWindow);
+            }
+            return;
+        }
+        let hwnd = self.hwnd.clone();
+        let visible = self.visible.clone();
+        let events = self.events.clone();
+        self.run_on_foreground(move || {
+            if visible.load(Ordering::Acquire) {
+                let h = hwnd.load(Ordering::Acquire);
+                tracing::info!(h, "show_main_window(X11)");
+                platform::show_window(h);
+                let _ = events.send(HostEvent::MainWindowShown);
+            }
+        });
+        // PopUp 可能被失焦回调立刻 Unmap；短时间补 Map+Focus。
+        #[cfg(target_os = "linux")]
+        {
+            let hwnd = self.hwnd.clone();
+            let visible = self.visible.clone();
+            let foreground = self.foreground.clone();
+            std::thread::spawn(move || {
+                let start = std::time::Instant::now();
+                for at_ms in [30_u64, 80, 200, 500] {
+                    let elapsed = start.elapsed().as_millis() as u64;
+                    if elapsed < at_ms {
+                        std::thread::sleep(std::time::Duration::from_millis(at_ms - elapsed));
+                    }
+                    if !visible.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let h = hwnd.load(Ordering::Acquire);
+                    let visible = visible.clone();
+                    foreground
+                        .spawn(async move {
+                            if visible.load(Ordering::Acquire) {
+                                platform::show_window(h);
+                            }
+                        })
+                        .detach();
+                }
+            });
+        }
+    }
+
+    fn is_main_window_visible(&self) -> bool {
+        let flag = self.visible.load(Ordering::Acquire);
+        if self.wayland_main.load(Ordering::Acquire) {
+            return flag;
+        }
+        flag && platform::is_window_visible(self.hwnd())
+    }
+
+    fn set_main_window_position(&self, x: i32, y: i32) {
+        // Wayland xdg_toplevel 位置由合成器决定，客户端不能随意 move。
+        if self.wayland_main.load(Ordering::Acquire) {
+            tracing::debug!(
+                x,
+                y,
+                "忽略 set_main_window_position：Wayland toplevel 不可客户端定位"
+            );
+            return;
+        }
+        let hwnd = self.hwnd.clone();
+        self.run_on_foreground(move || {
+            platform::set_window_position(hwnd.load(Ordering::Acquire), x, y);
+        });
+    }
+
+    fn main_window_position(&self) -> Option<(i32, i32)> {
+        platform::window_position(self.hwnd())
+    }
+
+    fn monitor_info(&self) -> Vec<MonitorInfo> {
+        platform::monitor_info()
+    }
+
+    fn show_settings_window(&self) {
+        self.settings_visible.store(true, Ordering::Release);
+        if self.wayland_settings.load(Ordering::Acquire) {
+            if self.settings_alive.load(Ordering::Acquire) {
+                tracing::info!("show_settings_window: Wayland 窗口仍存活，请求 activate");
+                self.publish(HostEvent::ApplySettingsWindowVisibility(true));
+            } else {
+                tracing::info!("show_settings_window: Wayland 重建设置窗");
+                let _ = self.commands.send(HostCommand::OpenSettingsWindow);
+            }
+            return;
+        }
+        let hwnd = self.settings_hwnd.clone();
+        self.run_on_foreground(move || {
+            let h = hwnd.load(Ordering::Acquire);
+            if !platform::is_window_visible(h) {
+                platform::center_window_on_active_monitor(h);
+            }
+            platform::show_window(h);
+        });
+    }
+
+    fn hide_settings_window(&self) {
+        self.settings_visible.store(false, Ordering::Release);
+        if self.wayland_settings.load(Ordering::Acquire) {
+            if self.settings_alive.load(Ordering::Acquire) {
+                tracing::info!("hide_settings_window: Wayland remove_window");
+                self.publish(HostEvent::ApplySettingsWindowVisibility(false));
+            }
+            return;
+        }
+        let hwnd = self.settings_hwnd.clone();
+        let settings_visible = self.settings_visible.clone();
+        self.run_on_foreground(move || {
+            if !settings_visible.load(Ordering::Acquire) {
+                let h = hwnd.load(Ordering::Acquire);
+                platform::hide_window(h);
+            }
+        });
+        // GPUI 在 Linux 上会无条件 map；MapNotify 可能晚于首次 unmap，按标志补隐藏。
+        #[cfg(target_os = "linux")]
+        {
+            let hwnd = self.settings_hwnd.clone();
+            let settings_visible = self.settings_visible.clone();
+            let foreground = self.foreground.clone();
+            std::thread::spawn(move || {
+                let start = std::time::Instant::now();
+                for at_ms in [50_u64, 150, 400, 1000] {
+                    let elapsed = start.elapsed().as_millis() as u64;
+                    if elapsed < at_ms {
+                        std::thread::sleep(std::time::Duration::from_millis(at_ms - elapsed));
+                    }
+                    if settings_visible.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let h = hwnd.load(Ordering::Acquire);
+                    let settings_visible = settings_visible.clone();
+                    foreground
+                        .spawn(async move {
+                            if !settings_visible.load(Ordering::Acquire) {
+                                platform::hide_window(h);
+                            }
+                        })
+                        .detach();
+                }
+            });
+        }
+    }
+
+    fn set_settings_window_title(&self, title: &str) {
+        let title = title.to_string();
+        *self
+            .settings_title
+            .lock()
+            .expect("settings title lock poisoned") = Some(title.clone());
+        let hwnd = self.settings_hwnd.clone();
+        self.run_on_foreground(move || {
+            platform::set_window_title(hwnd.load(Ordering::Acquire), &title);
+        });
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        let mut n = notify_rust::Notification::new();
+        n.summary(title).body(body);
+        #[cfg(windows)]
+        {
+            n.app_id(APP_ID);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            n.appname("Hare");
+        }
+        if let Err(error) = n.show() {
+            tracing::warn!("发送系统通知失败: {error}");
+        }
+    }
+
+    fn exit(&self) {
+        let _ = self.commands.send(HostCommand::Exit);
+    }
+
+    fn emit_session_state(&self, event: SessionStateEvent) {
+        self.publish(HostEvent::SessionState(event));
+    }
+
+    fn emit_candidates_ready(&self) {
+        self.publish(HostEvent::CandidatesReady);
+    }
+
+    fn emit_config_changed(&self, config_component_id: &str, component_type: &str) {
+        self.publish(HostEvent::ConfigChanged {
+            component_id: config_component_id.to_string(),
+            component_type: component_type.to_string(),
+        });
+    }
+
+    fn emit_inspector_state_updated(&self) {
+        self.publish(HostEvent::InspectorStateUpdated);
+    }
+
+    fn emit_icon_updated(&self, candidate_generation: u64, id: CandidateId, icon: &str) {
+        self.publish(HostEvent::IconUpdated {
+            candidate_generation,
+            id,
+            icon: icon.to_string(),
+        });
+    }
+
+    fn emit_plugin_installed(&self, plugin_id: &str, name: &str, version: &str) {
+        self.publish(HostEvent::PluginInstalled {
+            plugin_id: plugin_id.to_string(),
+            name: name.to_string(),
+            version: version.to_string(),
+        });
+    }
+
+    fn emit_plugin_uninstalled(&self, plugin_id: &str) {
+        self.publish(HostEvent::PluginUninstalled {
+            plugin_id: plugin_id.to_string(),
+        });
+    }
+
+    fn emit_plugin_state_changed(&self, plugin_id: &str, state: PluginRuntimeState, enabled: bool) {
+        self.publish(HostEvent::PluginStateChanged {
+            plugin_id: plugin_id.to_string(),
+            state,
+            enabled,
+        });
+    }
+
+    /// 设置托盘图标可见性；若设为可见且托盘尚未创建，则在单把托盘锁内幂等按需创建。
+    /// 参数：visible - 目标可见性。
+    /// 返回：无；创建失败时仅记录警告日志。
+    fn tray_set_visible(&self, visible: bool) {
+        let prepared = if visible {
+            let icon_path = self
+                .tray_icon
+                .lock()
+                .expect("host tray icon lock poisoned")
+                .clone();
+            if icon_path.is_empty() {
+                None
+            } else {
+                Some((
+                    icon_path,
+                    self.tray_labels(),
+                    self.game_mode.load(Ordering::Acquire),
+                ))
+            }
+        } else {
+            None
+        };
+
+        let mut guard = self.tray.lock().expect("host tray lock poisoned");
+        if visible && guard.is_none() {
+            if let Some((icon_path, labels, game)) = prepared {
+                match Tray::new(icon_path, labels, true, game) {
+                    Ok(tray) => *guard = Some(tray),
+                    Err(error) => tracing::warn!("重试创建系统托盘失败: {error}"),
+                }
+            }
+        }
+        if let Some(tray) = guard.as_ref() {
+            tray.set_visible(visible);
+        }
+    }
+
+    fn tray_update_language(&self) {
+        self.refresh_tray_labels();
+    }
+
+    fn tray_set_game_mode(&self, checked: bool) {
+        self.game_mode.store(checked, Ordering::Release);
+        if let Some(tray) = self.tray.lock().expect("host tray lock poisoned").as_ref() {
+            tray.set_game(checked);
+        }
+    }
+}
+
+/// 读取当前 Unix 毫秒时间戳。
+/// 返回：自 UNIX_EPOCH 起的毫秒数，系统时间异常时回落 `0`。
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{current, ThreadId};
+    use std::time::Duration;
+
+    use gpui_kit::{ForegroundExecutor, PlatformDispatcher, Priority, RunnableVariant};
+    use hare_core::core::host::Host as _;
+    use tokio::sync::mpsc;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, RegisterClassW,
+        SetWindowLongPtrW, GWLP_USERDATA, WINDOW_EX_STYLE, WM_ACTIVATE, WM_MOVE, WM_SHOWWINDOW,
+        WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+
+    use super::{GpuiHost, HostEvent};
+    use crate::platform::{is_dark_mode_allowed_for_app, lock_app_dark_mode_for_test};
+
+    /// 测试用前台任务分发器：把主线程任务暂存到 FIFO 队列，待调用方在无借用时统一排空。
+    ///
+    /// 仅限本测试模块使用，用于模拟 GPUI 主线程事件循环在 `App` 借用释放后执行前台任务。
+    struct QueueDispatcher {
+        /// 创建该分发器的主线程 ID。
+        main_thread: ThreadId,
+        /// 待在主线程执行的前台任务队列。
+        main_queue: Mutex<VecDeque<RunnableVariant>>,
+    }
+
+    impl QueueDispatcher {
+        /// 创建绑定到当前线程的测试分发器。
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                main_thread: current().id(),
+                main_queue: Mutex::new(VecDeque::new()),
+            })
+        }
+
+        /// 按 FIFO 顺序排空并执行所有已入队的主线程任务。
+        fn drain_main_thread(&self) {
+            while let Some(runnable) = self
+                .main_queue
+                .lock()
+                .expect("queue lock poisoned")
+                .pop_front()
+            {
+                runnable.run();
+            }
+        }
+
+        /// 当前主线程队列中等待执行的任务数。
+        fn pending_count(&self) -> usize {
+            self.main_queue.lock().expect("queue lock poisoned").len()
+        }
+    }
+
+    impl PlatformDispatcher for QueueDispatcher {
+        fn is_main_thread(&self) -> bool {
+            current().id() == self.main_thread
+        }
+
+        fn dispatch(&self, runnable: RunnableVariant, _priority: Priority) {
+            runnable.run();
+        }
+
+        fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
+            self.main_queue
+                .lock()
+                .expect("queue lock poisoned")
+                .push_back(runnable);
+        }
+
+        fn dispatch_after(&self, _duration: Duration, runnable: RunnableVariant) {
+            self.dispatch_on_main_thread(runnable, Priority::Medium);
+        }
+
+        fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
+            f();
+        }
+    }
+
+    /// 模拟 GPUI 窗口回调状态：在 WndProc 收到同步消息时尝试可变借用 `app`。
+    ///
+    /// 仅限本测试模块使用，用于复现“持有 App 可变借用时同步调用 Win32 窗口 API 导致重入”的故障。
+    struct ProbeWindowState {
+        /// 模拟 GPUI `App` 的 RefCell；外层输入事件处理期间处于可变借用态。
+        app: RefCell<()>,
+        /// WndProc 重入时发生借用冲突的次数。
+        borrow_conflicts: AtomicUsize,
+        /// WndProc 在无借用冲突时处理的窗口消息数。
+        clean_messages: AtomicUsize,
+    }
+
+    unsafe extern "system" fn probe_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ProbeWindowState;
+        if !state_ptr.is_null() && matches!(msg, WM_SHOWWINDOW | WM_SIZE | WM_MOVE | WM_ACTIVATE) {
+            let state = &*state_ptr;
+            match state.app.try_borrow_mut() {
+                Ok(_guard) => {
+                    state.clean_messages.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    state.borrow_conflicts.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    /// 创建绑定 `ProbeWindowState` 的隐藏测试窗口。
+    /// 参数：probe - 挂载到 `GWLP_USERDATA` 的探针状态。
+    /// 返回：测试窗口 HWND；销毁前需先清空 `GWLP_USERDATA`。
+    fn create_probe_window(probe: &ProbeWindowState) -> HWND {
+        let class_name: Vec<u16> = "HareHostReentrancyProbe\0".encode_utf16().collect();
+        let wnd_class = WNDCLASSW {
+            lpfnWndProc: Some(probe_wndproc),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wnd_class);
+        }
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                320,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("failed to create probe window");
+
+        unsafe {
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                (probe as *const ProbeWindowState) as isize,
+            );
+        }
+        hwnd
+    }
+
+    /// 持有模拟 App 可变借用期间调用宿主窗口操作，不得同步重入 WndProc；
+    /// 借用释放并排空前台队列后，窗口消息应正常投递且零冲突。
+    #[test]
+    fn show_settings_window_does_not_reenter_wndproc_synchronously() {
+        let probe = Box::new(ProbeWindowState {
+            app: RefCell::new(()),
+            borrow_conflicts: AtomicUsize::new(0),
+            clean_messages: AtomicUsize::new(0),
+        });
+        let hwnd = create_probe_window(&probe);
+
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher.clone()).to_send();
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+        host.attach_settings(hwnd.0 as isize, false);
+
+        {
+            // 模拟 GPUI `on_input` 回调正在可变借用 App。
+            let _app_borrow = probe.app.borrow_mut();
+            host.show_settings_window();
+            host.set_settings_window_title("Hare");
+            host.hide_settings_window();
+        }
+
+        let conflicts_during_borrow = probe.borrow_conflicts.load(Ordering::Relaxed);
+        let messages_before_drain = probe.clean_messages.load(Ordering::Relaxed);
+
+        // App 借用释放后排空前台队列，验证延迟后的 Win32 窗口调用按序生效且零冲突。
+        dispatcher.drain_main_thread();
+
+        let conflicts_after_drain = probe.borrow_conflicts.load(Ordering::Relaxed);
+        let messages_after_drain = probe.clean_messages.load(Ordering::Relaxed);
+
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+        }
+
+        assert_eq!(
+            conflicts_during_borrow, 0,
+            "show_settings_window 在 App 借用期间同步重入 WndProc，导致 {conflicts_during_borrow} 次 RefCell 冲突"
+        );
+        assert_eq!(
+            messages_before_drain, 0,
+            "窗口操作应在当前 App 借用结束后再执行，不应在借用期内同步触发 WndProc"
+        );
+        assert_eq!(
+            conflicts_after_drain, 0,
+            "排空前台队列后不应发生 RefCell 冲突"
+        );
+        assert!(
+            messages_after_drain > 0,
+            "排空前台队列后应实际执行延迟的 Win32 窗口操作"
+        );
+    }
+
+    /// 连续调用 `show_main_window` 后立即 `hide_main_window`，排空队列时过时的显示请求不应触发。
+    #[test]
+    fn cancelled_show_main_window_skips_stale_event() {
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher.clone()).to_send();
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+        let mut events = host.subscribe();
+
+        host.show_main_window();
+        host.hide_main_window();
+        dispatcher.drain_main_thread();
+
+        assert!(!host.is_main_window_visible(), "最终状态应保持隐藏");
+        assert!(
+            !matches!(events.try_recv(), Ok(HostEvent::MainWindowShown)),
+            "已被后续 hide 取消的 show 不应再广播 MainWindowShown"
+        );
+    }
+
+    /// 主题变更通知应通过广播通道送达，且深色模式同步必须异步投递避免 WndProc 重入，
+    /// 排空前台队列后同时更新进程级 Win32 原生菜单深浅色状态。
+    #[test]
+    fn sync_window_dark_mode_queues_on_foreground_and_broadcasts_theme_event() {
+        let _guard = lock_app_dark_mode_for_test();
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher.clone()).to_send();
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+        let mut events = host.subscribe();
+
+        host.notify_system_theme_changed();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(HostEvent::SystemThemeChanged)
+        ));
+
+        let probe = Box::new(ProbeWindowState {
+            app: RefCell::new(()),
+            borrow_conflicts: AtomicUsize::new(0),
+            clean_messages: AtomicUsize::new(0),
+        });
+        let hwnd = create_probe_window(&probe);
+        host.attach_settings(hwnd.0 as isize, false);
+        dispatcher.drain_main_thread();
+        assert_eq!(dispatcher.pending_count(), 0);
+        {
+            let _app_borrow = probe.app.borrow_mut();
+            host.sync_window_dark_mode(true);
+            assert!(
+                dispatcher.pending_count() > 0,
+                "DWM 深色模式同步必须异步入队到前景执行器，不得在 App 借用期内同步执行"
+            );
+        }
+        assert_eq!(probe.borrow_conflicts.load(Ordering::Relaxed), 0);
+        dispatcher.drain_main_thread();
+        assert_eq!(dispatcher.pending_count(), 0);
+        assert_eq!(probe.borrow_conflicts.load(Ordering::Relaxed), 0);
+        if let Some(allowed_dark) = is_dark_mode_allowed_for_app() {
+            assert!(allowed_dark, "排空队列后进程原生菜单深色模式应启用");
+        }
+
+        host.sync_window_dark_mode(false);
+        dispatcher.drain_main_thread();
+        if let Some(allowed_dark) = is_dark_mode_allowed_for_app() {
+            assert!(!allowed_dark, "切回浅色后进程原生菜单深色模式应关闭");
+        }
+
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn deactivate_guard_arms_extends_and_disarms_cleanly() {
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher).to_send();
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+
+        assert!(!host.should_ignore_deactivate());
+        host.arm_deactivate_guard(1500);
+        assert!(host.should_ignore_deactivate());
+        // 更短的续期不应覆盖更晚的截止时间戳。
+        host.arm_deactivate_guard(200);
+        assert!(host.should_ignore_deactivate());
+        host.disarm_deactivate_guard();
+        assert!(!host.should_ignore_deactivate());
+    }
+}

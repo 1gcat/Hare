@@ -1,0 +1,1763 @@
+//! 宿主模型管理核心：聚合模型提供方，按 model_id 前缀路由调用。
+//!
+//! 内置提供方（OpenAI 兼容 / Ollama）由连接配置构建；未来第三方插件提供方
+//! 仍通过公共 `ModelProvider` SPI 接入。调用方经 `ModelService` 使用聚合模型目录。
+
+mod compose;
+mod discovery;
+mod embedding_cache;
+pub(crate) mod model_profiles;
+mod ollama_provider;
+mod openai_compatible_provider;
+mod presets;
+mod settings;
+
+pub use discovery::{
+    fetch_remote_models, is_embedding_model_id, test_provider_connection, ConnectionTestResult,
+    DiscoveredModel, DiscoveredModelKind,
+};
+pub use embedding_cache::EmbeddingCache;
+pub use presets::{
+    builtin_presets, find_preset, generate_provider_id, is_valid_provider_id, ProviderPreset,
+};
+pub use settings::{
+    validate_model_config_settings, ChatModelConfig, EmbeddingModelConfig, ModelConfigSettings,
+    ModelDefaultsSettings, ModelEntryConfig, ProviderConfig, ProviderProtocol, MODEL_CONFIG_ID,
+};
+
+use self::compose::require_embedding_capability;
+use crate::core::config::{ConfigEvent, ConfigManager};
+use crate::core::i18n::I18nManager;
+use async_trait::async_trait;
+use hare_plugin_api::services::model::{
+    EmbeddingCapability, EmbeddingTemplateArgs, ModelChatRequest, ModelChatResponse, ModelDefaults,
+    ModelEmbeddingRequest, ModelEmbeddingResponse, ModelError, ModelInfo, ModelKind, ModelProvider,
+    ModelService, ModelSimilarity, ModelSimilarityRequest, ModelSimilarityResponse,
+    ModelStreamChunk,
+};
+use parking_lot::RwLock;
+use rayon::prelude::*;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+/// 将模型元数据格式化为消费方下拉选项的展示文本：`"{provider_display} · {name}"`。
+///
+/// 优先使用非空白 `provider_name`（用户配置的提供商显示名），为空时回退到 `provider` 标识；
+/// 两者均为空时直接返回模型显示名 `name`。
+/// 参数：`info` - 宿主模型清单条目。
+/// 返回：可直接用于下拉选项展示的标签字符串。
+pub fn format_model_option_label(info: &ModelInfo) -> String {
+    let provider_display = if info.provider_name.trim().is_empty() {
+        info.provider.trim()
+    } else {
+        info.provider_name.trim()
+    };
+    if provider_display.is_empty() {
+        info.name.clone()
+    } else {
+        format!("{provider_display} · {}", info.name)
+    }
+}
+
+/// 构造消费方「跟随全局默认」首选项的本地化展示文案。
+///
+/// 当全局默认对话模型已激活时返回 `"跟随全局默认（{provider_display} · {name}）"`；
+/// 未设置或对应提供商/模型已停用时返回 `"跟随全局默认（未设置）"`。
+/// 参数：`i18n` - 后端翻译管理器；`default_model` - 当前生效的全局默认对话模型元数据。
+/// 返回：本地化后的首选项显示文案。
+pub fn format_default_follow_label(
+    i18n: &I18nManager,
+    default_model: Option<&ModelInfo>,
+) -> String {
+    let lang = i18n.current_language();
+    match default_model {
+        Some(info) => {
+            let label = format_model_option_label(info);
+            i18n.t_args(
+                &lang,
+                "settings.models.followDefaultWithModel",
+                &[("model", &label)],
+            )
+        }
+        None => i18n.t(&lang, "settings.models.followDefaultUnset"),
+    }
+}
+
+/// 聊天模型下拉选项投影 —— 供 `help-agent-config` 与 `translator` 动态下拉动作复用。
+///
+/// 仅包含展示名 `name` 与全局模型 ID `modelId`（`""` 表示跟随全局默认对话模型）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChatModelSelectOption {
+    /// 面向用户展示的模型选项文本（首项为跟随全局默认提示，其余为 `{provider_display} · {name}`）。
+    #[serde(rename = "name")]
+    pub name: String,
+    /// 全局模型 ID（`provider/model`；空串表示跟随全局默认对话模型）。
+    #[serde(rename = "modelId")]
+    pub model_id: String,
+}
+
+/// 从聚合模型清单与全局默认配置构造带首项「跟随全局默认」和提供商标签的聊天模型选项列表。
+///
+/// 仅保留 `ModelKind::Chat` 模型，过滤 embedding 模型；首项恒为 `modelId: ""` 的跟随全局默认项。
+/// 参数：`models` - 宿主模型清单；`defaults` - 当前生效的全局默认模型；`i18n` - 后端翻译管理器。
+/// 返回：按「跟随全局默认 + 可选聊天模型」排序的 `Vec<ChatModelSelectOption>`。
+pub fn build_chat_model_options(
+    models: Vec<ModelInfo>,
+    defaults: &ModelDefaults,
+    i18n: &I18nManager,
+) -> Vec<ChatModelSelectOption> {
+    let default_chat = defaults.chat_model.as_deref().and_then(|default_id| {
+        models
+            .iter()
+            .find(|m| m.model_id == default_id && matches!(m.kind, ModelKind::Chat { .. }))
+    });
+    let mut options = Vec::with_capacity(models.len() + 1);
+    options.push(ChatModelSelectOption {
+        name: format_default_follow_label(i18n, default_chat),
+        model_id: String::new(),
+    });
+    for info in models {
+        if matches!(info.kind, ModelKind::Chat { .. }) {
+            options.push(ChatModelSelectOption {
+                name: format_model_option_label(&info),
+                model_id: info.model_id,
+            });
+        }
+    }
+    options
+}
+
+/// 将单个提供商配置中已启用的模型条目投影为统一 `ModelInfo` 清单。
+///
+/// 供 `OpenAiCompatibleProvider` 与 `OllamaProvider` 复用：
+/// 跳过禁用条目与空白模型 ID，按 `{provider_id}/{model_name}` 组装全局标识（保留模型名内嵌 `/`）。
+/// 参数：`config` - 提供商实例配置。
+/// 返回：该提供商下处于启用状态的 `ModelInfo` 列表。
+pub(super) fn list_configured_models(config: &ProviderConfig) -> Vec<ModelInfo> {
+    let mut models = Vec::new();
+    for entry in &config.models {
+        if !entry.enabled() || entry.name().trim().is_empty() {
+            continue;
+        }
+        let model_id = format!("{}/{}", config.id, entry.name());
+        let display_name = entry.effective_display_name().to_string();
+        let kind = match entry {
+            ModelEntryConfig::Chat { config: chat, .. } => ModelKind::Chat {
+                context_window: (chat.context_length > 0).then_some(chat.context_length),
+                max_output: chat.max_tokens.filter(|&v| v > 0),
+                supports_stream: true,
+                capabilities: chat.capabilities.clone(),
+            },
+            ModelEntryConfig::Embedding { config: emb, .. } => ModelKind::Embedding {
+                context_window: (emb.context_length > 0).then_some(emb.context_length),
+                dimensions: emb.dimensions.filter(|&d| d > 0),
+                similarity: emb.similarity,
+                capabilities: emb.capabilities.clone(),
+            },
+        };
+        models.push(ModelInfo {
+            model_id,
+            name: display_name,
+            kind,
+            provider: config.id.clone(),
+            provider_name: config.name.clone(),
+        });
+    }
+    models
+}
+
+/// 根据配置的默认模型 ID 与当前代次活跃模型清单解析有效全局默认模型。
+///
+/// 仅当目标模型存在于 `models` 且 `ModelKind` 匹配（chat / embedding）时返回 `Some(...)`；
+/// 当对应提供商或模型被禁用/删除时自动回落为 `None`，保留持久化配置供重新启用后恢复。
+/// 参数：`configured` - 持久化的全局默认模型 ID；`models` - 当前代次活跃模型元数据切片。
+/// 返回：解析后的 `ModelDefaults`。
+fn resolve_defaults(configured: &ModelDefaultsSettings, models: &[ModelInfo]) -> ModelDefaults {
+    let chat_id = configured.chat_model.trim();
+    let chat_model = (!chat_id.is_empty())
+        .then(|| {
+            models
+                .iter()
+                .find(|m| m.model_id == chat_id && matches!(m.kind, ModelKind::Chat { .. }))
+                .map(|m| m.model_id.clone())
+        })
+        .flatten();
+    let embedding_id = configured.embedding_model.trim();
+    let embedding_model = (!embedding_id.is_empty())
+        .then(|| {
+            models
+                .iter()
+                .find(|m| {
+                    m.model_id == embedding_id && matches!(m.kind, ModelKind::Embedding { .. })
+                })
+                .map(|m| m.model_id.clone())
+        })
+        .flatten();
+    ModelDefaults {
+        chat_model,
+        embedding_model,
+    }
+}
+
+/// 模型目录不可变快照：保证同一代次的提供方集合、模型清单与全局默认解析始终匹配。
+///
+/// 仅限本文件内 `ModelManager` 使用；刷新拉取完成后整块替换，
+/// 读取与请求路由单次获取 `Arc` 句柄即可避免刷新期跨代撕裂。
+#[derive(Default)]
+struct ModelCatalogSnapshot {
+    /// 当前代次内生效的模型提供方映射（键为 `provider_id`）。
+    providers: HashMap<String, Arc<dyn ModelProvider>>,
+    /// 当前代次内从上述提供方聚合得到的模型元数据列表。
+    models: Vec<ModelInfo>,
+    /// 当前代次内解析有效的全局默认模型（已禁用或类型不匹配的默认值映射为 `None`）。
+    defaults: ModelDefaults,
+}
+
+impl ModelCatalogSnapshot {
+    /// 按 `model_id` 的 `{provider}/` 前缀在当前快照中路由到提供方。
+    fn route(&self, model_id: &str) -> Result<Arc<dyn ModelProvider>, ModelError> {
+        let (provider_id, _) = model_id.split_once('/').ok_or_else(|| {
+            ModelError::InvalidRequest(format!("模型 id 缺少提供方前缀: {model_id}"))
+        })?;
+        self.providers
+            .get(provider_id)
+            .cloned()
+            .ok_or_else(|| ModelError::ModelNotFound(model_id.to_string()))
+    }
+
+    /// 在当前快照中按 `model_id` 查找模型元数据。
+    fn model_info(&self, model_id: &str) -> Option<&ModelInfo> {
+        self.models.iter().find(|m| m.model_id == model_id)
+    }
+
+    /// 在同一代快照内同时解析提供方与模型元数据，防止路由与能力校验跨越快照边界。
+    fn resolve(&self, model_id: &str) -> Result<(Arc<dyn ModelProvider>, ModelInfo), ModelError> {
+        let provider = self.route(model_id)?;
+        let info = self
+            .model_info(model_id)
+            .cloned()
+            .ok_or_else(|| ModelError::ModelNotFound(model_id.to_string()))?;
+        Ok((provider, info))
+    }
+}
+
+/// 模型管理器：聚合多实例内置提供方与插件提供方，按 model_id 前缀路由调用并解析全局默认模型。
+pub struct ModelManager {
+    /// 已注册提供方的待生效映射（由注册/解注册/内置提供方重建写入，刷新提交时切入 `catalog`）。
+    registered_providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
+    /// 上一次由 `model-config` 写入的内置提供商 ID 集合（用于重载时清除已禁用或已删除的内置提供方，不误删第三方插件）。
+    builtin_provider_ids: RwLock<HashSet<String>>,
+    /// 从 `model-config` 同步的全局默认模型 ID 配置（在 `refresh_locked` 中结合活跃模型列表解析为 `ModelDefaults`）。
+    configured_defaults: RwLock<ModelDefaultsSettings>,
+    /// 对外读路径使用的不可变目录快照（经短写锁整块替换，保证提供方、模型清单与默认模型同代一致）。
+    catalog: RwLock<Arc<ModelCatalogSnapshot>>,
+    /// 串行化异步刷新周期，防止并发配置变更导致的旧刷新覆盖新快照。
+    refresh_lock: tokio::sync::Mutex<()>,
+    /// embedding 结果缓存（可选；bootstrap 在 core handle 就绪后注入）。
+    cache: RwLock<Option<Arc<EmbeddingCache>>>,
+}
+
+impl Default for ModelManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModelManager {
+    /// 创建空注册表（启动后经 `reload_builtin_providers_and_refresh` 填充）。
+    pub fn new() -> Self {
+        Self {
+            registered_providers: RwLock::new(HashMap::new()),
+            builtin_provider_ids: RwLock::new(HashSet::new()),
+            configured_defaults: RwLock::new(ModelDefaultsSettings::default()),
+            catalog: RwLock::new(Arc::new(ModelCatalogSnapshot::default())),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            cache: RwLock::new(None),
+        }
+    }
+
+    /// 获取当前不可变目录快照句柄。
+    fn snapshot(&self) -> Arc<ModelCatalogSnapshot> {
+        Arc::clone(&self.catalog.read())
+    }
+
+    /// 注册提供方（同 id 覆盖，在下一次刷新提交时随最新模型清单原子生效）。
+    pub fn register_provider(&self, provider: Arc<dyn ModelProvider>) {
+        self.registered_providers
+            .write()
+            .insert(provider.provider_id(), provider);
+    }
+
+    /// 解注册提供方（插件卸载时调用，在下一次刷新提交时随最新模型清单原子生效）。
+    pub fn unregister_provider(&self, provider_id: &str) {
+        self.registered_providers.write().remove(provider_id);
+    }
+
+    /// 注入 embedding 缓存（启动序列中 core handle 就绪后调用）。
+    pub fn set_cache(&self, cache: Arc<EmbeddingCache>) {
+        *self.cache.write() = Some(cache);
+    }
+
+    /// 探测指定模型服务配置端点的连通性与可用模型数量（委托给 `discovery` 模块）。
+    ///
+    /// 参数：`protocol` - 接入协议类型；`base_url` - 服务根地址；`api_key` - 认证密钥（Ollama 忽略）。
+    /// 返回：成功返回 `ConnectionTestResult`；网络/鉴权/格式异常返回可读中文错误说明。
+    pub async fn test_provider_connection(
+        &self,
+        protocol: ProviderProtocol,
+        base_url: &str,
+        api_key: &str,
+    ) -> Result<ConnectionTestResult, String> {
+        discovery::test_provider_connection(protocol, base_url, api_key).await
+    }
+
+    /// 从远端模型服务拉取可选模型清单并补全建议类型与元数据（委托给 `discovery` 模块）。
+    ///
+    /// 参数：`protocol` - 接入协议类型；`base_url` - 服务根地址；`api_key` - 认证密钥（Ollama 忽略）。
+    /// 返回：去重升序排列的 `Vec<DiscoveredModel>`；请求或解析失败返回可读中文错误说明。
+    pub async fn fetch_remote_models(
+        &self,
+        protocol: ProviderProtocol,
+        base_url: &str,
+        api_key: &str,
+    ) -> Result<Vec<DiscoveredModel>, String> {
+        discovery::fetch_remote_models(protocol, base_url, api_key).await
+    }
+
+    /// 按 ConfigManager 当前 `model-config` 配置重建全部启用的内置提供方并同步默认配置。
+    ///
+    /// 参数：`cm` - 配置管理器。
+    /// 返回：无；先摘除上一代不再启用或已删除的内置提供方 ID（保留第三方插件提供方），再注册当前启用的内置提供方。
+    pub fn register_builtin_providers(&self, cm: &ConfigManager) {
+        let settings = parse_model_config_settings(cm);
+        let builtin_providers = build_builtin_providers(&settings.providers);
+        let new_builtin_ids: HashSet<String> =
+            builtin_providers.iter().map(|p| p.provider_id()).collect();
+
+        let prev_builtin_ids = {
+            let mut ids = self.builtin_provider_ids.write();
+            std::mem::replace(&mut *ids, new_builtin_ids)
+        };
+        {
+            let mut guard = self.registered_providers.write();
+            for stale_id in &prev_builtin_ids {
+                guard.remove(stale_id);
+            }
+            for provider in builtin_providers {
+                guard.insert(provider.provider_id(), provider);
+            }
+        }
+        *self.configured_defaults.write() = settings.defaults;
+    }
+
+    /// 并发拉取指定提供方映射的全部模型清单（单提供方 30s 超时）并构造新快照。
+    ///
+    /// 参数：`providers` - 待查询的提供方快照映射；`configured_defaults` - 持久化的全局默认模型配置。
+    /// 返回：包含同一批提供方、模型清单及已解析默认模型的 `ModelCatalogSnapshot`。
+    async fn fetch_snapshot(
+        providers: HashMap<String, Arc<dyn ModelProvider>>,
+        configured_defaults: &ModelDefaultsSettings,
+    ) -> ModelCatalogSnapshot {
+        let provider_list: Vec<Arc<dyn ModelProvider>> = providers.values().cloned().collect();
+        let all: Vec<Vec<ModelInfo>> =
+            futures_util::future::join_all(provider_list.into_iter().map(|provider| async move {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    provider.list_models(),
+                )
+                .await
+                {
+                    Ok(Ok(models)) => models,
+                    Ok(Err(e)) => {
+                        tracing::warn!("模型提供方 {} 清单获取失败: {}", provider.provider_id(), e);
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        tracing::warn!("模型提供方 {} 清单获取超时", provider.provider_id());
+                        Vec::new()
+                    }
+                }
+            }))
+            .await;
+        let models: Vec<ModelInfo> = all.into_iter().flatten().collect();
+        let defaults = resolve_defaults(configured_defaults, &models);
+        ModelCatalogSnapshot {
+            providers,
+            models,
+            defaults,
+        }
+    }
+
+    /// 持 `refresh_lock` 期间读取待生效提供方映射与默认配置、并发拉取清单并原子替换目录快照。
+    async fn refresh_locked(&self) {
+        let providers = self.registered_providers.read().clone();
+        let configured_defaults = self.configured_defaults.read().clone();
+        let snapshot = Self::fetch_snapshot(providers, &configured_defaults).await;
+        *self.catalog.write() = Arc::new(snapshot);
+    }
+
+    /// 并发拉取全部已注册提供方清单并原子替换目录快照（单提供方 30s 超时避免单点挂起阻塞）。
+    pub async fn refresh_models(&self) {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        self.refresh_locked().await;
+    }
+
+    /// 重建内置模型提供方并原子刷新目录快照（启动初始化与配置变更事件共用）。
+    ///
+    /// 参数：`cm` - 配置管理器，用于读取 `model-config`。
+    /// 返回：无；持 `refresh_lock` 串行化刷新，在写锁外构造提供方并并发拉取模型清单后单次短写锁切换快照。
+    pub async fn reload_builtin_providers_and_refresh(&self, cm: &ConfigManager) {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        self.register_builtin_providers(cm);
+        self.refresh_locked().await;
+    }
+
+    /// 内置模型配置变更时重建提供方并刷新清单。
+    pub async fn handle_config_event(&self, cm: &ConfigManager, event: &ConfigEvent) {
+        let ConfigEvent::SettingsChanged { component_id, .. } = event else {
+            return;
+        };
+        if component_id == MODEL_CONFIG_ID {
+            self.reload_builtin_providers_and_refresh(cm).await;
+        }
+    }
+}
+
+/// 从配置管理器解析强类型统一模型配置；反序列化失败时记告警并回退默认值。
+///
+/// 参数：`cm` - 配置管理器。
+/// 返回：反序列化得到的 `ModelConfigSettings`；未注册或 JSON 异常时返回默认值。
+fn parse_model_config_settings(cm: &ConfigManager) -> ModelConfigSettings {
+    let Some(value) = cm.get_settings(MODEL_CONFIG_ID) else {
+        return ModelConfigSettings::default();
+    };
+    match serde_json::from_value::<ModelConfigSettings>(value) {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::warn!(
+                component_id = MODEL_CONFIG_ID,
+                error = %error,
+                "模型配置反序列化失败，回退默认配置"
+            );
+            ModelConfigSettings::default()
+        }
+    }
+}
+
+/// 根据提供商配置列表构造全部处于启用状态的内置模型提供方实例（不持有管理器锁）。
+///
+/// 参数：`providers` - 持久化配置中的提供商条目切片。
+/// 返回：已启用的内置 OpenAI 兼容与 Ollama 提供方实例列表（非法 ID 会记告警并跳过）。
+fn build_builtin_providers(providers: &[ProviderConfig]) -> Vec<Arc<dyn ModelProvider>> {
+    let mut out: Vec<Arc<dyn ModelProvider>> = Vec::new();
+    for provider in providers {
+        if !provider.enabled {
+            continue;
+        }
+        if !is_valid_provider_id(&provider.id) {
+            tracing::warn!(
+                provider_id = %provider.id,
+                "跳过非法 ID 的内置模型提供商配置"
+            );
+            continue;
+        }
+        let cloned = provider.clone();
+        let instance: Arc<dyn ModelProvider> = match cloned.protocol {
+            ProviderProtocol::OpenAiCompatible => Arc::new(
+                openai_compatible_provider::OpenAiCompatibleProvider::new(cloned),
+            ),
+            ProviderProtocol::Ollama => Arc::new(ollama_provider::OllamaProvider::new(cloned)),
+        };
+        out.push(instance);
+    }
+    out
+}
+
+#[async_trait]
+impl ModelService for ModelManager {
+    fn list_models(&self) -> Vec<ModelInfo> {
+        self.snapshot().models.clone()
+    }
+
+    fn model_info(&self, model_id: &str) -> Option<ModelInfo> {
+        self.snapshot().model_info(model_id).cloned()
+    }
+
+    fn default_models(&self) -> ModelDefaults {
+        self.snapshot().defaults.clone()
+    }
+
+    async fn chat(&self, req: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
+        let (provider, info) = self.snapshot().resolve(&req.model_id)?;
+        match info.kind {
+            ModelKind::Chat { .. } => provider.chat(req).await,
+            ModelKind::Embedding { .. } => Err(ModelError::NotSupported),
+        }
+    }
+
+    async fn stream_chat(
+        &self,
+        req: ModelChatRequest,
+        tx: mpsc::Sender<ModelStreamChunk>,
+    ) -> Result<(), ModelError> {
+        let (provider, info) = self.snapshot().resolve(&req.model_id)?;
+        match info.kind {
+            ModelKind::Chat {
+                supports_stream: true,
+                ..
+            } => provider.stream_chat(req, tx).await,
+            ModelKind::Chat { .. } | ModelKind::Embedding { .. } => Err(ModelError::NotSupported),
+        }
+    }
+
+    async fn embedding(
+        &self,
+        req: ModelEmbeddingRequest,
+    ) -> Result<ModelEmbeddingResponse, ModelError> {
+        let (provider, model_info) = self.snapshot().resolve(&req.model_id)?;
+        let ModelKind::Embedding {
+            capabilities,
+            dimensions: expected_dimensions,
+            ..
+        } = &model_info.kind
+        else {
+            return Err(ModelError::NotSupported);
+        };
+        if req.dimensions.is_some() {
+            require_embedding_capability(
+                capabilities,
+                EmbeddingCapability::OutputDimensions,
+                "outputDimensions",
+            )?;
+        }
+        let expected_dimensions = req.dimensions.or(*expected_dimensions);
+        let cache = self.cache.read().clone();
+        // 单文本粒度拆分：命中的直接取用，未命中的合并为一次 provider 批量调用。
+        let cache_namespace = provider.cache_namespace();
+        struct Miss {
+            idx: usize,
+            text: String,
+            args: Option<EmbeddingTemplateArgs>,
+            key: [u8; 32],
+        }
+        let mut cached: Vec<(usize, Arc<Vec<f32>>)> = Vec::new();
+        let mut misses: Vec<Miss> = Vec::new();
+        if let Some(cache) = &cache {
+            for (idx, text) in req.input.iter().enumerate() {
+                let args = req
+                    .template_args
+                    .as_ref()
+                    .and_then(|args| args.get(idx).cloned());
+                let key = embedding_cache::compute_key(
+                    &cache_namespace,
+                    &ModelEmbeddingRequest {
+                        model_id: req.model_id.clone(),
+                        input: vec![text.clone()],
+                        template_args: args.clone().map(|a| vec![a]),
+                        task_type: req.task_type,
+                        dimensions: req.dimensions,
+                    },
+                );
+                match cache.get(&key).await {
+                    Some(vec) => {
+                        if expected_dimensions
+                            .is_some_and(|dimensions| vec.len() as u32 != dimensions)
+                        {
+                            return Err(ModelError::Transport(
+                                "缓存向量维度与模型元数据不匹配".to_string(),
+                            ));
+                        }
+                        cached.push((idx, vec));
+                    }
+                    None => misses.push(Miss {
+                        idx,
+                        text: text.clone(),
+                        args,
+                        key,
+                    }),
+                }
+            }
+        } else {
+            misses = req
+                .input
+                .iter()
+                .enumerate()
+                .map(|(idx, text)| Miss {
+                    idx,
+                    text: text.clone(),
+                    args: req
+                        .template_args
+                        .as_ref()
+                        .and_then(|args| args.get(idx).cloned()),
+                    key: [0; 32],
+                })
+                .collect();
+        }
+
+        let mut ordered: Vec<Vec<f32>> = vec![Vec::new(); req.input.len()];
+        for (idx, vec) in &cached {
+            ordered[*idx] = vec.as_ref().clone();
+        }
+        if !misses.is_empty() {
+            let sub = ModelEmbeddingRequest {
+                model_id: req.model_id.clone(),
+                input: misses.iter().map(|m| m.text.clone()).collect(),
+                template_args: Some(
+                    misses
+                        .iter()
+                        .map(|m| m.args.clone().unwrap_or_default())
+                        .collect(),
+                ),
+                task_type: req.task_type,
+                dimensions: req.dimensions,
+            };
+            let resp = provider.embedding(sub).await?;
+            if resp.vectors.len() != misses.len() {
+                return Err(ModelError::Transport("provider 向量数量不匹配".to_string()));
+            }
+            let actual_dimensions = resp.vectors.first().map(Vec::len).unwrap_or_default();
+            if expected_dimensions.is_some_and(|dimensions| actual_dimensions as u32 != dimensions)
+            {
+                return Err(ModelError::Transport(
+                    "provider 向量维度与模型元数据不匹配".to_string(),
+                ));
+            }
+            if resp
+                .vectors
+                .iter()
+                .any(|vector| vector.len() != actual_dimensions)
+            {
+                return Err(ModelError::Transport("provider 向量维度不一致".to_string()));
+            }
+            for (i, miss) in misses.iter().enumerate() {
+                let vec = resp.vectors[i].clone();
+                ordered[miss.idx] = vec.clone();
+                if let Some(cache) = &cache {
+                    cache.put(&miss.key, vec.len() as u32, vec).await;
+                }
+            }
+        }
+
+        let dimensions = ordered
+            .first()
+            .map(|vector| vector.len())
+            .unwrap_or_default();
+        if ordered.iter().any(|vector| vector.len() != dimensions) {
+            return Err(ModelError::Transport("缓存向量维度不一致".to_string()));
+        }
+        Ok(ModelEmbeddingResponse {
+            model_id: req.model_id,
+            dimensions: dimensions as u32,
+            vectors: ordered,
+        })
+    }
+
+    /// 查询向量与多个目标向量的相似度：按模型元数据 similarity 公式计算。
+    ///
+    /// 向量必须同维度（与 query 一致）；计算公式由模型元数据指定，
+    /// 目标向量两两独立，用 rayon 并行加速。非 embedding 模型返回 NotSupported。
+    async fn similarity(
+        &self,
+        req: ModelSimilarityRequest,
+    ) -> Result<ModelSimilarityResponse, ModelError> {
+        let model_info = self
+            .model_info(&req.model_id)
+            .ok_or_else(|| ModelError::ModelNotFound(req.model_id.clone()))?;
+        let ModelKind::Embedding { similarity, .. } = &model_info.kind else {
+            return Err(ModelError::NotSupported);
+        };
+        let similarity = *similarity;
+        let query = req.query.clone();
+        let dim = query.len();
+        if dim == 0 {
+            return Err(ModelError::InvalidRequest("查询向量为空".to_string()));
+        }
+        if req.targets.iter().any(|t| t.len() != dim) {
+            return Err(ModelError::InvalidRequest(
+                "目标向量维度与查询向量不一致".to_string(),
+            ));
+        }
+        let metric: fn(&[f32], &[f32]) -> f32 = match similarity {
+            ModelSimilarity::Cosine => cosine_similarity,
+            ModelSimilarity::DotProduct => dot_product,
+            ModelSimilarity::Euclidean => |q, t| -euclidean_distance(q, t),
+            ModelSimilarity::Unknown => {
+                return Err(ModelError::InvalidRequest(
+                    "unsupported similarity metric".into(),
+                ));
+            }
+        };
+        // 相似度计算是 CPU 密集纯函数：移出 async 上下文（spawn_blocking），
+        // 避免 rayon par_iter 同步阻塞 tokio worker 线程。
+        let targets = req.targets.clone();
+        let similarities: Vec<f32> = crate::runtime::spawn_blocking(move || {
+            targets
+                .par_iter()
+                .map(|target| metric(&query, target))
+                .collect()
+        })
+        .await
+        .map_err(|e| ModelError::Internal(format!("相似度计算任务失败: {}", e)))?;
+        Ok(ModelSimilarityResponse {
+            model_id: req.model_id,
+            similarities,
+        })
+    }
+}
+
+/// 余弦相似度（真余弦，不要求向量归一化；维度不一致视为不相似 0）。
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    let (dot, na, nb) = a
+        .iter()
+        .zip(b)
+        .fold((0f32, 0f32, 0f32), |(d, x, y), (u, v)| {
+            (d + u * v, x + u * u, y + v * v)
+        });
+    let denom = na.sqrt() * nb.sqrt();
+    if denom <= f32::EPSILON || !denom.is_finite() {
+        return 0.0;
+    }
+    dot / denom
+}
+
+/// 点积（未归一化向量的相似度）。
+fn dot_product(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+/// 欧氏距离（用于 euclidean 相似度取负）。
+fn euclidean_distance(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return f32::MAX;
+    }
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| {
+            let d = x - y;
+            d * d
+        })
+        .sum::<f32>()
+        .sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin_plugin::config::model_config::ModelConfigComponent;
+    use hare_plugin_api::services::model::{
+        ChatCapability, EmbeddingCapability, ModelChatMessage, ModelChatRole, ModelKind,
+        ModelSimilarity, ModelTokenUsage, SemanticTask,
+    };
+
+    /// 记录型桩提供方：按构造参数返回固定模型清单与调用结果。
+    struct StubProvider {
+        id: &'static str,
+        models: Vec<ModelInfo>,
+        chat_result: Result<ModelChatResponse, ModelError>,
+        embedding_result: Result<ModelEmbeddingResponse, ModelError>,
+        chat_calls: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for StubProvider {
+        fn provider_id(&self) -> String {
+            self.id.to_string()
+        }
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ModelError> {
+            Ok(self.models.clone())
+        }
+        async fn chat(&self, req: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
+            self.chat_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.chat_result.clone().map(|mut r| {
+                r.model_id = req.model_id;
+                r
+            })
+        }
+        async fn stream_chat(
+            &self,
+            _req: ModelChatRequest,
+            _tx: mpsc::Sender<ModelStreamChunk>,
+        ) -> Result<(), ModelError> {
+            Err(ModelError::NotSupported)
+        }
+        async fn embedding(
+            &self,
+            req: ModelEmbeddingRequest,
+        ) -> Result<ModelEmbeddingResponse, ModelError> {
+            self.embedding_result.clone().map(|mut r| {
+                r.model_id = req.model_id;
+                r
+            })
+        }
+    }
+
+    fn model(id: &str, kind: ModelKind) -> ModelInfo {
+        ModelInfo {
+            model_id: id.to_string(),
+            name: id.to_string(),
+            kind,
+            provider: id.split('/').next().unwrap().to_string(),
+            provider_name: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn list_models_aggregates_all_providers() {
+        let registry = ModelManager::new();
+        registry.register_provider(Arc::new(StubProvider {
+            id: "chat-pro",
+            models: vec![model(
+                "chat-pro/m1",
+                ModelKind::Chat {
+                    context_window: None,
+                    max_output: None,
+                    supports_stream: false,
+                    capabilities: vec![ChatCapability::Reasoning],
+                },
+            )],
+            chat_result: Err(ModelError::NotSupported),
+            embedding_result: Err(ModelError::NotSupported),
+            chat_calls: Arc::new(Default::default()),
+        }));
+        registry.register_provider(Arc::new(StubProvider {
+            id: "emb-pro",
+            models: vec![model(
+                "emb-pro/e1",
+                ModelKind::Embedding {
+                    context_window: None,
+                    dimensions: None,
+                    similarity: ModelSimilarity::Cosine,
+                    capabilities: vec![EmbeddingCapability::OutputDimensions],
+                },
+            )],
+            chat_result: Err(ModelError::NotSupported),
+            embedding_result: Err(ModelError::NotSupported),
+            chat_calls: Arc::new(Default::default()),
+        }));
+        registry.refresh_models().await;
+        assert_eq!(registry.list_models().len(), 2);
+        assert!(registry.model_info("emb-pro/e1").is_some());
+    }
+
+    #[tokio::test]
+    async fn chat_routes_to_correct_provider() {
+        let registry = ModelManager::new();
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        registry.register_provider(Arc::new(StubProvider {
+            id: "chat-pro",
+            models: vec![model(
+                "chat-pro/m1",
+                ModelKind::Chat {
+                    context_window: None,
+                    max_output: None,
+                    supports_stream: true,
+                    capabilities: vec![],
+                },
+            )],
+            chat_result: Ok(ModelChatResponse {
+                model_id: String::new(),
+                content: "ok".to_string(),
+                finish_reason: Some("stop".to_string()),
+                usage: Some(ModelTokenUsage {
+                    input_tokens: 1,
+                    output_tokens: 2,
+                    total_tokens: 3,
+                }),
+                tool_calls: Vec::new(),
+            }),
+            embedding_result: Err(ModelError::NotSupported),
+            chat_calls: calls.clone(),
+        }));
+        registry.refresh_models().await;
+        let resp = registry
+            .chat(ModelChatRequest {
+                model_id: "chat-pro/m1".to_string(),
+                messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                tools: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.content, "ok");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// 验证 chat 请求不会路由到 embedding 模型。
+    #[tokio::test]
+    async fn chat_rejects_embedding_model() {
+        let registry = ModelManager::new();
+        registry.register_provider(Arc::new(StubProvider {
+            id: "embedding-pro",
+            models: vec![model(
+                "embedding-pro/m1",
+                ModelKind::Embedding {
+                    context_window: None,
+                    dimensions: Some(3),
+                    similarity: ModelSimilarity::Cosine,
+                    capabilities: vec![],
+                },
+            )],
+            chat_result: Ok(ModelChatResponse {
+                model_id: String::new(),
+                content: "must not be called".to_string(),
+                finish_reason: None,
+                usage: None,
+                tool_calls: Vec::new(),
+            }),
+            embedding_result: Err(ModelError::NotSupported),
+            chat_calls: Arc::new(Default::default()),
+        }));
+        registry.refresh_models().await;
+        let err = registry
+            .chat(ModelChatRequest {
+                model_id: "embedding-pro/m1".to_string(),
+                messages: vec![],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                tools: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ModelError::NotSupported));
+    }
+
+    /// 验证 provider 返回额外向量时不会静默丢弃。
+    #[tokio::test]
+    async fn embedding_rejects_mismatched_vector_count() {
+        let registry = ModelManager::new();
+        registry.register_provider(Arc::new(StubProvider {
+            id: "embedding-pro",
+            models: vec![model(
+                "embedding-pro/m1",
+                ModelKind::Embedding {
+                    context_window: None,
+                    dimensions: Some(2),
+                    similarity: ModelSimilarity::Cosine,
+                    capabilities: vec![],
+                },
+            )],
+            chat_result: Err(ModelError::NotSupported),
+            embedding_result: Ok(ModelEmbeddingResponse {
+                model_id: String::new(),
+                dimensions: 2,
+                vectors: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+            }),
+            chat_calls: Arc::new(Default::default()),
+        }));
+        registry.refresh_models().await;
+        let err = registry
+            .embedding(ModelEmbeddingRequest {
+                model_id: "embedding-pro/m1".to_string(),
+                input: vec!["text".to_string()],
+                template_args: None,
+                task_type: SemanticTask::RetrievalDocument,
+                dimensions: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ModelError::Transport(_)));
+    }
+
+    /// 验证 similarity 按模型元数据公式计算：cosine 对单位向量等于点积。
+    #[tokio::test]
+    async fn similarity_computes_cosine_for_embedding_model() {
+        let registry = ModelManager::new();
+        registry.register_provider(Arc::new(StubProvider {
+            id: "embedding-pro",
+            models: vec![model(
+                "embedding-pro/m1",
+                ModelKind::Embedding {
+                    context_window: None,
+                    dimensions: Some(3),
+                    similarity: ModelSimilarity::Cosine,
+                    capabilities: vec![],
+                },
+            )],
+            chat_result: Err(ModelError::NotSupported),
+            embedding_result: Err(ModelError::NotSupported),
+            chat_calls: Arc::new(Default::default()),
+        }));
+        registry.refresh_models().await;
+        let resp = registry
+            .similarity(ModelSimilarityRequest {
+                model_id: "embedding-pro/m1".to_string(),
+                query: vec![1.0, 0.0, 0.0],
+                targets: vec![
+                    vec![1.0, 0.0, 0.0],
+                    vec![0.0, 1.0, 0.0],
+                    vec![0.0, 0.0, -1.0],
+                ],
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.model_id, "embedding-pro/m1");
+        assert_eq!(resp.similarities.len(), 3);
+        assert!((resp.similarities[0] - 1.0).abs() < 1e-6);
+        assert!((resp.similarities[1]).abs() < 1e-6);
+        assert!((resp.similarities[2]).abs() < 1e-6);
+    }
+
+    /// 验证 similarity 拒绝 chat 模型与维度不一致向量。
+    #[tokio::test]
+    async fn similarity_rejects_non_embedding_and_mismatched_dims() {
+        let registry = ModelManager::new();
+        registry.register_provider(Arc::new(StubProvider {
+            id: "chat-pro",
+            models: vec![model(
+                "chat-pro/m1",
+                ModelKind::Chat {
+                    context_window: None,
+                    max_output: None,
+                    supports_stream: false,
+                    capabilities: vec![],
+                },
+            )],
+            chat_result: Err(ModelError::NotSupported),
+            embedding_result: Err(ModelError::NotSupported),
+            chat_calls: Arc::new(Default::default()),
+        }));
+        registry.refresh_models().await;
+        assert!(matches!(
+            registry
+                .similarity(ModelSimilarityRequest {
+                    model_id: "chat-pro/m1".to_string(),
+                    query: vec![1.0],
+                    targets: vec![vec![1.0]],
+                })
+                .await,
+            Err(ModelError::NotSupported)
+        ));
+        // embedding 模型但维度不一致
+        registry.register_provider(Arc::new(StubProvider {
+            id: "embedding-pro",
+            models: vec![model(
+                "embedding-pro/m1",
+                ModelKind::Embedding {
+                    context_window: None,
+                    dimensions: Some(2),
+                    similarity: ModelSimilarity::Cosine,
+                    capabilities: vec![],
+                },
+            )],
+            chat_result: Err(ModelError::NotSupported),
+            embedding_result: Err(ModelError::NotSupported),
+            chat_calls: Arc::new(Default::default()),
+        }));
+        registry.refresh_models().await;
+        assert!(matches!(
+            registry
+                .similarity(ModelSimilarityRequest {
+                    model_id: "embedding-pro/m1".to_string(),
+                    query: vec![1.0, 0.0],
+                    targets: vec![vec![1.0]],
+                })
+                .await,
+            Err(ModelError::InvalidRequest(_))
+        ));
+    }
+
+    /// 验证 similarity 拒绝未知相似度算法（ModelSimilarity::Unknown）。
+    #[tokio::test]
+    async fn similarity_rejects_unknown_metric() {
+        let registry = ModelManager::new();
+        registry.register_provider(Arc::new(StubProvider {
+            id: "embedding-pro",
+            models: vec![model(
+                "embedding-pro/m1",
+                ModelKind::Embedding {
+                    context_window: None,
+                    dimensions: Some(2),
+                    similarity: ModelSimilarity::Unknown,
+                    capabilities: vec![],
+                },
+            )],
+            chat_result: Err(ModelError::NotSupported),
+            embedding_result: Err(ModelError::NotSupported),
+            chat_calls: Arc::new(Default::default()),
+        }));
+        registry.refresh_models().await;
+        assert!(matches!(
+            registry
+                .similarity(ModelSimilarityRequest {
+                    model_id: "embedding-pro/m1".to_string(),
+                    query: vec![1.0, 0.0],
+                    targets: vec![vec![1.0, 0.0]],
+                })
+                .await,
+            Err(ModelError::InvalidRequest(msg)) if msg.contains("unsupported similarity metric")
+        ));
+    }
+
+    /// 真余弦：非单位向量按模长归一化后计算（[3,4]·[4,3] = 24/25）。
+    #[test]
+    fn cosine_similarity_handles_non_unit_vectors() {
+        let sim = cosine_similarity(&[3.0, 4.0], &[4.0, 3.0]);
+        assert!((sim - 24.0 / 25.0).abs() < 1e-6);
+        // 零向量视为不相似。
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
+        // 维度不一致视为不相似。
+        assert_eq!(cosine_similarity(&[1.0], &[1.0, 0.0]), 0.0);
+    }
+
+    /// 带列表延迟与握手信号的可替换测试提供方：仅限本测试模块验证慢刷新期间快照一致性。
+    struct SlowListProvider {
+        /// 提供方标识（多个实例可共享同一 id 以模拟配置热更新替换）。
+        id: &'static str,
+        /// `list_models` 返回的模型清单。
+        models: Vec<ModelInfo>,
+        /// `chat` 响应正文标签（用于断言请求实际落到哪一代提供方实例）。
+        reply: &'static str,
+        /// 记录 `chat` 被调用次数的原子计数器。
+        chat_calls: Arc<std::sync::atomic::AtomicU32>,
+        /// 进入 `list_models` 后触发的握手通知（可选）。
+        list_started: Option<Arc<tokio::sync::Notify>>,
+        /// 放行 `list_models` 完成的闸门通知（可选）。
+        list_release: Option<Arc<tokio::sync::Notify>>,
+        /// `list_models` 人为附加的异步延迟时长。
+        list_delay: std::time::Duration,
+    }
+
+    #[async_trait]
+    impl ModelProvider for SlowListProvider {
+        fn provider_id(&self) -> String {
+            self.id.to_string()
+        }
+
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ModelError> {
+            if let Some(started) = &self.list_started {
+                started.notify_one();
+            }
+            if !self.list_delay.is_zero() {
+                tokio::time::sleep(self.list_delay).await;
+            }
+            if let Some(release) = &self.list_release {
+                release.notified().await;
+            }
+            Ok(self.models.clone())
+        }
+
+        async fn chat(&self, req: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
+            self.chat_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ModelChatResponse {
+                model_id: req.model_id,
+                content: self.reply.to_string(),
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+                tool_calls: Vec::new(),
+            })
+        }
+
+        async fn stream_chat(
+            &self,
+            _req: ModelChatRequest,
+            _tx: mpsc::Sender<ModelStreamChunk>,
+        ) -> Result<(), ModelError> {
+            Err(ModelError::NotSupported)
+        }
+
+        async fn embedding(
+            &self,
+            _req: ModelEmbeddingRequest,
+        ) -> Result<ModelEmbeddingResponse, ModelError> {
+            Err(ModelError::NotSupported)
+        }
+    }
+
+    /// 验证慢刷新期间旧请求与路由始终命中同一代快照（绝不出现 P2 + p1:m1 错配）。
+    #[tokio::test]
+    async fn model_catalog_snapshot_remains_consistent_during_slow_refresh() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let registry = ModelManager::new();
+        let p1_calls = Arc::new(AtomicU32::new(0));
+        let p2_calls = Arc::new(AtomicU32::new(0));
+
+        let chat_kind = || ModelKind::Chat {
+            context_window: None,
+            max_output: None,
+            supports_stream: false,
+            capabilities: vec![],
+        };
+
+        registry.register_provider(Arc::new(SlowListProvider {
+            id: "shared",
+            models: vec![model("shared/p1:m1", chat_kind())],
+            reply: "from-p1",
+            chat_calls: p1_calls.clone(),
+            list_started: None,
+            list_release: None,
+            list_delay: std::time::Duration::ZERO,
+        }));
+        registry.refresh_models().await;
+
+        assert_eq!(registry.list_models().len(), 1);
+        assert_eq!(registry.list_models()[0].model_id, "shared/p1:m1");
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        registry.register_provider(Arc::new(SlowListProvider {
+            id: "shared",
+            models: vec![model("shared/p2:m2", chat_kind())],
+            reply: "from-p2",
+            chat_calls: p2_calls.clone(),
+            list_started: Some(started.clone()),
+            list_release: Some(release.clone()),
+            list_delay: std::time::Duration::from_millis(100),
+        }));
+
+        let chat_req = |model_id: &str| ModelChatRequest {
+            model_id: model_id.to_string(),
+            messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            tools: Vec::new(),
+        };
+
+        let refresh_fut = registry.refresh_models();
+        let check_fut = async {
+            started.notified().await;
+            // 慢刷新尚未返回：list_models 与路由必须同时停留在 P1 + shared/p1:m1
+            let mid_models = registry.list_models();
+            assert_eq!(mid_models.len(), 1);
+            assert_eq!(mid_models[0].model_id, "shared/p1:m1");
+
+            let mid_resp = registry.chat(chat_req("shared/p1:m1")).await.unwrap();
+            assert_eq!(mid_resp.content, "from-p1");
+            assert_eq!(p1_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(p2_calls.load(Ordering::SeqCst), 0);
+
+            release.notify_one();
+        };
+
+        tokio::join!(refresh_fut, check_fut);
+
+        // 刷新完成后：list_models 与路由同时切换为 P2 + shared/p2:m2
+        let after_models = registry.list_models();
+        assert_eq!(after_models.len(), 1);
+        assert_eq!(after_models[0].model_id, "shared/p2:m2");
+        assert!(registry.model_info("shared/p1:m1").is_none());
+
+        let after_resp = registry.chat(chat_req("shared/p2:m2")).await.unwrap();
+        assert_eq!(after_resp.content, "from-p2");
+        assert_eq!(p2_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// 内存日志收集 writer 工厂：仅限本测试模块断言反序列化异常触发 `tracing::warn!`。
+    #[derive(Clone)]
+    struct CaptureMakeWriter {
+        /// 多线程共享的日志输出字节缓冲区。
+        buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    /// 内存日志单次写入句柄：仅限本测试模块使用。
+    struct CaptureWriter {
+        /// 指向所属 `CaptureMakeWriter` 的缓冲区。
+        buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureMakeWriter {
+        type Writer = CaptureWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureWriter {
+                buf: Arc::clone(&self.buf),
+            }
+        }
+    }
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 可切换返回异常 JSON 的测试配置桩：仅限本测试模块验证配置反序列化容错与告警。
+    struct StubModelConfigComponent {
+        /// 组件元数据核心。
+        core: hare_plugin_api::config::ComponentCore,
+        /// 测试用配置字段 schema（用于通过注册校验）。
+        schema: Vec<hare_plugin_api::config::SettingDefinition>,
+        /// 控制 `get_settings` 返回的载荷（含异常类型字段测试用）。
+        payload: std::sync::Mutex<serde_json::Value>,
+    }
+
+    #[async_trait]
+    impl hare_plugin_api::config::Configurable for StubModelConfigComponent {
+        fn core(&self) -> &hare_plugin_api::config::ComponentCore {
+            &self.core
+        }
+
+        fn setting_schema(&self) -> Vec<hare_plugin_api::config::SettingDefinition> {
+            self.schema.clone()
+        }
+
+        fn get_settings(&self) -> serde_json::Value {
+            self.payload.lock().unwrap().clone()
+        }
+
+        async fn apply_settings(
+            &self,
+            _settings: serde_json::Value,
+        ) -> Result<(), hare_plugin_api::config::ConfigError> {
+            Ok(())
+        }
+    }
+
+    /// 验证内置模型配置反序列化失败时记录 `tracing::warn!` 并回退默认配置，且不中断提供方重建与刷新。
+    #[tokio::test]
+    async fn reload_builtin_providers_logs_warn_and_falls_back_on_invalid_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cm = ConfigManager::new(dir.path().to_path_buf());
+        let model_cfg = Arc::new(StubModelConfigComponent {
+            core: hare_plugin_api::config::ComponentCore::new(
+                MODEL_CONFIG_ID.to_string(),
+                "Models".to_string(),
+                String::new(),
+                hare_plugin_api::config::ComponentType::Core,
+                1,
+            ),
+            schema: Vec::new(),
+            payload: std::sync::Mutex::new(serde_json::json!({})),
+        });
+        cm.register(model_cfg.clone()).await.unwrap();
+
+        // 注册通过后注入类型错误的序列化载荷，模拟损坏持久化或异常组件输出
+        *model_cfg.payload.lock().unwrap() = serde_json::json!({ "providers": "not-an-array" });
+
+        let registry = ModelManager::new();
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(CaptureMakeWriter {
+                buf: Arc::clone(&buf),
+            })
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            registry.register_builtin_providers(&cm);
+        });
+
+        let logged = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(
+            logged.contains(MODEL_CONFIG_ID),
+            "应记录模型配置反序列化告警，实际日志: {logged}"
+        );
+    }
+
+    /// 验证 `reload_builtin_providers_and_refresh` 在慢提供方刷新完成前不替换快照且保留自定义提供方。
+    #[tokio::test]
+    async fn reload_builtin_providers_and_refresh_swaps_snapshot_atomically() {
+        use crate::core::config::setting_builders::SchemaBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cm = ConfigManager::new(dir.path().to_path_buf());
+        cm.register(Arc::new(StubModelConfigComponent {
+            core: hare_plugin_api::config::ComponentCore::new(
+                MODEL_CONFIG_ID.to_string(),
+                "Models".to_string(),
+                String::new(),
+                hare_plugin_api::config::ComponentType::Core,
+                1,
+            ),
+            schema: vec![SchemaBuilder::array("providers", "Providers", "")
+                .object_items(vec![
+                    SchemaBuilder::text("id", "ID", "").build(),
+                    SchemaBuilder::text("name", "Name", "").build(),
+                    SchemaBuilder::text("protocol", "Protocol", "").build(),
+                    SchemaBuilder::text("base_url", "URL", "").build(),
+                    SchemaBuilder::text("api_key", "Key", "").build(),
+                    SchemaBuilder::boolean("enabled", "Enabled", "").build(),
+                    SchemaBuilder::array("models", "Models", "")
+                        .object_items(vec![
+                            SchemaBuilder::text("name", "Name", "").build(),
+                            SchemaBuilder::text("kind", "Kind", "").build(),
+                        ])
+                        .build(),
+                ])
+                .build()],
+            payload: std::sync::Mutex::new(serde_json::json!({
+                "providers": [
+                    {
+                        "id": "openai",
+                        "name": "OpenAI",
+                        "protocol": "openai_compatible",
+                        "base_url": "https://example.invalid/v1",
+                        "api_key": "",
+                        "enabled": true,
+                        "models": [{ "name": "gpt-test", "kind": "chat" }]
+                    },
+                    {
+                        "id": "ollama",
+                        "name": "Ollama",
+                        "protocol": "ollama",
+                        "base_url": "://invalid-url",
+                        "api_key": "",
+                        "enabled": true,
+                        "models": []
+                    }
+                ]
+            })),
+        }))
+        .await
+        .unwrap();
+
+        let registry = ModelManager::new();
+        let chat_kind = ModelKind::Chat {
+            context_window: None,
+            max_output: None,
+            supports_stream: false,
+            capabilities: vec![],
+        };
+
+        let p1_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        registry.register_provider(Arc::new(SlowListProvider {
+            id: "custom",
+            models: vec![model("custom/p1:m1", chat_kind.clone())],
+            reply: "from-p1",
+            chat_calls: p1_calls,
+            list_started: None,
+            list_release: None,
+            list_delay: std::time::Duration::ZERO,
+        }));
+        registry.refresh_models().await;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let p2_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        registry.register_provider(Arc::new(SlowListProvider {
+            id: "custom",
+            models: vec![model("custom/p2:m2", chat_kind)],
+            reply: "from-p2",
+            chat_calls: p2_calls,
+            list_started: Some(started.clone()),
+            list_release: Some(release.clone()),
+            list_delay: std::time::Duration::from_millis(50),
+        }));
+
+        let reload_fut = registry.reload_builtin_providers_and_refresh(&cm);
+        let check_fut = async {
+            started.notified().await;
+            let mid_models = registry.list_models();
+            assert_eq!(mid_models.len(), 1);
+            assert_eq!(mid_models[0].model_id, "custom/p1:m1");
+            assert!(registry.model_info("openai/gpt-test").is_none());
+            let resp = registry
+                .chat(ModelChatRequest {
+                    model_id: "custom/p1:m1".to_string(),
+                    messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+                    temperature: None,
+                    max_tokens: None,
+                    reasoning_effort: None,
+                    tools: Vec::new(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(resp.content, "from-p1");
+            release.notify_one();
+        };
+        tokio::join!(reload_fut, check_fut);
+
+        assert!(registry.model_info("custom/p2:m2").is_some());
+        assert!(registry.model_info("openai/gpt-test").is_some());
+        assert!(registry.model_info("custom/p1:m1").is_none());
+    }
+
+    /// 验证内置提供方重载清理失效内置实例、保留第三方插件提供方并解析/恢复全局默认模型。
+    #[tokio::test]
+    async fn reload_builtin_providers_replaces_stale_builtins_preserves_third_party_and_resolves_defaults(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cm = ConfigManager::new(dir.path().to_path_buf());
+        let component = Arc::new(ModelConfigComponent::new());
+        cm.register(component).await.unwrap();
+
+        let registry = ModelManager::new();
+        registry.register_provider(Arc::new(StubProvider {
+            id: "custom-plugin",
+            models: vec![model(
+                "custom-plugin/ext-chat",
+                ModelKind::Chat {
+                    context_window: None,
+                    max_output: None,
+                    supports_stream: false,
+                    capabilities: vec![],
+                },
+            )],
+            chat_result: Err(ModelError::NotSupported),
+            embedding_result: Err(ModelError::NotSupported),
+            chat_calls: Arc::new(Default::default()),
+        }));
+
+        let initial_settings = ModelConfigSettings {
+            defaults: ModelDefaultsSettings {
+                chat_model: "deepseek/deepseek-chat".to_string(),
+                embedding_model: "ollama/qwen3-embedding:0.6b".to_string(),
+            },
+            providers: vec![
+                ProviderConfig {
+                    id: "deepseek".to_string(),
+                    name: "DeepSeek".to_string(),
+                    protocol: ProviderProtocol::OpenAiCompatible,
+                    base_url: "https://api.deepseek.com/v1".to_string(),
+                    api_key: "sk-1".to_string(),
+                    enabled: true,
+                    models: vec![ModelEntryConfig::chat("deepseek-chat")],
+                },
+                ProviderConfig {
+                    id: "ollama".to_string(),
+                    name: "Ollama".to_string(),
+                    protocol: ProviderProtocol::Ollama,
+                    base_url: "http://127.0.0.1:1".to_string(),
+                    api_key: String::new(),
+                    enabled: true,
+                    models: vec![ModelEntryConfig::embedding("qwen3-embedding:0.6b")],
+                },
+            ],
+        };
+        cm.apply_settings(
+            MODEL_CONFIG_ID,
+            serde_json::to_value(&initial_settings).unwrap(),
+        )
+        .await
+        .unwrap();
+        registry.reload_builtin_providers_and_refresh(&cm).await;
+
+        let defaults = registry.default_models();
+        assert_eq!(
+            defaults.chat_model.as_deref(),
+            Some("deepseek/deepseek-chat")
+        );
+        assert_eq!(
+            defaults.embedding_model.as_deref(),
+            Some("ollama/qwen3-embedding:0.6b")
+        );
+        assert!(registry.model_info("custom-plugin/ext-chat").is_some());
+        assert!(registry.model_info("deepseek/deepseek-chat").is_some());
+
+        // 禁用 deepseek 后：从 providers 移除、default_models().chat_model 立即回落 None，第三方提供方仍保留
+        let mut disabled_settings = initial_settings.clone();
+        disabled_settings.providers[0].enabled = false;
+        cm.apply_settings(
+            MODEL_CONFIG_ID,
+            serde_json::to_value(&disabled_settings).unwrap(),
+        )
+        .await
+        .unwrap();
+        registry.reload_builtin_providers_and_refresh(&cm).await;
+
+        assert!(registry.model_info("deepseek/deepseek-chat").is_none());
+        assert!(!registry.snapshot().providers.contains_key("deepseek"));
+        assert_eq!(registry.default_models().chat_model, None);
+        assert_eq!(
+            registry.default_models().embedding_model.as_deref(),
+            Some("ollama/qwen3-embedding:0.6b")
+        );
+        assert!(registry.model_info("custom-plugin/ext-chat").is_some());
+
+        // 重新启用 deepseek 后：保留的全局默认 chat_model 自动恢复
+        cm.apply_settings(
+            MODEL_CONFIG_ID,
+            serde_json::to_value(&initial_settings).unwrap(),
+        )
+        .await
+        .unwrap();
+        registry.reload_builtin_providers_and_refresh(&cm).await;
+        assert_eq!(
+            registry.default_models().chat_model.as_deref(),
+            Some("deepseek/deepseek-chat")
+        );
+    }
+
+    /// 验证 `ModelManager` 对外探测与模型拉取入口正确委托给 `discovery` 模块并在非法地址时返回可读错误。
+    #[tokio::test]
+    async fn model_manager_discovery_entrypoints_delegate_validation() {
+        let manager = ModelManager::new();
+        assert!(manager
+            .test_provider_connection(ProviderProtocol::OpenAiCompatible, "   ", "")
+            .await
+            .is_err());
+        assert!(manager
+            .fetch_remote_models(ProviderProtocol::Ollama, "ftp://localhost:11434", "")
+            .await
+            .is_err());
+    }
+
+    /// 验证 embedding 校验维度优先采信请求覆盖的 `req.dimensions`，仅在未指定时回退模型原生维度。
+    #[tokio::test]
+    async fn embedding_validates_against_requested_dimensions_override() {
+        struct DynamicDimProvider;
+
+        #[async_trait]
+        impl ModelProvider for DynamicDimProvider {
+            fn provider_id(&self) -> String {
+                "emb-dyn".to_string()
+            }
+
+            async fn list_models(&self) -> Result<Vec<ModelInfo>, ModelError> {
+                Ok(vec![model(
+                    "emb-dyn/m1",
+                    ModelKind::Embedding {
+                        context_window: Some(8192),
+                        dimensions: Some(1024),
+                        similarity: ModelSimilarity::Cosine,
+                        capabilities: vec![EmbeddingCapability::OutputDimensions],
+                    },
+                )])
+            }
+
+            async fn chat(&self, _req: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
+                Err(ModelError::NotSupported)
+            }
+
+            async fn stream_chat(
+                &self,
+                _req: ModelChatRequest,
+                _tx: mpsc::Sender<ModelStreamChunk>,
+            ) -> Result<(), ModelError> {
+                Err(ModelError::NotSupported)
+            }
+
+            async fn embedding(
+                &self,
+                req: ModelEmbeddingRequest,
+            ) -> Result<ModelEmbeddingResponse, ModelError> {
+                let dims = match req.dimensions {
+                    Some(256) => 256,
+                    None if req.input.first().map(String::as_str) == Some("native") => 1024,
+                    None => 512,
+                    Some(other) => other,
+                };
+                Ok(ModelEmbeddingResponse {
+                    model_id: req.model_id,
+                    dimensions: dims,
+                    vectors: vec![vec![0.1; dims as usize]],
+                })
+            }
+        }
+
+        let registry = ModelManager::new();
+        registry.register_provider(Arc::new(DynamicDimProvider));
+        registry.refresh_models().await;
+
+        let override_resp = registry
+            .embedding(ModelEmbeddingRequest {
+                model_id: "emb-dyn/m1".to_string(),
+                input: vec!["cropped".to_string()],
+                template_args: None,
+                task_type: SemanticTask::RetrievalDocument,
+                dimensions: Some(256),
+            })
+            .await
+            .expect("指定 req.dimensions=256 且返回 256 维向量应通过校验");
+        assert_eq!(override_resp.dimensions, 256);
+
+        let native_resp = registry
+            .embedding(ModelEmbeddingRequest {
+                model_id: "emb-dyn/m1".to_string(),
+                input: vec!["native".to_string()],
+                template_args: None,
+                task_type: SemanticTask::RetrievalDocument,
+                dimensions: None,
+            })
+            .await
+            .expect("未指定 req.dimensions 且返回原生 1024 维向量应通过校验");
+        assert_eq!(native_resp.dimensions, 1024);
+
+        let bad_native = registry
+            .embedding(ModelEmbeddingRequest {
+                model_id: "emb-dyn/m1".to_string(),
+                input: vec!["wrong-dim".to_string()],
+                template_args: None,
+                task_type: SemanticTask::RetrievalDocument,
+                dimensions: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_native, ModelError::Transport(_)));
+    }
+
+    #[test]
+    fn format_option_and_default_follow_labels_across_locales() {
+        let i18n =
+            I18nManager::load(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("locales"));
+        let chat_kind = ModelKind::Chat {
+            context_window: None,
+            max_output: None,
+            supports_stream: true,
+            capabilities: Vec::new(),
+        };
+        let named = ModelInfo {
+            model_id: "deepseek/deepseek-chat".to_string(),
+            name: "DeepSeek Chat".to_string(),
+            kind: chat_kind.clone(),
+            provider: "deepseek".to_string(),
+            provider_name: "DeepSeek".to_string(),
+        };
+        let unnamed_provider = ModelInfo {
+            model_id: "ollama/qwen3:8b".to_string(),
+            name: "qwen3:8b".to_string(),
+            kind: chat_kind,
+            provider: "ollama".to_string(),
+            provider_name: "   ".to_string(),
+        };
+        assert_eq!(
+            format_model_option_label(&named),
+            "DeepSeek · DeepSeek Chat"
+        );
+        assert_eq!(
+            format_model_option_label(&unnamed_provider),
+            "ollama · qwen3:8b"
+        );
+
+        i18n.set_language("zh-Hans");
+        assert_eq!(
+            format_default_follow_label(&i18n, Some(&named)),
+            "跟随全局默认（DeepSeek · DeepSeek Chat）"
+        );
+        assert_eq!(
+            format_default_follow_label(&i18n, None),
+            "跟随全局默认（未设置）"
+        );
+
+        i18n.set_language("zh-Hant");
+        assert_eq!(
+            format_default_follow_label(&i18n, Some(&named)),
+            "跟隨全域預設（DeepSeek · DeepSeek Chat）"
+        );
+        assert_eq!(
+            format_default_follow_label(&i18n, None),
+            "跟隨全域預設（未設定）"
+        );
+
+        i18n.set_language("en");
+        assert_eq!(
+            format_default_follow_label(&i18n, Some(&named)),
+            "Follow global default (DeepSeek · DeepSeek Chat)"
+        );
+        assert_eq!(
+            format_default_follow_label(&i18n, None),
+            "Follow global default (not set)"
+        );
+    }
+}

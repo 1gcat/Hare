@@ -1,0 +1,65 @@
+[package]
+name = "hare-gpui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hare GPUI desktop launcher host"
+publish = false
+
+[[bin]]
+name = "hare-gpui"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "1.0.0"
+gpui-shell = { version = "1.0.0", default-features = false, features = ["gpui-pre", "quickjs"] }
+hare-core = { path = "../crates/hare-core" }
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+futures = { workspace = true }
+notify-rust = { workspace = true }
+rfd = "0.18.0"
+tray-icon = "0.28.0"
+url = { workspace = true }
+raw-window-handle = "0.6.2"
+image = { workspace = true }
+
+hare-plugin-api = { workspace = true, features = ["host-utils"] }
+hare-plugin-protocol = { workspace = true }
+
+[dev-dependencies]
+gpui-kit = { version = "1.0.0", features = ["test-support"] }
+# mock 特性提供平台服务桩，供主题与视图单元测试构造 mock HostApi。
+hare-plugin-api = { workspace = true, features = ["mock"] }
+
+[features]
+portable = [
+    "hare-core/portable",
+    "hare-platform-linux/portable",
+    "hare-platform-windows/portable",
+]
+
+[target.'cfg(windows)'.dependencies]
+winreg = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+hare-platform-windows = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dirs = { workspace = true }
+hare-platform-linux = { workspace = true }
+x11rb = { version = "0.14.0", features = ["allow-unsafe-code", "randr"] }
+gtk = "0.19.0"

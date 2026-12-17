@@ -1,0 +1,7 @@
+{
+  "id": "com.example.panel-ui-demo",
+  "name": "Panel UI Demo",
+  "version": "0.1.0",
+  "entry": "ui/panel.js",
+  "dependencies": {}
+}

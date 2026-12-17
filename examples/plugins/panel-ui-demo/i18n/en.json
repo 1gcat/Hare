@@ -1,0 +1,33 @@
+{
+  "meta": {
+    "name": "Panel UI Demo",
+    "description": "Demonstrates Panel mode, window-local hotkey Ctrl+Shift+D, and gpui-shell UI scripts",
+    "triggerDescription": "Type uidemo or press Ctrl+Shift+D inside the search window"
+  },
+  "panel": {
+    "title": "Quick Notes Demo Panel",
+    "subtitle": "Calls hare.query / hare.confirmAction / hare.hide from gpui-shell",
+    "placeholder": "Filter query or type a new note...",
+    "addNote": "Add Note",
+    "filterBtn": "Query Refresh",
+    "closeBtn": "Hide Window",
+    "empty": "No notes recorded yet",
+    "savedToast": "Submitted note save action"
+  },
+  "settings": {
+    "title": "Panel UI Demo Settings",
+    "subtitle": "Demonstrates hare.settings / hare.settingsSet / hare.settingsAction",
+    "maxItems": {
+      "label": "Max visible notes",
+      "description": "Upper bound on notes displayed in the panel"
+    },
+    "compactMode": {
+      "label": "Compact layout",
+      "description": "Render note rows in single-line compact mode"
+    },
+    "saveBtn": "Save Settings",
+    "resetAction": "Clear Cached Notes",
+    "savedToast": "Settings saved",
+    "resetToast": "Cached notes cleared"
+  }
+}

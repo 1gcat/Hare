@@ -1,0 +1,2059 @@
+//! HostProxy — 第三方插件调用 host/* API 的强类型代理。
+//!
+//! 每个方法经抽象传输层 `HostTransport` 发送 JSON-RPC 请求或单向通知：
+//! - 生产路径通过 `ChannelHostTransport` 经共享出站通道与 `pending` 异步收发，
+//!   避免同步 stdin 锁导致的死锁；
+//! - 测试路径通过 `HostProxy::from_transport(...)` 与 `MockHostProxy`（`mock` feature）
+//!   注入本地桩，支持第三方插件编写无全局状态冲突的并行单元测试。
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use dashmap::DashMap;
+use hare_plugin_api::host::{OpenTarget, PluginSdkConfig};
+use hare_plugin_api::platform::PlatformCapability;
+use hare_plugin_api::services::app::AppInfo;
+use hare_plugin_api::services::focus_monitor::FocusEvent;
+use hare_plugin_api::services::hotkey::types::{HotkeyEvent, HotkeyEventFilter};
+use hare_plugin_api::services::installation_monitor::types::InstallationEvent;
+use hare_plugin_api::services::model::{
+    ModelChatRequest, ModelChatResponse, ModelDefaults, ModelEmbeddingRequest,
+    ModelEmbeddingResponse, ModelInfo, ModelSimilarityRequest, ModelSimilarityResponse,
+};
+use hare_plugin_api::services::parameter::types::ParameterSnapshot;
+use hare_plugin_api::services::path::KnownPath;
+use hare_plugin_api::services::shell::CommandRunMode;
+use hare_plugin_api::services::theme::Theme;
+use hare_plugin_api::services::IconRequest;
+use hare_plugin_protocol::jsonrpc::{parse_raw, to_raw, Message, Notification, Request};
+use hare_plugin_protocol::messages::{
+    AppIconPathParams, AppLaunchParams, CacheCleanupParams, CacheDeleteParams, CacheGetParams,
+    CachePutParams, ClipboardSetTextParams, FocusSubscribeParams, FocusUnsubscribeParams,
+    HotkeySubscribeParams, HotkeyUnsubscribeParams, IconRequestParams, InstallationSubscribeParams,
+    InstallationUnsubscribeParams, LogParams, NotifyParams, ParameterResolveParams,
+    ParameterTemplateParams, PathLocalizedNamesParams, PathResolveLnkParams, PathResolveParams,
+    ResourceDeleteParams, ResourceGetParams, ResourceListParams, ResourcePutParams,
+    ResourceUploadParams, SdkConfigUpdateParams, ShellExecuteCommandParams,
+    ShellExecuteElevationParams, ShellOpenFolderParams, ShellOpenParams, TimerCancelAllParams,
+    TimerCancelParams, TimerSetIntervalParams, TimerSetTimeoutParams,
+    WindowActivateByProcessParams, WindowActivateByTitleParams, WindowActivateParams,
+};
+use hare_plugin_protocol::methods::{host, notify as notify_methods};
+use hare_plugin_protocol::{codes, JsonRpcError, RawValue};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::events;
+
+/// SDK 侧在途 `host/*` 请求映射表类型别名（请求 ID → 原始响应通道）。
+pub type PendingHostCalls =
+    DashMap<u64, oneshot::Sender<Result<Option<Box<RawValue>>, JsonRpcError>>>;
+
+/// 调用 `host/*` API 的结构化错误类型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostError {
+    /// 宿主返回的未专门分类的 JSON-RPC 错误。
+    Rpc { code: i32, message: String },
+    /// 插件未在 `manifest.toml` `[permissions]` 中声明所需高危权限（`-32004`）。
+    PermissionDenied(String),
+    /// 单插件资源或调用频率超过宿主配额（`-32005`）。
+    QuotaExceeded(String),
+    /// 宿主未知或已下线的 `host/*` 方法（`-32601`）。
+    MethodNotFound(String),
+    /// 宿主调用超时（含出站队列背压与等待响应）。
+    Timeout,
+    /// 传输管道已关闭（宿主退出或 stdin/stdout 断开）。
+    TransportClosed,
+    /// 请求参数序列化或参数转换溢出失败。
+    Encode(String),
+    /// 宿主响应 JSON / Base64 / 枚举载荷解码失败。
+    Decode(String),
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rpc { code, message } => write!(f, "host RPC error (code {code}): {message}"),
+            Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
+            Self::QuotaExceeded(msg) => write!(f, "quota exceeded: {msg}"),
+            Self::MethodNotFound(msg) => write!(f, "method not found: {msg}"),
+            Self::Timeout => write!(f, "host call timed out"),
+            Self::TransportClosed => write!(f, "transport closed"),
+            Self::Encode(msg) => write!(f, "encode error: {msg}"),
+            Self::Decode(msg) => write!(f, "decode error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for HostError {}
+
+impl From<JsonRpcError> for HostError {
+    fn from(err: JsonRpcError) -> Self {
+        match err.code {
+            codes::PERMISSION_DENIED => Self::PermissionDenied(err.message),
+            codes::QUOTA_EXCEEDED => Self::QuotaExceeded(err.message),
+            codes::METHOD_NOT_FOUND => Self::MethodNotFound(err.message),
+            codes::PLUGIN_CRASHED if err.message == "transport closed" => Self::TransportClosed,
+            code => Self::Rpc {
+                code,
+                message: err.message,
+            },
+        }
+    }
+}
+
+/// 宿主调用传输层抽象：生产环境走 stdio JSON-RPC 通道，单测可注入 `MockHostProxy` 或自定义桩。
+#[async_trait::async_trait]
+pub trait HostTransport: Send + Sync {
+    /// 发送一个 `host/*` JSON-RPC 请求并等待原始 JSON 响应。
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Option<Box<RawValue>>,
+        timeout: Duration,
+    ) -> Result<Option<Box<RawValue>>, HostError>;
+
+    /// 发送一条无需宿主响应的单向 JSON-RPC 通知（等待出站通道接收）。
+    async fn send_notification(
+        &self,
+        _method: &str,
+        _params: Option<Box<RawValue>>,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    /// 非阻塞发送一条单向 JSON-RPC 通知（通道满或关闭时静默丢弃）。
+    fn send_notification_no_wait(&self, _method: &str, _params: Option<Box<RawValue>>) {}
+
+    /// 标记底层传输已关闭，使后续出站请求立即返回 `HostError::TransportClosed`。
+    fn mark_closed(&self) {}
+
+    /// 返回底层传输是否已关闭。
+    fn is_closed(&self) -> bool {
+        false
+    }
+}
+
+/// SDK 侧在途请求守卫：Future 被取消（drop）或提前退出时从 `pending` 移除对应条目。
+///
+/// 仅限 `ChannelHostTransport::send_request` 内部使用，防止超时或任务被中止时泄漏条目。
+struct HostPendingGuard<'a> {
+    /// 所属 `ChannelHostTransport` 的在途请求表。
+    pending: &'a PendingHostCalls,
+    /// 本次请求 ID。
+    id: u64,
+    /// 正常摘除响应后置为 `true`，避免 Drop 阶段重复移除。
+    disarmed: bool,
+}
+
+impl<'a> HostPendingGuard<'a> {
+    fn new(pending: &'a PendingHostCalls, id: u64) -> Self {
+        Self {
+            pending,
+            id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for HostPendingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.pending.remove(&self.id);
+        }
+    }
+}
+
+/// 订阅注册守卫：在 `send_request` 出错或 Future 中途被取消/丢弃时自动回滚本地回调。
+struct SubscriptionGuard<'a, H> {
+    id: &'a str,
+    prev: Option<H>,
+    register: fn(String, H) -> Option<H>,
+    unregister: fn(&str),
+    disarmed: bool,
+}
+
+impl<'a, H> SubscriptionGuard<'a, H> {
+    fn new(
+        id: &'a str,
+        prev: Option<H>,
+        register: fn(String, H) -> Option<H>,
+        unregister: fn(&str),
+    ) -> Self {
+        Self {
+            id,
+            prev,
+            register,
+            unregister,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl<H> Drop for SubscriptionGuard<'_, H> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            match self.prev.take() {
+                Some(old) => {
+                    (self.register)(self.id.to_string(), old);
+                }
+                None => (self.unregister)(self.id),
+            }
+        }
+    }
+}
+
+/// 生产传输实现：经共享出站通道发送无帧头 JSON，并通过 `pending` 接收响应。
+struct ChannelHostTransport {
+    /// 请求 id 分配器（单调递增，从 1 开始）。
+    next_id: AtomicU64,
+    /// 在途请求表：id → 响应通道。read_task 完成响应后移除条目。
+    pending: Arc<PendingHostCalls>,
+    /// 出站帧通道：write_task 独占消费并写 stdout。
+    outbound_tx: mpsc::Sender<Vec<u8>>,
+    /// 传输层是否已关闭（stdin EOF 或运行时退出时置位，阻止新请求滞留 pending）。
+    closed: Arc<AtomicBool>,
+}
+
+impl ChannelHostTransport {
+    fn new(pending: Arc<PendingHostCalls>, outbound_tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            pending,
+            outbound_tx,
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl HostTransport for ChannelHostTransport {
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Option<Box<RawValue>>,
+        timeout: Duration,
+    ) -> Result<Option<Box<RawValue>>, HostError> {
+        if self.is_closed() {
+            return Err(HostError::TransportClosed);
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = Message::Request(Request::new(id, method, params));
+        let payload = serde_json::to_vec(&request).map_err(|e| HostError::Encode(e.to_string()))?;
+
+        // 登记在途响应并用守卫兜底清理，防止 Future 被取消或超时后泄漏 pending 条目。
+        let (tx, rx) = oneshot::channel();
+        let mut guard = HostPendingGuard::new(&self.pending, id);
+        self.pending.insert(id, tx);
+
+        // 闭合 insert 与读任务退出清理之间的竞态窗口。
+        if self.is_closed() {
+            return Err(HostError::TransportClosed);
+        }
+
+        // 只投递干净 JSON，分帧统一由 write_task 完成；发送入队与等待响应共享同一 deadline。
+        match tokio::time::timeout_at(deadline, self.outbound_tx.send(payload)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(HostError::TransportClosed),
+            Err(_) => return Err(HostError::Timeout),
+        }
+
+        match tokio::time::timeout_at(deadline, rx).await {
+            Ok(Ok(Ok(raw))) => {
+                guard.disarm();
+                Ok(raw)
+            }
+            Ok(Ok(Err(err))) => {
+                guard.disarm();
+                Err(HostError::from(err))
+            }
+            Ok(Err(_)) => Err(HostError::TransportClosed),
+            Err(_) => Err(HostError::Timeout),
+        }
+    }
+
+    async fn send_notification(
+        &self,
+        method: &str,
+        params: Option<Box<RawValue>>,
+    ) -> Result<(), HostError> {
+        if self.is_closed() {
+            return Err(HostError::TransportClosed);
+        }
+        let payload = serde_json::to_vec(&Message::Notification(Notification::new(method, params)))
+            .map_err(|e| HostError::Encode(e.to_string()))?;
+        let timeout = Duration::from_secs(30);
+        match tokio::time::timeout(timeout, self.outbound_tx.send(payload)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(HostError::TransportClosed),
+            Err(_) => Err(HostError::Timeout),
+        }
+    }
+
+    fn send_notification_no_wait(&self, method: &str, params: Option<Box<RawValue>>) {
+        if self.is_closed() {
+            return;
+        }
+        let Ok(payload) =
+            serde_json::to_vec(&Message::Notification(Notification::new(method, params)))
+        else {
+            return;
+        };
+        // 同 send_request：只投递干净 JSON，分帧由 write_task 统一完成；Notification 不写 pending。
+        let _ = self.outbound_tx.try_send(payload);
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+}
+
+/// Proxy for calling host-side APIs from a plugin subprocess.
+/// Does NOT access stdin/stdout directly — delegates to a `HostTransport`.
+pub struct HostProxy {
+    transport: Arc<dyn HostTransport>,
+}
+
+impl HostProxy {
+    /// 使用生产级 stdio 通道构造 `HostProxy`。
+    pub fn new(pending: Arc<PendingHostCalls>, outbound_tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self::from_transport(Arc::new(ChannelHostTransport::new(pending, outbound_tx)))
+    }
+
+    /// 以自定义 `HostTransport` 构造 `HostProxy`（供单测注入 `MockHostProxy` 或自定义桩）。
+    pub fn from_transport(transport: Arc<dyn HostTransport>) -> Self {
+        Self { transport }
+    }
+
+    /// 标记底层传输已关闭，使后续出站请求立即失败而不进入 `pending`。
+    pub(crate) fn mark_closed(&self) {
+        self.transport.mark_closed();
+    }
+
+    /// 返回底层传输是否已关闭。
+    pub fn is_closed(&self) -> bool {
+        self.transport.is_closed()
+    }
+
+    fn encode_params<P: Serialize + ?Sized>(params: &P) -> Result<Box<RawValue>, HostError> {
+        to_raw(params).map_err(|e| HostError::Encode(e.to_string()))
+    }
+
+    fn decode_raw<T: DeserializeOwned>(raw: Option<Box<RawValue>>) -> Result<T, HostError> {
+        parse_raw(raw.as_deref()).map_err(|e| HostError::Decode(e.to_string()))
+    }
+
+    fn decode_base64_bytes(raw: Option<Box<RawValue>>) -> Result<Vec<u8>, HostError> {
+        let b64: String = Self::decode_raw(raw)?;
+        STANDARD
+            .decode(&b64)
+            .map_err(|e| HostError::Decode(format!("base64 decode failed: {e}")))
+    }
+
+    fn decode_base64_opt(raw: Option<Box<RawValue>>) -> Result<Option<Vec<u8>>, HostError> {
+        let Some(b64) = Self::decode_raw::<Option<String>>(raw)? else {
+            return Ok(None);
+        };
+        STANDARD
+            .decode(&b64)
+            .map(Some)
+            .map_err(|e| HostError::Decode(format!("base64 decode failed: {e}")))
+    }
+
+    fn decode_theme(raw: Option<Box<RawValue>>) -> Result<Theme, HostError> {
+        let label: String = Self::decode_raw(raw)?;
+        match label.as_str() {
+            "light" => Ok(Theme::Light),
+            "dark" => Ok(Theme::Dark),
+            other => Err(HostError::Decode(format!(
+                "invalid host theme value: {other:?}"
+            ))),
+        }
+    }
+
+    fn duration_to_ms_u64(duration: Duration, field: &str) -> Result<u64, HostError> {
+        u64::try_from(duration.as_millis())
+            .map_err(|_| HostError::Encode(format!("{field} overflows u64 milliseconds")))
+    }
+
+    /// Send a host/* request via the configured `HostTransport`.
+    async fn send_request<P: Serialize + ?Sized>(
+        &self,
+        method: &str,
+        params: Option<&P>,
+    ) -> Result<Option<Box<RawValue>>, HostError> {
+        // 模型类方法耗时可能远超普通 host/*（LLM 生成 / 大批量 embedding），
+        // 单独放宽超时；其余方法维持 30s。
+        let timeout = if method.starts_with("host/model.") {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(30)
+        };
+        self.send_request_inner(method, params, timeout).await
+    }
+
+    /// 发送无参 `host/*` 请求并等待原始 JSON 响应。
+    async fn send_request_empty(&self, method: &str) -> Result<Option<Box<RawValue>>, HostError> {
+        self.send_request::<()>(method, None).await
+    }
+
+    /// 发送请求并等待响应；入队与等待共享同一超时期限，传输关闭或超时立即清理 `pending`。
+    async fn send_request_inner<P: Serialize + ?Sized>(
+        &self,
+        method: &str,
+        params: Option<&P>,
+        timeout: Duration,
+    ) -> Result<Option<Box<RawValue>>, HostError> {
+        let raw_params = match params {
+            Some(p) => Some(Self::encode_params(p)?),
+            None => None,
+        };
+        self.transport
+            .send_request(method, raw_params, timeout)
+            .await
+    }
+
+    /// 发送无需宿主响应的单向 JSON-RPC Notification。
+    async fn send_notification<P: Serialize + ?Sized>(
+        &self,
+        method: &str,
+        params: Option<&P>,
+    ) -> Result<(), HostError> {
+        let raw_params = match params {
+            Some(p) => Some(Self::encode_params(p)?),
+            None => None,
+        };
+        self.transport.send_notification(method, raw_params).await
+    }
+
+    /// 主动通知宿主当前插件的 `PanelInteraction` 交互策略已变化，请求按需刷新缓存。
+    pub async fn notify_policy_changed(&self) -> Result<(), HostError> {
+        self.send_notification::<()>(notify_methods::POLICY_CHANGED, None)
+            .await
+    }
+
+    /// 发送 `host/log` 单向日志通知（协议 3.0 起无需等待宿主应答）。
+    pub async fn log(&self, level: &str, message: &str) -> Result<(), HostError> {
+        let params = LogParams {
+            level: level.to_string(),
+            message: message.to_string(),
+        };
+        self.send_notification(host::LOG, Some(&params)).await
+    }
+
+    /// 非阻塞发送 `host/log` 单向通知（fire-and-forget，不写入 `pending`）。
+    /// 若 outbound 通道已满或传输已关闭，日志被静默丢弃，
+    /// 避免阻塞调用者（通常来自 tracing subscriber 的回调）。
+    pub fn log_no_wait(&self, level: &str, message: &str) {
+        let Ok(raw_params) = Self::encode_params(&LogParams {
+            level: level.to_string(),
+            message: message.to_string(),
+        }) else {
+            return;
+        };
+        self.transport
+            .send_notification_no_wait(host::LOG, Some(raw_params));
+    }
+
+    /// 打开目标（文件 / URL / 文件夹）。
+    pub async fn shell_open(&self, target: OpenTarget) -> Result<(), HostError> {
+        let params = ShellOpenParams { target };
+        self.send_request(host::SHELL_OPEN, Some(&params)).await?;
+        Ok(())
+    }
+
+    /// 获取图标字节（WebP，回退可能为 PNG）。
+    /// 提取失败时由宿主回退默认图标；需要严格失败语义用 `extract_icon`。
+    pub async fn get_icon(&self, request: &IconRequest) -> Result<Vec<u8>, HostError> {
+        let params = IconRequestParams {
+            request: request.clone(),
+        };
+        let raw = self.send_request(host::ICON_GET, Some(&params)).await?;
+        Self::decode_base64_bytes(raw)
+    }
+
+    /// 执行命令字符串。
+    /// 参数：cmd - 命令字符串；mode - 执行方式（后台静默 / 可见控制台窗口）。
+    pub async fn shell_execute_command(
+        &self,
+        cmd: &str,
+        mode: CommandRunMode,
+    ) -> Result<(), HostError> {
+        let params = ShellExecuteCommandParams {
+            cmd: cmd.to_string(),
+            mode,
+        };
+        self.send_request(host::SHELL_EXECUTE_COMMAND, Some(&params))
+            .await?;
+        Ok(())
+    }
+
+    /// 在文件资源管理器中打开指定路径所在目录并选中该文件。
+    pub async fn shell_open_folder(&self, path: &str) -> Result<(), HostError> {
+        let params = ShellOpenFolderParams {
+            path: path.to_string(),
+        };
+        self.send_request(host::SHELL_OPEN_FOLDER, Some(&params))
+            .await?;
+        Ok(())
+    }
+
+    /// 以管理员权限启动程序。
+    pub async fn shell_execute_elevation(&self, path: &str) -> Result<(), HostError> {
+        let params = ShellExecuteElevationParams {
+            path: path.to_string(),
+        };
+        self.send_request(host::SHELL_EXECUTE_ELEVATION, Some(&params))
+            .await?;
+        Ok(())
+    }
+
+    /// 发送宿主桌面通知（受速率配额限制）。
+    pub async fn notify(&self, title: &str, message: &str) -> Result<(), HostError> {
+        let params = NotifyParams {
+            title: title.to_string(),
+            message: message.to_string(),
+        };
+        self.send_request(host::NOTIFY, Some(&params)).await?;
+        Ok(())
+    }
+
+    /// 获取宿主当前界面语言（如 "zh-Hans"），供插件生成本地化文本。
+    pub async fn get_locale(&self) -> Result<String, HostError> {
+        let raw = self.send_request_empty(host::GET_LOCALE).await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 查询宿主当前实际生效主题（`Theme::Light` 或 `Theme::Dark`）。
+    pub async fn get_theme(&self) -> Result<Theme, HostError> {
+        let raw = self.send_request_empty(host::GET_THEME).await?;
+        Self::decode_theme(raw)
+    }
+
+    /// 全网模型清单（聚合所有提供方）。
+    pub async fn model_list(&self) -> Result<Vec<ModelInfo>, HostError> {
+        let raw = self.send_request_empty(host::MODEL_LIST).await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 查询宿主配置的全局默认模型（chat / embedding）；未配置项为 `None`。
+    pub async fn model_defaults(&self) -> Result<ModelDefaults, HostError> {
+        let raw = self.send_request_empty(host::MODEL_DEFAULTS).await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 按 model_id 调用文本生成。
+    pub async fn model_chat(&self, req: ModelChatRequest) -> Result<ModelChatResponse, HostError> {
+        let raw = self.send_request(host::MODEL_CHAT, Some(&req)).await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 按 model_id 调用文本向量化（task_type 必填，宿主对缺失/未知值返回错误）。
+    pub async fn model_embedding(
+        &self,
+        req: ModelEmbeddingRequest,
+    ) -> Result<ModelEmbeddingResponse, HostError> {
+        let raw = self.send_request(host::MODEL_EMBEDDING, Some(&req)).await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 按 model_id 计算查询向量与多个目标向量的相似度。
+    pub async fn model_similarity(
+        &self,
+        req: ModelSimilarityRequest,
+    ) -> Result<ModelSimilarityResponse, HostError> {
+        let raw = self
+            .send_request(host::MODEL_SIMILARITY, Some(&req))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 枚举当前平台已安装的应用列表。
+    pub async fn enumerate_apps(&self) -> Result<Vec<AppInfo>, HostError> {
+        let raw = self.send_request_empty(host::APP_ENUMERATE).await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 解析预定义已知路径（环境变量/应用目录/系统特殊目录）。
+    pub async fn resolve_path(&self, kind: KnownPath) -> Result<String, HostError> {
+        let params = PathResolveParams { kind };
+        let raw = self.send_request(host::PATH_RESOLVE, Some(&params)).await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 上传插件本地文件到宿主资源空间。
+    /// 直接传递文件路径，由宿主负责读取。
+    pub async fn resource_upload(
+        &self,
+        resource_id: &str,
+        file_path: &str,
+        max_size: Option<u64>,
+    ) -> Result<String, HostError> {
+        let params = ResourceUploadParams {
+            resource_id: resource_id.to_string(),
+            file_path: file_path.to_string(),
+            max_size,
+        };
+        let raw = self
+            .send_request(host::RESOURCE_UPLOAD, Some(&params))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 读取插件资源字节数据。
+    pub async fn resource_get(&self, resource_id: &str) -> Result<Vec<u8>, HostError> {
+        let params = ResourceGetParams {
+            resource_id: resource_id.to_string(),
+        };
+        let raw = self.send_request(host::RESOURCE_GET, Some(&params)).await?;
+        Self::decode_base64_bytes(raw)
+    }
+
+    /// 直接写入资源字节数据（无需临时文件），base64 编解码由 SDK 内部处理。
+    pub async fn resource_put(&self, resource_id: &str, data: &[u8]) -> Result<(), HostError> {
+        let params = ResourcePutParams {
+            resource_id: resource_id.to_string(),
+            bytes_b64: STANDARD.encode(data),
+        };
+        self.send_request(host::RESOURCE_PUT, Some(&params)).await?;
+        Ok(())
+    }
+
+    /// 删除资源文件。
+    pub async fn resource_delete(&self, resource_id: &str) -> Result<(), HostError> {
+        let params = ResourceDeleteParams {
+            resource_id: resource_id.to_string(),
+        };
+        self.send_request(host::RESOURCE_DELETE, Some(&params))
+            .await?;
+        Ok(())
+    }
+
+    /// 列出本插件的所有资源标识符。
+    pub async fn resource_list(&self) -> Result<Vec<String>, HostError> {
+        let params = ResourceListParams {};
+        let raw = self
+            .send_request(host::RESOURCE_LIST, Some(&params))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    // ===== 平台与 SDK 配置 =====
+
+    /// 查询宿主平台能力集，插件据此降级不可用功能。
+    pub async fn capabilities(&self) -> Result<Vec<PlatformCapability>, HostError> {
+        let raw = self.send_request_empty(host::PLATFORM_CAPABILITIES).await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 更新本插件的 SDK 配置（立即生效，影响后续图标缓存等级等行为）。
+    pub async fn update_sdk_config(&self, config: PluginSdkConfig) -> Result<(), HostError> {
+        let params = SdkConfigUpdateParams { config };
+        self.send_request(host::SDK_CONFIG_UPDATE, Some(&params))
+            .await?;
+        Ok(())
+    }
+
+    // ===== 图标（严格变体）=====
+
+    /// 严格提取图标：提取失败返回错误（与 `get_icon` 的默认图标回退不同）。
+    /// 返回：解码后的图标字节（WebP，回退路径可能为 PNG）。
+    pub async fn extract_icon(&self, request: &IconRequest) -> Result<Vec<u8>, HostError> {
+        let params = IconRequestParams {
+            request: request.clone(),
+        };
+        let raw = self.send_request(host::ICON_EXTRACT, Some(&params)).await?;
+        Self::decode_base64_bytes(raw)
+    }
+
+    /// 强制从磁盘提取图标并写回缓存（跳过缓存读取）。
+    /// 返回：解码后的图标字节（WebP，回退路径可能为 PNG）。
+    pub async fn refresh_icon(&self, request: &IconRequest) -> Result<Vec<u8>, HostError> {
+        let params = IconRequestParams {
+            request: request.clone(),
+        };
+        let raw = self.send_request(host::ICON_REFRESH, Some(&params)).await?;
+        Self::decode_base64_bytes(raw)
+    }
+
+    // ===== 窗口 =====
+
+    /// 按进程名（如 "chrome.exe"）激活已存在的窗口。
+    /// 返回：成功激活 true，未找到窗口 false。
+    pub async fn activate_window_by_process(&self, process_name: &str) -> Result<bool, HostError> {
+        let params = WindowActivateByProcessParams {
+            process_name: process_name.to_string(),
+        };
+        let raw = self
+            .send_request(host::WINDOW_ACTIVATE_BY_PROCESS, Some(&params))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 按进程 PID 激活已存在的窗口。
+    /// 返回：成功激活 true，未找到窗口 false。
+    pub async fn activate_window_by_pid(&self, pid: u32) -> Result<bool, HostError> {
+        let params = WindowActivateParams { pid };
+        let raw = self
+            .send_request(host::WINDOW_ACTIVATE_BY_PID, Some(&params))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 按窗口标题片段激活已存在的窗口。
+    /// 返回：成功激活 true，未找到窗口 false。
+    pub async fn activate_window_by_title(&self, title: &str) -> Result<bool, HostError> {
+        let params = WindowActivateByTitleParams {
+            title: title.to_string(),
+        };
+        let raw = self
+            .send_request(host::WINDOW_ACTIVATE_BY_TITLE, Some(&params))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    // ===== 剪贴板 / 应用 / 路径 / 主题 / 参数 =====
+
+    /// 将文本写入系统剪贴板。
+    pub async fn set_clipboard_text(&self, text: &str) -> Result<(), HostError> {
+        let params = ClipboardSetTextParams {
+            text: text.to_string(),
+        };
+        self.send_request(host::CLIPBOARD_SET_TEXT, Some(&params))
+            .await?;
+        Ok(())
+    }
+
+    /// 启动已安装应用（args 为 None 表示不传参数）。
+    /// 返回：启动进程的 PID。
+    pub async fn launch_app(
+        &self,
+        app_id: &str,
+        args: Option<&[String]>,
+    ) -> Result<u32, HostError> {
+        let params = AppLaunchParams {
+            app_id: app_id.to_string(),
+            args: args.map(|a| a.to_vec()),
+        };
+        let raw = self.send_request(host::APP_LAUNCH, Some(&params)).await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 查询内置应用图标资源的文件系统路径；未注册返回 None。
+    pub async fn app_icon_path(&self, name: &str) -> Result<Option<String>, HostError> {
+        let params = AppIconPathParams {
+            name: name.to_string(),
+        };
+        let raw = self
+            .send_request(host::APP_ICON_PATH, Some(&params))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 解析 .lnk 快捷方式文件的目标路径；失败返回 None。
+    pub async fn resolve_lnk_target(&self, lnk_path: &str) -> Result<Option<String>, HostError> {
+        let params = PathResolveLnkParams {
+            lnk_path: lnk_path.to_string(),
+        };
+        let raw = self
+            .send_request(host::PATH_RESOLVE_LNK, Some(&params))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 解析目录下 desktop.ini 的本地化文件名表。
+    pub async fn localized_names_from_dir(
+        &self,
+        dir_path: &str,
+    ) -> Result<HashMap<String, String>, HostError> {
+        let params = PathLocalizedNamesParams {
+            dir_path: dir_path.to_string(),
+        };
+        let raw = self
+            .send_request(host::PATH_LOCALIZED_NAMES, Some(&params))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 查询系统主题（未应用宿主显式 light/dark 配置）。
+    pub async fn get_system_theme(&self) -> Result<Theme, HostError> {
+        let raw = self.send_request_empty(host::THEME_GET_SYSTEM).await?;
+        Self::decode_theme(raw)
+    }
+
+    /// 解析参数模板（由宿主在会话边界注入系统参数快照），返回填充后的字符串。
+    pub async fn resolve_parameters(
+        &self,
+        template: &str,
+        user_args: &[String],
+    ) -> Result<String, HostError> {
+        let params = ParameterResolveParams {
+            user_args: user_args.to_vec(),
+            template: template.to_string(),
+            snapshot: None,
+        };
+        let raw = self
+            .send_request(host::PARAMETER_RESOLVE, Some(&params))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 解析参数模板（使用调用方显式传入的 `ParameterSnapshot` 快照），返回填充后的字符串。
+    pub async fn resolve_parameters_with_snapshot(
+        &self,
+        template: &str,
+        user_args: &[String],
+        snapshot: ParameterSnapshot,
+    ) -> Result<String, HostError> {
+        let params = ParameterResolveParams {
+            user_args: user_args.to_vec(),
+            template: template.to_string(),
+            snapshot: Some(snapshot),
+        };
+        let raw = self
+            .send_request(host::PARAMETER_RESOLVE, Some(&params))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 统计模板中需要用户输入的参数数量。
+    pub async fn count_user_parameters(&self, template: &str) -> Result<usize, HostError> {
+        let params = ParameterTemplateParams {
+            template: template.to_string(),
+        };
+        let raw = self
+            .send_request(host::PARAMETER_COUNT_USER, Some(&params))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    /// 判断模板是否包含系统参数。
+    pub async fn has_system_parameters(&self, template: &str) -> Result<bool, HostError> {
+        let params = ParameterTemplateParams {
+            template: template.to_string(),
+        };
+        let raw = self
+            .send_request(host::PARAMETER_HAS_SYSTEM, Some(&params))
+            .await?;
+        Self::decode_raw(raw)
+    }
+
+    // ===== 插件本地缓存（作用域 <AppCacheDir>/<plugin_id>/<domain>/<key>）=====
+
+    /// 写入插件本地缓存（可再生的本地数据，不经存储后端）。
+    pub async fn cache_put(&self, domain: &str, key: &str, data: &[u8]) -> Result<(), HostError> {
+        let params = CachePutParams {
+            domain: domain.to_string(),
+            key: key.to_string(),
+            bytes_b64: STANDARD.encode(data),
+        };
+        self.send_request(host::CACHE_PUT, Some(&params)).await?;
+        Ok(())
+    }
+
+    /// 读取插件本地缓存；不存在返回 None（区别于空字节数据）。
+    pub async fn cache_get(&self, domain: &str, key: &str) -> Result<Option<Vec<u8>>, HostError> {
+        let params = CacheGetParams {
+            domain: domain.to_string(),
+            key: key.to_string(),
+        };
+        let raw = self.send_request(host::CACHE_GET, Some(&params)).await?;
+        Self::decode_base64_opt(raw)
+    }
+
+    /// 删除插件本地缓存条目；不存在视为成功。
+    pub async fn cache_delete(&self, domain: &str, key: &str) -> Result<(), HostError> {
+        let params = CacheDeleteParams {
+            domain: domain.to_string(),
+            key: key.to_string(),
+        };
+        self.send_request(host::CACHE_DELETE, Some(&params)).await?;
+        Ok(())
+    }
+
+    /// 容量控制：缓存域条目超过 max_entries 时按修改时间删除最旧条目。
+    pub async fn cache_cleanup(&self, domain: &str, max_entries: usize) -> Result<(), HostError> {
+        let params = CacheCleanupParams {
+            domain: domain.to_string(),
+            max_entries,
+        };
+        self.send_request(host::CACHE_CLEANUP, Some(&params))
+            .await?;
+        Ok(())
+    }
+
+    // ===== 定时器（到期事件由宿主推送，经 events 注册表分发与早到缓冲回放）=====
+
+    /// 创建一次性定时器；到期时调用 handler（入参为定时器 ID）。
+    /// 返回：宿主分配的定时器 ID（可用于 cancel_timer）。
+    pub async fn set_timeout(
+        &self,
+        delay: Duration,
+        handler: impl Fn(u64) + Send + Sync + 'static,
+    ) -> Result<u64, HostError> {
+        let params = TimerSetTimeoutParams {
+            delay_ms: Self::duration_to_ms_u64(delay, "delay")?,
+        };
+        let _reg_guard = events::begin_timer_registration();
+        let raw = self
+            .send_request(host::TIMER_SET_TIMEOUT, Some(&params))
+            .await?;
+        let id = Self::decode_raw::<u64>(raw)?;
+        events::register_timer(id, false, Arc::new(handler));
+        Ok(id)
+    }
+
+    /// 创建重复定时器；每次到期调用 handler（入参为定时器 ID）。
+    /// 返回：宿主分配的定时器 ID（可用于 cancel_timer）。
+    pub async fn set_interval(
+        &self,
+        interval: Duration,
+        handler: impl Fn(u64) + Send + Sync + 'static,
+    ) -> Result<u64, HostError> {
+        let params = TimerSetIntervalParams {
+            interval_ms: Self::duration_to_ms_u64(interval, "interval")?,
+        };
+        let _reg_guard = events::begin_timer_registration();
+        let raw = self
+            .send_request(host::TIMER_SET_INTERVAL, Some(&params))
+            .await?;
+        let id = Self::decode_raw::<u64>(raw)?;
+        events::register_timer(id, true, Arc::new(handler));
+        Ok(id)
+    }
+
+    /// 取消指定定时器（本地处理函数登记随取消成功一并移除）。
+    pub async fn cancel_timer(&self, id: u64) -> Result<(), HostError> {
+        let params = TimerCancelParams { id };
+        self.send_request(host::TIMER_CANCEL, Some(&params)).await?;
+        events::unregister_timer(id);
+        Ok(())
+    }
+
+    /// 取消本插件的全部定时器（不影响其他插件）。
+    pub async fn cancel_all_timers(&self) -> Result<(), HostError> {
+        let params = TimerCancelAllParams {};
+        self.send_request(host::TIMER_CANCEL_ALL, Some(&params))
+            .await?;
+        events::clear_timers();
+        Ok(())
+    }
+
+    async fn subscribe_with_rollback<H, P>(
+        &self,
+        id: &str,
+        handler: H,
+        register: fn(String, H) -> Option<H>,
+        unregister: fn(&str),
+        method: &str,
+        params: &P,
+    ) -> Result<(), HostError>
+    where
+        P: Serialize + ?Sized,
+    {
+        let prev = register(id.to_string(), handler);
+        let mut guard = SubscriptionGuard::new(id, prev, register, unregister);
+        self.send_request(method, Some(params)).await?;
+        guard.disarm();
+        Ok(())
+    }
+
+    // ===== 事件订阅（先注册本地回调再发 RPC，失败自动回滚）=====
+
+    /// 订阅按键事件；事件到达时调用 handler。
+    /// 参数：id - 插件内订阅 ID（退订时使用同一 ID）；filter - 关注的事件过滤器。
+    pub async fn subscribe_hotkey(
+        &self,
+        id: &str,
+        filter: HotkeyEventFilter,
+        handler: impl Fn(HotkeyEvent) + Send + Sync + 'static,
+    ) -> Result<(), HostError> {
+        let params = HotkeySubscribeParams {
+            id: id.to_string(),
+            filter,
+        };
+        self.subscribe_with_rollback(
+            id,
+            Arc::new(handler) as events::HotkeyEventHandler,
+            events::register_hotkey,
+            events::unregister_hotkey,
+            host::HOTKEY_SUBSCRIBE,
+            &params,
+        )
+        .await
+    }
+
+    /// 退订按键事件。
+    pub async fn unsubscribe_hotkey(&self, id: &str) -> Result<(), HostError> {
+        let params = HotkeyUnsubscribeParams { id: id.to_string() };
+        self.send_request(host::HOTKEY_UNSUBSCRIBE, Some(&params))
+            .await?;
+        events::unregister_hotkey(id);
+        Ok(())
+    }
+
+    /// 订阅安装监控事件（开始菜单等目录变化）；事件到达时调用 handler。
+    pub async fn subscribe_installation(
+        &self,
+        id: &str,
+        handler: impl Fn(InstallationEvent) + Send + Sync + 'static,
+    ) -> Result<(), HostError> {
+        let params = InstallationSubscribeParams { id: id.to_string() };
+        self.subscribe_with_rollback(
+            id,
+            Arc::new(handler) as events::InstallationEventHandler,
+            events::register_installation,
+            events::unregister_installation,
+            host::INSTALLATION_SUBSCRIBE,
+            &params,
+        )
+        .await
+    }
+
+    /// 退订安装监控事件。
+    pub async fn unsubscribe_installation(&self, id: &str) -> Result<(), HostError> {
+        let params = InstallationUnsubscribeParams { id: id.to_string() };
+        self.send_request(host::INSTALLATION_UNSUBSCRIBE, Some(&params))
+            .await?;
+        events::unregister_installation(id);
+        Ok(())
+    }
+
+    /// 订阅窗口焦点事件；事件到达时调用 handler。
+    pub async fn subscribe_focus(
+        &self,
+        id: &str,
+        handler: impl Fn(FocusEvent) + Send + Sync + 'static,
+    ) -> Result<(), HostError> {
+        let params = FocusSubscribeParams { id: id.to_string() };
+        self.subscribe_with_rollback(
+            id,
+            Arc::new(handler) as events::FocusEventHandler,
+            events::register_focus,
+            events::unregister_focus,
+            host::FOCUS_SUBSCRIBE,
+            &params,
+        )
+        .await
+    }
+
+    /// 退订窗口焦点事件。
+    pub async fn unsubscribe_focus(&self, id: &str) -> Result<(), HostError> {
+        let params = FocusUnsubscribeParams { id: id.to_string() };
+        self.send_request(host::FOCUS_UNSUBSCRIBE, Some(&params))
+            .await?;
+        events::unregister_focus(id);
+        Ok(())
+    }
+}
+
+/// 测试用 `HostTransport` 桩实现（需启用 `mock` feature）。
+///
+/// 无全局状态：每个测试用例构造独立实例并通过 `mock.host_proxy()` 或
+/// `HostProxy::from_transport(Arc::new(mock))` 注入，支持完全并行的单元测试。
+#[cfg(feature = "mock")]
+pub type MockRequestHandler =
+    Arc<dyn Fn(Option<&RawValue>) -> Result<Option<Box<RawValue>>, HostError> + Send + Sync>;
+
+#[cfg(feature = "mock")]
+struct MockHostState {
+    locale: String,
+    theme: Theme,
+    system_theme: Theme,
+    apps: Vec<AppInfo>,
+    icon_bytes: Vec<u8>,
+    capabilities: Vec<PlatformCapability>,
+    models: Vec<ModelInfo>,
+    model_defaults: ModelDefaults,
+    resolved_paths: HashMap<KnownPath, String>,
+    resources: HashMap<String, Vec<u8>>,
+    cache: HashMap<(String, String), Vec<u8>>,
+    closed: bool,
+    error_stubs: HashMap<String, HostError>,
+    result_stubs: HashMap<String, Option<Box<RawValue>>>,
+    request_handlers: HashMap<String, MockRequestHandler>,
+    recorded_calls: Vec<(String, Option<String>)>,
+    recorded_notifications: Vec<(String, Option<String>)>,
+}
+
+#[cfg(feature = "mock")]
+impl Default for MockHostState {
+    fn default() -> Self {
+        Self {
+            locale: "en-US".to_string(),
+            theme: Theme::Light,
+            system_theme: Theme::Light,
+            apps: Vec::new(),
+            icon_bytes: Vec::new(),
+            capabilities: Vec::new(),
+            models: Vec::new(),
+            model_defaults: ModelDefaults::default(),
+            resolved_paths: HashMap::new(),
+            resources: HashMap::new(),
+            cache: HashMap::new(),
+            closed: false,
+            error_stubs: HashMap::new(),
+            result_stubs: HashMap::new(),
+            request_handlers: HashMap::new(),
+            recorded_calls: Vec::new(),
+            recorded_notifications: Vec::new(),
+        }
+    }
+}
+
+/// 进程级单调递增的 Mock 定时器 ID 分配器，避免并行单元测试中不同 `MockHostProxy` 实例冲突。
+#[cfg(feature = "mock")]
+static NEXT_MOCK_TIMER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 内存态 `HostTransport` 模拟桩（需启用 `mock` feature）。
+#[cfg(feature = "mock")]
+#[derive(Clone, Default)]
+pub struct MockHostProxy {
+    state: Arc<std::sync::Mutex<MockHostState>>,
+}
+
+#[cfg(feature = "mock")]
+impl MockHostProxy {
+    /// 构造带合理默认值的 `MockHostProxy`（`locale = "en-US"`、`theme = Theme::Light`、空集合、内存缓存与资源表）。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 构造绑定当前桩的 `Arc<HostProxy>`，可直接传给 `with_host(...)` 或 `PluginApp::builder().with_host_proxy(...)`。
+    pub fn host_proxy(&self) -> Arc<HostProxy> {
+        Arc::new(HostProxy::from_transport(Arc::new(self.clone())))
+    }
+
+    /// 配置 `host/i18n.get_locale` 返回值。
+    pub fn set_locale(&self, locale: impl Into<String>) {
+        self.state.lock().expect("mock lock poisoned").locale = locale.into();
+    }
+
+    /// 配置 `host/theme.get` 返回值。
+    pub fn set_theme(&self, theme: Theme) {
+        self.state.lock().expect("mock lock poisoned").theme = theme;
+    }
+
+    /// 配置 `host/theme.get_system` 返回值。
+    pub fn set_system_theme(&self, theme: Theme) {
+        self.state.lock().expect("mock lock poisoned").system_theme = theme;
+    }
+
+    /// 配置 `host/app.enumerate` 返回的应用列表。
+    pub fn set_apps(&self, apps: Vec<AppInfo>) {
+        self.state.lock().expect("mock lock poisoned").apps = apps;
+    }
+
+    /// 配置 `host/icon.{get,extract,refresh}` 返回的原始图标字节。
+    pub fn set_icon(&self, bytes: Vec<u8>) {
+        self.state.lock().expect("mock lock poisoned").icon_bytes = bytes;
+    }
+
+    /// 配置 `host/platform.capabilities` 返回的平台能力列表。
+    pub fn set_capabilities(&self, caps: Vec<PlatformCapability>) {
+        self.state.lock().expect("mock lock poisoned").capabilities = caps;
+    }
+
+    /// 配置 `host/model.list` 返回的模型清单。
+    pub fn set_models(&self, models: Vec<ModelInfo>) {
+        self.state.lock().expect("mock lock poisoned").models = models;
+    }
+
+    /// 配置 `host/model.defaults` 返回的全局默认模型。
+    pub fn set_model_defaults(&self, defaults: ModelDefaults) {
+        self.state
+            .lock()
+            .expect("mock lock poisoned")
+            .model_defaults = defaults;
+    }
+
+    /// 配置指定 `KnownPath` 在 `host/path.resolve` 中的返回路径。
+    pub fn set_resolved_path(&self, kind: KnownPath, path: impl Into<String>) {
+        self.state
+            .lock()
+            .expect("mock lock poisoned")
+            .resolved_paths
+            .insert(kind, path.into());
+    }
+
+    /// 为指定 `host/*` 方法注入 JSON-RPC 错误码（自动映射为 `HostError::PermissionDenied` 等变体）。
+    pub fn stub_error(&self, method: impl Into<String>, code: i32, message: impl Into<String>) {
+        let err = HostError::from(JsonRpcError::new(code, message));
+        self.stub_host_error(method, err);
+    }
+
+    /// 为指定 `host/*` 方法直接注入任意 `HostError`（如 `HostError::Timeout`）。
+    pub fn stub_host_error(&self, method: impl Into<String>, err: HostError) {
+        self.state
+            .lock()
+            .expect("mock lock poisoned")
+            .error_stubs
+            .insert(method.into(), err);
+    }
+
+    /// 为指定 `host/*` 方法注入强类型成功返回值。
+    pub fn stub_result<T: Serialize + ?Sized>(&self, method: impl Into<String>, value: &T) {
+        let raw = to_raw(value).expect("mock stub_result value must serialize");
+        self.state
+            .lock()
+            .expect("mock lock poisoned")
+            .result_stubs
+            .insert(method.into(), Some(raw));
+    }
+
+    /// 清除指定方法上的错误/结果/动态桩。
+    pub fn clear_stub(&self, method: &str) {
+        let mut guard = self.state.lock().expect("mock lock poisoned");
+        guard.error_stubs.remove(method);
+        guard.result_stubs.remove(method);
+        guard.request_handlers.remove(method);
+    }
+
+    /// 为指定 `host/*` 方法注册自定义回调（优先级高于静态桩与默认分支）。
+    pub fn on_request(
+        &self,
+        method: impl Into<String>,
+        handler: impl Fn(Option<&RawValue>) -> Result<Option<Box<RawValue>>, HostError>
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        self.state
+            .lock()
+            .expect("mock lock poisoned")
+            .request_handlers
+            .insert(method.into(), Arc::new(handler));
+    }
+
+    /// 返回按调用顺序记录的全部 `host/*` 请求 `(method, params_json)`。
+    pub fn recorded_calls(&self) -> Vec<(String, Option<String>)> {
+        self.state
+            .lock()
+            .expect("mock lock poisoned")
+            .recorded_calls
+            .clone()
+    }
+
+    /// 返回指定 `host/*` 方法的所有已记录请求参数 JSON。
+    pub fn calls_for(&self, method: &str) -> Vec<Option<String>> {
+        self.state
+            .lock()
+            .expect("mock lock poisoned")
+            .recorded_calls
+            .iter()
+            .filter(|(m, _)| m == method)
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    /// 返回按顺序记录的全部单向通知 `(method, params_json)`。
+    pub fn recorded_notifications(&self) -> Vec<(String, Option<String>)> {
+        self.state
+            .lock()
+            .expect("mock lock poisoned")
+            .recorded_notifications
+            .clone()
+    }
+
+    /// 清空已记录的请求与通知历史。
+    pub fn clear_recorded(&self) {
+        let mut guard = self.state.lock().expect("mock lock poisoned");
+        guard.recorded_calls.clear();
+        guard.recorded_notifications.clear();
+    }
+}
+
+#[cfg(feature = "mock")]
+impl From<MockHostProxy> for HostProxy {
+    fn from(mock: MockHostProxy) -> Self {
+        Self::from_transport(Arc::new(mock))
+    }
+}
+
+#[cfg(feature = "mock")]
+#[async_trait::async_trait]
+impl HostTransport for MockHostProxy {
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Option<Box<RawValue>>,
+        _timeout: Duration,
+    ) -> Result<Option<Box<RawValue>>, HostError> {
+        let custom_handler = {
+            let mut guard = self.state.lock().expect("mock lock poisoned");
+            if guard.closed {
+                return Err(HostError::TransportClosed);
+            }
+            guard.recorded_calls.push((
+                method.to_string(),
+                params.as_ref().map(|r| r.get().to_string()),
+            ));
+            guard.request_handlers.get(method).cloned()
+        };
+
+        if let Some(handler) = custom_handler {
+            return handler(params.as_deref());
+        }
+
+        let mut guard = self.state.lock().expect("mock lock poisoned");
+        if let Some(err) = guard.error_stubs.get(method).cloned() {
+            return Err(err);
+        }
+        if let Some(raw) = guard.result_stubs.get(method).cloned() {
+            return Ok(raw);
+        }
+
+        fn mock_encode<T: Serialize + ?Sized>(
+            value: &T,
+        ) -> Result<Option<Box<RawValue>>, HostError> {
+            to_raw(value)
+                .map(Some)
+                .map_err(|e| HostError::Encode(e.to_string()))
+        }
+
+        match method {
+            host::GET_LOCALE => mock_encode(&guard.locale),
+            host::GET_THEME => mock_encode(guard.theme.as_str()),
+            host::THEME_GET_SYSTEM => mock_encode(guard.system_theme.as_str()),
+            host::APP_ENUMERATE => mock_encode(&guard.apps),
+            host::APP_LAUNCH => mock_encode(&0u32),
+            host::APP_ICON_PATH | host::PATH_RESOLVE_LNK => Ok(None),
+            host::ICON_GET | host::ICON_EXTRACT | host::ICON_REFRESH => {
+                mock_encode(&STANDARD.encode(&guard.icon_bytes))
+            }
+            host::PATH_RESOLVE => {
+                let p: PathResolveParams =
+                    parse_raw(params.as_deref()).map_err(|e| HostError::Decode(e.to_string()))?;
+                let resolved = guard
+                    .resolved_paths
+                    .get(&p.kind)
+                    .cloned()
+                    .unwrap_or_default();
+                mock_encode(&resolved)
+            }
+            host::PATH_LOCALIZED_NAMES => mock_encode(&HashMap::<String, String>::new()),
+            host::PLATFORM_CAPABILITIES => mock_encode(&guard.capabilities),
+            host::MODEL_LIST => mock_encode(&guard.models),
+            host::MODEL_DEFAULTS => mock_encode(&guard.model_defaults),
+            host::WINDOW_ACTIVATE_BY_PROCESS
+            | host::WINDOW_ACTIVATE_BY_PID
+            | host::WINDOW_ACTIVATE_BY_TITLE
+            | host::PARAMETER_HAS_SYSTEM => mock_encode(&false),
+            host::PARAMETER_COUNT_USER => mock_encode(&0usize),
+            host::PARAMETER_RESOLVE | host::RESOURCE_UPLOAD => mock_encode(""),
+            host::RESOURCE_PUT => {
+                let p: ResourcePutParams =
+                    parse_raw(params.as_deref()).map_err(|e| HostError::Decode(e.to_string()))?;
+                let bytes = STANDARD
+                    .decode(&p.bytes_b64)
+                    .map_err(|e| HostError::Decode(e.to_string()))?;
+                guard.resources.insert(p.resource_id, bytes);
+                Ok(None)
+            }
+            host::RESOURCE_GET => {
+                let p: ResourceGetParams =
+                    parse_raw(params.as_deref()).map_err(|e| HostError::Decode(e.to_string()))?;
+                let bytes = guard
+                    .resources
+                    .get(&p.resource_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                mock_encode(&STANDARD.encode(bytes))
+            }
+            host::RESOURCE_DELETE => {
+                let p: ResourceDeleteParams =
+                    parse_raw(params.as_deref()).map_err(|e| HostError::Decode(e.to_string()))?;
+                guard.resources.remove(&p.resource_id);
+                Ok(None)
+            }
+            host::RESOURCE_LIST => {
+                let mut keys: Vec<String> = guard.resources.keys().cloned().collect();
+                keys.sort();
+                mock_encode(&keys)
+            }
+            host::CACHE_PUT => {
+                let p: CachePutParams =
+                    parse_raw(params.as_deref()).map_err(|e| HostError::Decode(e.to_string()))?;
+                let bytes = STANDARD
+                    .decode(&p.bytes_b64)
+                    .map_err(|e| HostError::Decode(e.to_string()))?;
+                guard.cache.insert((p.domain, p.key), bytes);
+                Ok(None)
+            }
+            host::CACHE_GET => {
+                let p: CacheGetParams =
+                    parse_raw(params.as_deref()).map_err(|e| HostError::Decode(e.to_string()))?;
+                match guard.cache.get(&(p.domain, p.key)) {
+                    Some(bytes) => mock_encode(&STANDARD.encode(bytes)),
+                    None => Ok(None),
+                }
+            }
+            host::CACHE_DELETE => {
+                let p: CacheDeleteParams =
+                    parse_raw(params.as_deref()).map_err(|e| HostError::Decode(e.to_string()))?;
+                guard.cache.remove(&(p.domain, p.key));
+                Ok(None)
+            }
+            host::CACHE_CLEANUP => Ok(None),
+            host::TIMER_SET_TIMEOUT | host::TIMER_SET_INTERVAL => {
+                let id = NEXT_MOCK_TIMER_ID.fetch_add(1, Ordering::Relaxed);
+                mock_encode(&id)
+            }
+            host::SHELL_OPEN
+            | host::SHELL_OPEN_FOLDER
+            | host::SHELL_EXECUTE_ELEVATION
+            | host::SHELL_EXECUTE_COMMAND
+            | host::NOTIFY
+            | host::SDK_CONFIG_UPDATE
+            | host::CLIPBOARD_SET_TEXT
+            | host::TIMER_CANCEL
+            | host::TIMER_CANCEL_ALL
+            | host::HOTKEY_SUBSCRIBE
+            | host::HOTKEY_UNSUBSCRIBE
+            | host::INSTALLATION_SUBSCRIBE
+            | host::INSTALLATION_UNSUBSCRIBE
+            | host::FOCUS_SUBSCRIBE
+            | host::FOCUS_UNSUBSCRIBE => Ok(None),
+            host::MODEL_CHAT | host::MODEL_EMBEDDING | host::MODEL_SIMILARITY => Err(
+                HostError::MethodNotFound(format!("mock stub not configured for {method}")),
+            ),
+            other => Err(HostError::MethodNotFound(other.to_string())),
+        }
+    }
+
+    async fn send_notification(
+        &self,
+        method: &str,
+        params: Option<Box<RawValue>>,
+    ) -> Result<(), HostError> {
+        let mut guard = self.state.lock().expect("mock lock poisoned");
+        if guard.closed {
+            return Err(HostError::TransportClosed);
+        }
+        guard.recorded_notifications.push((
+            method.to_string(),
+            params.as_ref().map(|r| r.get().to_string()),
+        ));
+        Ok(())
+    }
+
+    fn send_notification_no_wait(&self, method: &str, params: Option<Box<RawValue>>) {
+        let mut guard = self.state.lock().expect("mock lock poisoned");
+        if guard.closed {
+            return;
+        }
+        guard.recorded_notifications.push((
+            method.to_string(),
+            params.as_ref().map(|r| r.get().to_string()),
+        ));
+    }
+
+    fn mark_closed(&self) {
+        self.state.lock().expect("mock lock poisoned").closed = true;
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().expect("mock lock poisoned").closed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_proxy() -> (Arc<HostProxy>, mpsc::Receiver<Vec<u8>>) {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
+        let pending: Arc<PendingHostCalls> = Arc::new(DashMap::new());
+        (Arc::new(HostProxy::new(pending, tx)), rx)
+    }
+
+    /// 回归测试：host/* 请求必须以**干净 JSON** 投递到 outbound 通道，
+    /// 分帧由 write_task 统一完成。
+    #[tokio::test]
+    async fn send_request_posts_clean_json_without_embedded_frame() {
+        let (proxy, mut rx) = make_proxy();
+
+        // log_no_wait 是同步 fire-and-forget：直接检查通道里的字节。
+        proxy.log_no_wait("warn", "test message");
+        let bytes = rx.recv().await.expect("log_no_wait 应投递一条消息");
+        let text = String::from_utf8(bytes.clone()).expect("UTF-8");
+        assert!(
+            !text.contains("Content-Length"),
+            "outbound 通道中的消息不得包含帧头（双重分帧）: {:?}",
+            text
+        );
+        // 必须是合法 JSON-RPC Notification（不含 id）
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("干净 JSON 可解析");
+        assert!(v.get("id").is_none(), "host/log Notification 不得包含 id");
+        assert_eq!(v["method"], host::LOG);
+        assert_eq!(v["params"]["message"], "test message");
+    }
+
+    /// 验证 3.0 协议载荷在 HostProxy 中的序列化形态（shell_open / resolve_path / get_icon / resolve_parameters）。
+    #[tokio::test]
+    async fn host_proxy_sends_protocol_3_typed_payloads() {
+        let (proxy, mut rx) = make_proxy();
+
+        let p = proxy.clone();
+        let t1 = tokio::spawn(async move {
+            let _ = p
+                .shell_open(OpenTarget::Url("https://example.com".into()))
+                .await;
+        });
+        let b1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let v1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(v1["method"], host::SHELL_OPEN);
+        assert_eq!(v1["params"]["target"]["type"], "url");
+        assert_eq!(v1["params"]["target"]["value"], "https://example.com");
+        t1.abort();
+
+        let p = proxy.clone();
+        let t2 = tokio::spawn(async move {
+            let _ = p.resolve_path(KnownPath::UserDesktop).await;
+        });
+        let b2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(v2["method"], host::PATH_RESOLVE);
+        assert_eq!(v2["params"]["kind"], "userDesktop");
+        t2.abort();
+
+        let p = proxy.clone();
+        let t3 = tokio::spawn(async move {
+            let _ = p.get_icon(&IconRequest::Extension(".rs".into())).await;
+        });
+        let b3 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let v3: serde_json::Value = serde_json::from_slice(&b3).unwrap();
+        assert_eq!(v3["method"], host::ICON_GET);
+        assert_eq!(v3["params"]["request"]["type"], "extension");
+        assert_eq!(v3["params"]["request"]["value"], ".rs");
+        t3.abort();
+
+        let p = proxy.clone();
+        let t4 = tokio::spawn(async move {
+            let _ = p.resolve_parameters("{query}", &["abc".to_string()]).await;
+        });
+        let b4 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let v4: serde_json::Value = serde_json::from_slice(&b4).unwrap();
+        assert_eq!(v4["method"], host::PARAMETER_RESOLVE);
+        assert_eq!(v4["params"]["template"], "{query}");
+        assert_eq!(v4["params"]["userArgs"][0], "abc");
+        assert!(v4["params"]["snapshot"].is_null());
+        t4.abort();
+    }
+
+    /// send_request 投递的也必须是干净 JSON（await 路径）。
+    #[tokio::test]
+    async fn send_request_await_path_posts_clean_json() {
+        let (proxy, mut rx) = make_proxy();
+        let task = tokio::spawn(async move {
+            let _ = proxy.model_list().await;
+        });
+        let bytes = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("send_request 应投递一条消息")
+            .expect("通道未关闭");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains("Content-Length"),
+            "outbound 通道中的消息不得包含帧头（双重分帧）: {:?}",
+            text
+        );
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("干净 JSON 可解析");
+        assert_eq!(v["method"], host::MODEL_LIST);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn send_request_respects_shared_deadline_under_outbound_backpressure() {
+        let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
+        // 预先填满唯一槽位，使 outbound_tx.send 进入背压阻塞
+        tx.send(b"full".to_vec()).await.unwrap();
+        let pending: Arc<PendingHostCalls> = Arc::new(DashMap::new());
+        let proxy = HostProxy::new(pending.clone(), tx);
+
+        let start = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_millis(250),
+            proxy.send_request_inner::<()>(host::GET_LOCALE, None, Duration::from_millis(50)),
+        )
+        .await
+        .expect("outbound 背压下 send_request_inner 必须在共享期限 50ms 内返回，不得挂起")
+        .expect_err("背压超时应返回错误");
+
+        assert_eq!(err, HostError::Timeout);
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(pending.len(), 0, "超时后 pending 必须清理");
+    }
+
+    #[cfg(feature = "mock")]
+    #[tokio::test]
+    async fn host_proxy_maps_structured_errors_and_supports_mock_transport() {
+        let mock = MockHostProxy::new();
+        mock.stub_error(
+            host::SHELL_OPEN,
+            codes::PERMISSION_DENIED,
+            "missing shell permission",
+        );
+        mock.stub_error(host::NOTIFY, codes::QUOTA_EXCEEDED, "notify rate limited");
+        mock.stub_error(host::APP_LAUNCH, codes::METHOD_NOT_FOUND, "missing method");
+        mock.set_apps(vec![AppInfo {
+            app_id: "app.notepad".into(),
+            display_name: "Notepad".into(),
+            icon: IconRequest::Path("C:\\notepad.exe".into()),
+            install_path: Some("C:\\notepad.exe".into()),
+            search_keywords: vec!["note".into()],
+        }]);
+        mock.set_theme(Theme::Dark);
+        mock.set_icon(b"WEBP_ICON_BYTES".to_vec());
+        mock.set_model_defaults(ModelDefaults {
+            chat_model: Some("openai/gpt-4o".into()),
+            embedding_model: None,
+        });
+
+        let proxy = HostProxy::from_transport(Arc::new(mock.clone()));
+
+        assert!(matches!(
+            proxy
+                .shell_open(OpenTarget::Url("https://example.com".into()))
+                .await,
+            Err(HostError::PermissionDenied(msg)) if msg.contains("shell")
+        ));
+        assert!(matches!(
+            proxy.notify("Title", "Body").await,
+            Err(HostError::QuotaExceeded(msg)) if msg.contains("rate")
+        ));
+        assert!(matches!(
+            proxy.launch_app("app.notepad", None).await,
+            Err(HostError::MethodNotFound(msg)) if msg.contains("missing")
+        ));
+
+        let apps: Vec<AppInfo> = proxy.enumerate_apps().await.expect("enumerate_apps");
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].app_id, "app.notepad");
+
+        let theme: Theme = proxy.get_theme().await.expect("get_theme");
+        assert_eq!(theme, Theme::Dark);
+
+        let icon: Vec<u8> = proxy
+            .get_icon(&IconRequest::Extension(".rs".into()))
+            .await
+            .expect("get_icon");
+        assert_eq!(icon, b"WEBP_ICON_BYTES");
+
+        let defaults = proxy.model_defaults().await.expect("model_defaults");
+        assert_eq!(
+            defaults,
+            ModelDefaults {
+                chat_model: Some("openai/gpt-4o".into()),
+                embedding_model: None,
+            }
+        );
+    }
+
+    /// `model_defaults()` 必须调用 `host/model.defaults` 并正确解码 `ModelDefaults`。
+    #[tokio::test]
+    async fn model_defaults_calls_host_model_defaults_and_decodes_response() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ModelDefaultsTransport {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl HostTransport for ModelDefaultsTransport {
+            async fn send_request(
+                &self,
+                method: &str,
+                params: Option<Box<RawValue>>,
+                _timeout: Duration,
+            ) -> Result<Option<Box<RawValue>>, HostError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(method, host::MODEL_DEFAULTS);
+                assert!(params.is_none(), "host/model.defaults 不应携带请求参数");
+                let raw = to_raw(&serde_json::json!({
+                    "chatModel": "deepseek/deepseek-chat",
+                    "embeddingModel": null
+                }))
+                .unwrap();
+                Ok(Some(raw))
+            }
+        }
+
+        let transport = Arc::new(ModelDefaultsTransport {
+            calls: AtomicUsize::new(0),
+        });
+        let proxy = HostProxy::from_transport(transport.clone());
+        let defaults = proxy
+            .model_defaults()
+            .await
+            .expect("model_defaults should succeed");
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            defaults,
+            ModelDefaults {
+                chat_model: Some("deepseek/deepseek-chat".into()),
+                embedding_model: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn timer_and_subscription_events_arriving_before_rpc_return_are_delivered() {
+        use hare_plugin_api::services::hotkey::types::HotkeyEvent;
+        use hare_plugin_protocol::messages::{HotkeyEventParams, TimerFiredParams};
+        use hare_plugin_protocol::methods::event;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct EarlyPushTransport;
+
+        #[async_trait::async_trait]
+        impl HostTransport for EarlyPushTransport {
+            async fn send_request(
+                &self,
+                method: &str,
+                _params: Option<Box<RawValue>>,
+                _timeout: Duration,
+            ) -> Result<Option<Box<RawValue>>, HostError> {
+                match method {
+                    host::TIMER_SET_TIMEOUT => {
+                        // Simulate early host push arriving BEFORE send_request returns timer id=900_007.
+                        let payload = to_raw(&TimerFiredParams { id: 900_007 }).unwrap();
+                        assert!(events::dispatch(event::TIMER_FIRED, Some(payload.as_ref())));
+                        Ok(Some(to_raw(&900_007u64).unwrap()))
+                    }
+                    host::HOTKEY_SUBSCRIBE => {
+                        // Simulate early hotkey push arriving BEFORE subscribe RPC returns.
+                        let payload = to_raw(&HotkeyEventParams {
+                            id: "k1".into(),
+                            event: HotkeyEvent::DoubleCtrl,
+                        })
+                        .unwrap();
+                        assert!(events::dispatch(
+                            event::HOTKEY_EVENT,
+                            Some(payload.as_ref())
+                        ));
+                        Ok(None)
+                    }
+                    host::HOTKEY_UNSUBSCRIBE => Ok(None),
+                    other => Err(HostError::MethodNotFound(other.to_string())),
+                }
+            }
+        }
+
+        let proxy = HostProxy::from_transport(Arc::new(EarlyPushTransport));
+
+        let fired_timer_id = Arc::new(AtomicU64::new(0));
+        let fired_timer_ref = Arc::clone(&fired_timer_id);
+        let returned_id = proxy
+            .set_timeout(Duration::ZERO, move |id| {
+                fired_timer_ref.store(id, Ordering::SeqCst);
+            })
+            .await
+            .expect("set_timeout should succeed");
+        assert_eq!(returned_id, 900_007);
+        assert_eq!(
+            fired_timer_id.load(Ordering::SeqCst),
+            900_007,
+            "early timer.fired arriving before RPC return must be delivered"
+        );
+        assert!(
+            !events::has_timer(900_007),
+            "oneshot timer must not leak in events::TIMERS after early delivery"
+        );
+
+        let hotkey_hits = Arc::new(AtomicU64::new(0));
+        let hotkey_hits_ref = Arc::clone(&hotkey_hits);
+        proxy
+            .subscribe_hotkey("k1", HotkeyEventFilter::DoubleCtrl, move |ev| {
+                if matches!(ev, HotkeyEvent::DoubleCtrl) {
+                    hotkey_hits_ref.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .await
+            .expect("subscribe_hotkey should succeed");
+        assert_eq!(
+            hotkey_hits.load(Ordering::SeqCst),
+            1,
+            "early hotkey.event arriving before RPC return must be delivered"
+        );
+
+        proxy.unsubscribe_hotkey("k1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscribe_rolls_back_on_rpc_failure_and_interval_keeps_repeating_after_early_tick() {
+        use hare_plugin_api::services::hotkey::types::HotkeyEvent;
+        use hare_plugin_protocol::messages::{HotkeyEventParams, TimerFiredParams};
+        use hare_plugin_protocol::methods::event;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct MixedTransport;
+
+        #[async_trait::async_trait]
+        impl HostTransport for MixedTransport {
+            async fn send_request(
+                &self,
+                method: &str,
+                _params: Option<Box<RawValue>>,
+                _timeout: Duration,
+            ) -> Result<Option<Box<RawValue>>, HostError> {
+                match method {
+                    host::HOTKEY_SUBSCRIBE => Err(HostError::PermissionDenied("no events".into())),
+                    host::TIMER_SET_INTERVAL => {
+                        let payload = to_raw(&TimerFiredParams { id: 900_042 }).unwrap();
+                        assert!(events::dispatch(event::TIMER_FIRED, Some(payload.as_ref())));
+                        Ok(Some(to_raw(&900_042u64).unwrap()))
+                    }
+                    host::TIMER_CANCEL => Ok(None),
+                    other => Err(HostError::MethodNotFound(other.to_string())),
+                }
+            }
+        }
+
+        let proxy = HostProxy::from_transport(Arc::new(MixedTransport));
+
+        // 1. Failed subscribe must roll back local callback.
+        let denied_hits = Arc::new(AtomicU64::new(0));
+        let denied_hits_ref = Arc::clone(&denied_hits);
+        let err = proxy
+            .subscribe_hotkey("k-denied", HotkeyEventFilter::DoubleCtrl, move |_| {
+                denied_hits_ref.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .expect_err("subscribe should fail");
+        assert!(matches!(err, HostError::PermissionDenied(_)));
+        let late = to_raw(&HotkeyEventParams {
+            id: "k-denied".into(),
+            event: HotkeyEvent::DoubleCtrl,
+        })
+        .unwrap();
+        events::dispatch(event::HOTKEY_EVENT, Some(late.as_ref()));
+        assert_eq!(denied_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Interval timer with early tick delivers early tick AND remains registered for subsequent ticks.
+        let ticks = Arc::new(AtomicU64::new(0));
+        let ticks_ref = Arc::clone(&ticks);
+        let tid = proxy
+            .set_interval(Duration::from_millis(100), move |_| {
+                ticks_ref.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        assert_eq!(tid, 900_042);
+        assert_eq!(ticks.load(Ordering::SeqCst), 1);
+        assert!(events::has_timer(900_042));
+
+        let next_tick = to_raw(&TimerFiredParams { id: 900_042 }).unwrap();
+        events::dispatch(event::TIMER_FIRED, Some(next_tick.as_ref()));
+        assert_eq!(ticks.load(Ordering::SeqCst), 2);
+        proxy.cancel_timer(900_042).await.unwrap();
+        assert!(!events::has_timer(900_042));
+
+        // 3. Duration overflow is rejected with HostError::Encode instead of silent truncation.
+        let overflow_err = proxy
+            .set_timeout(Duration::MAX, |_| {})
+            .await
+            .expect_err("Duration::MAX must fail Encode rather than truncating");
+        assert!(matches!(overflow_err, HostError::Encode(_)));
+    }
+
+    #[tokio::test]
+    async fn subscribe_with_rollback_cleans_up_on_future_cancellation() {
+        use hare_plugin_api::services::hotkey::types::HotkeyEvent;
+        use hare_plugin_protocol::messages::HotkeyEventParams;
+        use hare_plugin_protocol::methods::event;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::sync::Notify;
+
+        struct HangingSubscribeTransport {
+            entered: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl HostTransport for HangingSubscribeTransport {
+            async fn send_request(
+                &self,
+                method: &str,
+                _params: Option<Box<RawValue>>,
+                _timeout: Duration,
+            ) -> Result<Option<Box<RawValue>>, HostError> {
+                match method {
+                    host::HOTKEY_SUBSCRIBE => {
+                        self.entered.notify_waiters();
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                    other => Err(HostError::MethodNotFound(other.to_string())),
+                }
+            }
+        }
+
+        struct OkSubscribeTransport;
+
+        #[async_trait::async_trait]
+        impl HostTransport for OkSubscribeTransport {
+            async fn send_request(
+                &self,
+                method: &str,
+                _params: Option<Box<RawValue>>,
+                _timeout: Duration,
+            ) -> Result<Option<Box<RawValue>>, HostError> {
+                match method {
+                    host::HOTKEY_SUBSCRIBE | host::HOTKEY_UNSUBSCRIBE => Ok(None),
+                    other => Err(HostError::MethodNotFound(other.to_string())),
+                }
+            }
+        }
+
+        // 1. Fresh subscription cancelled mid-.await must be removed on drop.
+        let entered = Arc::new(Notify::new());
+        let hanging_proxy = HostProxy::from_transport(Arc::new(HangingSubscribeTransport {
+            entered: Arc::clone(&entered),
+        }));
+        let cancelled_hits = Arc::new(AtomicU64::new(0));
+        let cancelled_hits_ref = Arc::clone(&cancelled_hits);
+        let entered_wait = entered.notified();
+
+        tokio::select! {
+            _ = hanging_proxy.subscribe_hotkey("k-cancel", HotkeyEventFilter::DoubleCtrl, move |_| {
+                cancelled_hits_ref.fetch_add(1, Ordering::SeqCst);
+            }) => panic!("hanging subscribe must not finish"),
+            _ = entered_wait => {}
+        }
+
+        let payload = to_raw(&HotkeyEventParams {
+            id: "k-cancel".into(),
+            event: HotkeyEvent::DoubleCtrl,
+        })
+        .unwrap();
+        events::dispatch(event::HOTKEY_EVENT, Some(payload.as_ref()));
+        assert_eq!(
+            cancelled_hits.load(Ordering::SeqCst),
+            0,
+            "cancelled subscribe_hotkey future must roll back local callback on drop"
+        );
+
+        // 2. Replacing an existing subscription then cancelling mid-.await must restore the old callback.
+        let ok_proxy = HostProxy::from_transport(Arc::new(OkSubscribeTransport));
+        let old_hits = Arc::new(AtomicU64::new(0));
+        let old_hits_ref = Arc::clone(&old_hits);
+        ok_proxy
+            .subscribe_hotkey("k-restore", HotkeyEventFilter::DoubleCtrl, move |_| {
+                old_hits_ref.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+
+        let entered2 = Arc::new(Notify::new());
+        let hanging_proxy2 = HostProxy::from_transport(Arc::new(HangingSubscribeTransport {
+            entered: Arc::clone(&entered2),
+        }));
+        let new_hits = Arc::new(AtomicU64::new(0));
+        let new_hits_ref = Arc::clone(&new_hits);
+        let entered_wait2 = entered2.notified();
+
+        tokio::select! {
+            _ = hanging_proxy2.subscribe_hotkey("k-restore", HotkeyEventFilter::DoubleCtrl, move |_| {
+                new_hits_ref.fetch_add(1, Ordering::SeqCst);
+            }) => panic!("hanging subscribe must not finish"),
+            _ = entered_wait2 => {}
+        }
+
+        let restore_payload = to_raw(&HotkeyEventParams {
+            id: "k-restore".into(),
+            event: HotkeyEvent::DoubleCtrl,
+        })
+        .unwrap();
+        events::dispatch(event::HOTKEY_EVENT, Some(restore_payload.as_ref()));
+        assert_eq!(old_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(new_hits.load(Ordering::SeqCst), 0);
+
+        ok_proxy.unsubscribe_hotkey("k-restore").await.unwrap();
+    }
+
+    #[cfg(feature = "mock")]
+    #[tokio::test]
+    async fn mock_host_proxy_allocates_globally_distinct_timer_ids() {
+        use hare_plugin_protocol::messages::TimerFiredParams;
+        use hare_plugin_protocol::methods::event;
+
+        let mock_a = MockHostProxy::new();
+        let mock_b = MockHostProxy::new();
+        let proxy_a = mock_a.host_proxy();
+        let proxy_b = mock_b.host_proxy();
+
+        let hits_a = Arc::new(AtomicU64::new(0));
+        let hits_b = Arc::new(AtomicU64::new(0));
+        let hits_a_ref = Arc::clone(&hits_a);
+        let hits_b_ref = Arc::clone(&hits_b);
+
+        let id_a = proxy_a
+            .set_timeout(Duration::from_millis(50), move |id| {
+                hits_a_ref.store(id, Ordering::SeqCst);
+            })
+            .await
+            .expect("proxy_a set_timeout");
+        let id_b = proxy_b
+            .set_timeout(Duration::from_millis(50), move |id| {
+                hits_b_ref.store(id, Ordering::SeqCst);
+            })
+            .await
+            .expect("proxy_b set_timeout");
+
+        assert_ne!(
+            id_a, id_b,
+            "distinct MockHostProxy instances must not allocate colliding timer IDs"
+        );
+        assert!(events::has_timer(id_a));
+        assert!(events::has_timer(id_b));
+
+        let payload_a = to_raw(&TimerFiredParams { id: id_a }).unwrap();
+        assert!(events::dispatch(
+            event::TIMER_FIRED,
+            Some(payload_a.as_ref())
+        ));
+        assert_eq!(hits_a.load(Ordering::SeqCst), id_a);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+        assert!(!events::has_timer(id_a));
+        assert!(events::has_timer(id_b));
+
+        let payload_b = to_raw(&TimerFiredParams { id: id_b }).unwrap();
+        assert!(events::dispatch(
+            event::TIMER_FIRED,
+            Some(payload_b.as_ref())
+        ));
+        assert_eq!(hits_b.load(Ordering::SeqCst), id_b);
+        assert!(!events::has_timer(id_b));
+    }
+}

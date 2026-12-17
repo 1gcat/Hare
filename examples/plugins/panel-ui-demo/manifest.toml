@@ -1,0 +1,31 @@
+[plugin]
+id = "com.example.panel-ui-demo"
+name = "plugin.com.example.panel-ui-demo.meta.name"
+version = "0.1.0"
+protocolVersion = "3.0"
+description = "plugin.com.example.panel-ui-demo.meta.description"
+author = "Hare Contributors"
+license = "Apache-2.0"
+homepage = "https://github.com/1gcat/Hare"
+mode = "panel"
+hotkey = "Ctrl+Shift+D"
+triggerKeywords = ["uidemo"]
+triggerDescription = "plugin.com.example.panel-ui-demo.meta.triggerDescription"
+supportedOs = ["windows", "linux", "macos"]
+priority = 120
+
+[runtime]
+command = "./bin/panel-ui-demo.exe"
+startupTimeout = 10
+autoRestart = true
+maxRestart = 3
+
+[components]
+provides = ["plugin"]
+
+[ui]
+panelEntry = "ui/panel.js"
+settingsEntry = "ui/settings.js"
+
+[permissions]
+allow = []

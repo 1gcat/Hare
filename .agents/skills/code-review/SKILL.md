@@ -1,0 +1,169 @@
+---
+name: code-review
+description: 面向 Hare 的项目专属代码审查技能。对当前工作区、staged 变更、当前分支全量变更、指定 git range 或最近 N 次 commit 的聚合变更进行多 agent 并行审查，重点验证逻辑正确性、确认是否引入新回归、检查架构边界耦合、以及验证与 .agents/rules/ 规则的一致性。
+argument-hint: "[范围: working-tree | --staged | branch | <git range> | 最近 N 次 commit]"
+---
+
+## 用途
+
+对 Hare 的代码变更执行**项目专属**代码审查。默认只读，不直接修改代码。6 个并行子 agent 分别覆盖：
+
+1. **变更建模** — 建立风险地图，为后续 agent 提供聚焦点
+2. **逻辑正确性** — 控制流、状态流、数据契约、异步并发（含分离式加锁 TOCTOU 与 `runtime::spawn`）、错误边界
+3. **新回归** — 严格只计"变更前没有、变更后出现"的问题
+4. **架构结构（4a）** — 代码放置、类型边界、依赖方向（P1/P2/P3，其中 P3 有确定性脚本兜底，P1/P2 按方法论人工判断）
+5. **架构行为（4b）** — 职责域解耦、通信方式、接口复用、数据流反模式与**过度设计检测**（P4/P5/P6 + 设计债，纯人工判断）
+6. **规则一致性** — 与 `.agents/RULES.md`、`AGENTS.md` 及 `.agents/rules/` 的规定是否一致（区分 A 类代码违规与 B 类规则过时/冲突）
+
+## 触发方式
+
+```text
+/code-review                                    # 默认: 审查工作区变更 (git diff HEAD)
+/code-review --staged                           # 仅审查暂存区
+/code-review 审查本分支中的所有更改               # 审查当前分支相对默认分支的全量变更
+/code-review <git range>                        # 审查指定范围，如 main..HEAD、HEAD~3..HEAD
+/code-review 对过去5次commit做审核               # 最近 N 次 commit 聚合审查
+/code-review 审核最近3个 commit                  # 同上
+```
+
+**范围解析优先级**：明确 git range > "最近 N 次 commit" 描述 > "本分支" 描述 > 默认 working-tree。
+
+当 `N > 1` 或范围为多 commit 时，进入**跨 commit 审核模式**：先聚合审查，再对大 commit 单独下钻。
+
+> 若需要对整个仓库做架构健康体检（无 diff 范围），可直接运行 `check-deps-direction.sh` 并以 4a/4b/5 的审查清单对各子系统进行静态架构巡检。
+
+## 执行流程
+
+### 第一阶段：确定范围并收集上下文（脚本驱动）
+
+1. 根据用户参数运行上下文收集脚本：
+
+```bash
+# mode 取值: working-tree | staged | branch | range | commits
+bash .agents/skills/code-review/scripts/collect-context.sh <mode> [range_or_n]
+```
+
+> **Windows 提示**：若默认 `bash` 命中未安装 `git` 的 WSL bash，请显式使用 Git Bash（如 `& "C:\Program Files\Git\bin\bash.exe" .agents/skills/code-review/scripts/collect-context.sh <mode> [range_or_n]`）。
+
+脚本一次性输出：变更统计（含未转义 UTF-8 路径）、按子系统分组的文件清单、子系统交叉数、按 frontmatter `scope`（兼容内联与 YAML 列表）精准匹配的规则文件、**依赖方向检查（确定性，13 个 workspace crate + 独立插件包 + 后端内部模块层级，区分生产违规与 `#[cfg(test)]` 跨层引用）**、构建/校验建议、大 commit 分类表。
+
+2. 若脚本建议执行构建与静态分析（任意 `.rs` / `Cargo.toml` / 嵌入资源变更），按 `AGENTS.md` 与 CI 标准执行：
+   - `cargo check --workspace --all-targets --all-features`
+   - `cargo clippy --workspace --all-targets --all-features -- -D warnings`（`clippy::await_holding_lock` 可**确定性**检出同步锁守卫跨 `.await`；注意分离式加锁 TOCTOU 仍需人工审查）
+3. 命中专项场景时同步运行对应校验：
+   - 改动宿主能力、插件协议、SDK 或 `host_handler` → `cargo test -p hare-core --test host_api_exposure`
+   - 改动 `xtask/` 或 `installer/` → `cargo fmt --manifest-path xtask/Cargo.toml -- --check` 与 `cargo check/clippy/test --manifest-path xtask/Cargo.toml`
+   - 改动 `plugin-template/` 或 `examples/plugins/*` → 对应独立包的 `cargo fmt --manifest-path "$pkg/Cargo.toml" -- --check`、`clippy`/`test` 与 `cargo run -p hare-cli -- plugins validate "$pkg"`
+4. 命令不存在或成本过高时，回退到静态分析并在结论中明确说明未运行的校验项。
+
+### 第二阶段：并行发现（6 个子 agent）
+
+同时启动 6 个只读审查 agent。各 agent 的提示词模板见 `references/agent-prompts.md`。
+
+所有 agent 共享前置约束：
+
+- **只读**，不修改文件
+- 先读 `references/project-review-checklist.md`
+- 阅读第一阶段脚本输出的上下文报告
+- 按变更路径加载 `.agents/rules/` 中最相关的规则文件
+- 若存在 `.codegraph/`，优先使用 CodeGraph
+
+| Agent          | 职责                                               | 严重程度上限            |
+| -------------- | -------------------------------------------------- | ----------------------- |
+| 1 — 变更建模   | 建立风险地图                                       | 不评级（信息性）        |
+| 2 — 逻辑正确性 | 控制流/状态流/契约/并发与 TOCTOU/错误边界          | 阻塞                    |
+| 3 — 新回归     | 仅计本次引入的回归                                 | 阻塞                    |
+| 4a — 架构结构  | P1 放置/P2 类型边界/P3 层级（P3 脚本兜底）         | 阻塞                    |
+| 4b — 架构行为  | P4 职责域解耦/P5 通信/P6 复用 + 数据流/过度设计    | 阻塞（设计债定级中/低） |
+| 5 — 规则一致性 | 与 `.agents/RULES.md` / `.agents/rules/` 的一致性  | 阻塞（A 类违规）        |
+
+Agent 5 的核心区分：不一致发现分为 **A 类**（代码违反规则，需改代码）和 **B 类**（规则已过时或规则间冲突，需更新规则）。A 类问题使用阻塞级提示。
+
+### 第三阶段：大 commit 下钻
+
+仅在多 commit 范围审查时执行。第一阶段的 `collect-context.sh` 已通过 `classify-commits.sh` 输出大 commit 分类表。
+
+大 commit 判定标准（满足任一）：
+
+- 变更文件数 ≥ 8
+- 插入 + 删除总行数 ≥ 300
+- 跨越 ≥ 2 个核心子系统
+
+对每个大 commit 启动独立审查 agent（提示词模板见 `references/agent-prompts.md` 末尾）。只有在聚合审查完成后才决定是否下钻，不机械逐个重审。
+
+### 第四阶段：主 Agent 汇总
+
+阅读 6 份聚合审查报告（及大 commit 报告如有），执行以下步骤：
+
+#### 4.1 冲突检测与复核
+
+**若不同子 agent 对同一代码位置的结论相互冲突**（例如 Agent 2 认为某处有逻辑错误，Agent 4a/4b 认为该设计合理），主 agent **必须**：
+
+1. 自行阅读相关代码与 diff，独立确认实际情况
+2. 在对应问题条目下追加一行 `[冲突复核：<来源 agent> 认为 <结论>，复核后确认 <最终判定>]`，说明采纳哪方结论，或两方都不完全正确
+
+不跳过这一步，不简单"少数服从多数"。冲突复核行内化，不设独立章节。
+
+#### 4.2 报告生成
+
+按 `references/report-template.md` 规定的结构与输出风格生成最终报告。模板只保留四要素问题条目：**等级 / 现象 / 位置 / 修复建议**（外加来源标注与冲突复核行）。
+
+**如实全量呈现纪律（必须遵守）**：
+
+- 最终报告必须覆盖**每个子 agent 报告中的每一条发现**——包括疑点、既有问题、B 类规则更新建议
+- 同一位置的多 agent 同质问题可以合并为一条，但必须标注全部来源（如 `来源：Agent 2、Agent 4a`）；**不得**因报告已长、问题已多、或与其他 agent 重复而省略任何子 agent 的问题
+- 报告生成完毕后，对照各子 agent 报告逐一核对覆盖情况（每条发现都出现在最终报告中），核对结果写入报告文件末尾（`覆盖核对：Agent 1 (N) / Agent 2 (N) / ... / Agent 5 (N) 全部纳入`）
+- Agent 1（变更建模）不产出问题条目，其风险地图压缩为总览表中的「变更概要」一句话
+
+#### 4.3 结果持久化到文件
+
+结构化审查结论生成后，**必须**将完整审查报告写入文件：
+
+- **目录**: `.agents/skills/code-review/reports/`（若不存在自动创建）
+- **文件名格式**: `code-review-YYYY-MM-DD-简短摘要.md`
+  - `YYYY-MM-DD` 为审查执行当天的日期
+  - `简短摘要` 描述审查范围，如 `working-tree`、`main-to-HEAD`、`staged`、`last-3-commits`、`architecture-audit` 等（使用英文 kebab-case）
+- **文件内容**: 包含完整的结构化审查结论（`references/report-template.md` 的所有章节），从"总览"到"覆盖核对"，文件开头加一行元数据（格式见 `references/report-template.md` 末尾）
+- **写入方式**: 使用文件写入工具落盘。若同日期同范围的文件已存在，则覆盖并在文件头部注明"覆盖前次报告"
+- **时机**: 在向用户输出审查结论的同时或之后立即执行，确保结果不丢失
+
+## 判定准则
+
+最终判断以以下项目约束为审查锚点：
+
+- **架构原则 P1-P6**（详见 `references/architecture-principles.md`）：职责驱动放置、类型职责边界、编译期层级、运行时职责域解耦、通信方式契约、接口复用优先
+- **数据流纪律（`.agents/RULES.md`）**：单一写者、每一跳必须购买能力、声明即传输、派生数据可重算不复制；识别隧道层、双重声明、影子副本、补偿同步等 8 大反模式
+- **错误处理边界（`.agents/RULES.md`）**：程序员错误直接 `panic!` / `debug_assert!`，外部不可控输入在入口边界兜底，内部链路不重复防御
+- GPUI 只负责显示与交互；权威业务逻辑、文件/进程/网络/平台操作必须留在后端库与平台 crate（`platform-windows`/`platform-linux`/`filesearch-winfs`）
+- 跨进程契约涵盖插件 JSON-RPC 3.0、CLI HTTP 与 `filesearch-core::proto` 硬化命名管道；插件 UI 经隔离 `gpui-shell` + `hare` `HostModule` 桥接
+- 后端入口（`kernel`、CLI HTTP、插件 `host_handler` dispatch）只做装配/校验/转发，业务逻辑留在 `core`/`plugin_framework`/`builtin_plugin`
+- 插件系统优先沿用既有抽象：`PluginHandle`、`PlatformServices`、`Host`、`ExecutorRegistry`、`CandidatePipeline`、`SearchPipeline`/`CandidateIndex`、`intent_arbiter`（`arbitrate_results`）、`Configurable`/`ConfigAction`、`PluginApp::builder()`、`filesearch-core::proto`
+- 过度设计检测（Agent 4b）：为「可能到来的未来」提前支付的抽象成本——零调用者接口、可推导冗余字段、恒值预留字段、状态空间虚胖、单实现者抽象。此类定级「中/低」（设计债），不得因"为未来好"升为阻塞；若抽象实际破坏了现有功能，归 Agent 2/3 的阻塞/高问题
+- `PluginManager`、`ConfigManager`、`SessionDispatcher` 三大职责域通过事件通道解耦，禁止互持引用做跨域写操作
+- 并发与运行时纪律：同步锁守卫不得跨 `await`（`clippy::await_holding_lock`）；关联字段禁止分离式加锁 TOCTOU；`crates/hare-core/src/` 与 `app/src/` 统一走 `runtime::spawn`
+- workspace 13 个 crate + 独立插件包依赖方向 + 后端内部模块层级不可反转（`check-deps-direction.sh` 确定性检查）
+- 类型职责边界（P2）：类型定义位置编码职责，职责决定使用范围；LLM 按方法论判断所有类型含新增
+- 代码必须与 `.agents/RULES.md` / `.agents/rules/` 一致；不一致时区分"代码违反规则（A 类）"与"规则已过时/冲突（B 类）"
+
+## 脚本清单
+
+| 脚本                              | 用途                                                                                                                                           |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scripts/lib.sh`                  | 共享库：子系统分类（含 `filesearch-*`、`platform-linux`、`plugin_market` 等）、核心子系统判定、frontmatter `scope` 解析（兼容内联与 YAML 列表） |
+| `scripts/collect-context.sh`      | 收集审查上下文（未转义 UTF-8 diff stat、子系统分类、规则映射、架构检查、CI 对齐校验建议、大 commit 分类）                                       |
+| `scripts/classify-commits.sh`     | 对多 commit 范围中的每个 commit 做大 commit 分类                                                                                               |
+| `scripts/check-deps-direction.sh` | 确定性检查依赖方向：13 个 workspace crate + 独立插件包（含跨子域禁止边）+ 后端内部模块层级（P3，剥离注释并区分 prod `[FAIL]` 与 test `[WARN]`） |
+
+脚本输出进入上下文，脚本代码本身不消耗上下文 token。能用脚本确定性判断的检查项一律用脚本，不交给 LLM 推断，当前覆盖：
+
+- 依赖方向与跨子域禁止边合规性（workspace + 内部模块层级，`check-deps-direction.sh`，对应 P3）
+- 文件分类 / 规则映射 / 核心子系统交叉 / 专项校验提示 / 大 commit 判定（`lib.sh` + `collect-context.sh` + `classify-commits.sh`）
+- 同步锁守卫跨 await（交由 `cargo clippy` 的 `await_holding_lock` 而非 LLM；分离式加锁 TOCTOU 仍由 LLM 审查）
+
+> 架构原则的详细定义（P1-P6、层级表、职责域、类型范围表）见 `references/architecture-principles.md`，是 Agent 4a/4b 的核心审查依据。
+
+## 注意事项
+
+你只可以一步一步的按照该步骤处理。不可以做其他更多的事。不要在没有明确指令的情况下修改代码。
+
+由于脚本执行或 cargo check 的时间会比较长，所以你必须将超时时间设置为至少 5 分钟（推荐 10 分钟），以防止运行超时。

@@ -1,0 +1,3179 @@
+//! 设置窗口外壳协调器：侧栏分类导航、统一标题栏、7 域 `SettingsSubView` 守卫编排与 `Esc`/关窗保护。
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::channel::oneshot;
+use gpui_kit::base::{GlobalState, StyledExt as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::input::{
+    AnyInputState, Escape, Input, InputEvent, InputState, TextareaState,
+};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, TitleBar,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle,
+    Focusable as _, InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window,
+};
+use hare_core::core::agent::{AgentReference, HELP_AGENT_CONFIG_ID};
+use hare_core::core::config::appearance_settings::{
+    APPEARANCE_CONFIG_ID, DEFAULT_THEME, THEME_OPTIONS,
+};
+use hare_core::core::config::models::ComponentInfo;
+use hare_core::core::config::{ConfigManager, SMART_TRIGGER_CONFIG_ID, WINDOW_BEHAVIOR_CONFIG_ID};
+use hare_core::core::host::Host as _;
+use hare_core::core::model::MODEL_CONFIG_ID;
+use hare_core::runtime;
+use hare_core::state::app_state::AppState;
+use hare_plugin_api::config::ComponentType;
+use hare_plugin_api::plugin::{PluginInfo, PluginKind, PluginRuntimeState};
+use serde_json::Value;
+
+use crate::host::{GpuiHost, HostEvent};
+use crate::shell::{PluginUiHost, Surface};
+use crate::theme;
+
+use super::about::AboutPage;
+use super::assistant::AssistantPage;
+use super::debug::DebugPage;
+use super::form::{
+    pipeline_type_key, sort_category_components, sync_window_position_in_buffers, value_text,
+    ComponentForm, PluginComponentScope,
+};
+use super::models::ModelsPage;
+use super::plugins::PluginsPage;
+use super::{CloseSettings, CloseSettingsWindow, SETTINGS_KEY_CONTEXT};
+
+/// 当前设置页路由（仅限 `settings` 模块内部使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Page {
+    /// 组件设置与搜索管道设置。
+    #[default]
+    Component,
+    /// 模型管理专属工作台。
+    Models,
+    /// 插件管理。
+    Plugins,
+    /// 关于。
+    About,
+    /// AI 助手。
+    Assistant,
+    /// 调试检查器。
+    Debug,
+    /// 第三方插件脚本设置页。
+    PluginSettings,
+}
+
+/// 侧栏分类导航标识（仅限 `settings` 模块内部使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Category {
+    /// 常规设置。
+    Core,
+    /// 外观设置。
+    Appearance,
+    /// 模型管理。
+    Models,
+    /// 搜索管道。
+    Pipeline,
+    /// 插件管理页。
+    Plugins,
+    /// 关于页。
+    About,
+    /// AI 助手页。
+    Assistant,
+    /// 调试页。
+    Debug,
+}
+
+/// 各个子域向外壳协调器上报的统一守卫状态快照（仅限 `settings` 模块内部使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct SubViewGuardState {
+    /// 是否正在录制快捷键（最高优先级，仅取消录制）。
+    pub(super) hotkey_recording: bool,
+    /// 是否正在子页面内进行行内文本编辑（如「问 AI」会话标题重命名）。
+    pub(super) inline_editing: bool,
+    /// 子页面是否展开了需优先按 `Esc` 收起的附属面板（如插件日志抽屉）。
+    pub(super) auxiliary_panel_open: bool,
+    /// 当前是否处于需按 `Esc` 退回插件列表的二级子页（脚本设置页或原生 schema 子页）。
+    pub(super) in_subpage: bool,
+    /// 当前子页面是否存在未持久化修改。
+    pub(super) dirty: bool,
+    /// 当前可配置组件是否采用 `CommitPolicy::ImmediateAllowed` 即时保存策略。
+    pub(super) is_immediate: bool,
+    /// 当前表单是否存在尚未修正的非法格式输入（如无效颜色表达式）。
+    pub(super) has_invalid_input: bool,
+}
+
+/// 子页面响应一次 `Esc` 消解动作后的收尾指令（仅限 `settings` 模块内部使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubViewEscapeEffect {
+    /// 子页面未消费该动作，交由外壳执行下一层兜底（如直接关窗或弹确认框）。
+    Unhandled,
+    /// 子页面已自行完成局部消解（如取消快捷键录制、收起调色盘、关闭日志抽屉或发起异步即时冲刷）。
+    Consumed,
+    /// 子页面已取消行内重命名态，需把键盘焦点回收至设置窗口根视图以防失焦误提交。
+    ConsumedFocusShell,
+    /// 子页面已卸载自身二级上下文并请求外壳切回 `Page::Plugins` 插件管理列表。
+    ExitToPluginsPage,
+}
+
+/// 各个设置子域必须遵循的统一守卫契约（仅限 `settings` 模块内部使用）。
+///
+/// 通过将未保存修改检测、浮层/IME 状态探测、`Esc` 局部消解、即时保存冲刷及弃稿回滚抽象为统一接口，
+/// 防止拆分后的 6 个子域在切页、`Esc` 与关闭设置窗口时遗漏保护。
+pub(super) trait SettingsSubView {
+    /// 返回子页面当前的守卫状态快照（用于外壳计算分层 `Esc` 与关窗确认）。
+    fn guard_state(&self) -> SubViewGuardState;
+
+    /// 判断当前子页面是否存在会阻止切页、重置或重载覆盖的未完成编辑。
+    fn has_pending_edits(&self) -> bool;
+
+    /// 判断当前子页面是否持有仍处于打开态的非模态内部弹层（如游离颜色选择器 `Popover`）。
+    fn has_open_overlay(&self, cx: &App) -> bool;
+
+    /// 判断当前子页面内部聚焦输入框是否正处于 IME 组合预编辑态。
+    fn has_composing_input(&self, window: &Window, cx: &App) -> bool;
+
+    /// 尝试消费来自外壳优先栈的局部 `Esc` 回退动作。
+    fn try_handle_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<SettingsShell>,
+    ) -> SubViewEscapeEffect;
+
+    /// 当当前子页面为脏态且支持即时保存策略时，立即取消防抖并落盘后执行 `target`；否则返回 `false`。
+    fn flush_and_close(
+        &mut self,
+        target: FlushTarget,
+        window: &mut Window,
+        cx: &mut Context<SettingsShell>,
+    ) -> bool;
+
+    /// 放弃当前子页面中的所有未保存草稿并恢复已持久化快照。
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<SettingsShell>);
+}
+
+/// 设置窗口外壳向 `escape_context_from_guards` 传入的窗口级输入状态（仅限 `settings::shell` 使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct EscapeWindowInputs {
+    /// 当前是否存在激活的模态对话框或侧边抽屉（`Dialog` / `AlertDialog` / `Sheet`）。
+    pub(super) has_dialog_or_sheet: bool,
+    /// 应用全局延迟弹出栈是否仍有激活弹层（涵盖 `Select` / `DropdownMenu` / `Popover`）。
+    pub(super) in_deferred_overlay: bool,
+    /// 当前聚焦输入框是否处于输入法 IME 组合预编辑态。
+    pub(super) ime_composing: bool,
+    /// 侧栏筛选输入框当前是否持有焦点。
+    pub(super) filter_focused: bool,
+    /// 侧栏筛选输入框当前是否包含非空文本。
+    pub(super) filter_has_text: bool,
+}
+
+/// 设置窗口 `Esc` 分层消解的纯输入快照。
+///
+/// 仅限 `app/src/settings/shell.rs` 决策函数与单元测试构造使用，不耦合 GPUI 窗口或实体句柄。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct SettingsEscapeContext {
+    /// 是否正在录制快捷键（最高优先级：在无模态弹窗时仅取消录制，不关闭窗口）。
+    pub(super) hotkey_recording: bool,
+    /// 当前是否存在激活的模态对话框或侧边抽屉（`Dialog` / `AlertDialog` / `Sheet`）。
+    pub(super) has_dialog_or_sheet: bool,
+    /// 当前是否存在已展开的颜色选择器弹层（`ColorPicker` 使用非失焦自动关闭的 `Popover`）。
+    pub(super) has_open_color_picker: bool,
+    /// 应用全局延迟弹出栈是否仍有激活弹层（涵盖 `Select` / `DropdownMenu` / `Popover`）。
+    pub(super) in_deferred_overlay: bool,
+    /// 当前聚焦输入框是否处于输入法 IME 组合预编辑态。
+    pub(super) ime_composing: bool,
+    /// 是否正在「问 AI」历史栏行内重命名会话标题。
+    pub(super) renaming_assistant: bool,
+    /// 侧栏筛选输入框当前是否持有焦点。
+    pub(super) filter_focused: bool,
+    /// 侧栏筛选输入框当前是否包含非空文本。
+    pub(super) filter_has_text: bool,
+    /// 插件管理页的插件日志抽屉当前是否展开。
+    pub(super) plugin_logs_open: bool,
+    /// 当前激活的设置页面。
+    pub(super) page: Page,
+    /// 是否处于从插件管理页进入的原生 schema 设置子页（`plugin_component_scope.is_some()`）。
+    pub(super) in_plugin_schema_subpage: bool,
+    /// 当前组件设置草稿是否存在尚未落盘的修改。
+    pub(super) dirty: bool,
+    /// 当前组件是否声明为即时保存策略（`CommitPolicy::ImmediateAllowed`）。
+    pub(super) is_immediate: bool,
+    /// 当前组件是否存在未修正的非法颜色手工输入。
+    pub(super) has_invalid_color: bool,
+}
+
+/// 设置窗口 `Esc` 分层消解结果枚举。
+///
+/// 由 `resolve_settings_escape_action` 产出，由 `SettingsShell::handle_close_settings` 消费执行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingsEscapeOutcome {
+    /// 正在录制快捷键：取消录制并消费 `Esc`。
+    ConsumeRecording,
+    /// 输入法处于组合预编辑态：仅消费组字取消，不触发清除/回退/关窗。
+    ConsumeIme,
+    /// 存在框架模态或延迟弹出层（`Dialog` / `Sheet` / `Select` / `DropdownMenu`）：阻塞外层动作，防止穿透关窗。
+    BlockOverlay,
+    /// 存在焦外仍打开的颜色选择器 `Popover`：先收起调色盘弹层，不关闭设置窗。
+    DismissColorPicker,
+    /// 正在行内重命名「问 AI」会话标题：取消重命名并恢复原标题。
+    CancelAssistantRename,
+    /// 侧栏筛选框聚焦且有筛选词：先清空筛选词，不关闭设置窗。
+    ClearFilter,
+    /// 插件日志抽屉处于打开态：先关闭日志抽屉。
+    ClosePluginLogs,
+    /// 处于插件脚本设置页或可安全退出的插件原生 schema 子页：返回插件管理列表。
+    ExitPluginSubpage,
+    /// `Page::Component` 即时保存组件在防抖窗口内且无非法颜色：立即冲刷保存，待落盘成功后关闭设置窗。
+    FlushImmediateAndClose,
+    /// 手动保存组件存在未提交修改或存在非法颜色输入：弹出放弃确认弹窗后再关闭或回退子页。
+    ConfirmDiscardBeforeClose,
+    /// 其余干净态：直接隐藏或关闭设置窗。
+    CloseNow,
+}
+
+/// 放弃未保存草稿二次确认弹窗确认后的目标流向（仅限 `settings::shell` 内部使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscardTarget {
+    /// 放弃修改后隐藏/关闭设置窗口（`Esc` 主窗口关闭、标题栏关闭按钮、`on_window_should_close`）。
+    CloseWindow,
+    /// 放弃修改后退出插件原生 schema 子页并返回插件管理列表（子页内按 `Esc`）。
+    ExitPluginSubpage,
+}
+
+/// 即时保存冲刷请求成功落盘后应当执行的收尾目标（仅限 `settings` 模块内部使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FlushTarget {
+    /// 异步保存确认成功后隐藏或关闭设置窗口。
+    CloseWindow,
+    /// 异步保存确认成功后退出插件原生 schema 设置子页并返回插件列表。
+    ExitPluginSubpage,
+}
+
+/// 异步即时保存回调结束后的视图流向决策（仅限 `settings` 模块内部使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PostFlushAction {
+    /// 保持当前页面/窗口停驻（保存失败、保存期间状态变动或非冲刷保存）。
+    StayOpen,
+    /// 保存成功且仍满足关闭条件：隐藏/关闭设置窗口。
+    HideWindow,
+    /// 保存成功且仍处于插件 schema 子页：退出至插件列表。
+    ExitPluginSubpage,
+}
+
+/// 标题栏关闭按钮或 `Cmd+W` 触发的统一关窗保护决策（仅限 `settings::shell` 使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloseGuardAction {
+    /// 存在待提交手动草稿或非法格式输入：弹出弃稿二次确认对话框。
+    ConfirmDiscard,
+    /// 即时保存组件存在待落盘修改：取消防抖并等待写盘完成后关闭窗口。
+    FlushAndClose,
+    /// 当前处于干净态或非可配置页：直接隐藏/关闭设置窗口。
+    CloseNow,
+}
+
+/// 切页/导航前根据当前子视图守卫状态裁决的阻断类型（决定确认弹窗文案，仅限 `settings::shell` 使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NavigationGuardKind {
+    /// 存在尚未保存的配置草稿修改（可能同时包含非法输入）。
+    UnsavedChanges,
+    /// 草稿本身未偏离已保存值，但输入框中仍残留格式无效的文本（如无效颜色/数字）。
+    InvalidInputOnly,
+}
+
+/// 导航被未保存更改或非法输入拦截后，待用户弹窗确认丢弃再继续执行的目标（仅限 `settings` 模块使用）。
+#[derive(Clone)]
+pub(super) enum PendingNavigation {
+    /// 切换左侧主分类。
+    Category(Category),
+    /// 跳转到指定可配置组件（可选单字段过滤）。
+    Component {
+        component_id: String,
+        field: Option<String>,
+    },
+    /// 切换搜索管道组件类型分组页签。
+    PipelineGroup(String),
+    /// 打开插件管理页中的插件设置（脚本设置页或原生 schema 子页）。
+    PluginSettings(Box<PluginInfo>),
+    /// 在插件原生 schema 子页内切换所属组件页签。
+    PluginScopeComponent(String),
+    /// 退出插件原生 schema 子页并返回插件管理列表。
+    ClosePluginComponentSettings,
+}
+
+/// 设置窗口通知气泡统一去重标记类型（供全设置页各子域配合 `Notification::id1` 共用）。
+pub(super) struct SettingsToastTag;
+
+/// 设置窗口外壳协调器视图（对外以 `SettingsView` 导出）。
+pub struct SettingsShell {
+    /// 内核状态。
+    pub(super) state: Arc<AppState>,
+    /// 宿主窗口出口。
+    pub(super) host: Arc<GpuiHost>,
+    /// 当前设置窗口句柄，用于过滤应用级 `observe_keystrokes` 回调。
+    window_handle: AnyWindowHandle,
+    /// 根视图焦点句柄，用于承载 `SettingsWindow` 上下文并兜底空焦点按键。
+    pub(super) focus_handle: FocusHandle,
+    /// 记录本次按键循环中 `Escape` Capture 阶段是否命中输入法组合态。
+    ime_escape_consumed: bool,
+    /// 全部可配置组件元信息缓存。
+    pub(super) components: Vec<ComponentInfo>,
+    /// 当前侧栏激活分类。
+    pub(super) category: Category,
+    /// 当前右侧展示页面。
+    pub(super) page: Page,
+    /// 侧栏实时筛选输入框。
+    filter_input: Entity<InputState>,
+    /// 侧栏实时筛选关键词。
+    pub(super) filter_query: String,
+    /// 通用 Schema 表单编辑器与搜索管道主从状态（域 1 & 2）。
+    pub(super) form: ComponentForm,
+    /// 模型管理专属页状态（域 7）。
+    pub(super) models: ModelsPage,
+    /// 插件管理与第三方插件脚本设置页状态（域 3）。
+    pub(super) plugins: PluginsPage,
+    /// 「问 AI」双栏页面子视图状态（域 4）。
+    pub(super) assistant: AssistantPage,
+    /// 调试检查器子视图状态（域 5）。
+    pub(super) debug: DebugPage,
+    /// 关于页面子视图状态（域 6）。
+    pub(super) about: AboutPage,
+    /// 视图级订阅句柄。
+    subscriptions: Vec<Subscription>,
+    /// 宿主事件监听任务。
+    _event_task: Task<()>,
+}
+
+impl SettingsShell {
+    /// 创建设置窗口视图，装配 7 个设置子域并订阅宿主事件与筛选输入。
+    ///
+    /// 参数：`state` - 应用内核状态；`host` - GPUI 宿主；`plugin_ui` - 可选脚本宿主；
+    /// `window`/`cx` - GPUI 上下文。
+    /// 返回：初始化完成的 `SettingsShell`。
+    pub fn new(
+        state: Arc<AppState>,
+        host: Arc<GpuiHost>,
+        plugin_ui: Option<Rc<RefCell<PluginUiHost>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let assistant_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(tr(&state, "settings.assistant.placeholder"))
+                .submit_on_enter(true)
+                .auto_grow(1, 5)
+        });
+        let assistant_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(&state, "settings.assistant.searchPlaceholder"))
+        });
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(&state, "settings.filterPlaceholder"))
+        });
+        let assistant = AssistantPage::new(
+            &state.agent_service(),
+            assistant_input,
+            assistant_search_input,
+        );
+        let components = state.get_config_manager().get_all_components();
+        let selected_component = default_component_id(&components);
+
+        let event_receiver = host.subscribe();
+        let event_task = cx.spawn_in(window, async move |this, cx| {
+            let mut receiver = event_receiver;
+            loop {
+                match receiver.recv().await {
+                    Ok(event) => {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.on_host_event(event, window, cx);
+                        });
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!("设置窗口宿主事件积压，跳过 {skipped} 条，触发完整重同步");
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.resync_after_lag(window, cx);
+                        });
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        let form = ComponentForm::new(state.clone());
+        let models = ModelsPage::new(state.clone(), window, cx);
+        let window_handle = window.window_handle();
+        let focus_handle = cx.focus_handle();
+        let mut view = Self {
+            state,
+            host,
+            window_handle,
+            focus_handle,
+            ime_escape_consumed: false,
+            components,
+            category: Category::Core,
+            page: Page::Component,
+            filter_input,
+            filter_query: String::new(),
+            form,
+            models,
+            plugins: PluginsPage::new(plugin_ui),
+            assistant,
+            debug: DebugPage::default(),
+            about: AboutPage::default(),
+            subscriptions: Vec::new(),
+            _event_task: event_task,
+        };
+        view.init_models_subscriptions(window, cx);
+
+        let assistant_subscription = cx.subscribe_in(
+            &view.assistant.input,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.ask_assistant(window, cx);
+                }
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    let has_text = !value.trim().is_empty();
+                    let hits = if has_text {
+                        this.state.agent_service().search_manual(&value, 5)
+                    } else {
+                        Vec::new()
+                    };
+                    if this.assistant.ui.input_has_text != has_text
+                        || this.assistant.ui.direct_jump_hits != hits
+                    {
+                        this.assistant.ui.input_has_text = has_text;
+                        this.assistant.ui.direct_jump_hits = hits;
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        );
+        view.subscriptions.push(assistant_subscription);
+
+        let assistant_search_subscription = cx.subscribe_in(
+            &view.assistant.search_input,
+            window,
+            |this, input, event, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.assistant.ui.search_query = input.read(cx).value().to_string();
+                    this.assistant
+                        .ui
+                        .reload_summaries_from_service(&this.state.agent_service());
+                    cx.notify();
+                }
+            },
+        );
+        view.subscriptions.push(assistant_search_subscription);
+
+        let filter_subscription = cx.subscribe_in(
+            &view.filter_input,
+            window,
+            |this, input, event, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.filter_query = input.read(cx).value().to_string();
+                    if !this.filter_query.trim().is_empty() {
+                        this.form.field_filter = None;
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        view.subscriptions.push(filter_subscription);
+
+        if let Some(component_id) = selected_component {
+            let category = view.category_for_component(&component_id);
+            view.form.selected_component = Some(component_id);
+            view.category = category;
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.load_component(window, cx);
+                });
+            })
+            .detach();
+        }
+
+        view.focus_handle.focus(window, cx);
+
+        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && window.focused(cx).is_none() {
+                this.focus_handle.focus(window, cx);
+            }
+        });
+        view.subscriptions.push(activation_subscription);
+
+        let focus_lost_subscription = cx.on_focus_lost(window, |this, window, cx| {
+            let target = window
+                .focus_lost_restore_target(cx)
+                .unwrap_or_else(|| this.focus_handle.clone());
+            target.focus(window, cx);
+        });
+        view.subscriptions.push(focus_lost_subscription);
+
+        let keystroke_subscription = cx.observe_keystrokes(|this, event, window, cx| {
+            if window.window_handle() != this.window_handle {
+                return;
+            }
+            if should_handle_unfocused_escape(
+                event.action.is_some(),
+                window.focused(cx).is_some(),
+                this.has_active_overlay(window, cx),
+                this.form.is_hotkey_recording(),
+                &event.keystroke.key,
+                event.keystroke.modifiers.modified(),
+            ) {
+                this.handle_close_settings(&CloseSettings, window, cx);
+            }
+        });
+        view.subscriptions.push(keystroke_subscription);
+
+        let weak_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak_close.update(cx, |this, cx| {
+                this.request_close_settings(window, cx);
+            });
+            false
+        });
+
+        view
+    }
+
+    /// 根视图焦点句柄。
+    pub(super) fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    /// 读取当前语言译文。
+    /// 参数：`key` - i18n key。
+    /// 返回：译文；缺失时回退原文。
+    pub(super) fn tr(&self, key: &str) -> String {
+        tr(&self.state, key)
+    }
+
+    /// 当前右侧展示页。
+    pub(super) fn page(&self) -> Page {
+        self.page
+    }
+
+    /// 当前侧栏选中分类。
+    pub(super) fn category(&self) -> Category {
+        self.category
+    }
+
+    /// 侧栏筛选输入框。
+    pub(super) fn filter_input(&self) -> &Entity<InputState> {
+        &self.filter_input
+    }
+
+    /// 当前侧栏筛选关键词。
+    pub(super) fn filter_query(&self) -> &str {
+        &self.filter_query
+    }
+
+    /// 向窗口右上角推送持久化错误通知气泡（不自动隐藏，按 `key` 去重并附带「复制详情」按钮）。
+    ///
+    /// 参数：`key` - 去重标识；`title` - 错误标题；`detail` - 完整错误详情；
+    /// `window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn push_settings_error_toast(
+        &self,
+        key: impl Into<SharedString>,
+        title: &str,
+        detail: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key: SharedString = key.into();
+        let view = cx.entity().downgrade();
+        let action_label = self.tr("settings.copyDetails");
+        let copy_payload = if detail.is_empty() || detail == title {
+            title.to_string()
+        } else {
+            format!("{title}: {detail}")
+        };
+        let btn_id: SharedString = format!("settings-toast-copy-{key}").into();
+        let notification = Notification::error(detail.to_string())
+            .title(title.to_string())
+            .id1::<SettingsToastTag>(key)
+            .autohide(false)
+            .action(move |_, _, cx| {
+                let view = view.clone();
+                let copy_payload = copy_payload.clone();
+                Button::new(btn_id.clone())
+                    .label(action_label.clone())
+                    .outline()
+                    .on_click(cx.listener(move |toast, _, window, cx| {
+                        let _ = view.update(cx, |shell, cx| {
+                            shell.copy_text_with_toast(&copy_payload, "error.copied", window, cx);
+                        });
+                        toast.dismiss(window, cx);
+                    }))
+            });
+        window.push_notification(notification, cx);
+    }
+
+    /// 向窗口右上角推送自动收起的成功通知气泡（按 `key` 去重）。
+    ///
+    /// 参数：`key` - 去重标识；`title` - 可选短标题；`message` - 正文；`window`/`cx` - GPUI 上下文。
+    /// 返回：无。
+    pub(super) fn push_settings_success_toast(
+        &self,
+        key: impl Into<SharedString>,
+        title: Option<&str>,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut note = Notification::success(message).id1::<SettingsToastTag>(key.into());
+        if let Some(title) = title {
+            note = note.title(title.to_string());
+        }
+        window.push_notification(note, cx);
+    }
+
+    /// 向窗口右上角推送自动收起的信息或警告通知气泡（按 `key` 去重）。
+    ///
+    /// 参数：`key` - 去重标识；`warning` - 为 `true` 时使用警告态，否则使用信息态；
+    /// `message` - 提示正文；`window`/`cx` - GPUI 上下文。
+    /// 返回：无。
+    pub(super) fn push_settings_notice_toast(
+        &self,
+        key: impl Into<SharedString>,
+        warning: bool,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let note = if warning {
+            Notification::warning(message)
+        } else {
+            Notification::info(message)
+        }
+        .id1::<SettingsToastTag>(key.into());
+        window.push_notification(note, cx);
+    }
+
+    /// 当前分类中的组件（已按展示优先级稳定排序，且 `candidate-registry-config` 固定置末）。
+    pub(super) fn category_components(&self, category: Category) -> Vec<ComponentInfo> {
+        let mut components: Vec<ComponentInfo> = self
+            .components
+            .iter()
+            .filter(|component| self.category_for_component(&component.component_id) == category)
+            .cloned()
+            .collect();
+        sort_category_components(&mut components);
+        components
+    }
+
+    /// 按组件 id 列表查找对应的组件信息（保持输入顺序）。
+    /// 参数：`ids` - 组件 id 列表。
+    /// 返回：在 `ConfigManager` 中已注册的组件信息列表。
+    pub(super) fn components_by_ids(&self, ids: &[String]) -> Vec<ComponentInfo> {
+        ids.iter()
+            .filter_map(|id| {
+                self.components
+                    .iter()
+                    .find(|component| component.component_id == *id)
+                    .cloned()
+            })
+            .collect()
+    }
+
+    /// 分类显示名。
+    pub(super) fn category_label(&self, category: Category) -> String {
+        self.tr(match category {
+            Category::Core => "settings.sidebar.general",
+            Category::Appearance => "settings.sidebar.appearance",
+            Category::Models => "settings.sidebar.models",
+            Category::Pipeline => "settings.sidebar.pipeline",
+            Category::Plugins => "settings.sidebar.plugins",
+            Category::About => "settings.sidebar.about",
+            Category::Assistant => "settings.sidebar.assistant",
+            Category::Debug => "settings.sidebar.debug",
+        })
+    }
+
+    /// 按当前激活页签返回对应的只读子域守卫契约。
+    fn active_subview(&self) -> &dyn SettingsSubView {
+        match self.page {
+            Page::Component => &self.form,
+            Page::Models => &self.models,
+            Page::Plugins | Page::PluginSettings => &self.plugins,
+            Page::Assistant => &self.assistant,
+            Page::Debug => &self.debug,
+            Page::About => &self.about,
+        }
+    }
+
+    /// 按当前激活页签返回对应的可变子域守卫契约。
+    fn active_subview_mut(&mut self) -> &mut dyn SettingsSubView {
+        match self.page {
+            Page::Component => &mut self.form,
+            Page::Models => &mut self.models,
+            Page::Plugins | Page::PluginSettings => &mut self.plugins,
+            Page::Assistant => &mut self.assistant,
+            Page::Debug => &mut self.debug,
+            Page::About => &mut self.about,
+        }
+    }
+
+    /// 拦截输入法组合态下的 `Escape` 动作。
+    ///
+    /// 在 GPUI `Escape` Capture 阶段（早于 `InputState::escape` 清空 `ime_marked_range` 并调用
+    /// `cx.propagate()`）记录组合态标志，并通过 `cx.defer_in` 在本次事件循环结束后自动复位，
+    /// 确保本次 `Esc` 只取消 IME 组字，不会泄漏触发外层 `CloseSettings`。
+    pub(super) fn capture_input_escape(
+        &mut self,
+        _: &Escape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_composing_input(window, cx) {
+            self.ime_escape_consumed = true;
+            cx.defer_in(window, |this, _, _| {
+                this.ime_escape_consumed = false;
+            });
+        }
+        cx.propagate();
+    }
+
+    /// 响应 `CloseSettings` 动作（绑定 `Esc`），通过 `SettingsSubView` 守卫契约与 7 级优先级栈执行最顶层回退或关闭。
+    pub(super) fn handle_close_settings(
+        &mut self,
+        _: &CloseSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ime_from_escape = std::mem::take(&mut self.ime_escape_consumed);
+        let ime_composing = ime_from_escape || self.has_composing_input(window, cx);
+        let active_guard = self.active_subview().guard_state();
+        let active_has_open_overlay = self.active_subview().has_open_overlay(cx);
+        let plugin_logs_open = self.plugins.guard_state().auxiliary_panel_open;
+        let window_inputs = EscapeWindowInputs {
+            has_dialog_or_sheet: window.has_active_dialog(cx) || window.has_active_sheet(cx),
+            in_deferred_overlay: Self::is_in_deferred_overlay(cx),
+            ime_composing,
+            filter_focused: self.filter_input.focus_handle(cx).is_focused(window),
+            filter_has_text: !self.filter_query.is_empty()
+                || !self.filter_input.read(cx).value().is_empty(),
+        };
+        let ctx = escape_context_from_guards(
+            self.page,
+            active_guard,
+            active_has_open_overlay,
+            plugin_logs_open,
+            window_inputs,
+        );
+        match resolve_settings_escape_action(ctx) {
+            SettingsEscapeOutcome::ClosePluginLogs => {
+                let _ = self.plugins.try_handle_escape(window, cx);
+            }
+            SettingsEscapeOutcome::ConsumeRecording
+            | SettingsEscapeOutcome::DismissColorPicker
+            | SettingsEscapeOutcome::CancelAssistantRename
+            | SettingsEscapeOutcome::ExitPluginSubpage => {
+                let effect = self.active_subview_mut().try_handle_escape(window, cx);
+                match effect {
+                    SubViewEscapeEffect::ConsumedFocusShell => {
+                        self.focus_handle.focus(window, cx);
+                    }
+                    SubViewEscapeEffect::ExitToPluginsPage => {
+                        if self.page == Page::Component {
+                            self.exit_plugin_component_subpage_now(window, cx);
+                        } else {
+                            self.page = Page::Plugins;
+                            self.focus_handle.focus(window, cx);
+                            cx.notify();
+                        }
+                    }
+                    SubViewEscapeEffect::Consumed | SubViewEscapeEffect::Unhandled => {}
+                }
+            }
+            SettingsEscapeOutcome::ConsumeIme | SettingsEscapeOutcome::BlockOverlay => {}
+            SettingsEscapeOutcome::ClearFilter => {
+                self.clear_filter_on_escape(window, cx);
+            }
+            SettingsEscapeOutcome::FlushImmediateAndClose => {
+                let _ =
+                    self.active_subview_mut()
+                        .flush_and_close(FlushTarget::CloseWindow, window, cx);
+            }
+            SettingsEscapeOutcome::ConfirmDiscardBeforeClose => {
+                let target = if self.active_subview().guard_state().in_subpage {
+                    DiscardTarget::ExitPluginSubpage
+                } else {
+                    DiscardTarget::CloseWindow
+                };
+                self.confirm_discard_and_proceed(target, window, cx);
+            }
+            SettingsEscapeOutcome::CloseNow => {
+                self.host.hide_settings_window();
+            }
+        }
+    }
+
+    /// 响应 `CloseSettingsWindow` 动作（macOS `Cmd+W`），跳过 `Esc` 分层回退，直接进入统一关窗保护。
+    pub(super) fn handle_close_settings_window(
+        &mut self,
+        _: &CloseSettingsWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_close_settings(window, cx);
+    }
+
+    /// 统一设置窗关闭入口（供 `TitleBar` 关闭按钮与系统 `on_window_should_close` 共用）。
+    ///
+    /// 若已有活跃弹窗或抽屉则直接跳过，防止重复弹窗；若当前子域存在未保存草稿或非法输入，
+    /// 即时保存组件先取消防抖并等待异步保存确认成功后关闭，手动保存组件或非法输入则弹出三端
+    /// 一致的 `AlertDialog` 确认是否放弃更改；其余干净态直接隐藏/关闭设置窗。
+    pub(super) fn request_close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || window.has_active_sheet(cx) {
+            return;
+        }
+        if self.form.cancel_hotkey_recording() {
+            cx.notify();
+        }
+        self.form.dismiss_open_color_pickers(cx);
+        let guard = self.active_subview().guard_state();
+        match resolve_close_guard(self.page, guard) {
+            CloseGuardAction::ConfirmDiscard => {
+                self.confirm_discard_and_proceed(DiscardTarget::CloseWindow, window, cx);
+            }
+            CloseGuardAction::FlushAndClose => {
+                let _ =
+                    self.active_subview_mut()
+                        .flush_and_close(FlushTarget::CloseWindow, window, cx);
+            }
+            CloseGuardAction::CloseNow => {
+                self.host.hide_settings_window();
+            }
+        }
+    }
+
+    /// 判断应用全局延迟弹出上下文是否处于激活状态（覆盖 `Select` / `DropdownMenu` / `Popover`）。
+    fn is_in_deferred_overlay(cx: &App) -> bool {
+        cx.has_global::<GlobalState>() && GlobalState::is_in_deferred_context(cx)
+    }
+
+    /// 判断当前窗口是否存在活跃浮层（模态弹窗、侧边抽屉、调色盘弹层或 `Select` / `DropdownMenu` 延迟弹层）。
+    fn has_active_overlay(&self, window: &mut Window, cx: &mut App) -> bool {
+        has_any_active_overlay(
+            window.has_active_dialog(cx) || window.has_active_sheet(cx),
+            self.active_subview().has_open_overlay(cx) || self.form.has_open_color_picker(cx),
+            Self::is_in_deferred_overlay(cx),
+        )
+    }
+
+    /// 判断当前设置窗内任一聚焦的 `InputState` / `TextareaState` / `EditorState` 是否处于 IME 组合态。
+    fn has_composing_input(&self, window: &mut Window, cx: &mut App) -> bool {
+        if let Some(focused) = window.focused_input(cx) {
+            let composing = match focused {
+                AnyInputState::Input(input) => input.read(cx).is_composing(),
+                AnyInputState::Textarea(textarea) => textarea.read(cx).is_composing(),
+                AnyInputState::Editor(editor) => editor.read(cx).is_composing(),
+                AnyInputState::Otp(_) => false,
+            };
+            if composing {
+                return true;
+            }
+        }
+        let filter_composing = self.filter_input.focus_handle(cx).is_focused(window)
+            && self.filter_input.read(cx).is_composing();
+        filter_composing
+            || self.active_subview().has_composing_input(window, cx)
+            || self.form.has_composing_input(window, cx)
+            || self.assistant.has_composing_input(window, cx)
+    }
+
+    /// 按 `Esc` 清空侧栏筛选框并保持筛选框原有聚焦状态。
+    fn clear_filter_on_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_input
+            .update(cx, |state, cx| state.clean(window, cx));
+        self.filter_query.clear();
+        cx.notify();
+    }
+
+    /// 弹出三端统一的未保存更改确认对话框，确认后放弃草稿并按目标执行关闭或退出子页。
+    fn confirm_discard_and_proceed(
+        &mut self,
+        target: DiscardTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) || window.has_active_sheet(cx) {
+            return;
+        }
+        let view = cx.entity().downgrade();
+        let title = self.tr("settings.closeConfirm.title");
+        let description = self.tr("settings.closeConfirm.body");
+        let cancel_text = self.tr("settings.closeConfirm.cancel");
+        let ok_text = self.tr("settings.closeConfirm.discard");
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            alert
+                .confirm()
+                .title(title.clone())
+                .description(description.clone())
+                .cancel_text(cancel_text.clone())
+                .ok_text(ok_text.clone())
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.discard_and_finish_close(target, window, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    /// 重置当前子域脏草稿与输入控件状态，然后执行关闭窗口或退出插件子页。
+    fn discard_and_finish_close(
+        &mut self,
+        target: DiscardTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_subview_mut().discard(window, cx);
+        match target {
+            DiscardTarget::CloseWindow => {
+                self.host.hide_settings_window();
+            }
+            DiscardTarget::ExitPluginSubpage => {
+                self.exit_plugin_component_subpage_now(window, cx);
+            }
+        }
+    }
+
+    /// 导航前检查当前子域是否存在未保存修改或非法输入；若被拦截则弹出居中确认弹窗，
+    /// 用户确认放弃后自动恢复草稿并继续执行 `pending` 目标导航。
+    ///
+    /// 参数：`pending` - 确认放弃后继续执行的跳转目标；`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：当前可直接跳转时返回 `true`；已弹出确认弹窗拦截时返回 `false`。
+    pub(super) fn confirm_navigation_or_run(
+        &mut self,
+        pending: PendingNavigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.active_subview().has_pending_edits() {
+            return true;
+        }
+        let guard = self.active_subview().guard_state();
+        if should_flush_immediate_on_navigation(self.page, guard) {
+            self.models_flush_connection_edits(None, window, cx);
+            return true;
+        }
+        let Some(kind) = resolve_navigation_guard(guard) else {
+            return true;
+        };
+        self.confirm_discard_and_navigate(kind, pending, window, cx);
+        false
+    }
+
+    /// 弹出居中危险态确认框，确认后放弃当前子域草稿并执行待跳转导航。
+    fn confirm_discard_and_navigate(
+        &mut self,
+        kind: NavigationGuardKind,
+        pending: PendingNavigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) || window.has_active_sheet(cx) {
+            return;
+        }
+        let (title_key, body_key) = match kind {
+            NavigationGuardKind::UnsavedChanges => {
+                ("settings.navConfirm.title", "settings.navConfirm.body")
+            }
+            NavigationGuardKind::InvalidInputOnly => (
+                "settings.navConfirm.invalidTitle",
+                "settings.navConfirm.invalidBody",
+            ),
+        };
+        let view = cx.entity().downgrade();
+        let title = self.tr(title_key);
+        let description = self.tr(body_key);
+        let cancel_text = self.tr("settings.cancel");
+        let ok_text = self.tr("settings.navConfirm.discard");
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            let pending = pending.clone();
+            alert
+                .confirm()
+                .centered()
+                .title(title.clone())
+                .description(description.clone())
+                .cancel_text(cancel_text.clone())
+                .ok_text(ok_text.clone())
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.active_subview_mut().discard(window, cx);
+                        // 防止磁盘已落盘的异常历史值在重载后重新触发非法标记导致无法离开当前页。
+                        this.form.invalid_fields.clear();
+                        this.execute_pending_navigation(pending.clone(), window, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    /// 在放弃当前页未保存草稿后继续完成被拦截的导航目标。
+    fn execute_pending_navigation(
+        &mut self,
+        pending: PendingNavigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match pending {
+            PendingNavigation::Category(category) => self.select_category(category, window, cx),
+            PendingNavigation::Component {
+                component_id,
+                field,
+            } => self.select_component(&component_id, field, window, cx),
+            PendingNavigation::PipelineGroup(group) => {
+                self.set_pipeline_group(&group, window, cx);
+            }
+            PendingNavigation::PluginSettings(plugin) => {
+                self.open_plugin_settings(*plugin, window, cx);
+            }
+            PendingNavigation::PluginScopeComponent(component_id) => {
+                self.select_plugin_scope_component(&component_id, window, cx);
+            }
+            PendingNavigation::ClosePluginComponentSettings => {
+                self.close_plugin_component_settings(window, cx);
+            }
+        }
+    }
+
+    /// 清除当前单字段定位过滤，恢复显示组件全部设置项。
+    pub(super) fn clear_field_filter(&mut self, cx: &mut Context<Self>) {
+        if self.form.field_filter.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 返回当前生效的单字段定位过滤键。
+    pub(super) fn field_filter(&self) -> Option<&str> {
+        self.form.field_filter.as_deref()
+    }
+
+    /// 供 AI 助手主动跳转非组件类顶层页面（`"models"` / `"plugins"` / `"about"` / `"debug"`）。
+    ///
+    /// 参数：`page` - 白名单页面标识；`window`/`cx` - GPUI 上下文。
+    /// 返回：无。
+    pub(super) fn navigate_to_page_id(
+        &mut self,
+        page: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let category = match page {
+            "models" => Category::Models,
+            "plugins" => Category::Plugins,
+            "about" => Category::About,
+            "debug" if self.state.is_debug_mode() => Category::Debug,
+            _ => return,
+        };
+        self.select_category(category, window, cx);
+    }
+
+    /// 切换左侧分类导航。
+    pub(super) fn select_category(
+        &mut self,
+        category: Category,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if category == self.category && category != Category::Plugins {
+            if self.form.field_filter.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        if !self.confirm_navigation_or_run(PendingNavigation::Category(category), window, cx) {
+            return;
+        }
+        self.release_plugin_settings_view();
+        self.form.plugin_component_scope = None;
+        self.form.cancel_hotkey_recording();
+        self.assistant.renaming = None;
+        self.category = category;
+        self.form.field_filter = None;
+        match category {
+            Category::Models => {
+                self.page = Page::Models;
+                self.models_sync_if_idle(window, cx);
+            }
+            Category::Plugins => {
+                self.page = Page::Plugins;
+                self.reload_plugins(cx);
+            }
+            Category::About => {
+                self.page = Page::About;
+            }
+            Category::Assistant => {
+                self.page = Page::Assistant;
+                self.assistant
+                    .ui
+                    .reload_from_service(&self.state.agent_service(), false);
+                if self.assistant.ui.active.is_some() && self.assistant.ui.follow_bottom {
+                    self.scroll_assistant_to_bottom();
+                }
+            }
+            Category::Debug => {
+                self.page = Page::Debug;
+                self.refresh_inspector(cx);
+            }
+            _ => {
+                self.page = Page::Component;
+                if let Some(component) = self.category_components(category).first() {
+                    let id = component.component_id.clone();
+                    self.form.selected_component = Some(id);
+                    self.load_component(window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 选择可配置组件（来自页签、搜索管道或 AI 引用/主动跳转）。
+    pub(super) fn select_component(
+        &mut self,
+        component_id: &str,
+        field: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.form.selected_component.as_deref() == Some(component_id)
+            && self.page == Page::Component
+        {
+            if field.is_some() && !self.filter_query.is_empty() {
+                self.filter_query.clear();
+                self.filter_input
+                    .update(cx, |state, cx| state.clean(window, cx));
+            }
+            self.form.field_filter = field;
+            cx.notify();
+            return;
+        }
+        let target_category = self.category_for_component(component_id);
+        if target_category == Category::Models {
+            self.select_category(Category::Models, window, cx);
+            return;
+        }
+        if target_category == Category::Plugins {
+            let config = self.state.get_config_manager();
+            let owning_plugin = self
+                .state
+                .get_plugin_manager()
+                .list_plugins(config.as_ref(), self.state.get_session_dispatcher())
+                .into_iter()
+                .find(|plugin| {
+                    plugin.plugin_id == component_id
+                        || plugin.component_ids.iter().any(|cid| cid == component_id)
+                });
+            if let Some(plugin) = owning_plugin {
+                let has_script_settings = plugin.kind == PluginKind::ThirdParty
+                    && self
+                        .state
+                        .get_plugin_manager()
+                        .get_manifest(&plugin.plugin_id)
+                        .and_then(|manifest| manifest.ui)
+                        .and_then(|ui| ui.settings_entry)
+                        .filter(|entry| !entry.trim().is_empty())
+                        .is_some();
+                if has_script_settings && field.is_none() {
+                    self.open_plugin_settings(plugin, window, cx);
+                    return;
+                }
+                if !self.confirm_navigation_or_run(
+                    PendingNavigation::Component {
+                        component_id: component_id.to_string(),
+                        field: field.clone(),
+                    },
+                    window,
+                    cx,
+                ) {
+                    return;
+                }
+                if field.is_some() && !self.filter_query.is_empty() {
+                    self.filter_query.clear();
+                    self.filter_input
+                        .update(cx, |state, cx| state.clean(window, cx));
+                }
+                self.release_plugin_settings_view();
+                self.form.cancel_hotkey_recording();
+                self.assistant.renaming = None;
+                let config = self.state.get_config_manager();
+                let mut scoped_ids: Vec<String> = plugin
+                    .component_ids
+                    .iter()
+                    .filter(|id| {
+                        config
+                            .get_component_schema(id)
+                            .is_some_and(|schema| !schema.contribution.properties.is_empty())
+                    })
+                    .cloned()
+                    .collect();
+                if !scoped_ids.iter().any(|id| id == component_id) {
+                    scoped_ids.push(component_id.to_string());
+                }
+                self.form.plugin_component_scope = Some(PluginComponentScope {
+                    plugin_id: plugin.plugin_id,
+                    name: self.tr(&plugin.name),
+                    component_ids: scoped_ids,
+                });
+                self.category = Category::Plugins;
+                self.form.selected_component = Some(component_id.to_string());
+                self.page = Page::Component;
+                self.load_component(window, cx);
+                self.form.field_filter = field;
+                cx.notify();
+                return;
+            }
+        }
+        if !self.confirm_navigation_or_run(
+            PendingNavigation::Component {
+                component_id: component_id.to_string(),
+                field: field.clone(),
+            },
+            window,
+            cx,
+        ) {
+            return;
+        }
+        if field.is_some() && !self.filter_query.is_empty() {
+            self.filter_query.clear();
+            self.filter_input
+                .update(cx, |state, cx| state.clean(window, cx));
+        }
+        self.release_plugin_settings_view();
+        self.form.plugin_component_scope = None;
+        self.form.cancel_hotkey_recording();
+        self.assistant.renaming = None;
+        self.form.selected_component = Some(component_id.to_string());
+        self.category = target_category;
+        if self.category == Category::Plugins {
+            let name = self
+                .components
+                .iter()
+                .find(|component| component.component_id == component_id)
+                .map(|component| self.tr(&component.component_name))
+                .unwrap_or_else(|| component_id.to_string());
+            self.form.plugin_component_scope = Some(PluginComponentScope {
+                plugin_id: component_id.to_string(),
+                name,
+                component_ids: vec![component_id.to_string()],
+            });
+        }
+        if self.category == Category::Pipeline {
+            if let Some(component) = self
+                .components
+                .iter()
+                .find(|component| component.component_id == component_id)
+            {
+                self.form.pipeline_group = pipeline_type_key(&component.component_type).to_string();
+            }
+        }
+        self.page = Page::Component;
+        self.load_component(window, cx);
+        self.form.field_filter = field;
+        cx.notify();
+    }
+
+    /// 跳转到助手引用指向的设置位置。
+    /// 参数：`reference` - 引用；`window`/`cx` - GPUI 上下文。
+    /// 返回：无；空字段 key 时只打开组件。
+    pub(super) fn jump_to_reference(
+        &mut self,
+        reference: &AgentReference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let field = (!reference.field_key.is_empty()).then(|| reference.field_key.clone());
+        self.select_component(&reference.component_id, field, window, cx);
+    }
+
+    /// 复制文本到系统剪贴板并通过成功气泡反馈；写入失败时弹常驻错误通知。
+    ///
+    /// 参数：`text` - 待复制文本；`success_key` - 成功提示文案 key；`window`/`cx` - GPUI 上下文。
+    /// 返回：无。
+    pub(super) fn copy_text_with_toast(
+        &self,
+        text: &str,
+        success_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.write_clipboard_text_async(text, Some(success_key.to_string()), window, cx);
+    }
+
+    /// 静默复制文本到系统剪贴板（供按钮自带行内成功态的控件使用）；仅写入失败时弹常驻错误通知。
+    ///
+    /// 参数：`text` - 待复制文本；`window`/`cx` - GPUI 上下文。
+    /// 返回：无。
+    pub(super) fn copy_text_quiet(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.write_clipboard_text_async(text, None, window, cx);
+    }
+
+    /// 经后台线程池写入系统剪贴板并回传结果，确保错误可观测且不污染标题栏。
+    fn write_clipboard_text_async(
+        &self,
+        text: &str,
+        success_key: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_api = self.state.get_host_api();
+        let text = text.to_string();
+        let (sender, receiver) = oneshot::channel();
+        runtime::spawn_blocking(move || {
+            let result = host_api
+                .write_clipboard_text(&text)
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok(())) => {
+                    if let Some(key) = success_key.as_deref() {
+                        this.push_settings_success_toast(
+                            "clipboard",
+                            None,
+                            this.tr(key),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(error = %error, "写入系统剪贴板失败");
+                    let title = this.tr("settings.assistant.copyFailed");
+                    this.push_settings_error_toast("clipboard-err", &title, &error, window, cx);
+                }
+                Err(_) => {
+                    let title = this.tr("settings.assistant.copyFailed");
+                    this.push_settings_error_toast("clipboard-err", &title, &title, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 读取当前持久化主题模式（`system` / `light` / `dark`）。
+    pub(super) fn current_theme_mode(&self) -> String {
+        read_theme_mode(&self.state.get_config_manager())
+    }
+
+    /// 从侧栏快捷切换器更新主题模式并立即同步双窗，不破坏 `appearance-config` 中其他未保存编辑。
+    pub(super) fn set_theme_mode(
+        &mut self,
+        mode: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = normalize_theme_mode(mode);
+        let config = self.state.get_config_manager();
+        let state = self.state.clone();
+        let host = self.host.clone();
+        let mode_for_write = normalized.clone();
+        let (sender, receiver) = oneshot::channel();
+        runtime::spawn(async move {
+            let result = persist_theme_mode(&config, &mode_for_write).await;
+            let _ = sender.send(result);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(Ok(())) => {
+                        if let Some(dirty) = sync_theme_field_in_buffers(
+                            this.form.selected_component.as_deref(),
+                            &mut this.form.draft,
+                            &mut this.form.saved,
+                            &normalized,
+                        ) {
+                            this.form.dirty = dirty;
+                        }
+                        theme::apply_global_theme(&state, &host, cx);
+                    }
+                    Ok(Err(error)) => {
+                        let title = this.tr("settings.saveFailed");
+                        this.push_settings_error_toast("theme-save", &title, &error, window, cx);
+                    }
+                    Err(_) => {
+                        let title = this.tr("settings.saveFailed");
+                        this.push_settings_error_toast("theme-save", &title, &title, window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 按组件 id 归类。
+    pub(super) fn category_for_component(&self, component_id: &str) -> Category {
+        if matches!(component_id, APPEARANCE_CONFIG_ID | "icon-override-config") {
+            return Category::Appearance;
+        }
+        if component_id == MODEL_CONFIG_ID {
+            return Category::Models;
+        }
+        let Some(component) = self
+            .components
+            .iter()
+            .find(|component| component.component_id == component_id)
+        else {
+            return Category::Core;
+        };
+        match component.component_type {
+            ComponentType::DataSource
+            | ComponentType::KeywordOptimizer
+            | ComponentType::KeywordInjector
+            | ComponentType::SearchEngine
+            | ComponentType::ScoreBooster
+            | ComponentType::ActionExecutor
+            | ComponentType::BiasRule
+            | ComponentType::ExclusionRule => Category::Pipeline,
+            ComponentType::Core => Category::Core,
+            ComponentType::Plugin => Category::Plugins,
+        }
+    }
+
+    /// 消费宿主事件。
+    fn on_host_event(&mut self, event: HostEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            HostEvent::ConfigChanged { component_id, .. } => {
+                if component_id == APPEARANCE_CONFIG_ID {
+                    theme::apply_global_theme(&self.state, &self.host, cx);
+                }
+                if matches!(
+                    component_id.as_str(),
+                    MODEL_CONFIG_ID | HELP_AGENT_CONFIG_ID
+                ) {
+                    // 模型清单或助手模型变更后，动态下拉选项与问 AI 模型提示条需同步刷新。
+                    self.form.data_options.clear();
+                    self.form.data_options_attempted.clear();
+                    if component_id == MODEL_CONFIG_ID {
+                        self.models_on_external_config_changed(window, cx);
+                    }
+                    cx.notify();
+                }
+                if component_id == SMART_TRIGGER_CONFIG_ID {
+                    cx.notify();
+                }
+                if self.form.selected_component.as_deref() == Some(component_id.as_str()) {
+                    if !self.form.has_pending_edits() {
+                        self.load_component(window, cx);
+                    } else if component_id == WINDOW_BEHAVIOR_CONFIG_ID {
+                        if let Some(latest) = self
+                            .state
+                            .get_config_manager()
+                            .get_settings(WINDOW_BEHAVIOR_CONFIG_ID)
+                        {
+                            if let Some(dirty) = sync_window_position_in_buffers(
+                                self.form.selected_component.as_deref(),
+                                &mut self.form.draft,
+                                &mut self.form.saved,
+                                &latest,
+                            ) {
+                                self.form.dirty = dirty;
+                                for key in ["window_position_x", "window_position_y"] {
+                                    if let (Some(val), Some(input)) =
+                                        (latest.get(key), self.form.inputs.get(key).cloned())
+                                    {
+                                        let text = value_text(val);
+                                        input.update(cx, |state, cx| {
+                                            state.set_value(text, window, cx);
+                                        });
+                                    }
+                                }
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+                if let Some(state) = &self.plugins.plugin_settings {
+                    if self.plugin_owns_component(&state.plugin_id, &component_id) {
+                        if let Some(view) = &state.view {
+                            view.refresh(cx);
+                        }
+                    }
+                }
+                self.components = self.state.get_config_manager().get_all_components();
+            }
+            HostEvent::SystemThemeChanged => {
+                theme::apply_global_theme(&self.state, &self.host, cx);
+                cx.notify();
+            }
+            HostEvent::ApplySettingsWindowVisibility(true) => {
+                window.activate_window();
+                if window.focused(cx).is_none() {
+                    self.focus_handle.focus(window, cx);
+                }
+            }
+            HostEvent::ApplySettingsWindowVisibility(false) => {
+                tracing::info!("ApplySettingsWindowVisibility(false): remove_window");
+                self.release_plugin_settings_view();
+                self.host.mark_settings_window_closed();
+                window.remove_window();
+            }
+            HostEvent::ApplyMainWindowVisibility(_) | HostEvent::MainWindowShown => {}
+            HostEvent::PluginInstalled { plugin_id, .. } => {
+                self.components = self.state.get_config_manager().get_all_components();
+                self.reload_active_plugin_settings(&plugin_id, window, cx);
+                if self.page == Page::Plugins {
+                    self.reload_plugins(cx);
+                }
+            }
+            HostEvent::PluginUninstalled { plugin_id } => {
+                if self
+                    .plugins
+                    .plugin_settings
+                    .as_ref()
+                    .is_some_and(|state| state.plugin_id == plugin_id)
+                {
+                    self.close_plugin_settings(cx);
+                }
+                if let Some(plugin_ui) = &self.plugins.plugin_ui {
+                    plugin_ui.borrow_mut().unload_plugin(&plugin_id);
+                }
+                if self
+                    .form
+                    .plugin_component_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.plugin_id == plugin_id)
+                {
+                    self.form.clear_plugin_subpage_state();
+                    self.page = Page::Plugins;
+                }
+                self.components = self.state.get_config_manager().get_all_components();
+                if self.page == Page::Plugins {
+                    self.reload_plugins(cx);
+                }
+            }
+            HostEvent::PluginStateChanged {
+                plugin_id,
+                state,
+                enabled,
+            } => {
+                if state != PluginRuntimeState::Running || !enabled {
+                    if self
+                        .plugins
+                        .plugin_settings
+                        .as_ref()
+                        .is_some_and(|active| active.plugin_id == plugin_id)
+                    {
+                        self.close_plugin_settings(cx);
+                        window.push_notification(
+                            Notification::warning(
+                                self.tr("settings.thirdPartyPlugins.settingsClosedUnavailable"),
+                            ),
+                            cx,
+                        );
+                    }
+                    if let Some(plugin_ui) = &self.plugins.plugin_ui {
+                        plugin_ui.borrow_mut().unload_plugin(&plugin_id);
+                    }
+                }
+                self.components = self.state.get_config_manager().get_all_components();
+                self.reload_plugins(cx);
+            }
+            HostEvent::PluginToast {
+                surface: Surface::Settings,
+                plugin_id,
+                message,
+            } => {
+                if self
+                    .plugins
+                    .plugin_settings
+                    .as_ref()
+                    .is_some_and(|active| active.plugin_id == plugin_id)
+                {
+                    window.push_notification(Notification::info(message), cx);
+                }
+            }
+            HostEvent::PluginToast { .. } => {}
+            HostEvent::InspectorStateUpdated if self.page == Page::Debug => {
+                self.refresh_inspector(cx);
+            }
+            HostEvent::InspectorStateUpdated => {}
+            _ => {}
+        }
+    }
+
+    /// 宿主广播通道发生 `Lagged` 丢包后执行全量重同步：
+    /// 重同步主题、全量刷新组件列表、刷新插件与检查器快照，并在无未保存编辑时重载当前组件草稿。
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    fn resync_after_lag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        theme::apply_global_theme(&self.state, &self.host, cx);
+        self.components = self.state.get_config_manager().get_all_components();
+        self.reload_plugins(cx);
+        if let Some(active) = self.plugins.plugin_settings.as_ref() {
+            let active_id = active.plugin_id.as_str();
+            let still_running = self.plugins.plugins.iter().any(|plugin| {
+                plugin.plugin_id == active_id
+                    && plugin.enabled
+                    && plugin.state == PluginRuntimeState::Running
+            });
+            if !still_running {
+                self.close_plugin_settings(cx);
+                window.push_notification(
+                    Notification::warning(
+                        self.tr("settings.thirdPartyPlugins.settingsClosedUnavailable"),
+                    ),
+                    cx,
+                );
+            }
+        }
+        if let Some(scope) = self.form.plugin_component_scope.as_ref() {
+            let plugin_exists = self
+                .plugins
+                .plugins
+                .iter()
+                .any(|plugin| plugin.plugin_id == scope.plugin_id);
+            if !plugin_exists {
+                self.form.clear_plugin_subpage_state();
+                self.page = Page::Plugins;
+            }
+        }
+        self.form.data_options.clear();
+        self.form.data_options_attempted.clear();
+        self.models_on_external_config_changed(window, cx);
+        if self.form.selected_component.is_some() && !self.form.has_pending_edits() {
+            self.load_component(window, cx);
+        }
+        self.refresh_inspector(cx);
+        cx.notify();
+    }
+
+    /// 一体化客户端标题栏（纯粹窗口 Chrome：仅承载标题与原生窗口控制区）。
+    fn render_titlebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let title = format!("Hare · {}", self.tr("settings.title"));
+        TitleBar::new()
+            .bg(cx.theme().title_bar)
+            .border_b_1()
+            .border_color(cx.theme().title_bar_border)
+            .on_close_window(cx.listener(|this, _, window, cx| {
+                this.request_close_settings(window, cx);
+            }))
+            .child(
+                h_flex().flex_1().min_w_0().items_center().child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().foreground)
+                        .child(title),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// 左侧分类栏（14rem）：内置清空的实时筛选框、三组导航与底部三态主题分段切换。
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .w_56()
+            .flex_shrink_0()
+            .h_full()
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
+            .bg(cx.theme().sidebar)
+            .child(
+                div().px_3().pt_3().pb_2().child(
+                    Input::new(self.filter_input())
+                        .small()
+                        .cleanable(true)
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .small()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .w_full(),
+                ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .px_2()
+                    .py_1()
+                    .overflow_y_scrollbar()
+                    .id("settings-sidebar-scroll")
+                    .child(self.render_categories(cx)),
+            )
+            .child(self.render_theme_switcher(cx))
+            .into_any_element()
+    }
+
+    /// 分类分组列表。
+    fn render_categories(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = v_flex().gap_0p5();
+        list = list.child(self.render_sidebar_group_label("settings.sidebar.groupCore", false, cx));
+        for category in [
+            Category::Core,
+            Category::Appearance,
+            Category::Models,
+            Category::Pipeline,
+        ] {
+            list = list.child(self.render_category_item(category, cx));
+        }
+
+        list = list.child(self.render_sidebar_group_label(
+            "settings.sidebar.groupExtensions",
+            true,
+            cx,
+        ));
+        // 扩展分组：当前展示插件管理，插件市场等扩展页直接挂载回此分组。
+        list = list.child(self.render_category_item(Category::Plugins, cx));
+
+        list =
+            list.child(self.render_sidebar_group_label("settings.sidebar.groupSystem", true, cx));
+        list = list.child(self.render_category_item(Category::Assistant, cx));
+        if self.debug_enabled() {
+            list = list.child(self.render_category_item(Category::Debug, cx));
+        }
+        list = list.child(self.render_category_item(Category::About, cx));
+        list.into_any_element()
+    }
+
+    /// 侧栏分组小标。
+    fn render_sidebar_group_label(
+        &self,
+        key: &str,
+        spaced: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .px_2p5()
+            .when(spaced, |this| this.pt_3())
+            .when(!spaced, |this| this.pt_1())
+            .pb_1()
+            .text_xs()
+            .font_semibold()
+            .text_color(cx.theme().muted_foreground)
+            .child(self.tr(key))
+            .into_any_element()
+    }
+
+    /// 单个分类导航项（纯中性灰选中底，无装饰色条）。
+    fn render_category_item(&self, category: Category, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.category() == category;
+        let label = self.category_label(category);
+        let icon = category_icon(category);
+        h_flex()
+            .id(("settings-category", category as u8 as usize))
+            .h_8()
+            .px_2p5()
+            .gap_2()
+            .items_center()
+            .rounded(cx.theme().radius)
+            .text_sm()
+            .when(selected, |this| {
+                this.bg(cx.theme().sidebar_accent)
+                    .text_color(cx.theme().sidebar_accent_foreground)
+                    .font_semibold()
+            })
+            .when(!selected, |this| {
+                this.text_color(cx.theme().muted_foreground).hover(|style| {
+                    style
+                        .bg(cx.theme().list_hover)
+                        .text_color(cx.theme().foreground)
+                })
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_category(category, window, cx);
+            }))
+            .child(Icon::new(icon).size_4())
+            .child(div().min_w_0().truncate().child(label))
+            .into_any_element()
+    }
+
+    /// 侧栏底部三态主题快捷切换条（使用标准 `TabBar::segmented`）。
+    fn render_theme_switcher(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.current_theme_mode();
+        const MODE_KEYS: [&str; 3] = ["system", "light", "dark"];
+        let labels = [
+            self.tr("settings.themeShort.system"),
+            self.tr("settings.themeShort.light"),
+            self.tr("settings.themeShort.dark"),
+        ];
+        let selected_ix = MODE_KEYS
+            .iter()
+            .position(|mode| *mode == current)
+            .unwrap_or(0);
+
+        div()
+            .p_3()
+            .border_t_1()
+            .border_color(cx.theme().sidebar_border)
+            .child(
+                TabBar::new("sidebar-theme-switcher")
+                    .segmented()
+                    .w_full()
+                    .selected_index(selected_ix)
+                    .children(labels.into_iter().map(|label| {
+                        Tab::new()
+                            .flex_1()
+                            .aria_label(label.clone())
+                            .child(div().text_xs().child(label))
+                    }))
+                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                        if let Some(mode) = MODE_KEYS.get(*ix) {
+                            this.set_theme_mode(mode, window, cx);
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// 右侧内容区（含底部脏状态吸附操作条）。
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let pipeline = self.page() == Page::Component && self.category() == Category::Pipeline;
+        let full_height_page = matches!(
+            self.page(),
+            Page::Component | Page::Models | Page::Assistant | Page::PluginSettings
+        );
+        let show_dirty_bar = self.should_show_dirty_bar();
+
+        let scroll_key = match self.page() {
+            Page::Component => format!("component-{}", self.selected_component().unwrap_or("none")),
+            Page::Models => "models".to_string(),
+            Page::Plugins => "plugins".to_string(),
+            Page::PluginSettings => "plugin-settings".to_string(),
+            Page::About => "about".to_string(),
+            Page::Assistant => "assistant".to_string(),
+            Page::Debug => "debug".to_string(),
+        };
+        let page_body = match self.page() {
+            Page::Component if pipeline => self.render_pipeline(window, cx),
+            Page::Component => self.render_component_page(window, cx),
+            Page::Models => self.render_models(window, cx),
+            Page::Plugins => self.render_plugins(cx),
+            Page::PluginSettings => self.render_plugin_settings(cx),
+            Page::About => self.render_about(cx),
+            Page::Assistant => self.render_assistant(cx),
+            Page::Debug => self.render_debug(cx),
+        };
+        let body_container: AnyElement = if full_height_page {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(page_body)
+                .into_any_element()
+        } else {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .id(format!("settings-page-scroll-{scroll_key}"))
+                .child(page_body)
+                .into_any_element()
+        };
+
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .bg(cx.theme().background)
+            .child(body_container)
+            .when(show_dirty_bar, |this| this.child(self.render_dirty_bar(cx)))
+            .into_any_element()
+    }
+
+    /// 底部脏状态吸附保存条（手动保存组件有未保存修改，或存在未修正的非法颜色输入时出现）。
+    fn render_dirty_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .flex_shrink_0()
+            .px_6()
+            .py_3()
+            .gap_3()
+            .items_center()
+            .bg(cx.theme().secondary)
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex_1()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.tr("settings.unsavedIndicator")),
+            )
+            .child(
+                Button::new("settings-discard")
+                    .label(self.tr("settings.discard"))
+                    .outline()
+                    .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx))),
+            )
+            .child(
+                Button::new("settings-save")
+                    .label(self.tr("settings.save"))
+                    .primary()
+                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for SettingsShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("settings-root")
+            .key_context(SETTINGS_KEY_CONTEXT)
+            .track_focus(self.focus_handle())
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .capture_key_down(cx.listener(Self::handle_hotkey_key))
+            .capture_action(cx.listener(Self::capture_input_escape))
+            .on_action(cx.listener(Self::handle_close_settings))
+            .on_action(cx.listener(Self::handle_close_settings_window))
+            .child(self.render_titlebar(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .child(self.render_sidebar(cx))
+                    .child(self.render_content(window, cx)),
+            )
+    }
+}
+
+impl Drop for SettingsShell {
+    fn drop(&mut self) {
+        self.plugins.release_script_view();
+    }
+}
+
+/// 侧栏分类图标。
+fn category_icon(category: Category) -> IconName {
+    match category {
+        Category::Core => IconName::Settings,
+        Category::Appearance => IconName::Palette,
+        Category::Models => IconName::Cpu,
+        Category::Pipeline => IconName::Search,
+        Category::Plugins => IconName::LayoutDashboard,
+        Category::About => IconName::Info,
+        Category::Assistant => IconName::Bot,
+        Category::Debug => IconName::Inspector,
+    }
+}
+
+/// 由 `SettingsSubView` 守卫状态、激活弹层与窗口级状态组合构造纯 `SettingsEscapeContext` 快照。
+///
+/// 参数：
+/// - `page` - 当前页面路由；
+/// - `active_guard` - 当前激活子视图上报的守卫状态；
+/// - `active_has_open_overlay` - 当前激活子视图是否持有展开弹层；
+/// - `plugin_logs_open` - 插件日志抽屉是否打开；
+/// - `window` - 窗口级弹窗、延迟栈、IME 与侧栏筛选状态。
+pub(super) fn escape_context_from_guards(
+    page: Page,
+    active_guard: SubViewGuardState,
+    active_has_open_overlay: bool,
+    plugin_logs_open: bool,
+    window: EscapeWindowInputs,
+) -> SettingsEscapeContext {
+    SettingsEscapeContext {
+        hotkey_recording: active_guard.hotkey_recording,
+        has_dialog_or_sheet: window.has_dialog_or_sheet,
+        has_open_color_picker: active_has_open_overlay,
+        in_deferred_overlay: window.in_deferred_overlay,
+        ime_composing: window.ime_composing,
+        renaming_assistant: active_guard.inline_editing,
+        filter_focused: window.filter_focused,
+        filter_has_text: window.filter_has_text,
+        plugin_logs_open: active_guard.auxiliary_panel_open || plugin_logs_open,
+        page,
+        in_plugin_schema_subpage: active_guard.in_subpage,
+        dirty: active_guard.dirty,
+        is_immediate: active_guard.is_immediate,
+        has_invalid_color: active_guard.has_invalid_input,
+    }
+}
+
+/// 结合子视图守卫状态裁决标题栏关闭按钮 / `Cmd+W` 的关窗动作。
+///
+/// 参数：`page` - 当前设置页；`guard` - 当前激活子视图守卫快照。
+/// 返回：对应的 `CloseGuardAction`。
+pub(super) fn resolve_close_guard(page: Page, guard: SubViewGuardState) -> CloseGuardAction {
+    if matches!(page, Page::Component | Page::Models) {
+        if guard.has_invalid_input || (guard.dirty && !guard.is_immediate) {
+            return CloseGuardAction::ConfirmDiscard;
+        }
+        if guard.dirty && guard.is_immediate {
+            return CloseGuardAction::FlushAndClose;
+        }
+    }
+    CloseGuardAction::CloseNow
+}
+
+/// 判断切页导航时是否应直接即时冲刷并放行跳转（不弹丢弃确认框）。
+///
+/// 仅用于 `Page::Models` 的即时防抖连接输入；其他页面走 `resolve_navigation_guard`。
+pub(super) fn should_flush_immediate_on_navigation(page: Page, guard: SubViewGuardState) -> bool {
+    page == Page::Models && guard.dirty && guard.is_immediate && !guard.has_invalid_input
+}
+
+/// 基于子视图守卫快照裁决切页/导航是否需要弹窗确认丢弃（允许直接跳转时返回 `None`）。
+///
+/// 参数：`guard` - 当前激活子视图守卫快照。
+/// 返回：存在未保存草稿返回 `Some(UnsavedChanges)`；仅存在非法格式输入返回 `Some(InvalidInputOnly)`；干净态返回 `None`。
+pub(super) fn resolve_navigation_guard(guard: SubViewGuardState) -> Option<NavigationGuardKind> {
+    if guard.dirty {
+        Some(NavigationGuardKind::UnsavedChanges)
+    } else if guard.has_invalid_input {
+        Some(NavigationGuardKind::InvalidInputOnly)
+    } else {
+        None
+    }
+}
+
+/// 统一判断当前是否存在任意激活浮层（模态对话框/抽屉、调色盘弹层或 `Select` / `DropdownMenu` 延迟弹层）。
+pub(super) fn has_any_active_overlay(
+    has_dialog_or_sheet: bool,
+    has_open_color_picker: bool,
+    in_deferred_overlay: bool,
+) -> bool {
+    has_dialog_or_sheet || has_open_color_picker || in_deferred_overlay
+}
+
+/// 根据异步即时保存回调的落盘结果与视图当前状态，裁决是否继续隐藏设置窗或退出插件子页。
+///
+/// 参数：
+/// - `save_succeeded`：`apply_settings` 是否返回 `Ok(())`；
+/// - `same_component`：视图是否仍停留在同一设置组件与组件页；
+/// - `revision_matches`：异步等待期间是否未发生新编辑或新冲刷（`immediate_revision` 一致）；
+/// - `clean_after_save`：更新 `saved` 后草稿是否已干净且无非法颜色；
+/// - `in_plugin_schema_subpage`：是否处于插件原生 schema 子页上下文；
+/// - `target`：本次保存是否由关窗/退出子页冲刷发起。
+pub(super) fn resolve_post_flush_action(
+    save_succeeded: bool,
+    same_component: bool,
+    revision_matches: bool,
+    clean_after_save: bool,
+    in_plugin_schema_subpage: bool,
+    target: Option<FlushTarget>,
+) -> PostFlushAction {
+    let Some(target) = target else {
+        return PostFlushAction::StayOpen;
+    };
+    if !save_succeeded || !same_component || !revision_matches || !clean_after_save {
+        return PostFlushAction::StayOpen;
+    }
+    match target {
+        FlushTarget::CloseWindow => PostFlushAction::HideWindow,
+        FlushTarget::ExitPluginSubpage if in_plugin_schema_subpage => {
+            PostFlushAction::ExitPluginSubpage
+        }
+        FlushTarget::ExitPluginSubpage => PostFlushAction::StayOpen,
+    }
+}
+
+/// 根据当前设置页表面状态按 7 级优先级栈裁决 `Esc` 应触发的唯一动作。
+///
+/// 优先级从高到低依次为：
+/// 1. 快捷键录制中（无模态弹窗覆盖时）→ `ConsumeRecording`
+/// 2. 输入法 IME 预编辑态 → `ConsumeIme`；活跃框架浮层（模态框/抽屉、`ColorPicker`、`Select` / `DropdownMenu`）→ 阻塞或先收起游离调色盘
+/// 3. 「问 AI」行内重命名中 → `CancelAssistantRename`
+/// 4. 侧栏筛选框聚焦且有文本 → `ClearFilter`
+/// 5. 插件日志面板打开 → `ClosePluginLogs`
+/// 6. 插件脚本子页 / 插件原生 schema 子页（干净或即时保存直接退回，手动保存脏态/非法颜色触发保护）
+/// 7. `Page::Component` 即时保存脏态（无非法颜色）→ `FlushImmediateAndClose`；手动保存脏态或非法颜色 → `ConfirmDiscardBeforeClose`；其余干净态 → `CloseNow`。
+///
+/// 参数：`ctx` - 当前设置的纯状态快照。
+/// 返回：应当执行的唯一 `SettingsEscapeOutcome`。
+pub(super) fn resolve_settings_escape_action(ctx: SettingsEscapeContext) -> SettingsEscapeOutcome {
+    if ctx.hotkey_recording && !ctx.has_dialog_or_sheet {
+        return SettingsEscapeOutcome::ConsumeRecording;
+    }
+    if ctx.ime_composing {
+        return SettingsEscapeOutcome::ConsumeIme;
+    }
+    if ctx.has_dialog_or_sheet {
+        return SettingsEscapeOutcome::BlockOverlay;
+    }
+    if ctx.has_open_color_picker {
+        return SettingsEscapeOutcome::DismissColorPicker;
+    }
+    if ctx.in_deferred_overlay {
+        return SettingsEscapeOutcome::BlockOverlay;
+    }
+    if ctx.renaming_assistant {
+        return SettingsEscapeOutcome::CancelAssistantRename;
+    }
+    if ctx.filter_focused && ctx.filter_has_text {
+        return SettingsEscapeOutcome::ClearFilter;
+    }
+    if ctx.plugin_logs_open {
+        return SettingsEscapeOutcome::ClosePluginLogs;
+    }
+    if ctx.page == Page::PluginSettings {
+        return SettingsEscapeOutcome::ExitPluginSubpage;
+    }
+    if ctx.page == Page::Component && ctx.in_plugin_schema_subpage {
+        if ctx.has_invalid_color || (ctx.dirty && !ctx.is_immediate) {
+            return SettingsEscapeOutcome::ConfirmDiscardBeforeClose;
+        }
+        return SettingsEscapeOutcome::ExitPluginSubpage;
+    }
+    if matches!(ctx.page, Page::Component | Page::Models) {
+        if ctx.has_invalid_color || (ctx.dirty && !ctx.is_immediate) {
+            return SettingsEscapeOutcome::ConfirmDiscardBeforeClose;
+        }
+        if ctx.dirty && ctx.is_immediate {
+            return SettingsEscapeOutcome::FlushImmediateAndClose;
+        }
+    }
+    SettingsEscapeOutcome::CloseNow
+}
+
+/// 判断应用级 `observe_keystrokes` 兜底监听器是否应当处理本次无焦点 `Esc` 按键。
+///
+/// 仅当按键未触发任何已绑定 Action、窗口内无任何聚焦元素、无活跃模态浮层（Dialog/Sheet/调色盘）、
+/// 未处于快捷键录制中、无任何修饰键且按键为 `escape`（忽略大小写）时返回 `true`。
+pub(super) fn should_handle_unfocused_escape(
+    event_has_action: bool,
+    focused: bool,
+    has_overlay: bool,
+    is_recording: bool,
+    key: &str,
+    has_modifiers: bool,
+) -> bool {
+    !event_has_action
+        && !focused
+        && !has_overlay
+        && !is_recording
+        && !has_modifiers
+        && key.eq_ignore_ascii_case("escape")
+}
+
+/// 取默认组件。
+/// 参数：`components` - 全部组件。
+/// 返回：优先 `general-config`，其次第一个核心组件，最后第一个组件。
+fn default_component_id(components: &[ComponentInfo]) -> Option<String> {
+    components
+        .iter()
+        .filter(|component| component.component_id != MODEL_CONFIG_ID)
+        .find(|component| component.component_id == "general-config")
+        .or_else(|| {
+            components
+                .iter()
+                .filter(|component| component.component_id != MODEL_CONFIG_ID)
+                .find(|component| component.component_type == ComponentType::Core)
+        })
+        .or_else(|| {
+            components
+                .iter()
+                .find(|component| component.component_id != MODEL_CONFIG_ID)
+        })
+        .map(|component| component.component_id.clone())
+}
+
+/// 读取后端译文（供同模块子视图在不持有外壳借用时安全查译文）。
+/// 参数：`state` - 应用状态；`key` - i18n key。
+/// 返回：当前语言译文。
+pub(super) fn tr(state: &AppState, key: &str) -> String {
+    let i18n = state.get_i18n_manager();
+    i18n.t(&i18n.current_language(), key)
+}
+
+/// 将主题模式字符串规范化为后端 `THEME_OPTIONS` 中的合法枚举值，非法值回退 `DEFAULT_THEME`。
+/// 参数：`mode` - 待规范化的主题模式字符串。
+/// 返回：合法的 `"system"` / `"light"` / `"dark"` 字符串。
+fn normalize_theme_mode(mode: &str) -> String {
+    if THEME_OPTIONS.contains(&mode) {
+        mode.to_string()
+    } else {
+        DEFAULT_THEME.to_string()
+    }
+}
+
+/// 从配置管理器读取强类型外观配置中的当前主题模式，缺失或非法值安全回退 `DEFAULT_THEME`。
+/// 参数：`config` - 配置管理器。
+/// 返回：规范化后的主题模式字符串。
+pub(super) fn read_theme_mode(config: &ConfigManager) -> String {
+    let settings = theme::load_appearance_settings(config);
+    normalize_theme_mode(&settings.theme)
+}
+
+/// 经 `update_settings_atomic` 原子更新 `appearance-config` 中的 `theme` 字段，保留其余配置不变。
+/// 参数：`config` - 配置管理器；`mode` - 目标主题模式字符串。
+/// 返回：成功返回 `Ok(())`；序列化或持久化失败返回错误文本。
+pub(super) async fn persist_theme_mode(config: &ConfigManager, mode: &str) -> Result<(), String> {
+    let normalized = normalize_theme_mode(mode);
+    config
+        .update_settings_atomic(APPEARANCE_CONFIG_ID, move |value| {
+            let parsed = theme::try_parse_appearance_settings(value.clone());
+            let parsed_ok = parsed.is_some();
+            let mut settings = parsed.unwrap_or_default();
+            if parsed_ok && settings.theme == normalized {
+                return false;
+            }
+            settings.theme = normalized;
+            match serde_json::to_value(&settings) {
+                Ok(serialized) => {
+                    *value = serialized;
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "序列化 AppearanceSettings 失败");
+                    false
+                }
+            }
+        })
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// 在侧栏快捷切换主题时同步 `appearance-config` 的 `draft`/`saved`，
+/// 不覆盖用户在表单里对其他字段的未保存修改，且不触碰无关组件的脏状态。
+/// 返回：当前正在编辑 `appearance-config` 时返回 `Some(draft != saved)`；其他组件返回 `None`。
+pub(super) fn sync_theme_field_in_buffers(
+    selected_component: Option<&str>,
+    draft: &mut Value,
+    saved: &mut Value,
+    mode: &str,
+) -> Option<bool> {
+    if selected_component != Some(APPEARANCE_CONFIG_ID) {
+        return None;
+    }
+    if let Some(map) = draft.as_object_mut() {
+        map.insert("theme".to_string(), Value::String(mode.to_string()));
+    }
+    if let Some(map) = saved.as_object_mut() {
+        map.insert("theme".to_string(), Value::String(mode.to_string()));
+    }
+    Some(draft != saved)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use hare_core::builtin_plugin::config::appearance_config::AppearanceConfigComponent;
+    use hare_core::core::config::appearance_settings::{
+        AppearanceSettings, APPEARANCE_CONFIG_ID, DEFAULT_THEME,
+    };
+    use hare_core::core::config::ConfigManager;
+    use hare_core::sdk::HostApi;
+    use hare_plugin_api::mock::helpers::mock_platform_services;
+    use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
+    use hare_plugin_api::services::resource::AppResourceService;
+    use hare_plugin_api::services::timer::TokioTimerManager;
+    use serde_json::json;
+
+    use super::{
+        escape_context_from_guards, has_any_active_overlay, persist_theme_mode, read_theme_mode,
+        resolve_close_guard, resolve_navigation_guard, resolve_post_flush_action,
+        resolve_settings_escape_action, should_handle_unfocused_escape,
+        sync_theme_field_in_buffers, CloseGuardAction, EscapeWindowInputs, FlushTarget,
+        NavigationGuardKind, Page, PostFlushAction, SettingsEscapeContext, SettingsEscapeOutcome,
+        SettingsSubView, SubViewGuardState,
+    };
+    use crate::settings::about::AboutPage;
+    use crate::settings::debug::DebugPage;
+    use crate::settings::plugins::{PluginSettingsState, PluginsPage};
+
+    #[test]
+    fn sync_theme_field_preserves_unsaved_edits_and_keeps_clean_state_clean() {
+        let mut draft = json!({ "theme": "system", "window_width": 800.0 });
+        let mut saved = draft.clone();
+        let dirty =
+            sync_theme_field_in_buffers(Some("appearance-config"), &mut draft, &mut saved, "dark");
+        assert_eq!(dirty, Some(false));
+        assert_eq!(draft["theme"], "dark");
+        assert_eq!(saved["theme"], "dark");
+
+        draft["window_width"] = json!(900.0);
+        let dirty =
+            sync_theme_field_in_buffers(Some("appearance-config"), &mut draft, &mut saved, "light");
+        assert_eq!(dirty, Some(true));
+        assert_eq!(draft["theme"], "light");
+        assert_eq!(saved["theme"], "light");
+        assert_eq!(draft["window_width"], 900.0);
+
+        let mut other_draft = json!({ "hotkey": "Alt+Space", "transient_preview": "unsaved" });
+        let mut other_saved = json!({ "hotkey": "Alt+Space" });
+        let dirty = sync_theme_field_in_buffers(
+            Some("icon-override-config"),
+            &mut other_draft,
+            &mut other_saved,
+            "dark",
+        );
+        assert_eq!(dirty, None);
+        assert!(other_draft.get("theme").is_none());
+    }
+
+    #[test]
+    fn typed_theme_mode_read_and_atomic_persist_preserve_other_appearance_fields() {
+        let dir = std::env::temp_dir().join("hare-settings-theme-mode-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cm = ConfigManager::new(dir.clone());
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(mock_platform_services())
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("构建测试 HostApi 失败"),
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            cm.register(Arc::new(AppearanceConfigComponent::new(host_api)))
+                .await
+                .unwrap();
+
+            // 默认模式与非默认宽度先写入一次
+            let initial = AppearanceSettings {
+                window_width: 820.0,
+                theme: DEFAULT_THEME.to_string(),
+                ..Default::default()
+            };
+            cm.apply_settings(
+                APPEARANCE_CONFIG_ID,
+                serde_json::to_value(&initial).unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(read_theme_mode(&cm), DEFAULT_THEME);
+
+            persist_theme_mode(&cm, "dark").await.unwrap();
+            assert_eq!(read_theme_mode(&cm), "dark");
+
+            let updated: AppearanceSettings =
+                serde_json::from_value(cm.get_settings(APPEARANCE_CONFIG_ID).unwrap()).unwrap();
+            assert_eq!(updated.theme, "dark");
+            assert_eq!(updated.window_width, 820.0);
+
+            // 非法主题模式自动规范化回退 DEFAULT_THEME
+            persist_theme_mode(&cm, "neon").await.unwrap();
+            assert_eq!(read_theme_mode(&cm), DEFAULT_THEME);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_decision_respects_layered_priority_and_commit_policy() {
+        // 1. 录制中优先级最高 -> ConsumeRecording（压过非模态弹层、IME、重命名、筛选框与脏态）
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                hotkey_recording: true,
+                has_dialog_or_sheet: false,
+                has_open_color_picker: true,
+                in_deferred_overlay: true,
+                ime_composing: true,
+                renaming_assistant: true,
+                filter_focused: true,
+                filter_has_text: true,
+                plugin_logs_open: true,
+                page: Page::Component,
+                in_plugin_schema_subpage: true,
+                dirty: true,
+                is_immediate: false,
+                has_invalid_color: true,
+            }),
+            SettingsEscapeOutcome::ConsumeRecording
+        );
+
+        // 2. IME 组合态 -> ConsumeIme（即使调色盘/重命名/筛选框打开也不提前关闭）
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                has_open_color_picker: true,
+                in_deferred_overlay: true,
+                ime_composing: true,
+                renaming_assistant: true,
+                filter_focused: true,
+                filter_has_text: true,
+                plugin_logs_open: true,
+                page: Page::Component,
+                dirty: true,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::ConsumeIme
+        );
+
+        // 2b. 框架浮层保护：Dialog/Sheet 阻塞所有下层操作；焦点游离的 ColorPicker 先收起弹层；
+        //     Select/DropdownMenu 等延迟弹层阻塞关窗或底层回退
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                hotkey_recording: true,
+                has_dialog_or_sheet: true,
+                has_open_color_picker: true,
+                in_deferred_overlay: true,
+                page: Page::Component,
+                dirty: true,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::BlockOverlay
+        );
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                has_open_color_picker: true,
+                in_deferred_overlay: true,
+                page: Page::Component,
+                dirty: true,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::DismissColorPicker
+        );
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                has_open_color_picker: false,
+                in_deferred_overlay: true,
+                page: Page::Component,
+                dirty: true,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::BlockOverlay
+        );
+
+        // 3. AI 行内重命名中 -> CancelAssistantRename
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                renaming_assistant: true,
+                filter_focused: true,
+                filter_has_text: true,
+                page: Page::Assistant,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::CancelAssistantRename
+        );
+
+        // 4. 筛选框聚焦且有文本 -> ClearFilter；聚焦但为空或未聚焦有文本均跳过此层
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                filter_focused: true,
+                filter_has_text: true,
+                plugin_logs_open: true,
+                page: Page::Component,
+                dirty: true,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::ClearFilter
+        );
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                filter_focused: false,
+                filter_has_text: true,
+                page: Page::About,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::CloseNow
+        );
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                filter_focused: true,
+                filter_has_text: false,
+                page: Page::About,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::CloseNow
+        );
+
+        // 5. 插件日志面板打开 -> ClosePluginLogs
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                plugin_logs_open: true,
+                page: Page::Plugins,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::ClosePluginLogs
+        );
+
+        // 6. 插件脚本子页 / 插件 schema 子页
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                page: Page::PluginSettings,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::ExitPluginSubpage
+        );
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                page: Page::Component,
+                in_plugin_schema_subpage: true,
+                dirty: false,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::ExitPluginSubpage
+        );
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                page: Page::Component,
+                in_plugin_schema_subpage: true,
+                dirty: true,
+                is_immediate: true,
+                has_invalid_color: false,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::ExitPluginSubpage
+        );
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                page: Page::Component,
+                in_plugin_schema_subpage: true,
+                dirty: true,
+                is_immediate: false,
+                has_invalid_color: false,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::ConfirmDiscardBeforeClose
+        );
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                page: Page::Component,
+                in_plugin_schema_subpage: true,
+                dirty: true,
+                is_immediate: true,
+                has_invalid_color: true,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::ConfirmDiscardBeforeClose
+        );
+
+        // 7. Page::Component + dirty + immediate（且无非法颜色）-> FlushImmediateAndClose
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                page: Page::Component,
+                dirty: true,
+                is_immediate: true,
+                has_invalid_color: false,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::FlushImmediateAndClose
+        );
+
+        // 8. Page::Component + dirty + staged，或存在非法颜色（即使为 immediate / dirty=false）-> ConfirmDiscardBeforeClose
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                page: Page::Component,
+                dirty: true,
+                is_immediate: false,
+                has_invalid_color: false,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::ConfirmDiscardBeforeClose
+        );
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                page: Page::Component,
+                dirty: true,
+                is_immediate: true,
+                has_invalid_color: true,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::ConfirmDiscardBeforeClose
+        );
+        assert_eq!(
+            resolve_settings_escape_action(SettingsEscapeContext {
+                page: Page::Component,
+                dirty: false,
+                is_immediate: false,
+                has_invalid_color: true,
+                ..Default::default()
+            }),
+            SettingsEscapeOutcome::ConfirmDiscardBeforeClose
+        );
+
+        // 9. 其余干净态 -> CloseNow
+        for page in [
+            Page::Component,
+            Page::Models,
+            Page::Plugins,
+            Page::About,
+            Page::Assistant,
+            Page::Debug,
+        ] {
+            assert_eq!(
+                resolve_settings_escape_action(SettingsEscapeContext {
+                    page,
+                    ..Default::default()
+                }),
+                SettingsEscapeOutcome::CloseNow
+            );
+        }
+    }
+
+    #[test]
+    fn unfocused_escape_guard_skips_when_overlay_or_recording_active() {
+        assert!(should_handle_unfocused_escape(
+            false, false, false, false, "escape", false
+        ));
+        assert!(should_handle_unfocused_escape(
+            false, false, false, false, "Escape", false
+        ));
+        assert!(!should_handle_unfocused_escape(
+            true, false, false, false, "escape", false
+        ));
+        assert!(!should_handle_unfocused_escape(
+            false, true, false, false, "escape", false
+        ));
+        assert!(!should_handle_unfocused_escape(
+            false, false, true, false, "escape", false
+        ));
+        assert!(!should_handle_unfocused_escape(
+            false, false, false, true, "escape", false
+        ));
+        assert!(!should_handle_unfocused_escape(
+            false, false, false, false, "enter", false
+        ));
+        assert!(!should_handle_unfocused_escape(
+            false, false, false, false, "escape", true
+        ));
+    }
+
+    #[test]
+    fn overlay_guard_covers_dialog_sheet_color_picker_and_deferred_popovers() {
+        assert!(!has_any_active_overlay(false, false, false));
+        assert!(has_any_active_overlay(true, false, false));
+        assert!(has_any_active_overlay(false, true, false));
+        assert!(has_any_active_overlay(false, false, true));
+
+        // Select / DropdownMenu / ColorPicker / Dialog 任一打开时，无焦点 Esc 都不得越层关窗
+        for has_overlay in [
+            has_any_active_overlay(true, false, false),
+            has_any_active_overlay(false, true, false),
+            has_any_active_overlay(false, false, true),
+        ] {
+            assert!(!should_handle_unfocused_escape(
+                false,
+                false,
+                has_overlay,
+                false,
+                "escape",
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn post_flush_action_waits_for_success_and_stays_open_on_error_or_stale_state() {
+        // 即时保存成功且仍处于同一干净组件时，按目标隐藏窗口或退出插件子页
+        assert_eq!(
+            resolve_post_flush_action(
+                true,
+                true,
+                true,
+                true,
+                false,
+                Some(FlushTarget::CloseWindow)
+            ),
+            PostFlushAction::HideWindow
+        );
+        assert_eq!(
+            resolve_post_flush_action(
+                true,
+                true,
+                true,
+                true,
+                true,
+                Some(FlushTarget::ExitPluginSubpage)
+            ),
+            PostFlushAction::ExitPluginSubpage
+        );
+
+        // 后端保存失败：必须停留在当前页面/窗口以便展示错误并保留脏草稿
+        assert_eq!(
+            resolve_post_flush_action(
+                false,
+                true,
+                true,
+                false,
+                false,
+                Some(FlushTarget::CloseWindow)
+            ),
+            PostFlushAction::StayOpen
+        );
+        assert_eq!(
+            resolve_post_flush_action(
+                false,
+                true,
+                true,
+                false,
+                true,
+                Some(FlushTarget::ExitPluginSubpage)
+            ),
+            PostFlushAction::StayOpen
+        );
+
+        // 保存期间用户切换组件、再次编辑或防抖序号变更：取消自动关闭/退出，防止吞掉新编辑
+        assert_eq!(
+            resolve_post_flush_action(
+                true,
+                false,
+                true,
+                true,
+                false,
+                Some(FlushTarget::CloseWindow)
+            ),
+            PostFlushAction::StayOpen
+        );
+        assert_eq!(
+            resolve_post_flush_action(
+                true,
+                true,
+                false,
+                true,
+                false,
+                Some(FlushTarget::CloseWindow)
+            ),
+            PostFlushAction::StayOpen
+        );
+        assert_eq!(
+            resolve_post_flush_action(
+                true,
+                true,
+                true,
+                false,
+                false,
+                Some(FlushTarget::CloseWindow)
+            ),
+            PostFlushAction::StayOpen
+        );
+        assert_eq!(
+            resolve_post_flush_action(
+                true,
+                true,
+                true,
+                true,
+                false,
+                Some(FlushTarget::ExitPluginSubpage)
+            ),
+            PostFlushAction::StayOpen
+        );
+
+        // 普通手动保存 / 180ms 自动防抖保存不触发关窗或退出
+        assert_eq!(
+            resolve_post_flush_action(true, true, true, true, false, None),
+            PostFlushAction::StayOpen
+        );
+    }
+
+    /// 覆盖全部 6 个子域（`form` 组件表单、`form` 搜索管道、`plugins`、`assistant`、`debug`、`about`）在
+    /// `SettingsSubView` 守卫契约下的 `Esc` 分层消解、导航阻断与统一关窗保护行为。
+    #[test]
+    fn settings_shell_escape_guard_matches_all_subview_states() {
+        let clean_window = EscapeWindowInputs::default();
+
+        // 1. Subdomain: Schema Form (`Page::Component`)
+        let form_clean = SubViewGuardState::default();
+        assert_eq!(resolve_navigation_guard(form_clean), None);
+        assert_eq!(
+            resolve_close_guard(Page::Component, form_clean),
+            CloseGuardAction::CloseNow
+        );
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Component,
+                form_clean,
+                false,
+                false,
+                clean_window
+            )),
+            SettingsEscapeOutcome::CloseNow
+        );
+
+        let form_recording = SubViewGuardState {
+            hotkey_recording: true,
+            dirty: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Component,
+                form_recording,
+                true,
+                false,
+                EscapeWindowInputs {
+                    ime_composing: true,
+                    filter_focused: true,
+                    filter_has_text: true,
+                    ..Default::default()
+                }
+            )),
+            SettingsEscapeOutcome::ConsumeRecording
+        );
+
+        let form_staged_dirty = SubViewGuardState {
+            dirty: true,
+            is_immediate: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_navigation_guard(form_staged_dirty),
+            Some(NavigationGuardKind::UnsavedChanges)
+        );
+        assert_eq!(
+            resolve_close_guard(Page::Component, form_staged_dirty),
+            CloseGuardAction::ConfirmDiscard
+        );
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Component,
+                form_staged_dirty,
+                false,
+                false,
+                clean_window
+            )),
+            SettingsEscapeOutcome::ConfirmDiscardBeforeClose
+        );
+
+        let form_invalid_color = SubViewGuardState {
+            dirty: false,
+            is_immediate: true,
+            has_invalid_input: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_navigation_guard(form_invalid_color),
+            Some(NavigationGuardKind::InvalidInputOnly)
+        );
+        assert_eq!(
+            resolve_close_guard(Page::Component, form_invalid_color),
+            CloseGuardAction::ConfirmDiscard
+        );
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Component,
+                form_invalid_color,
+                true,
+                false,
+                clean_window
+            )),
+            SettingsEscapeOutcome::DismissColorPicker
+        );
+
+        // 2. Subdomain: Search Pipeline (`Page::Component` + `Category::Pipeline`)
+        let pipeline_immediate_dirty = SubViewGuardState {
+            dirty: true,
+            is_immediate: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_navigation_guard(pipeline_immediate_dirty),
+            Some(NavigationGuardKind::UnsavedChanges)
+        );
+        assert_eq!(
+            resolve_close_guard(Page::Component, pipeline_immediate_dirty),
+            CloseGuardAction::FlushAndClose
+        );
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Component,
+                pipeline_immediate_dirty,
+                false,
+                false,
+                clean_window
+            )),
+            SettingsEscapeOutcome::FlushImmediateAndClose
+        );
+
+        // 3. Subdomain: Plugins (`PluginsPage`: 列表 / 日志抽屉 / 脚本设置子页 / 原生 schema 子页)
+        let mut plugins_page = PluginsPage::default();
+        assert!(!plugins_page.has_pending_edits());
+        assert_eq!(
+            resolve_close_guard(Page::Plugins, plugins_page.guard_state()),
+            CloseGuardAction::CloseNow
+        );
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Plugins,
+                plugins_page.guard_state(),
+                false,
+                false,
+                clean_window
+            )),
+            SettingsEscapeOutcome::CloseNow
+        );
+
+        plugins_page.plugin_logs = Some(("demo-plugin".to_string(), "log line".to_string()));
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Plugins,
+                plugins_page.guard_state(),
+                false,
+                plugins_page.guard_state().auxiliary_panel_open,
+                clean_window
+            )),
+            SettingsEscapeOutcome::ClosePluginLogs
+        );
+
+        plugins_page.plugin_logs = None;
+        plugins_page.plugin_settings = Some(PluginSettingsState {
+            plugin_id: "demo-plugin".to_string(),
+            name: "Demo".to_string(),
+            view: None,
+            error: None,
+        });
+        assert_eq!(
+            resolve_close_guard(Page::PluginSettings, plugins_page.guard_state()),
+            CloseGuardAction::CloseNow
+        );
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::PluginSettings,
+                plugins_page.guard_state(),
+                false,
+                false,
+                clean_window
+            )),
+            SettingsEscapeOutcome::ExitPluginSubpage
+        );
+
+        // 4. Subdomain: Assistant (`Page::Assistant`, 含行内重命名及 IME 保护)
+        let assistant_clean = SubViewGuardState::default();
+        assert_eq!(
+            resolve_close_guard(Page::Assistant, assistant_clean),
+            CloseGuardAction::CloseNow
+        );
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Assistant,
+                assistant_clean,
+                false,
+                false,
+                clean_window
+            )),
+            SettingsEscapeOutcome::CloseNow
+        );
+
+        let assistant_renaming = SubViewGuardState {
+            inline_editing: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Assistant,
+                assistant_renaming,
+                false,
+                false,
+                clean_window
+            )),
+            SettingsEscapeOutcome::CancelAssistantRename
+        );
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Assistant,
+                assistant_renaming,
+                false,
+                false,
+                EscapeWindowInputs {
+                    ime_composing: true,
+                    ..Default::default()
+                }
+            )),
+            SettingsEscapeOutcome::ConsumeIme
+        );
+
+        // 5. Subdomain: Debug (`DebugPage`)
+        let debug_page = DebugPage::default();
+        assert!(!debug_page.has_pending_edits());
+        assert_eq!(resolve_navigation_guard(debug_page.guard_state()), None);
+        assert_eq!(
+            resolve_close_guard(Page::Debug, debug_page.guard_state()),
+            CloseGuardAction::CloseNow
+        );
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Debug,
+                debug_page.guard_state(),
+                false,
+                false,
+                EscapeWindowInputs {
+                    filter_focused: true,
+                    filter_has_text: true,
+                    ..Default::default()
+                }
+            )),
+            SettingsEscapeOutcome::ClearFilter
+        );
+
+        // 6. Subdomain: About (`AboutPage`)
+        let about_page = AboutPage::default();
+        assert!(!about_page.has_pending_edits());
+        assert_eq!(
+            resolve_close_guard(Page::About, about_page.guard_state()),
+            CloseGuardAction::CloseNow
+        );
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::About,
+                about_page.guard_state(),
+                false,
+                false,
+                EscapeWindowInputs {
+                    has_dialog_or_sheet: true,
+                    ..Default::default()
+                }
+            )),
+            SettingsEscapeOutcome::BlockOverlay
+        );
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::About,
+                about_page.guard_state(),
+                false,
+                false,
+                clean_window
+            )),
+            SettingsEscapeOutcome::CloseNow
+        );
+
+        // 7. 跨页残留插件日志抽屉 (`plugin_logs_open = true`)：
+        //    - 在 About / Debug / Assistant / Component 干净页均须裁决为 ClosePluginLogs（走独立分支交由 PluginsPage 收起）；
+        //    - 在 Page::Component 上若存在更高优先级的快捷键录制或调色盘弹层，则绝不被 plugin_logs_open 抢占或反转优先级。
+        plugins_page.plugin_settings = None;
+        plugins_page.plugin_logs = Some(("demo-plugin".to_string(), "residual log".to_string()));
+        let residual_logs_open = plugins_page.guard_state().auxiliary_panel_open;
+        assert!(residual_logs_open);
+        for (page, guard) in [
+            (Page::About, about_page.guard_state()),
+            (Page::Debug, debug_page.guard_state()),
+            (Page::Assistant, assistant_clean),
+            (Page::Component, form_clean),
+        ] {
+            assert_eq!(
+                resolve_settings_escape_action(escape_context_from_guards(
+                    page,
+                    guard,
+                    false,
+                    residual_logs_open,
+                    clean_window
+                )),
+                SettingsEscapeOutcome::ClosePluginLogs,
+                "page {page:?} should still resolve ClosePluginLogs when plugin logs are open"
+            );
+        }
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Component,
+                form_recording,
+                false,
+                residual_logs_open,
+                clean_window
+            )),
+            SettingsEscapeOutcome::ConsumeRecording
+        );
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Component,
+                form_clean,
+                true,
+                residual_logs_open,
+                clean_window
+            )),
+            SettingsEscapeOutcome::DismissColorPicker
+        );
+    }
+
+    #[test]
+    fn resolve_close_guard_flushes_dirty_models_page() {
+        let dirty_models = SubViewGuardState {
+            dirty: true,
+            is_immediate: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_close_guard(Page::Models, dirty_models),
+            CloseGuardAction::FlushAndClose
+        );
+        assert_eq!(
+            resolve_close_guard(Page::Models, SubViewGuardState::default()),
+            CloseGuardAction::CloseNow
+        );
+        assert!(super::should_flush_immediate_on_navigation(
+            Page::Models,
+            dirty_models
+        ));
+        assert!(!super::should_flush_immediate_on_navigation(
+            Page::Component,
+            dirty_models
+        ));
+    }
+
+    #[test]
+    fn resolve_settings_escape_action_flushes_dirty_models_page_and_blocks_overlays() {
+        let clean_window = EscapeWindowInputs::default();
+        let dirty_models = SubViewGuardState {
+            dirty: true,
+            is_immediate: true,
+            ..Default::default()
+        };
+
+        // 对话框打开时优先阻塞，防止穿透关闭模型页或对话框
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Models,
+                dirty_models,
+                false,
+                false,
+                EscapeWindowInputs {
+                    has_dialog_or_sheet: true,
+                    ..Default::default()
+                },
+            )),
+            SettingsEscapeOutcome::BlockOverlay
+        );
+
+        // 存在未落盘防抖连接输入时即时冲刷并关窗
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Models,
+                dirty_models,
+                false,
+                false,
+                clean_window,
+            )),
+            SettingsEscapeOutcome::FlushImmediateAndClose
+        );
+
+        // 干净态直接关窗
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Models,
+                SubViewGuardState::default(),
+                false,
+                false,
+                clean_window,
+            )),
+            SettingsEscapeOutcome::CloseNow
+        );
+    }
+}

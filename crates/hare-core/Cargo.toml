@@ -1,0 +1,91 @@
+[package]
+name = "hare-core"
+version.workspace = true
+description = "Core backend library for Hare desktop launcher"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+name = "hare_core"
+crate-type = ["rlib"]
+
+[dependencies]
+# HTTP server
+axum.workspace = true
+
+# Logging & observability
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+inventory.workspace = true
+
+# Standalone utility deps
+globset.workspace = true
+fuzzy-matcher.workspace = true
+
+# Workspace-managed common deps
+serde.workspace = true
+serde_json.workspace = true
+sys-locale.workspace = true
+rayon.workspace = true
+dashmap.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+backtrace.workspace = true
+anyhow.workspace = true
+async-openai.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+ollama-rs.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["full"] }
+url.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+lru.workspace = true
+sha2.workspace = true
+zip.workspace = true
+toml.workspace = true
+rand.workspace = true
+regex.workspace = true
+base64.workspace = true
+time.workspace = true
+
+# Internal crates
+hare-plugin-api = { workspace = true, features = ["host-utils"] }
+hare-plugin-host.workspace = true
+hare-plugin-protocol.workspace = true
+filesearch-core = { path = "../filesearch-core" }
+filesearch-local = { path = "../filesearch-local" }
+
+[target.'cfg(windows)'.dependencies]
+filesearch-winfs = { path = "../filesearch-winfs" }
+
+[features]
+portable = []
+
+[dev-dependencies]
+# mock 特性提供插件 API 的桩实现，供内置组件全量注册测试构造测试用 HostApi。
+hare-plugin-api = { workspace = true, features = ["mock"] }
+tempfile.workspace = true
+
+[lints.rust]
+# MSVC 链接器把 "正在创建库 ... .lib 和对象 ... .exp" 这类正常提示写到 stdout，
+# rustc 1.84+ 通过 linker_messages lint 上报；纯 Windows 链接期噪音，静默处理。
+linker_messages = "allow"
+
+[target.'cfg(windows)'.dev-dependencies]
+hare-platform-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+hare-platform-linux.workspace = true
+
+[[test]]
+name = "plugin_crash_restart"
+harness = false

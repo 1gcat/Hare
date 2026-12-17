@@ -1,0 +1,58 @@
+[package]
+name = "hare-plugin-api"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license = "Apache-2.0"
+readme = "README.md"
+description = "Hare plugin SDK — traits, data types, host API surface."
+repository.workspace = true
+
+[features]
+host-utils = [
+    "dep:base64",
+    "dep:image",
+    "dep:resvg",
+    "dep:usvg",
+    "dep:tiny-skia",
+    "dep:kmeans_colors",
+    "dep:palette",
+    "dep:rand",
+    "dep:rayon",
+    "dep:blake3",
+    "dep:bincode-next",
+    "dep:tokio",
+    "tokio/sync",
+    "tokio/time",
+    "tokio/rt",
+    "tokio/fs",
+    "tokio/macros",
+]
+mock = ["host-utils"]
+
+[dependencies]
+async-trait.workspace = true
+base64 = { workspace = true, optional = true }
+once_cell.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+tracing.workspace = true
+blake3 = { workspace = true, optional = true }
+bincode-next = { workspace = true, optional = true }
+dashmap.workspace = true
+parking_lot.workspace = true
+image = { workspace = true, optional = true }
+resvg = { workspace = true, optional = true }
+usvg = { workspace = true, optional = true }
+tiny-skia = { workspace = true, optional = true }
+tokio = { workspace = true, default-features = false, optional = true }
+kmeans_colors = { workspace = true, optional = true }
+palette = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }

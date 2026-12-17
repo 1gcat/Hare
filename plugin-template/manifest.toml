@@ -1,0 +1,24 @@
+[plugin]
+id = "com.example.my-plugin"
+name = "My Hare Plugin"
+version = "0.1.0"
+protocolVersion = "3.0"
+description = "Minimal Hare 3.0 inline plugin template"
+author = "Hare Plugin Author"
+license = "Apache-2.0"
+mode = "inline"
+triggerKeywords = ["demo"]
+supportedOs = ["windows", "linux", "macos"]
+priority = 100
+
+[runtime]
+command = "./bin/my-hare-plugin.exe"
+startupTimeout = 10
+autoRestart = true
+maxRestart = 3
+
+[components]
+provides = ["plugin"]
+
+[permissions]
+allow = []

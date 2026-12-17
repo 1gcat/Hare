@@ -1,0 +1,1408 @@
+//! 跨平台、无特权本地目录检索回退引擎（`jwalk` + `notify`）。
+//!
+//! 仅依赖 `filesearch-core` 与平台无关标准/社区库，不调用任何操作系统特定原生 API：
+//! - 通过 [`LocalIndexEngine`] 管理多根目录索引、冷启 `ZLFS` 磁盘快照验证恢复、后台增量对账、
+//!   `notify` 实时增量同步与受限时预算的原子快照落盘。
+
+pub mod id_map;
+pub mod walker;
+pub mod watcher;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Local, TimeZone};
+use filesearch_core::filetime::{filetime_to_unix_ms, unix_ms_to_filetime};
+use filesearch_core::proto::{QueryResp, SortMode, VolumeStatusSummary};
+use filesearch_core::query::{DateOrder, LocalClock, UtcClock};
+use filesearch_core::snapshot::{
+    EncodedSnapshot, FAST_COMPRESSION_LEVEL, encode_snapshot, load_verified, write_encoded_atomic,
+};
+use filesearch_core::source::{
+    BootstrapStream, EntryId, SyncCursor, VolumeDelta, VolumeKey, VolumeStatus,
+};
+use filesearch_core::types::SortSpec;
+use filesearch_core::{EntryRecord, IndexStore, QueryExecError, QuerySpec, VolumeIndex};
+use parking_lot::{Condvar, Mutex, RwLock};
+use rustc_hash::FxHashSet;
+use tracing::{debug, info, warn};
+
+use crate::id_map::{IdMap, ROOT_ENTRY_ID, fold_key_component};
+use crate::walker::{ExcludeMatcher, LocalBootstrapStream, is_existing_dir};
+use crate::watcher::{EventTranslator, RawWatchHandle, WatchedRoot, recv_coalesced_events};
+
+/// 单次本地查询最大执行时间预算（对齐守护进程 3 秒预算）。
+const LOCAL_QUERY_BUDGET: Duration = Duration::from_secs(3);
+/// 本地磁盘快照允许加载的最大文件体积上限（256 MiB）。
+const MAX_LOCAL_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
+/// 协调线程无事件时的轮询间隔（兼顾退出响应与低 CPU 唤醒）。
+const COORDINATOR_IDLE_POLL: Duration = Duration::from_millis(100);
+/// 后台自动刷新脏快照的静默间隔。
+const BACKGROUND_FLUSH_IDLE: Duration = Duration::from_secs(30);
+
+/// 基于 `chrono::Local` 的平台无关本地时钟，使 `dm:today` 等日期查询遵循系统本地时区。
+struct SystemLocalClock;
+
+impl LocalClock for SystemLocalClock {
+    fn now(&self) -> i64 {
+        UtcClock.now()
+    }
+
+    fn to_local(&self, utc: i64) -> Option<i64> {
+        let ms = filetime_to_unix_ms(utc);
+        let dt_utc = DateTime::from_timestamp_millis(ms)?;
+        let offset_secs = i64::from(dt_utc.with_timezone(&Local).offset().local_minus_utc());
+        Some(utc.saturating_add(offset_secs.saturating_mul(10_000_000)))
+    }
+
+    fn to_utc(&self, local: i64) -> Option<i64> {
+        let ms = filetime_to_unix_ms(local);
+        let naive = DateTime::from_timestamp_millis(ms)?.naive_utc();
+        let dt_local = Local.from_local_datetime(&naive).earliest()?;
+        let sub_ms_ticks = local.rem_euclid(10_000);
+        Some(unix_ms_to_filetime(dt_local.timestamp_millis()).saturating_add(sub_ms_ticks))
+    }
+
+    fn week_start(&self) -> u8 {
+        0
+    }
+
+    fn date_order(&self) -> DateOrder {
+        DateOrder::YearMonthDay
+    }
+}
+
+/// 单个配置根目录经规范化后的信息（含展示前缀、归一化对比键与稳定卷键）。
+#[derive(Clone, Debug)]
+struct NormalizedRoot {
+    /// 用于文件遍历和监听的路径（已规范分隔符并保留用户输入大小写）。
+    root_path: PathBuf,
+    /// `fs::canonicalize` 后的物理路径（用于辅助剥离 OS 事件前缀）。
+    canonical_root: Option<PathBuf>,
+    /// 供 `VolumeIndex` 拼接命中路径的挂载前缀（以路径分隔符结尾）。
+    mount_prefix: String,
+    /// 由规范化根键确定的稳定 16 字节 [`VolumeKey`]。
+    volume_key: VolumeKey,
+}
+
+/// 将用户配置的根目录路径规范化为 `(清理后路径, 规范对比键, 带尾部分隔符的挂载前缀)`。
+fn normalize_root_path(raw: &Path) -> Option<(PathBuf, Box<[u8]>, String)> {
+    let text = raw.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    #[cfg(windows)]
+    let normalized_sep = trimmed.replace('/', "\\");
+    #[cfg(not(windows))]
+    let normalized_sep = trimmed.to_string();
+
+    // 保留盘符根（如 `C:\`）与 POSIX 根（`/`），其余路径剥离多余尾部分隔符以便一致去重。
+    let cleaned = if normalized_sep == "/" {
+        "/".to_string()
+    } else if normalized_sep.len() == 3
+        && normalized_sep.as_bytes()[1] == b':'
+        && normalized_sep.ends_with('\\')
+    {
+        normalized_sep
+    } else {
+        let stripped = normalized_sep.trim_end_matches(['\\', '/']);
+        if stripped.len() == 2 && stripped.as_bytes().get(1) == Some(&b':') {
+            format!("{stripped}\\")
+        } else {
+            stripped.to_string()
+        }
+    };
+
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let mount_prefix = if cleaned.ends_with(['\\', '/']) {
+        cleaned.clone()
+    } else if cleaned.starts_with('/') {
+        format!("{cleaned}/")
+    } else {
+        format!("{cleaned}{}", std::path::MAIN_SEPARATOR)
+    };
+
+    let key = fold_key_component(cleaned.as_bytes());
+    Some((PathBuf::from(&cleaned), key, mount_prefix))
+}
+
+/// 规范化所有配置根目录（去重）并计算联合配置指纹 `roots_hash`。
+fn normalize_roots_and_hash(
+    roots: &[PathBuf],
+    excludes: &ExcludeMatcher,
+) -> (Vec<NormalizedRoot>, [u8; 32]) {
+    let mut seen_keys = FxHashSet::default();
+    let mut normalized = Vec::new();
+    let mut root_keys: Vec<Vec<u8>> = Vec::new();
+
+    for raw in roots {
+        let Some((root_path, key, mount_prefix)) = normalize_root_path(raw) else {
+            continue;
+        };
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        let mut key_hasher = blake3::Hasher::new();
+        key_hasher.update(b"hare.filesearch-local.volume.v1\0");
+        key_hasher.update(&key);
+        let digest = key_hasher.finalize();
+        let mut vol_bytes = [0u8; 16];
+        vol_bytes.copy_from_slice(&digest.as_bytes()[..16]);
+
+        let canonical_root = fs::canonicalize(&root_path).ok();
+        normalized.push(NormalizedRoot {
+            root_path,
+            canonical_root,
+            mount_prefix,
+            volume_key: VolumeKey::from_bytes(vol_bytes),
+        });
+        root_keys.push(key.to_vec());
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hare.filesearch-local.roots.v1\0");
+    hasher.update(&(root_keys.len() as u64).to_le_bytes());
+    for rk in &root_keys {
+        hasher.update(&(rk.len() as u64).to_le_bytes());
+        hasher.update(rk);
+        hasher.update(b"\0");
+    }
+    let excl_keys = excludes.sorted_keys();
+    hasher.update(&(excl_keys.len() as u64).to_le_bytes());
+    for ek in &excl_keys {
+        hasher.update(&(ek.len() as u64).to_le_bytes());
+        hasher.update(ek);
+        hasher.update(b"\0");
+    }
+
+    (normalized, *hasher.finalize().as_bytes())
+}
+
+/// 本地目录回退索引引擎运行状态快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalStatus {
+    /// 已监控并纳入索引的有效根目录数量。
+    pub watched_dirs: usize,
+    /// 所有有效根目录当前已索引的实时条目总数。
+    pub total_entries: u64,
+    /// 是否正在执行初次扫描、快照恢复对账或同步断链重扫。
+    pub incomplete: bool,
+    /// 各受管根目录对应卷的摘要状态列表。
+    pub volumes: Vec<VolumeStatusSummary>,
+    /// 本次运行是否从已校验磁盘快照恢复。
+    pub loaded_from_snapshot: bool,
+}
+
+/// 发送给后台协调线程的控制指令。
+enum CoordinatorCmd {
+    /// 请求对全部有效根目录执行一次对账重扫。
+    Rescan,
+    /// 请求立即停止并退出后台循环。
+    Shutdown,
+}
+
+/// 内部单个活动卷运行时上下文。
+struct ActiveVolume {
+    /// 规范化根目录信息。
+    spec: NormalizedRoot,
+    /// 该卷的合成条目标识映射。
+    id_map: Arc<Mutex<IdMap>>,
+    /// 该卷对应的磁盘快照持久化路径（空表示禁用持久化）。
+    snapshot_path: PathBuf,
+}
+
+/// 依据卷在多根列表中的位置与 `VolumeKey` 推导确定性磁盘快照路径。
+fn volume_snapshot_path(
+    base: &Path,
+    total_volumes: usize,
+    index: usize,
+    key: VolumeKey,
+) -> PathBuf {
+    if base.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    if total_volumes <= 1 || index == 0 {
+        return base.to_path_buf();
+    }
+    let hex = key.to_hex();
+    let file_name = base
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "local.zlfs.zst".to_string());
+    let side_name = match file_name.strip_suffix(".zlfs.zst") {
+        Some(stem) => format!("{stem}.{hex}.zlfs.zst"),
+        None => format!("{file_name}.{hex}.zlfs.zst"),
+    };
+    base.with_file_name(side_name)
+}
+
+/// 将外部传入的 `snapshot_path` 规范化为实际文件路径（若传入目录则补全 `local.zlfs.zst`）。
+fn resolve_snapshot_base_path(snapshot_path: PathBuf) -> PathBuf {
+    if snapshot_path.as_os_str().is_empty() {
+        return snapshot_path;
+    }
+    let text = snapshot_path.to_string_lossy();
+    if snapshot_path.is_dir() || text.ends_with(['\\', '/']) {
+        snapshot_path.join("local.zlfs.zst")
+    } else {
+        snapshot_path
+    }
+}
+
+/// 尝试为全部活动根目录加载并严格校验磁盘快照（任一缺失或指纹不匹配均返回 `None` 触发冷建库）。
+fn try_load_all_snapshots(
+    specs: &[NormalizedRoot],
+    base_snapshot_path: &Path,
+    expected_roots_hash: [u8; 32],
+) -> Option<Vec<(VolumeIndex, IdMap)>> {
+    if specs.is_empty() || base_snapshot_path.as_os_str().is_empty() {
+        return None;
+    }
+
+    let mut loaded = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        let path = volume_snapshot_path(base_snapshot_path, specs.len(), idx, spec.volume_key);
+        let (cursor, mut vol_index) = match load_verified(&path, MAX_LOCAL_SNAPSHOT_BYTES) {
+            Ok(pair) => pair,
+            Err(err) => {
+                debug!(path = %path.display(), error = %err, "local snapshot unavailable; running fresh scan");
+                return None;
+            }
+        };
+
+        let hash_matches = matches!(
+            cursor,
+            SyncCursor::LocalWatch { roots_hash, .. } if roots_hash == expected_roots_hash
+        );
+        if !hash_matches {
+            debug!(path = %path.display(), "local snapshot roots_hash mismatch; invalidating stale snapshot");
+            return None;
+        }
+
+        if fold_key_component(vol_index.mount_prefix().as_bytes())
+            != fold_key_component(spec.mount_prefix.as_bytes())
+        {
+            debug!(
+                path = %path.display(),
+                snap_prefix = %vol_index.mount_prefix(),
+                expected_prefix = %spec.mount_prefix,
+                "local snapshot mount_prefix mismatch"
+            );
+            return None;
+        }
+
+        vol_index.set_mount_prefix(&spec.mount_prefix);
+        vol_index.set_status(VolumeStatus::RecoveringSnapshot);
+        let id_map = IdMap::from_volume_index(&vol_index);
+        loaded.push((vol_index, id_map));
+    }
+
+    Some(loaded)
+}
+
+/// 基于 `jwalk` 全量/对账遍历与 `notify` 实时监听的无特权本地目录索引引擎。
+pub struct LocalIndexEngine {
+    /// 多卷共享索引容器（查询持短读锁，增量/批写入持短写锁）。
+    store: Arc<RwLock<IndexStore>>,
+    /// 各有效根目录对应的快照落盘路径与卷键清单（用于 `flush_snapshot`）。
+    volume_snapshots: Vec<(VolumeKey, PathBuf)>,
+    /// 协调器协作停止标记。
+    stop: Arc<AtomicBool>,
+    /// 是否处于初始建库或恢复重扫中（结果可能不完整）。
+    incomplete: Arc<AtomicBool>,
+    /// 自上次成功落盘以来索引是否发生变更。
+    dirty: Arc<AtomicBool>,
+    /// 初次扫描就绪通知原语（仅供 [`Self::wait_ready`] 阻塞等待）。
+    ready_state: Arc<(Mutex<bool>, Condvar)>,
+    /// 指示本次启动是否命中并加载了磁盘快照。
+    loaded_from_snapshot: bool,
+    /// 向协调线程投递重扫/停止命令的通道。
+    cmd_tx: mpsc::Sender<CoordinatorCmd>,
+    /// 后台协调线程句柄（在 [`Drop`] 时安全收回）。
+    worker_handle: Option<JoinHandle<()>>,
+}
+
+impl LocalIndexEngine {
+    /// 启动本地目录索引引擎：优先校验并复用 `snapshot_path` 中的冷启快照，随后开启 `notify` 实时监听与后台扫描/对账。
+    ///
+    /// - `roots`：待索引根目录列表（自动跳过不存在的路径并去重）；
+    /// - `excludes`：跳过遍历和监听的目录名列表；
+    /// - `snapshot_path`：磁盘快照文件路径（空路径禁用持久化）。
+    pub fn start(roots: Vec<PathBuf>, excludes: Vec<String>, snapshot_path: PathBuf) -> Self {
+        let exclude_matcher = ExcludeMatcher::new(&excludes);
+        let (all_normalized, roots_hash) = normalize_roots_and_hash(&roots, &exclude_matcher);
+        let active_specs: Vec<NormalizedRoot> = all_normalized
+            .into_iter()
+            .filter(|r| is_existing_dir(&r.root_path))
+            .collect();
+
+        let base_snapshot_path = resolve_snapshot_base_path(snapshot_path);
+        let mut store = IndexStore::new();
+        let mut active_volumes = Vec::with_capacity(active_specs.len());
+        let mut volume_snapshots = Vec::with_capacity(active_specs.len());
+        let mut loaded_from_snapshot = false;
+
+        if let Some(loaded_pairs) =
+            try_load_all_snapshots(&active_specs, &base_snapshot_path, roots_hash)
+        {
+            loaded_from_snapshot = true;
+            for (idx, (spec, (vol_index, id_map))) in
+                active_specs.iter().zip(loaded_pairs).enumerate()
+            {
+                let snap_path = volume_snapshot_path(
+                    &base_snapshot_path,
+                    active_specs.len(),
+                    idx,
+                    spec.volume_key,
+                );
+                store.insert_volume(spec.volume_key, vol_index);
+                volume_snapshots.push((spec.volume_key, snap_path));
+                active_volumes.push(ActiveVolume {
+                    spec: spec.clone(),
+                    id_map: Arc::new(Mutex::new(id_map)),
+                    snapshot_path: volume_snapshots.last().expect("just pushed").1.clone(),
+                });
+            }
+        } else {
+            for (idx, spec) in active_specs.iter().enumerate() {
+                let snap_path = volume_snapshot_path(
+                    &base_snapshot_path,
+                    active_specs.len(),
+                    idx,
+                    spec.volume_key,
+                );
+                let mut vol = VolumeIndex::with_root(ROOT_ENTRY_ID);
+                vol.set_mount_prefix(&spec.mount_prefix);
+                vol.set_folder_sizes(true);
+                vol.set_status(VolumeStatus::Bootstrapping);
+                store.insert_volume(spec.volume_key, vol);
+                volume_snapshots.push((spec.volume_key, snap_path.clone()));
+                active_volumes.push(ActiveVolume {
+                    spec: spec.clone(),
+                    id_map: Arc::new(Mutex::new(IdMap::new(ROOT_ENTRY_ID))),
+                    snapshot_path: snap_path,
+                });
+            }
+        }
+
+        let store = Arc::new(RwLock::new(store));
+        let stop = Arc::new(AtomicBool::new(false));
+        let initially_empty = active_volumes.is_empty();
+        let incomplete = Arc::new(AtomicBool::new(!initially_empty));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let ready_state = Arc::new((Mutex::new(initially_empty), Condvar::new()));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+
+        // 在后台遍历开始之前先注册 OS 目录监听，确保扫描窗口内发生的变更不会漏捕。
+        let watch_paths: Vec<PathBuf> = active_volumes
+            .iter()
+            .map(|v| v.spec.root_path.clone())
+            .collect();
+        let raw_watch = if watch_paths.is_empty() {
+            None
+        } else {
+            match RawWatchHandle::start(&watch_paths) {
+                Ok(pair) => Some(pair),
+                Err(err) => {
+                    warn!(error = %err, "failed to initialize notify watcher; continuing with static scan");
+                    None
+                }
+            }
+        };
+
+        let shared = CoordinatorShared {
+            store: Arc::clone(&store),
+            stop: Arc::clone(&stop),
+            incomplete: Arc::clone(&incomplete),
+            dirty: Arc::clone(&dirty),
+            ready_state: Arc::clone(&ready_state),
+        };
+        let worker_handle = thread::Builder::new()
+            .name("filesearch-local-coord".to_string())
+            .spawn(move || {
+                coordinator_loop(
+                    active_volumes,
+                    exclude_matcher,
+                    roots_hash,
+                    loaded_from_snapshot,
+                    raw_watch,
+                    cmd_rx,
+                    shared,
+                );
+            })
+            .ok();
+
+        Self {
+            store,
+            volume_snapshots,
+            stop,
+            incomplete,
+            dirty,
+            ready_state,
+            loaded_from_snapshot,
+            cmd_tx,
+            worker_handle,
+        }
+    }
+
+    /// 执行 Everything 语法检索，区分语法非法/取消错误以供上层精细反馈。
+    ///
+    /// # 错误
+    /// 当 `raw_query` 语法解析失败返回 [`QueryExecError::Parse`]，被取消返回 [`QueryExecError::Cancelled`]。
+    pub fn try_query(
+        &self,
+        raw_query: &str,
+        limit: u32,
+        sort_mode: SortMode,
+        enable_pinyin: bool,
+        cancel: &AtomicBool,
+    ) -> Result<QueryResp, QueryExecError> {
+        let spec = QuerySpec {
+            raw_query: raw_query.to_string(),
+            offset: 0,
+            limit: Some(limit),
+            sort_mode,
+            fallback_sort: SortSpec::default(),
+            match_case: false,
+            enable_pinyin,
+        };
+        let output = self.store.read().try_query_with_clock(
+            &spec,
+            &SystemLocalClock,
+            cancel,
+            LOCAL_QUERY_BUDGET,
+        )?;
+        let incomplete = output.incomplete || self.incomplete.load(Ordering::Acquire);
+        Ok(QueryResp {
+            query_id: 0,
+            hits: output.hits,
+            total_matched: output.total_matched,
+            incomplete,
+            elapsed_us: output.elapsed_us,
+        })
+    }
+
+    /// 使用 Everything 语法执行本地回退检索，遇到错误或取消时安全退化为空响应。
+    pub fn query(
+        &self,
+        raw_query: &str,
+        limit: u32,
+        sort_mode: SortMode,
+        enable_pinyin: bool,
+        cancel: &AtomicBool,
+    ) -> QueryResp {
+        self.try_query(raw_query, limit, sort_mode, enable_pinyin, cancel)
+            .unwrap_or_else(|_| QueryResp {
+                incomplete: self.incomplete.load(Ordering::Acquire),
+                ..Default::default()
+            })
+    }
+
+    /// 返回当前本地目录回退引擎的运行状态摘要。
+    pub fn status(&self) -> LocalStatus {
+        let status_resp = self.store.read().status_resp();
+        let incomplete = self.incomplete.load(Ordering::Acquire)
+            || status_resp
+                .volumes
+                .iter()
+                .any(|v| !matches!(v.status, VolumeStatus::InSync));
+        LocalStatus {
+            watched_dirs: status_resp.volumes.len(),
+            total_entries: status_resp.total_entries,
+            incomplete,
+            volumes: status_resp.volumes,
+            loaded_from_snapshot: self.loaded_from_snapshot,
+        }
+    }
+
+    /// 阻塞等待初次引导或快照对账完成；在 `timeout` 内就绪返回 `true`，超时返回 `false`。
+    pub fn wait_ready(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.ready_state;
+        let mut ready = lock.lock();
+        if *ready {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        while !*ready {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let wait_res = cv.wait_for(&mut ready, remaining);
+            if wait_res.timed_out() && !*ready {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 手动触发一次全部根目录的增量对账重扫。
+    pub fn trigger_rescan(&self) {
+        self.incomplete.store(true, Ordering::Release);
+        let _ = self.cmd_tx.send(CoordinatorCmd::Rescan);
+    }
+
+    /// 在给定时间预算 `timeout` 内将已就绪且脏变的本地卷快照原子刷盘。
+    ///
+    /// 返回：`true` 表示快照已处于最新落盘状态（或本次成功写盘）；`false` 表示预算为零、
+    /// 无可落盘卷、写盘失败或等待超时（超时时立即置位取消并分离工作线程，不阻塞调用方）。
+    pub fn flush_snapshot(&self, timeout: Duration) -> bool {
+        if timeout.is_zero() {
+            return false;
+        }
+        if self.volume_snapshots.is_empty() {
+            return true;
+        }
+        let any_missing = self
+            .volume_snapshots
+            .iter()
+            .any(|(_, p)| !p.as_os_str().is_empty() && !p.is_file());
+        if !self.dirty.load(Ordering::Acquire) && !any_missing {
+            return true;
+        }
+
+        let captured: Vec<(PathBuf, EncodedSnapshot)> = {
+            let store = self.store.read();
+            self.volume_snapshots
+                .iter()
+                .filter_map(|(key, path)| {
+                    if path.as_os_str().is_empty() {
+                        return None;
+                    }
+                    let vol = store.get(key)?;
+                    if !matches!(vol.status(), VolumeStatus::InSync) {
+                        return None;
+                    }
+                    let cursor = vol.cursor()?;
+                    let encoded = encode_snapshot(&cursor, vol).ok()?;
+                    Some((path.clone(), encoded))
+                })
+                .collect()
+        };
+
+        if captured.is_empty() {
+            return false;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (done_tx, done_rx) = mpsc::channel();
+        let Ok(handle) = thread::Builder::new()
+            .name("filesearch-local-snap".to_string())
+            .spawn(move || {
+                let mut all_ok = true;
+                for (path, encoded) in &captured {
+                    if worker_cancel.load(Ordering::Acquire) {
+                        all_ok = false;
+                        break;
+                    }
+                    match write_encoded_atomic(
+                        path,
+                        encoded,
+                        FAST_COMPRESSION_LEVEL,
+                        Some(&worker_cancel),
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            all_ok = false;
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(path = %path.display(), error = %err, "failed to flush local snapshot");
+                            all_ok = false;
+                        }
+                    }
+                }
+                let _ = done_tx.send(all_ok);
+            })
+        else {
+            return false;
+        };
+
+        let saved = await_flush_worker(done_rx, &cancel, handle, timeout);
+        if saved {
+            self.dirty.store(false, Ordering::Release);
+        }
+        saved
+    }
+}
+
+/// 等待快照刷盘工作线程在 `timeout` 内汇报完成状态；若超时则立即置位取消并分离线程句柄，
+/// 避免 `handle.join()` 在停机预算之外无限阻塞调用线程。
+fn await_flush_worker(
+    done_rx: mpsc::Receiver<bool>,
+    cancel: &AtomicBool,
+    handle: JoinHandle<()>,
+    timeout: Duration,
+) -> bool {
+    match done_rx.recv_timeout(timeout) {
+        Ok(saved) => {
+            let _ = handle.join();
+            saved
+        }
+        Err(_) => {
+            cancel.store(true, Ordering::Release);
+            drop(handle);
+            false
+        }
+    }
+}
+
+impl Drop for LocalIndexEngine {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.cmd_tx.send(CoordinatorCmd::Shutdown);
+        {
+            let (lock, cv) = &*self.ready_state;
+            let _guard = lock.lock();
+            cv.notify_all();
+        }
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// 后台协调线程与主引擎实例之间共享的状态句柄组。
+struct CoordinatorShared {
+    /// 多卷共享索引容器。
+    store: Arc<RwLock<IndexStore>>,
+    /// 协作停止标记。
+    stop: Arc<AtomicBool>,
+    /// 初始构建/重扫未完成标记。
+    incomplete: Arc<AtomicBool>,
+    /// 索引脏变标记。
+    dirty: Arc<AtomicBool>,
+    /// 初次扫描就绪通知原语。
+    ready_state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+/// 后台协调主循环：完成初次全量建库或快照对账，随后持续消费增量监听事件与重扫指令。
+fn coordinator_loop(
+    volumes: Vec<ActiveVolume>,
+    excludes: ExcludeMatcher,
+    roots_hash: [u8; 32],
+    loaded_from_snapshot: bool,
+    raw_watch: Option<(
+        RawWatchHandle,
+        mpsc::Receiver<notify::Result<notify::Event>>,
+    )>,
+    cmd_rx: mpsc::Receiver<CoordinatorCmd>,
+    shared: CoordinatorShared,
+) {
+    let CoordinatorShared {
+        store,
+        stop,
+        incomplete,
+        dirty,
+        ready_state,
+    } = shared;
+    if loaded_from_snapshot {
+        reconcile_volumes(&volumes, &excludes, roots_hash, &store, &stop, &dirty);
+    } else {
+        bootstrap_volumes(&volumes, &excludes, roots_hash, &store, &stop, &dirty);
+    }
+
+    if !stop.load(Ordering::Acquire) {
+        incomplete.store(false, Ordering::Release);
+    }
+    {
+        let (lock, cv) = &*ready_state;
+        *lock.lock() = true;
+        cv.notify_all();
+    }
+
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+
+    let Some((_watch_handle, raw_rx)) = raw_watch else {
+        // 无文件系统监听时仅响应 Rescan / Shutdown 指令。
+        while !stop.load(Ordering::Acquire) {
+            match cmd_rx.recv_timeout(COORDINATOR_IDLE_POLL) {
+                Ok(CoordinatorCmd::Rescan) => {
+                    reconcile_volumes(&volumes, &excludes, roots_hash, &store, &stop, &dirty);
+                    incomplete.store(false, Ordering::Release);
+                }
+                Ok(CoordinatorCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        return;
+    };
+
+    let watched_roots: Vec<WatchedRoot> = volumes
+        .iter()
+        .map(|v| WatchedRoot {
+            root: v.spec.root_path.clone(),
+            canonical_root: v.spec.canonical_root.clone(),
+            volume_key: v.spec.volume_key,
+            id_map: Arc::clone(&v.id_map),
+        })
+        .collect();
+    let mut translator = EventTranslator::new(watched_roots, excludes.clone(), Arc::clone(&stop));
+    let mut routed_deltas = Vec::new();
+    let mut last_dirty_at: Option<Instant> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        // 先检查并响应控制指令。
+        let mut need_rescan = false;
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(CoordinatorCmd::Rescan) => need_rescan = true,
+                Ok(CoordinatorCmd::Shutdown) => return,
+                Err(_) => break,
+            }
+        }
+
+        if need_rescan {
+            while raw_rx.try_recv().is_ok() {}
+            reconcile_volumes(&volumes, &excludes, roots_hash, &store, &stop, &dirty);
+            incomplete.store(false, Ordering::Release);
+            last_dirty_at = Some(Instant::now());
+            continue;
+        }
+
+        let rename_deadline = translator.next_deadline();
+        match recv_coalesced_events(&raw_rx, &stop, rename_deadline, COORDINATOR_IDLE_POLL) {
+            Ok(Some(batch)) => {
+                translator.process_batch(batch, &mut routed_deltas);
+            }
+            Ok(None) => {}
+            Err(()) => break,
+        }
+        translator.flush_expired_rename(&mut routed_deltas);
+
+        if !routed_deltas.is_empty() {
+            let mut sync_lost = false;
+            {
+                let mut guard = store.write();
+                for item in routed_deltas.drain(..) {
+                    if matches!(item.delta, VolumeDelta::SyncLost { .. }) {
+                        sync_lost = true;
+                    }
+                    guard.apply_delta(&item.volume_key, item.delta);
+                }
+            }
+            dirty.store(true, Ordering::Release);
+            last_dirty_at = Some(Instant::now());
+
+            if sync_lost {
+                incomplete.store(true, Ordering::Release);
+                while raw_rx.try_recv().is_ok() {}
+                reconcile_volumes(&volumes, &excludes, roots_hash, &store, &stop, &dirty);
+                incomplete.store(false, Ordering::Release);
+                last_dirty_at = Some(Instant::now());
+            }
+        } else if dirty.load(Ordering::Acquire)
+            && last_dirty_at.is_some_and(|t| t.elapsed() >= BACKGROUND_FLUSH_IDLE)
+        {
+            flush_idle_snapshots(&volumes, &store, &stop, &dirty);
+            last_dirty_at = None;
+        }
+    }
+}
+
+/// 首次无快照启动：使用 `jwalk` 分批全量构建每个活动根目录索引并进入 `InSync`。
+fn bootstrap_volumes(
+    volumes: &[ActiveVolume],
+    excludes: &ExcludeMatcher,
+    roots_hash: [u8; 32],
+    store: &RwLock<IndexStore>,
+    stop: &Arc<AtomicBool>,
+    dirty: &AtomicBool,
+) {
+    for vol in volumes {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut stream) = LocalBootstrapStream::new(
+            vol.spec.root_path.clone(),
+            excludes,
+            roots_hash,
+            Arc::clone(&vol.id_map),
+            Arc::clone(stop),
+        ) else {
+            if let Some(idx) = store.write().get_mut(&vol.spec.volume_key) {
+                idx.set_status(VolumeStatus::InSync);
+            }
+            continue;
+        };
+
+        while let Ok(Some(batch)) = stream.next_batch() {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(idx) = store.write().get_mut(&vol.spec.volume_key) {
+                idx.apply_bootstrap_batch(&batch.records);
+            }
+        }
+
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+
+        let (_, cursor) = Box::new(stream)
+            .into_cursor()
+            .unwrap_or_else(|_| (ROOT_ENTRY_ID, current_local_cursor(roots_hash)));
+        if let Some(idx) = store.write().get_mut(&vol.spec.volume_key) {
+            idx.finish_bootstrap(Some(cursor));
+        }
+        dirty.store(true, Ordering::Release);
+        info!(
+            root = %vol.spec.root_path.display(),
+            "local fallback volume bootstrap finished"
+        );
+    }
+}
+
+/// 快照恢复对账或手动/断链重扫：复用既有 `IdMap` 遍历磁盘，只应用差异条目并剔除已删除条目。
+fn reconcile_volumes(
+    volumes: &[ActiveVolume],
+    excludes: &ExcludeMatcher,
+    roots_hash: [u8; 32],
+    store: &RwLock<IndexStore>,
+    stop: &Arc<AtomicBool>,
+    dirty: &AtomicBool,
+) {
+    for vol in volumes {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        if !is_existing_dir(&vol.spec.root_path) {
+            let removed_ids = {
+                let mut id_map = vol.id_map.lock();
+                let ids = id_map.all_non_root_ids();
+                *id_map = IdMap::new(ROOT_ENTRY_ID);
+                ids
+            };
+            let mut guard = store.write();
+            if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
+                for eid in removed_ids {
+                    idx.apply_delta(VolumeDelta::Remove { entry_id: eid });
+                }
+                idx.set_cursor(Some(current_local_cursor(roots_hash)));
+                idx.set_status(VolumeStatus::InSync);
+            }
+            dirty.store(true, Ordering::Release);
+            continue;
+        }
+
+        let prev_ids = vol.id_map.lock().all_non_root_set();
+        let Ok(mut stream) = LocalBootstrapStream::new(
+            vol.spec.root_path.clone(),
+            excludes,
+            roots_hash,
+            Arc::clone(&vol.id_map),
+            Arc::clone(stop),
+        ) else {
+            continue;
+        };
+
+        let mut disk_records: Vec<EntryRecord> = Vec::new();
+        while let Ok(Some(batch)) = stream.next_batch() {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            disk_records.extend(batch.records);
+        }
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let seen_ids = stream.into_seen_ids();
+
+        // 计算磁盘已消失的旧条目（先移除 IdMap 节点以防父级删除造成孤儿）。
+        let mut stale_ids: Vec<EntryId> = prev_ids.difference(&seen_ids).copied().collect();
+        let mut removed_for_index: Vec<EntryId> = Vec::new();
+        if !stale_ids.is_empty() {
+            let mut id_map = vol.id_map.lock();
+            for eid in stale_ids.drain(..) {
+                let subtree = id_map.remove_subtree(eid);
+                if subtree.is_empty() {
+                    // 可能作为某被删父目录的子项已在前序 `remove_subtree` 中移除，仍通知索引保险清理。
+                    removed_for_index.push(eid);
+                } else {
+                    removed_for_index.extend(subtree);
+                }
+            }
+        }
+
+        let cursor = current_local_cursor(roots_hash);
+        let mut changed = !removed_for_index.is_empty();
+        {
+            let mut guard = store.write();
+            if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
+                for eid in removed_for_index {
+                    idx.apply_delta(VolumeDelta::Remove { entry_id: eid });
+                }
+                for rec in &disk_records {
+                    if rec.entry_id == ROOT_ENTRY_ID {
+                        continue;
+                    }
+                    if record_differs_from_index(idx, rec) {
+                        idx.apply_delta(VolumeDelta::Upsert(rec.clone()));
+                        changed = true;
+                    }
+                }
+                idx.set_cursor(Some(cursor));
+                idx.set_status(VolumeStatus::InSync);
+            }
+        }
+        if changed {
+            dirty.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// 比较扫描记录与索引现存槽位是否不一致，避免冷启对账对未变更条目做无意义重写。
+fn record_differs_from_index(index: &VolumeIndex, rec: &EntryRecord) -> bool {
+    let Some(entry_idx) = index.head_of(filesearch_core::types::Frn(rec.entry_id.0)) else {
+        return true;
+    };
+    let view = index.entry(entry_idx);
+    if view.is_dir() != rec.is_dir || view.name() != rec.name.as_bytes() {
+        return true;
+    }
+    if !rec.is_dir && view.size() != rec.size {
+        return true;
+    }
+    if view.mtime() != rec.modified_ft {
+        return true;
+    }
+    let parent_idx = view.parent();
+    let expected_parent_frn = if parent_idx == index.root() {
+        index.root_entry_id().0
+    } else if parent_idx == filesearch_core::types::NIL {
+        0
+    } else {
+        index.entry(parent_idx).frn().0
+    };
+    expected_parent_frn != rec.parent_id.0
+}
+
+/// 空闲期间在后台线程执行一次快速原子快照刷新。
+fn flush_idle_snapshots(
+    volumes: &[ActiveVolume],
+    store: &RwLock<IndexStore>,
+    stop: &AtomicBool,
+    dirty: &AtomicBool,
+) {
+    let captured: Vec<(PathBuf, EncodedSnapshot)> = {
+        let guard = store.read();
+        volumes
+            .iter()
+            .filter_map(|v| {
+                if v.snapshot_path.as_os_str().is_empty() {
+                    return None;
+                }
+                let idx = guard.get(&v.spec.volume_key)?;
+                if !matches!(idx.status(), VolumeStatus::InSync) {
+                    return None;
+                }
+                let cursor = idx.cursor()?;
+                let encoded = encode_snapshot(&cursor, idx).ok()?;
+                Some((v.snapshot_path.clone(), encoded))
+            })
+            .collect()
+    };
+
+    if captured.is_empty() {
+        return;
+    }
+
+    let mut all_ok = true;
+    for (path, encoded) in &captured {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        match write_encoded_atomic(path, encoded, FAST_COMPRESSION_LEVEL, Some(stop)) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                all_ok = false;
+            }
+        }
+    }
+    if all_ok {
+        dirty.store(false, Ordering::Release);
+    }
+}
+
+/// 构造当前 Unix 秒级时间戳对应的 [`SyncCursor::LocalWatch`]。
+fn current_local_cursor(roots_hash: [u8; 32]) -> SyncCursor {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    SyncCursor::LocalWatch {
+        roots_hash,
+        snapshot_unix_secs: now_unix,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    fn create_dir_cycle(link_path: &Path, target_path: &Path) {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_path.to_string_lossy(),
+                    &target_path.to_string_lossy(),
+                ])
+                .status()
+                .expect("spawn mklink /J");
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target_path, link_path).expect("create symlink cycle");
+        }
+    }
+
+    #[test]
+    fn local_engine_indexes_directory_honors_excludes_skips_missing_roots_and_runs_everything_syntax()
+     {
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+
+        fs::write(root.join("docs").join("report.pdf"), b"pdf-data").unwrap();
+        fs::write(root.join("docs").join("draft_report.pdf"), b"draft").unwrap();
+        fs::write(root.join("docs").join("notes.txt"), b"notes").unwrap();
+        fs::write(root.join(".git").join("HEAD"), b"ref: refs/heads/main").unwrap();
+        fs::write(root.join("node_modules").join("a.js"), b"console.log(1)").unwrap();
+
+        let missing_root = temp.path().join("does_not_exist_root");
+        let snap_path = temp.path().join("cache").join("local.zlfs.zst");
+
+        let engine = LocalIndexEngine::start(
+            vec![root.clone(), missing_root],
+            vec![".git".to_string(), "node_modules".to_string()],
+            snap_path,
+        );
+        assert!(
+            engine.wait_ready(Duration::from_secs(5)),
+            "initial scan should finish within 5s"
+        );
+
+        let status = engine.status();
+        assert!(!status.incomplete);
+        assert_eq!(status.watched_dirs, 1);
+
+        let cancel = AtomicBool::new(false);
+        let pdf_resp = engine.query(
+            "ext:pdf !draft",
+            50,
+            SortMode::LauncherRelevance,
+            false,
+            &cancel,
+        );
+        assert!(!pdf_resp.incomplete);
+        assert_eq!(pdf_resp.hits.len(), 1);
+        assert_eq!(pdf_resp.hits[0].name, "report.pdf");
+        assert!(pdf_resp.hits[0].path.ends_with("report.pdf"));
+
+        let head_resp = engine.query("HEAD", 50, SortMode::LauncherRelevance, false, &cancel);
+        assert!(
+            head_resp.hits.is_empty(),
+            ".git/HEAD must be excluded, got {:?}",
+            head_resp.hits
+        );
+
+        let js_resp = engine.query("a.js", 50, SortMode::LauncherRelevance, false, &cancel);
+        assert!(
+            js_resp.hits.is_empty(),
+            "node_modules/a.js must be excluded, got {:?}",
+            js_resp.hits
+        );
+    }
+
+    #[test]
+    fn local_engine_handles_symlink_cycles_without_hanging() {
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("real.txt"), b"ok").unwrap();
+        let cycle_link = sub.join("loop_back");
+        create_dir_cycle(&cycle_link, &root);
+
+        let snap_path = temp.path().join("cycle.zlfs.zst");
+        let started = Instant::now();
+        let engine = LocalIndexEngine::start(vec![root], Vec::new(), snap_path);
+        assert!(
+            engine.wait_ready(Duration::from_secs(2)),
+            "symlink cycle walk must complete within 2s"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let status = engine.status();
+        assert!(!status.incomplete);
+        assert!(status.total_entries >= 2 && status.total_entries < 20);
+
+        let cancel = AtomicBool::new(false);
+        let resp = engine.query("real.txt", 10, SortMode::LauncherRelevance, false, &cancel);
+        assert_eq!(resp.hits.len(), 1);
+
+        let _ = fs::remove_dir(&cycle_link);
+    }
+
+    #[test]
+    fn local_engine_applies_live_create_rename_delete_events() {
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        fs::write(root.join("initial.txt"), b"hello").unwrap();
+
+        let snap_path = temp.path().join("live.zlfs.zst");
+        let engine = LocalIndexEngine::start(vec![root.clone()], Vec::new(), snap_path);
+        assert!(engine.wait_ready(Duration::from_secs(5)));
+
+        let cancel = AtomicBool::new(false);
+
+        let created = root.join("created_live.txt");
+        fs::write(&created, b"new content").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let r = engine.query(
+                "created_live.txt",
+                10,
+                SortMode::LauncherRelevance,
+                false,
+                &cancel,
+            );
+            if r.hits.len() == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for live create event"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let renamed = root.join("renamed_live.txt");
+        fs::rename(&created, &renamed).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let old_r = engine.query(
+                "created_live.txt",
+                10,
+                SortMode::LauncherRelevance,
+                false,
+                &cancel,
+            );
+            let new_r = engine.query(
+                "renamed_live.txt",
+                10,
+                SortMode::LauncherRelevance,
+                false,
+                &cancel,
+            );
+            if old_r.hits.is_empty() && new_r.hits.len() == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for live rename event"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        fs::remove_file(&renamed).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let r = engine.query(
+                "renamed_live.txt",
+                10,
+                SortMode::LauncherRelevance,
+                false,
+                &cancel,
+            );
+            if r.hits.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for live delete event"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn local_engine_reuses_snapshot_reconciles_offline_changes_and_supports_multi_root_queries() {
+        let temp = TempDir::new().expect("create tempdir");
+        let root_a = temp.path().join("root_a");
+        let root_b = temp.path().join("root_b");
+        fs::create_dir_all(root_a.join("docs")).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+
+        fs::write(root_a.join("docs").join("alpha.pdf"), vec![b'x'; 2048]).unwrap();
+        fs::write(root_a.join("docs").join("gone_offline.txt"), b"bye").unwrap();
+        fs::write(root_b.join("beta.md"), b"markdown").unwrap();
+
+        let snap_path = temp.path().join("cache").join("local.zlfs.zst");
+        let roots = vec![root_a.clone(), root_b.clone()];
+        let excludes = vec![".git".to_string()];
+
+        {
+            let engine =
+                LocalIndexEngine::start(roots.clone(), excludes.clone(), snap_path.clone());
+            assert!(engine.wait_ready(Duration::from_secs(5)));
+            assert!(!engine.flush_snapshot(Duration::ZERO));
+            assert!(engine.flush_snapshot(Duration::from_secs(2)));
+            assert!(snap_path.is_file(), "primary snapshot file must exist");
+        }
+
+        // 模拟离线期间的磁盘增删。
+        fs::remove_file(root_a.join("docs").join("gone_offline.txt")).unwrap();
+        fs::write(root_b.join("added_offline.pdf"), vec![b'y'; 4096]).unwrap();
+
+        // 以相同配置重启：应立即从快照恢复并在后台对账。
+        let engine2 = LocalIndexEngine::start(roots.clone(), excludes, snap_path.clone());
+        let st_initial = engine2.status();
+        assert!(st_initial.loaded_from_snapshot);
+        let cancel = AtomicBool::new(false);
+        let immediate = engine2.query("alpha.pdf", 10, SortMode::LauncherRelevance, false, &cancel);
+        assert_eq!(immediate.hits.len(), 1);
+
+        assert!(engine2.wait_ready(Duration::from_secs(5)));
+        let st_ready = engine2.status();
+        assert!(!st_ready.incomplete);
+        assert_eq!(st_ready.watched_dirs, 2);
+
+        // 验证离线删除已清理、离线新增已补齐，且 Everything 语法（size / dm / | / path）跨多根正常。
+        assert!(
+            engine2
+                .query(
+                    "gone_offline.txt",
+                    10,
+                    SortMode::LauncherRelevance,
+                    false,
+                    &cancel
+                )
+                .hits
+                .is_empty()
+        );
+        let added = engine2.query(
+            "ext:pdf size:>3kb dm:today",
+            10,
+            SortMode::LauncherRelevance,
+            false,
+            &cancel,
+        );
+        assert_eq!(added.hits.len(), 1);
+        assert_eq!(added.hits[0].name, "added_offline.pdf");
+
+        let multi = engine2.query(
+            "alpha.pdf | beta.md",
+            10,
+            SortMode::LauncherRelevance,
+            false,
+            &cancel,
+        );
+        assert_eq!(multi.hits.len(), 2);
+
+        let scoped = engine2.query(
+            "path:root_a\\docs ext:pdf",
+            10,
+            SortMode::LauncherRelevance,
+            false,
+            &cancel,
+        );
+        assert_eq!(scoped.hits.len(), 1);
+        assert_eq!(scoped.hits[0].name, "alpha.pdf");
+
+        drop(engine2);
+
+        // 排除列表变更应使旧快照失效并按新排除目录重扫。
+        let engine3 = LocalIndexEngine::start(
+            roots,
+            vec![".git".to_string(), "docs".to_string()],
+            snap_path,
+        );
+        assert!(!engine3.status().loaded_from_snapshot);
+        assert!(engine3.wait_ready(Duration::from_secs(5)));
+        assert!(
+            engine3
+                .query("alpha.pdf", 10, SortMode::LauncherRelevance, false, &cancel)
+                .hits
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn local_engine_honors_enable_pinyin_switch() {
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        fs::write(root.join("2026年度报告.pdf"), b"pdf").unwrap();
+        fs::write(root.join("bg.txt"), b"txt").unwrap();
+
+        let snap_path = temp.path().join("pinyin.zlfs.zst");
+        let engine = LocalIndexEngine::start(vec![root], Vec::new(), snap_path);
+        assert!(engine.wait_ready(Duration::from_secs(5)));
+
+        let cancel = AtomicBool::new(false);
+        let off = engine.query("bg", 10, SortMode::LauncherRelevance, false, &cancel);
+        assert_eq!(off.hits.len(), 1);
+        assert_eq!(off.hits[0].name, "bg.txt");
+        assert!(!off.hits[0].matched_via_pinyin);
+
+        let on = engine.query("bg", 10, SortMode::LauncherRelevance, true, &cancel);
+        assert_eq!(on.hits.len(), 2);
+        assert_eq!(on.hits[0].name, "bg.txt");
+        assert!(!on.hits[0].matched_via_pinyin);
+        assert_eq!(on.hits[1].name, "2026年度报告.pdf");
+        assert!(on.hits[1].matched_via_pinyin);
+        assert!(on.hits[0].match_score > on.hits[1].match_score);
+    }
+
+    #[test]
+    fn flush_snapshot_detaches_slow_worker_on_timeout_without_blocking() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel::<bool>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            // 模拟停机期间慢盘阻塞，即使超时也不应阻塞调用方 join。
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let _ = done_tx.send(false);
+        });
+
+        let started = Instant::now();
+        let saved = await_flush_worker(done_rx, &cancel, handle, Duration::from_millis(25));
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+
+        assert!(!saved, "timed-out flush must return false");
+        assert!(
+            cancel.load(Ordering::Acquire),
+            "timed-out flush must set cancel flag"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "timed-out flush must detach instead of blocking on join (elapsed={elapsed:?})"
+        );
+    }
+}

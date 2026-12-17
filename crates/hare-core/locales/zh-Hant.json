@@ -1,0 +1,2240 @@
+{
+  "common": {
+    "add": "新增",
+    "delete": "刪除",
+    "actions": "操作",
+    "search": "搜尋",
+    "edit": "編輯",
+    "cancel": "取消",
+    "save": "儲存",
+    "selectItem": "選擇一個項目",
+    "confirm": "確定",
+    "notAvailable": "—",
+    "secondsShort": "秒",
+    "ready": "就緒",
+    "open": "開啟",
+    "openFolder": "開啟所在資料夾",
+    "runAsAdmin": "以管理員身分執行",
+    "activateWindow": "喚醒視窗",
+    "run": "執行",
+    "name": "名稱",
+    "expand": "展開",
+    "collapse": "收合",
+    "back": "返回"
+  },
+  "search": {
+    "placeholder": "輸入關鍵詞搜尋...",
+    "noResults": "無結果",
+    "pluginPanelLoadFailed": "插件腳本介面無法載入",
+    "pluginUninstalled": "插件已解除安裝",
+    "pluginUnavailable": "插件目前不可用",
+    "pluginLoading": "正在載入插件…",
+    "ready": "就緒",
+    "candidates": "{count} 個候選項",
+    "translationStarted": "已開始翻譯，請稍候…",
+    "paramLabel": "參數 {n}",
+    "paramPlaceholder": "輸入第 {n} 個參數",
+    "paramHint": "請填寫參數後按 Enter 執行",
+    "paramHintMulti": "按 Enter 跳到下一項，末項按 Enter 執行",
+    "paramIncomplete": "請先填寫全部參數",
+    "paramCountHint": "輸入 {n} 個參數（空格分隔，\\ 轉義空格）",
+    "typeToSearch": "輸入關鍵字開始搜尋",
+    "refreshDatabase": "重新整理資料庫",
+    "refreshDone": "資料庫已重新整理",
+    "openSettings": "開啟設定",
+    "hideResult": "不再顯示",
+    "excludeExactLabel": "僅屏蔽這一項",
+    "excludeExactDesc": "只排除該目標本身，其他目錄下的同名程式不受影響",
+    "excludeFolderLabel": "屏蔽所在資料夾",
+    "excludeFolderDesc": "該資料夾及其子資料夾內的所有項都會被排除",
+    "excludeKeywordLabel": "按關鍵字屏蔽",
+    "excludeKeywordDesc": "目標路徑或名稱包含該關鍵字的候選項都會被排除",
+    "excludeKeywordPlaceholder": "輸入關鍵字",
+    "excludeFolderUnavailable": "此候選項沒有所在資料夾",
+    "excludeAdvancedHint": "如果想要更精細的調控，請前往資料來源的設定頁中設定"
+  },
+  "translator": {
+    "title": "翻譯",
+    "usageHint": "用法示例：",
+    "usageAutoDetect": "自動檢測源語",
+    "usageSpecifyTarget": "指定目標語",
+    "usageSpecifyBoth": "指定源語與目標語",
+    "pressEnterToTranslate": "按 Enter 翻譯",
+    "pressEnterToRetry": "按 Enter 重試",
+    "translating": "正在翻譯…",
+    "moreSenses": "更多釋義",
+    "autoDetect": "自動檢測",
+    "translateFailed": "翻譯失敗，請稍後重試",
+    "computerSense": "計算機",
+    "sectionBasic": "基礎",
+    "translateTrigger": "翻譯觸發",
+    "triggerHint": "即時：輸入即翻譯；按 Enter：確認後才請求，節省 token",
+    "defaultTargetLanguage": "預設目標語言",
+    "timeoutMs": "超時（毫秒）",
+    "liveDebounceSecs": "即時翻譯防抖（秒）",
+    "liveDebounceHint": "即時模式下輸入後的防抖等待時間，減少冗餘請求",
+    "sectionEngine": "引擎",
+    "modelId": "翻譯模型",
+    "modelIdPlaceholder": "請選擇宿主模型",
+    "modelIdHint": "選擇宿主「模型管理」中已設定的聊天模型",
+    "modelLoadFailed": "模型列表載入失敗",
+    "modelLoadRetry": "重試",
+    "apply": "應用",
+    "modeLive": "即時翻譯",
+    "modeOnEnter": "按 Enter 翻譯",
+    "defaultTargetInvalid": "目前儲存的預設目標語言不在可用選項中，請重新選擇"
+  },
+  "calculator": {
+    "emptyExpression": "輸入表達式…"
+  },
+  "file-search": {
+    "service": {
+      "resolveExeFailed": "無法定位目前主程式路徑",
+      "daemonNotFound": "未在主程式同級目錄找到索引守護程式 hare-fs-daemon.exe",
+      "scmTaskPanicked": "查詢系統服務狀態工作異常: {error}",
+      "state": {
+        "notInstalled": "未安裝",
+        "disabled": "已停用",
+        "stopped": "已停止",
+        "starting": "正在啟動",
+        "running": "執行中",
+        "stopping": "正在停止",
+        "paused": "已暫停"
+      },
+      "elevatedTaskFailed": "提權服務工作異常中斷: {error}",
+      "installSuccess": "NTFS 極速索引服務已安裝並啟動",
+      "installNonZero": "NTFS 服務安裝處理序傳回非零結束碼: {code}",
+      "installCancelled": "已取消管理員授權，NTFS 服務未安裝",
+      "installFailed": "NTFS 服務安裝失敗: {error}",
+      "windowsOnly": "NTFS 極速索引服務僅支援 Windows 平台",
+      "uninstallSuccess": "NTFS 極速索引服務已解除安裝",
+      "uninstallNonZero": "NTFS 服務解除安裝處理序傳回非零結束碼: {code}",
+      "uninstallCancelled": "已取消管理員授權，NTFS 服務維持原狀",
+      "uninstallFailed": "NTFS 服務解除安裝失敗: {error}"
+    },
+    "fallback": {
+      "engineUnavailable": "本機回退索引引擎尚未接入，且目前無法連線 NTFS 服務",
+      "disabledSkipped": "檔案搜尋外掛程式已停用，未觸發本機回退索引重建",
+      "rebuildTriggered": "已觸發本機回退目錄索引重建",
+      "rebuildFailed": "觸發回退索引重建失敗: {error}",
+      "label": "本機回退引擎"
+    },
+    "daemon": {
+      "upgradeHint": "偵測到版本不一致（守護程式 v{daemon_version}，目前主程式 v{host_version}），建議前往設定重新安裝/升級服務",
+      "rescanTriggered": "已通知 NTFS 索引守護程式開始全量重掃",
+      "rescanDeclined": "守護程式暫未接受重掃請求（可能正處於 60 秒冷卻期）"
+    },
+    "guidance": {
+      "daemonSyncingTitle": "NTFS 極速索引正在同步（已索引 {entries} 項，結果可能不完整）",
+      "daemonSyncingSubtitle": "請直接輸入檔案名稱、副檔名或篩選條件，索引將在背景持續補全",
+      "daemonReadyTitle": "NTFS 極速索引已就緒 · {volumes} 個磁碟區 · 共 {entries} 項",
+      "daemonReadySubtitle": "輸入關鍵字開始全碟極速搜尋（支援拼音與 Everything 篩選語法）",
+      "daemonConnectedTitle": "已連線 NTFS 索引服務（{server}）",
+      "daemonConnectedSubtitle": "輸入檔案名稱或路徑關鍵字開始搜尋",
+      "protocolMismatchTitle": "NTFS 索引服務通訊協定不相容，已安全降級",
+      "untrustedPipeTitle": "命名管道安全驗證未通過，已拒絕連線",
+      "fallbackSyncingTitle": "本機回退索引正在同步 · {dirs} 個目錄 · 已索引 {entries} 項",
+      "fallbackSyncingSubtitle": "目前處於無特權目錄回退模式；可在「設定 → 外掛程式 → 檔案搜尋」安裝 NTFS 全碟服務",
+      "fallbackReadyTitle": "本機回退索引已就緒 · {dirs} 個目錄 · 共 {entries} 項",
+      "fallbackReadySubtitle": "輸入關鍵字或 Everything 語法檢索設定目錄（安裝 NTFS 服務可升級為全碟極速搜尋）",
+      "offlineTitle": "未連線到 NTFS 全碟索引服務",
+      "offlineSubtitle": "可在「設定 → 外掛程式 → 檔案搜尋」一鍵安裝並啟動服務，或直接輸入關鍵字啟用本機回退索引",
+      "syntaxTitle": "常用搜尋語法提示"
+    },
+    "unavailable": {
+      "protocolMismatchTitle": "NTFS 索引服務通訊協定版本不相容，請更新或重裝服務",
+      "untrustedPipeTitle": "拒絕連線到不受信任的命名管道",
+      "offlineTitle": "檔案索引服務未啟動（目前暫無可用本機索引結果）",
+      "offlineSubtitle": "請前往「設定 → 外掛程式 → 檔案搜尋」安裝或檢查 NTFS 服務狀態"
+    },
+    "incomplete": {
+      "title": "索引仍在建置或重掃中（結果可能不完整）",
+      "subtitle": "背景掃描完成後將恢復完整命中（目前已比對 {matched} 項）"
+    },
+    "status": {
+      "scmQueryFailed": "SCM 查詢失敗: {error}",
+      "nonWindowsScm": "非 Windows 平台（無 Windows 服務）",
+      "scmLabel": "系統服務狀態",
+      "daemonLabel": "守護程式",
+      "totalEntriesLabel": "已索引條目總數",
+      "daemonUpgradeAvailable": "NTFS 服務運作中（建議升級：守護程式 v{daemon_version}，主程式 v{host_version}）· {entries} 項",
+      "daemonSyncing": "NTFS 服務已連線，索引仍在同步（{entries} 項）",
+      "daemonHealthy": "NTFS 服務運作正常 · {volumes} 個磁碟區 · {entries} 項",
+      "daemonNoSnapshot": "已連線 NTFS 守護程式，但暫未取得磁碟區狀態摘要",
+      "protocolMismatch": "NTFS 守護程式通訊協定版本不相容，請更新或重新安裝服務",
+      "pipeUntrusted": "管道安全驗證失敗（非特權歸屬），已依 Fail-Closed 拒絕連線",
+      "pipeOfflineDetail": "管道未連線：尚未安裝或啟動 hare-fs-daemon 服務",
+      "daemonOffline": "NTFS 守護程式未連線（{scm}）"
+    },
+    "query": {
+      "invalidSyntaxTitle": "搜尋語法錯誤"
+    }
+  },
+  "footer": {
+    "settings": "設定",
+    "about": "關於",
+    "exit": "退出"
+  },
+  "settings": {
+    "title": "設定",
+    "assistant": {
+      "title": "問 AI",
+      "subtitle": "可諮詢設定與用法、直接跳轉到指定頁面，或在經你彈窗確認後代為修改設定與控制開關",
+      "empty": "想問什麼？例如某個功能在哪開、帶我去外觀設定，或幫我關閉結果副標題。",
+      "sample1": "怎麼關閉副標題？",
+      "sample2": "怎麼改喚出快速鍵？",
+      "sample3": "標準搜尋模型的 BM25 參數在哪調？",
+      "placeholder": "輸入問題…",
+      "send": "傳送",
+      "enterHint": "Enter 傳送，Shift+Enter 換行",
+      "thinking": "正在思考（首次呼叫需載入模型，可能較慢）…",
+      "noModel": "AI 助理尚未設定模型",
+      "failed": "AI 助理暫時無法回答，請稍後重試",
+      "configure": "去設定",
+      "modelToolHint": "需要選擇支援工具呼叫（Tool Calling）的模型，否則提問會失敗",
+      "directJump": "直接跳轉",
+      "clear": "清空對話",
+      "copy": "複製答覆",
+      "copied": "已複製到剪貼簿",
+      "copyFailed": "複製失敗",
+      "unreachable": "該設定項不在設定頁分類中（可在插件管理頁查看）",
+      "newChat": "新增對話",
+      "searchPlaceholder": "搜尋對話…",
+      "historyEmpty": "暫無歷史對話",
+      "searchNoMatches": "沒有符合的對話",
+      "rename": "重新命名",
+      "pin": "置頂",
+      "unpin": "取消置頂",
+      "delete": "刪除",
+      "moreActions": "更多操作",
+      "clearAll": "清空歷史",
+      "clearAllConfirmTitle": "清空全部歷史對話？",
+      "clearAllConfirmDesc": "此操作無法復原，將永久刪除所有已儲存的問 AI 對話紀錄。",
+      "clearAllConfirmOk": "清空",
+      "collapseSidebar": "收起歷史欄",
+      "expandSidebar": "展開歷史欄",
+      "stop": "停止生成",
+      "stopping": "正在停止…",
+      "stoppedNote": "已停止生成",
+      "intermediatesToggle": "思考過程（{count} 步）",
+      "historySaveFailed": "儲存對話失敗：{message}",
+      "historySaveFailedTitle": "儲存對話失敗",
+      "toolRunningGetSettings": "正在讀取設定…",
+      "toolRunningReadWiki": "正在查閱使用手冊…",
+      "toolRunningOpenIssue": "正在建立議題草稿…",
+      "toolRunningNavigate": "正在跳轉頁面…",
+      "toolRunningProposeSettings": "正在準備修改提案…",
+      "toolRunningProposeAction": "正在準備操作確認…",
+      "confirmDialogTitleSettings": "確認套用 AI 設定修改",
+      "confirmDialogTitleAction": "確認執行 AI 操作",
+      "confirmDialogCancel": "取消",
+      "confirmDialogApply": "確認套用",
+      "confirmDialogExecute": "確認執行",
+      "confirmDialogReset": "確認重置",
+      "confirmDialogComponent": "目標元件",
+      "confirmDialogReason": "變更說明",
+      "confirmDialogChanges": "欄位變更",
+      "confirmActionEnablePlugin": "啟用插件「{name}」",
+      "confirmActionDisablePlugin": "停用插件「{name}」",
+      "confirmActionEnableComponent": "啟用元件「{name}」",
+      "confirmActionDisableComponent": "停用元件「{name}」",
+      "confirmActionResetComponent": "重置元件「{name}」為預設設定",
+      "confirmActionRefreshCandidates": "重新整理搜尋候選項索引",
+      "confirmActionShowSearch": "喚起主搜尋框",
+      "actionApplied": "已執行 AI 提議的變更",
+      "actionFailed": "執行 AI 操作失敗：{message}",
+      "actionFailedTitle": "執行 AI 操作失敗",
+      "streamDisconnectedTitle": "回覆意外中斷",
+      "timeJustNow": "剛剛",
+      "timeMinutesAgo": "{n} 分鐘前",
+      "timeHoursAgo": "{n} 小時前",
+      "timeYesterday": "昨天",
+      "timeDate": "{month}-{day}"
+    },
+    "sidebar": {
+      "general": "常規設定",
+      "appearance": "外觀設定",
+      "models": "模型管理",
+      "pipeline": "搜尋管道",
+      "plugins": "插件管理",
+      "debug": "除錯工具",
+      "about": "關於",
+      "assistant": "問 AI",
+      "groupCore": "基礎",
+      "groupExtensions": "擴充",
+      "groupSystem": "系統"
+    },
+    "models": {
+      "title": "模型管理",
+      "saving": "正在儲存…",
+      "saved": "已儲存",
+      "saveFailedTitle": "儲存模型設定失敗",
+      "followDefaultWithModel": "跟隨全域預設（{model}）",
+      "followDefaultUnset": "跟隨全域預設（未設定）",
+      "presets": {
+        "openai": "OpenAI",
+        "deepseek": "DeepSeek",
+        "openrouter": "OpenRouter",
+        "siliconflow": "矽基流動",
+        "zhipu": "智譜 AI",
+        "dashscope": "阿里雲百煉",
+        "moonshot": "月之暗面 (Kimi)",
+        "lmstudio": "LM Studio",
+        "ollama": "Ollama"
+      },
+      "protocols": {
+        "openaiCompatible": "OpenAI 相容",
+        "ollama": "Ollama"
+      },
+      "defaults": {
+        "title": "全域預設模型",
+        "chatLabel": "預設對話模型",
+        "embeddingLabel": "預設向量模型",
+        "unset": "未設定",
+        "unavailableTag": "目前無法使用",
+        "unavailableSuffix": "（目前無法使用）",
+        "staleWarning": "目前預設模型對應的提供者或模型已停用，取用端將無法呼叫。",
+        "clear": "清除",
+        "noModelsHint": "新增並啟用模型後可設為預設"
+      },
+      "empty": {
+        "title": "尚未設定模型提供者",
+        "desc": "選擇常用廠商快速開始，或新增自訂 OpenAI 相容 / Ollama 服務。",
+        "moreCustom": "更多 / 自訂…"
+      },
+      "providers": {
+        "filterPlaceholder": "篩選提供者…",
+        "noMatches": "沒有符合的提供者",
+        "disabledTag": "已停用",
+        "summary": "{protocol} · {enabled}/{total}",
+        "summaryDisabled": "{protocol} · 已停用",
+        "enableToggle": "啟用提供者",
+        "addButton": "新增提供者…",
+        "enable": "啟用",
+        "disable": "停用",
+        "rename": "重新命名…",
+        "resetUrl": "恢復預設位址",
+        "delete": "刪除提供者…",
+        "selectPrompt": "從左側選擇一個提供者進行設定",
+        "moreActions": "更多操作"
+      },
+      "detail": {
+        "disabledBanner": "此提供者已停用，其下模型不會出現在全域預設與取用端清單中（設定已保留）。"
+      },
+      "connection": {
+        "title": "連線設定",
+        "baseUrlLabel": "API 位址",
+        "ollamaUrlLabel": "服務位址",
+        "baseUrlPlaceholder": "https://api.example.com/v1",
+        "ollamaUrlPlaceholder": "http://localhost:11434",
+        "apiKeyLabel": "API Key",
+        "apiKeyPlaceholder": "留空則不傳送認證標頭",
+        "test": "測試連線",
+        "testing": "測試中…",
+        "testSuccess": "連線正常 · 發現 {count} 個模型 · {latency} ms",
+        "testFailed": "連線失敗：{error}"
+      },
+      "list": {
+        "title": "模型（{enabled}/{total}）",
+        "filterAll": "全部",
+        "filterChat": "對話",
+        "filterEmbedding": "向量",
+        "searchPlaceholder": "搜尋模型…",
+        "fetchButton": "取得模型…",
+        "manualAddButton": "手動新增…",
+        "empty": "尚未新增模型，可點「取得模型…」從服務端拉取或手動新增。",
+        "noMatches": "沒有符合的模型",
+        "defaultChatTag": "預設對話",
+        "defaultEmbeddingTag": "預設向量",
+        "setDefaultChat": "設為預設對話模型",
+        "setDefaultEmbedding": "設為預設向量模型",
+        "editAction": "編輯模型…",
+        "editTooltip": "編輯模型參數",
+        "removeAction": "移除",
+        "moreActions": "更多操作",
+        "enableToggle": "啟用模型",
+        "dimensionsShort": "{dimensions}d"
+      },
+      "kinds": {
+        "chat": "對話",
+        "embedding": "向量"
+      },
+      "efforts": {
+        "none": "關閉",
+        "low": "低",
+        "medium": "中",
+        "high": "高"
+      },
+      "similarities": {
+        "cosine": "餘弦相似度",
+        "dot_product": "點積",
+        "euclidean": "歐氏距離"
+      },
+      "capabilities": {
+        "toolsShort": "工具",
+        "reasoningShort": "思考",
+        "outputDimensionsShort": "可裁剪維度"
+      },
+      "dialogs": {
+        "cancel": "取消",
+        "save": "儲存",
+        "add": "新增",
+        "addProvider": {
+          "title": "新增模型提供者",
+          "presetsLabel": "選擇預設或自訂協定",
+          "customOpenAi": "自訂 OpenAI 相容",
+          "customOllama": "自訂 Ollama",
+          "nameLabel": "顯示名稱",
+          "namePlaceholder": "如 DeepSeek、公司代理",
+          "protocolLabel": "通訊協定",
+          "baseUrlLabel": "API 位址",
+          "baseUrlPlaceholder": "https://api.example.com/v1",
+          "nameRequired": "請填寫提供者名稱。",
+          "urlInvalid": "請輸入以 http:// 或 https:// 開頭的有效位址。"
+        },
+        "fetchModels": {
+          "title": "從「{name}」取得模型",
+          "loading": "正在拉取遠端模型清單…",
+          "retry": "重試",
+          "failed": "拉取失敗：{error}",
+          "empty": "遠端未傳回可用模型。",
+          "searchPlaceholder": "搜尋遠端模型…",
+          "selectAll": "全選目前",
+          "clearSelection": "取消全選",
+          "addedTag": "已新增",
+          "noMatches": "沒有符合的遠端模型",
+          "confirm": "新增已選 ({count})",
+          "syncMetadata": "同步中繼資料"
+        },
+        "manualAdd": {
+          "title": "手動新增模型",
+          "idLabel": "模型 ID",
+          "idPlaceholder": "如 deepseek-chat、anthropic/claude-3.5-sonnet",
+          "displayNameLabel": "顯示名稱（可選）",
+          "displayNamePlaceholder": "留空則直接使用模型 ID",
+          "kindLabel": "模型角色",
+          "idRequired": "請填寫模型 ID。",
+          "idDuplicate": "此提供者下已存在同名模型。"
+        },
+        "editModel": {
+          "title": "編輯模型",
+          "modelIdLabel": "模型 ID",
+          "routeIdLabel": "全域路由 ID",
+          "displayNameLabel": "顯示名稱",
+          "displayNamePlaceholder": "留空則直接使用模型 ID",
+          "kindLabel": "模型角色",
+          "capabilitiesLabel": "支援能力",
+          "reasoningCap": "深度思考 (reasoning)",
+          "toolsCap": "工具呼叫 (tools)",
+          "outputDimensionsCap": "輸出維度裁剪 (outputDimensions)",
+          "temperatureLabel": "採樣溫度 (temperature)",
+          "temperaturePlaceholder": "留空跟隨服務端預設（0 – 2）",
+          "maxTokensLabel": "最大輸出 token",
+          "maxTokensPlaceholder": "留空不限制（≥ 1）",
+          "topPLabel": "核採樣 (top_p)",
+          "topPPlaceholder": "留空跟隨服務端預設（0 – 1）",
+          "reasoningEffortLabel": "思考檔位",
+          "reasoningEffortDisabledHint": "需先勾選「深度思考」能力",
+          "similarityLabel": "相似度計算方式",
+          "dimensionsLabel": "原生向量維度",
+          "dimensionsPlaceholder": "留空跟隨服務端原生維度（≥ 1）",
+          "contextLengthLabel": "最大上下文長度",
+          "contextLengthUnset": "未取得（由 Ollama 中繼資料填入）",
+          "resetDefaults": "恢復預設參數",
+          "invalidTemperature": "溫度須為 0 到 2 之間的數字。",
+          "invalidMaxTokens": "最大輸出 token 須為大於 0 的整數。",
+          "invalidTopP": "核採樣須為 0 到 1 之間的數字。",
+          "invalidDimensions": "向量維度須為大於 0 的整數。"
+        },
+        "renameProvider": {
+          "title": "重新命名提供者",
+          "nameLabel": "顯示名稱",
+          "nameRequired": "請填寫提供者名稱。"
+        },
+        "deleteProvider": {
+          "title": "刪除「{name}」？",
+          "bodyBase": "將刪除此提供者及其下的 {count} 個模型設定，此操作無法復原。",
+          "bodyWithDefaults": "將刪除此提供者及其下的 {count} 個模型設定，並清除所關聯的全域預設項目（{slots}）。此操作無法復原。",
+          "confirm": "刪除"
+        }
+      }
+    },
+    "filterPlaceholder": "篩選設定…",
+    "unsavedIndicator": "有未儲存的變更",
+    "themeShort": {
+      "system": "系統",
+      "light": "淺色",
+      "dark": "深色"
+    },
+    "general": "常規",
+    "searchPipeline": "搜尋管道",
+    "plugins": "插件",
+    "appearance": "外觀",
+    "aboutPage": {
+      "tagline": "極致精準、輕量純粹的 Windows 應用程式啟動器",
+      "stackLabel": "技術棧",
+      "stackValue": "Rust + GPUI",
+      "licenseLabel": "開源協議",
+      "licenseValue": "GPL-3.0",
+      "authorLabel": "作者",
+      "authorValue": "1gcat",
+      "website": "官網",
+      "github": "GitHub",
+      "gitee": "Gitee",
+      "wiki": "Wiki 文件",
+      "issues": "問題回饋",
+      "copyright": "© 2026 1gcat",
+      "openFailed": "開啟連結失敗",
+      "logsTitle": "執行日誌",
+      "exportLogs": "匯出日誌…",
+      "exportLogsHint": "打包目前日誌，方便隨問題回報提交",
+      "exportLogsFilter": "Zip 壓縮檔",
+      "exportLogsSuccess": "日誌已匯出至 {path}",
+      "exportLogsSuccessTitle": "日誌已匯出",
+      "exportLogsFailed": "匯出日誌失敗：{message}",
+      "exportLogsFailedTitle": "匯出日誌失敗"
+    },
+    "save": "應用",
+    "searchPlaceholder": "搜尋設定項",
+    "searchNoResults": "沒有符合的設定項",
+    "discard": "丟棄修改",
+    "loading": "載入中…",
+    "add": "新增",
+    "delete": "刪除",
+    "noEntries": "暫無項目",
+    "itemCount": "共 {count} 項",
+    "pathSelectDirectory": "選擇資料夾",
+    "toggleFailed": "切換啟用狀態失敗",
+    "invalidNumber": "數字格式無效",
+    "invalidInteger": "整數格式無效",
+    "cancel": "取消",
+    "reset": "重置為預設",
+    "autoSave": "修改將自動儲存",
+    "unsupportedSchemaVersion": "前端不支援 schema 版本 {version}",
+    "enabled": "已啟用",
+    "disabled": "已停用",
+    "dataSource": "資料來源",
+    "keywordOptimizer": "關鍵詞最佳化器",
+    "searchEngine": "搜尋引擎",
+    "scoreBooster": "評分增強器",
+    "actionExecutor": "執行器",
+    "noComponents": "無可用元件",
+    "noConfigurableFields": "該元件暫無設定項",
+    "fieldFilterBanner": "已定位設定項：{field}",
+    "showAllFields": "顯示全部設定項",
+    "selectComponent": "從左側選擇一個元件檢視設定",
+    "core": "核心",
+    "saveSuccess": "設定已儲存",
+    "resetSuccess": "已重置為預設值",
+    "saveFailed": "設定儲存失敗",
+    "colorInvalid": "顏色格式無效（支援 #RGB、#RRGGBB、#RRGGBBAA、rgb()、rgba()）",
+    "closeConfirm": {
+      "title": "有未儲存的變更",
+      "body": "目前設定尚未儲存，關閉將遺失這些修改。是否放棄修改並關閉？",
+      "cancel": "取消",
+      "discard": "放棄並關閉"
+    },
+    "navConfirm": {
+      "title": "放棄未儲存的變更？",
+      "body": "離開目前頁面將遺失尚未儲存的修改。是否放棄修改並切換？",
+      "invalidTitle": "放棄無效輸入？",
+      "invalidBody": "目前頁面存在格式無效的輸入，離開後這些內容將不會被儲存。是否放棄並切換？",
+      "discard": "放棄並切換"
+    },
+    "copyDetails": "複製詳情",
+    "discardSuccess": "已放棄未儲存的變更",
+    "retry": "重試",
+    "refresh": "重新整理",
+    "clear": "清除",
+    "noOptions": "暫無選項",
+    "selectPlaceholder": "請選擇…",
+    "entryExists": "條目已存在",
+    "actionSuccess": "操作“{label}”已完成",
+    "actionFailed": "操作“{label}”失敗：{message}",
+    "actionFailedTitle": "操作「{label}」失敗",
+    "actionFailedDefault": "操作返回失敗",
+    "selectPath": "選擇路徑",
+    "pathNotSelected": "未選擇",
+    "drop": {
+      "usePath": "放開即使用此路徑",
+      "addEntries": "放開以新增掃描目錄",
+      "kindMismatch": "只能拖入{kind}",
+      "directory": "資料夾",
+      "file": "檔案",
+      "added": "已新增 {count} 筆",
+      "updated": "已合併 {count} 筆模式",
+      "skipped": "已存在，略過 {count} 筆",
+      "unreadable": "{count} 筆路徑無法讀取",
+      "limitReached": "已達項目上限"
+    },
+    "imageSelect": "選擇圖片",
+    "imageReselect": "重新選擇",
+    "imageClear": "清除",
+    "imageLoadFailed": "圖片載入失敗",
+    "imageUploadFailed": "圖片上傳失敗",
+    "imageUploadSuccess": "圖片已上傳",
+    "imageSet": "已設定",
+    "fontFollowSystem": "跟隨系統",
+    "fontLoadFailed": "字型清單載入失敗",
+    "hotkeyPressToRecord": "按下快速鍵組合…",
+    "hotkeyPlaceholder": "點擊後按下快速鍵錄製",
+    "hotkeyNeedModifier": "全域快速鍵需包含 Ctrl / Alt / Shift / Win",
+    "unsupportedSchema": "欄位“{field}”無法渲染：{reason}",
+    "schemaBuildFailed": "欄位 schema 無法構建：{error}",
+    "unsupportedArray": "陣列欄位“{field}”無法渲染：{reason}",
+    "arrayItemsMissing": "陣列 schema 缺少 items 定義",
+    "unsupportedWidget": "{schemaType} schema 不支援 {widget} widget",
+    "unknownSchemaType": "未知 schema 型別：{type}",
+    "arrayUnknownItemType": "未知陣列 item schema 型別：{type}",
+    "arrayTagsStringOnly": "tags widget 只支援 string 陣列",
+    "arrayObjectOnly": "{widget} widget 只支援 object 陣列",
+    "arraySearchObjectOnly": "searchTable widget 只支援 object 陣列",
+    "detailActionUnsupportedArray": "detailAction 只支援 masterDetail widget",
+    "searchActionMissing": "陣列欄位缺少搜尋 action",
+    "searchActionFailed": "搜尋失敗：{message}",
+    "searchActionInvalid": "搜尋 action 返回了非陣列資料",
+    "searchValueRequired": "搜尋結果缺少 schema 要求的值欄位",
+    "searchMaxItems": "已達到陣列允許的最大條目數",
+    "icon": "圖示",
+    "editEntry": "編輯 {label}",
+    "schemaValidationFailed": "設定不符合 schema：{path}",
+    "enableComponent": "啟用 {name}",
+    "enableComponentHint": "關閉後將暫停此元件，已儲存的設定會保留",
+    "resetSectionTitle": "恢復預設設定",
+    "resetSectionDesc": "將「{name}」的所有設定恢復為初始預設值",
+    "resetConfirmTitle": "確認重置",
+    "resetConfirmContent": "將恢復此元件的所有設定為預設值，確定繼續？",
+    "resetConfirmAction": "確認重置",
+    "resetConfirmPositive": "確定",
+    "resetConfirmNegative": "取消",
+    "unsavedTitle": "有未儲存的修改",
+    "unsavedContent": "目前設定尚未儲存，是否捨棄？",
+    "unsavedDiscard": "捨棄",
+    "resetFailed": "設定重置失敗",
+    "detailSearchPlaceholder": "搜尋...",
+    "detailCustomLabel": "自定義",
+    "detailNoMatches": "無匹配結果",
+    "detailNoData": "暫無資料",
+    "detailEditOverride": "編輯覆蓋",
+    "detailUrl": "URL",
+    "detailOriginalTitle": "原始標題",
+    "detailCustomTitle": "自定義標題",
+    "detailCustomTitlePlaceholder": "留空則使用原始標題",
+    "detailExcluded": "排除",
+    "thirdPartyPlugins": {
+      "title": "插件管理",
+      "intro": "插件介紹",
+      "introWhatTitle": "插件是什麼",
+      "introWhatBody": "Hare 支援透過插件擴充功能，插件隨宿主一同執行。插件來源分兩類：內建插件隨應用程式提供（如計算機、翻譯）；第三方插件由社群獨立開發，可在本頁直接拖入 .zip 插件包或從本地目錄安裝。依介面形態，插件分為「行內插件」與「獨立插件」兩種。",
+      "introFormTitle": "插件的兩種形態",
+      "inlineName": "行內插件",
+      "panelName": "獨立插件",
+      "introInlineBody": "與搜尋列共存的輕量插件。輸入「觸發詞 + 空格 + 內容」（如翻譯插件的 fy hello）即自動啟用，無需手動選擇，結果與面板顯示在搜尋列下方。適合即時、單一的小任務。",
+      "introPanelBody": "擁有完整介面控制權的插件。需要先手動喚出：在候選項中選擇該插件，或按插件宣告的全域快速鍵（如 Everything 檔案搜尋插件）。喚出後插件接管整個搜尋視窗，介面與互動完全由插件自訂。",
+      "introDiffTitle": "兩者區別",
+      "diffWake": "喚醒方式",
+      "diffUi": "介面形態",
+      "diffUse": "適用場景",
+      "diffWakeInline": "輸入觸發詞 + 空格 + 內容即啟用",
+      "diffWakePanel": "選中候選項或按插件全域快速鍵",
+      "diffUiInline": "面板嵌入搜尋視窗，保留搜尋列",
+      "diffUiPanel": "接管整個搜尋視窗，介面由插件自訂",
+      "diffUseInline": "輕量即時的單一任務（如計算機、翻譯）",
+      "diffUsePanel": "複雜介面與高頻操作（如 Everything 檔案搜尋）",
+      "introSeeDetail": "插件所屬形態會顯示在本頁插件「詳情」中。",
+      "fieldMode": "插件形態",
+      "modeInlineHint": "輸入觸發詞即啟用，面板嵌入搜尋視窗（保留搜尋列）。",
+      "modePanelHint": "經候選項或全域快速鍵喚出，接管整個搜尋視窗。",
+      "installFromFile": "從本地檔案安裝",
+      "installDialogTitle": "安裝插件",
+      "dropHint": "將 .zip 插件包或插件目錄拖到此處",
+      "chooseFile": "點擊選擇檔案 / 目錄",
+      "chooseDir": "選擇插件目錄",
+      "zipFilterLabel": "插件包",
+      "inspectFailed": "讀取插件資訊失敗",
+      "retry": "重試",
+      "installConfirmPositive": "安裝",
+      "installConfirmNegative": "取消",
+      "installRiskTitle": "安全提示",
+      "installRiskContent": "第三方插件以與本應用程式同等的權限執行，其介面在宿主視窗內執行（僅樣式隔離）。請僅安裝來自可信來源的插件。",
+      "empty": "暫無插件",
+      "config": "設定",
+      "noConfig": "無設定",
+      "loadListFailed": "載入插件列表失敗",
+      "installSuccess": "插件安裝成功",
+      "installFailed": "安裝失敗",
+      "alreadyInstalled": "該插件已安裝",
+      "overwriteDialogTitle": "覆蓋安裝",
+      "overwriteConfirmContent": "插件 {name} 已安裝，是否覆蓋為新版本？",
+      "overwriteConfirmPositive": "覆蓋安裝",
+      "upgradeDialogTitle": "覆蓋升級插件",
+      "upgradeVersionHint": "已安裝 {old}，將覆蓋升級為 {new}（保留現有使用者設定）",
+      "upgradeConfirmAction": "覆蓋升級 ({old} → {new})",
+      "fieldPluginId": "插件 ID",
+      "fieldAuthor": "作者",
+      "fieldHomepage": "專案首頁",
+      "fieldComponents": "提供元件",
+      "permissionsTitle": "申請的宿主權限",
+      "noHighRiskPermissions": "未申請高危宿主權限（僅使用基礎隔離能力）",
+      "riskCritical": "極高風險",
+      "riskHigh": "高風險",
+      "riskMedium": "中風險",
+      "permissionShellName": "Shell 與命令執行",
+      "permissionShellDesc": "可開啟檔案、目錄、外部連結並執行本機系統命令。",
+      "permissionElevationName": "系統管理員提權（UAC）",
+      "permissionElevationDesc": "可請求以系統管理員權限執行系統命令，擁有最高系統控制權。",
+      "permissionModelName": "AI 模型呼叫",
+      "permissionModelDesc": "可呼叫宿主已設定的大型模型對話、向量嵌入與相似度計算（可能產生呼叫費用）。",
+      "permissionClipboardName": "剪貼簿與上下文讀取",
+      "permissionClipboardDesc": "可寫入系統剪貼簿並解析目前剪貼簿或選取內容參數。",
+      "permissionWindowName": "視窗啟用控制",
+      "permissionWindowDesc": "可依程序名、PID 或標題尋找並切換前景應用程式視窗。",
+      "permissionAppsName": "已安裝應用程式列舉與啟動",
+      "permissionAppsDesc": "可列舉本機已安裝應用程式清單並啟動任意應用程式。",
+      "permissionEventsName": "全域快速鍵與系統事件訂閱",
+      "permissionEventsDesc": "可註冊全域快速鍵並監聽視窗焦點切換、應用程式安裝等系統事件。",
+      "permissionPathExternalName": "外部使用者目錄與捷徑",
+      "permissionPathExternalDesc": "可解析桌面/文件等外部使用者目錄、捷徑目標及在地化路徑名。",
+      "scriptUiNoticeTitle": "包含自訂腳本介面",
+      "scriptUiNoticeBody": "該插件宣告了自訂介面腳本（{entries}），將在宿主視窗的受限腳本環境中渲染。",
+      "scriptUiPanelLabel": "面板介面",
+      "scriptUiSettingsLabel": "設定頁面",
+      "componentPlugin": "主插件",
+      "componentDataSource": "資料來源",
+      "componentActionExecutor": "動作執行器",
+      "componentSearchEngine": "搜尋引擎",
+      "componentScoreBooster": "排序增強器",
+      "componentKeywordOptimizer": "內容處理器",
+      "componentKeywordInjector": "關鍵字注入器",
+      "componentIdCollision": "元件 ID 與已註冊元件衝突",
+      "reloadSuccess": "插件已重新載入",
+      "reloadFailed": "重新載入失敗",
+      "uninstallSuccess": "插件已解除安裝",
+      "uninstallFailed": "解除安裝失敗",
+      "uninstallConfirmTitle": "解除安裝插件",
+      "uninstallConfirmContent": "將停止插件 {name} 並刪除其原安裝目錄，此操作不可撤銷。",
+      "toggleEnabledSuccess": "插件已啟用",
+      "toggleDisabledSuccess": "插件已停用",
+      "toggleFailed": "切換狀態失敗",
+      "onlyZipOrDir": "僅支援 .zip 檔案或插件目錄",
+      "singleFileOnly": "一次僅支援安裝一個插件，其餘檔案已忽略",
+      "logsTitle": "插件日誌",
+      "logFor": "插件: {name}",
+      "noLogs": "暫無日誌",
+      "loadLogsFailed": "載入日誌失敗",
+      "copyLogs": "複製日誌",
+      "copyLogsSuccess": "日誌已複製到剪貼簿",
+      "copyLogsFailed": "複製日誌失敗",
+      "colName": "名稱",
+      "colVersion": "版本",
+      "colAuthor": "作者",
+      "colState": "狀態",
+      "colSmartTrigger": "智慧觸發",
+      "colEnabled": "啟用",
+      "colActions": "操作",
+      "smartTriggerEnabled": "已開啟智慧觸發",
+      "smartTriggerDisabled": "已關閉智慧觸發",
+      "smartTriggerToggleFailed": "切換智慧觸發失敗",
+      "smartTriggerRulesPrefix": "智慧觸發",
+      "stateRunning": "執行中",
+      "stateEnabled": "已啟用",
+      "stateDisabled": "已停用",
+      "installFromDir": "從目錄安裝",
+      "settings": "設定",
+      "settingsLoadFailed": "插件設定介面載入失敗",
+      "settingsClosedUnavailable": "插件已停用或失效，已關閉腳本設定頁",
+      "windowHotkeyPrefix": "搜尋窗快捷鍵",
+      "hotkeyConflictHint": "與 {winner} 衝突，未生效",
+      "schemaFallback": "插件無腳本設定介面，已回退到 schema 表單",
+      "noSettings": "該插件沒有可設定項",
+      "shellUnavailable": "插件腳本宿主不可用",
+      "logs": "日誌",
+      "reload": "重新載入",
+      "uninstall": "解除安裝",
+      "details": "詳情",
+      "detailTitle": "插件詳情",
+      "loadDetailFailed": "載入插件詳情失敗",
+      "fieldTriggerKeywords": "觸發詞",
+      "noTriggerKeywords": "無觸發詞",
+      "fieldTriggerDescription": "觸發條件",
+      "fieldDescription": "描述",
+      "fieldPluginId": "插件 ID",
+      "fieldLicense": "授權",
+      "fieldSupportedOs": "支援平台",
+      "fieldHomepage": "主頁",
+      "fieldProvides": "能力",
+      "fieldPriority": "優先級",
+      "fieldRuntimeState": "執行狀態",
+      "fieldRuntime": "執行資訊",
+      "fieldCommand": "啟動命令",
+      "fieldArgs": "啟動參數",
+      "fieldAutoRestart": "自動重啟",
+      "fieldStartupTimeout": "啟動逾時（秒）",
+      "fieldMaxRestart": "最大重啟次數",
+      "rawManifest": "檢視原始 manifest",
+      "builtin": "內建",
+      "openHomepageFailed": "開啟主頁失敗",
+      "stateStarting": "啟動中",
+      "stateStopped": "已停止",
+      "stateCrashed": "已崩潰",
+      "stateDisabled": "已停用",
+      "stateError": "啟動錯誤",
+      "stateUnknown": "狀態未知",
+      "invalidHomepageUrl": "主頁位址無效：僅支援 http/https 連結",
+      "modeInline": "行內",
+      "modePanel": "面板",
+      "refreshLogs": "重新整理",
+      "openLogFile": "開啟日誌檔案",
+      "openLogFileFailed": "無法開啟日誌檔案",
+      "diagPid": "PID",
+      "diagRestarts": "重啟次數",
+      "diagLastError": "最近錯誤",
+      "diagRestartShort": "重啟 {count} 次",
+      "installPackageBtn": "安裝插件包…",
+      "installPackageTip": "從本機 .zip 插件包安裝",
+      "installDirBtn": "從目錄安裝…",
+      "installDirTip": "從包含 manifest.toml 的已建置插件目錄安裝",
+      "uninstallConfirmDialogTitle": "解除安裝「{name}」？",
+      "errorDialogInspectTitle": "無法安裝此插件",
+      "errorDialogInstallTitle": "插件安裝失敗",
+      "errorFieldSource": "所選路徑",
+      "errorFieldDetails": "技術詳情",
+      "errorActionReselect": "重新選擇…",
+      "errorActionClose": "關閉",
+      "errorActionViewLogs": "檢視日誌",
+      "errorActionCopyDetails": "複製詳情",
+      "errorActionBackToPlugins": "返回插件清單",
+      "errorSummaryMissingManifestDir": "所選目錄中未找到 manifest.toml 插件清單。",
+      "errorHintMissingManifestDir": "請選擇包含 manifest.toml 的插件根目錄；若要安裝 .zip 插件包，請點擊「安裝插件包…」。",
+      "errorSummaryMissingManifestZip": "所選壓縮包中未找到 manifest.toml 插件清單。",
+      "errorHintMissingManifestZip": "請確認這是有效的 Hare 插件包（manifest.toml 須位於壓縮包根目錄或單層頂層目錄下）。",
+      "errorSummaryMissingExecutable": "插件包中缺少清單宣告的可執行檔 {command}。",
+      "errorHintMissingExecutable": "原始碼工程須先編譯建置。可使用命令 hare plugins pack <插件目錄> --build 自動編譯並打包，或將編譯產物放入 {command} 後再安裝。",
+      "errorSummaryFileNotFound": "找不到所選插件檔案或目錄，它可能已被移動或刪除。",
+      "errorSummaryUnsupportedFormat": "不支援此檔案格式。",
+      "errorHintUnsupportedFormat": "請選擇 .zip 插件包或包含 manifest.toml 的本機插件目錄。",
+      "errorSummaryAlreadyInstalled": "插件 {id} 已安裝。",
+      "errorSummaryInvalidPackage": "插件包格式、清單或安全校驗未通過。",
+      "errorSummaryCollision": "插件提供的元件 ID「{id}」與已註冊元件衝突，已拒絕載入。",
+      "errorSummaryInstallGeneric": "安裝或啟動插件時發生錯誤。若為覆蓋升級，已自動回滾至先前版本。",
+      "errorSummaryInspectGeneric": "讀取插件包資訊時發生錯誤。"
+    },
+    "contentProcessor": "內容處理器",
+    "keywordInjector": "關鍵字注入器",
+    "biasRule": "固定偏移量",
+    "exclusionRule": "結果排除",
+    "pipelineFlow": {
+      "title": "搜尋管道處理流程",
+      "steps": {
+        "dataSource": "提供候選",
+        "contentProcessor": "處理搜尋詞",
+        "keywordInjector": "注入別名等",
+        "biasRule": "預設權重",
+        "exclusionRule": "過濾候選項",
+        "searchEngine": "初篩與算分",
+        "scoreBooster": "加權與排序",
+        "actionExecutor": "按 Enter 執行動作"
+      }
+    }
+  },
+  "error": {
+    "invalidQuery": "查詢無效",
+    "componentNotFound": "元件未找到",
+    "validationFailed": "驗證失敗",
+    "actionFailed": "操作失敗",
+    "pluginError": "插件錯誤",
+    "configError": "設定錯誤",
+    "networkError": "網路錯誤",
+    "internalError": "內部錯誤",
+    "copy": "複製",
+    "copied": "已複製到剪貼簿",
+    "copyFailed": "複製失敗"
+  },
+  "inspector": {
+    "title": "插件檢查器",
+    "refresh": "重新整理",
+    "disabledTag": "檢查器已停用（需在設定中開啟除錯模式）",
+    "pluginsTitle": "已註冊插件（{count}）",
+    "queriesTitle": "最近查詢（{count} / {total}）",
+    "colId": "ID",
+    "colName": "名稱",
+    "colType": "型別",
+    "colStatus": "狀態",
+    "enabled": "啟用",
+    "disabled": "停用",
+    "emptyPlugins": "暫無已註冊插件",
+    "emptyQueries": "暫無查詢記錄",
+    "time": "時間",
+    "query": "查詢",
+    "mode": "模式",
+    "resultCount": "結果數",
+    "durationMs": "耗時(ms)",
+    "owner": "歸屬",
+    "colKind": "來源",
+    "colState": "執行狀態",
+    "colPid": "PID",
+    "colRestarts": "重啟",
+    "kindBuiltin": "內建",
+    "kindThirdParty": "第三方",
+    "traceId": "Trace",
+    "confidence": "置信度",
+    "triggers": "觸發規則"
+  },
+  "debug": {
+    "title": "除錯工具",
+    "queryFailed": "查詢失敗，請稍後重試",
+    "descSearchTime": "測量一次搜尋查詢的耗時與候選規模",
+    "descIndexTime": "測量候選項重新採集與索引的耗時",
+    "descKeywordGen": "檢視關鍵詞最佳化器對名稱的分解結果",
+    "descSearchDetail": "檢視搜尋結果排名與分數分解明細",
+    "searchTime": "搜尋效能測試",
+    "searchTimePlaceholder": "輸入查詢詞...",
+    "run": "執行",
+    "duration": "耗時",
+    "totalCandidates": "候選總數",
+    "resultCount": "結果數",
+    "indexTime": "索引效能測試",
+    "runIndex": "執行索引",
+    "keywordGen": "搜尋關鍵字生成",
+    "namePlaceholder": "輸入程式名稱...",
+    "generate": "生成",
+    "searchDetail": "搜尋匹配詳情",
+    "search": "搜尋",
+    "copy": "複製",
+    "copied": "已複製到剪貼簿",
+    "noResult": "暫無結果可複製",
+    "colRank": "#",
+    "colId": "ID",
+    "colName": "名稱",
+    "colScore": "總分",
+    "colType": "型別",
+    "colTarget": "目標",
+    "colKeywords": "關鍵詞",
+    "scoreWeight": "× {weight}",
+    "agentTrace": "AI 助手軌跡",
+    "descAgentTrace": "檢視最近幾次 AI 助手提問下發給模型的上下文與工具呼叫結果",
+    "refresh": "重新整理",
+    "agentEmpty": "尚無紀錄，先在「問 AI」裡提一個問題",
+    "agentContext": "上下文",
+    "agentTools": "可用工具",
+    "agentRound": "第 {n} 輪",
+    "agentNoToolCalls": "本輪未呼叫工具",
+    "agentToolCall": "呼叫 {name}",
+    "agentToolResult": "回傳結果",
+    "agentError": "呼叫失敗"
+  },
+  "tray": {
+    "showSettings": "設定視窗",
+    "refreshDatabase": "重新整理資料庫",
+    "reregisterHotkeys": "重新註冊快速鍵",
+    "gameMode": "遊戲模式",
+    "exitProgram": "結束程式"
+  },
+  "components": {
+    "appearance-config": {
+      "name": "外觀",
+      "description": "自定義外觀主題、配色、背景圖片與搜尋視窗各部分的尺寸字型（介面語言在通用設定裡）",
+      "groups": {
+        "theme": "主題",
+        "searchBar": "搜尋欄",
+        "resultList": "結果列表",
+        "footer": "底欄",
+        "window": "視窗",
+        "colorsLight": "淺色配色",
+        "colorsDark": "深色配色",
+        "background": "背景圖片"
+      },
+      "options": {
+        "theme": {
+          "system": "跟隨系統",
+          "light": "淺色",
+          "dark": "深色"
+        },
+        "bg_size": {
+          "cover": "覆蓋（鋪滿）",
+          "contain": "完整顯示",
+          "auto": "原始尺寸"
+        }
+      },
+      "fields": {
+        "theme": {
+          "label": "主題",
+          "desc": "選擇淺色、深色或跟隨系統主題"
+        },
+        "search_bar_height": {
+          "label": "搜尋欄高度",
+          "desc": "搜尋欄的高度(px)",
+          "note": "搜尋欄字型大小按這個高度乘比例計算"
+        },
+        "search_bar_font_ratio": {
+          "label": "搜尋欄字型比例",
+          "desc": "字型大小 = 搜尋欄高度 × 此比例"
+        },
+        "search_bar_font_family": {
+          "label": "搜尋欄字型",
+          "desc": "從系統已安裝字型中選擇，留空則跟隨系統",
+          "note": "先在欄位右側點「列出系統字型」再選擇"
+        },
+        "search_bar_placeholder": {
+          "label": "搜尋欄佔位符",
+          "desc": "搜尋欄留空時顯示的灰色提示文字",
+          "note": "只在一般搜尋下顯示；進入參數模式後會換成固定的參數提示"
+        },
+        "result_item_height": {
+          "label": "結果項高度",
+          "desc": "單條結果的高度(px)",
+          "note": "標題、副標題與圖示的字型大小都按這個高度乘比例計算"
+        },
+        "result_item_font_ratio": {
+          "label": "結果標題字型比例",
+          "desc": "標題字型大小 = 結果項高度 × 此比例",
+          "note": "這個字型大小也用於參數面板的候選項名稱和設定頁的分組標題"
+        },
+        "result_item_subtitle_font_ratio": {
+          "label": "結果副標題字型比例",
+          "desc": "副標題字型大小 = 結果項高度 × 此比例",
+          "note": "搜尋欄裡的觸發詞小標籤也用這個字型大小"
+        },
+        "result_item_icon_ratio": {
+          "label": "圖示大小比例",
+          "desc": "圖示大小 = 結果項高度 × 此比例",
+          "note": "改完對已顯示的結果不生效，重新搜尋一次才更新"
+        },
+        "result_item_font_family": {
+          "label": "結果欄字型",
+          "desc": "從系統已安裝字型中選擇，留空則跟隨系統",
+          "note": "先在欄位右側點「列出系統字型」再選擇"
+        },
+        "max_visible_results": {
+          "label": "最大可見結果數",
+          "desc": "不滾動時最多顯示的結果條數"
+        },
+        "show_subtitle": {
+          "label": "顯示副標題",
+          "desc": "在結果項裡顯示副標題（程式路徑、網址或命令原文）",
+          "note": "關掉後長路徑就沒有懸停看完整值的提示了；改完要重新搜尋才生效"
+        },
+        "footer_height": {
+          "label": "底欄高度",
+          "desc": "底欄高度(px)",
+          "note": "調得很小時底欄那行仍佔一點高度、設定按鈕還在；底欄高度同時是全域小號字的基準，設成 0 會讓右鍵選單、參數面板、插件面板和設定頁裡的小字都看不見"
+        },
+        "footer_font_ratio": {
+          "label": "底欄字型比例",
+          "desc": "全域小號字的比例（小號字 = 底欄高度 × 此比例）",
+          "note": "右鍵選單、結果動作按鈕、參數面板提示、插件面板與設定頁說明都用這個字型大小"
+        },
+        "footer_font_family": {
+          "label": "底欄字型",
+          "desc": "從系統已安裝字型中選擇，留空則跟隨系統",
+          "note": "先在欄位右側點「列出系統字型」再選擇"
+        },
+        "window_width": {
+          "label": "視窗寬度",
+          "desc": "搜尋視窗的寬度(px)",
+          "note": "單位是邏輯像素，會按系統縮放折算；視窗比螢幕還寬時會超出螢幕兩側"
+        },
+        "window_corner_radius": {
+          "label": "視窗圓角",
+          "desc": "視窗圓角大小(px)"
+        },
+        "vertical_position_ratio": {
+          "label": "垂直位置比例",
+          "desc": "視窗頂邊在螢幕上的垂直比例（0 貼頂部，1 會掉出螢幕）",
+          "note": "開了視窗拖動並記住過位置時，這個比例不生效"
+        },
+        "bg_primary": {
+          "label": "主背景色",
+          "desc": "淺色模式下的主背景顏色"
+        },
+        "bg_secondary": {
+          "label": "副背景色",
+          "desc": "淺色模式下的次要背景顏色"
+        },
+        "text_primary": {
+          "label": "主文字色",
+          "desc": "淺色模式下的主要文字顏色"
+        },
+        "text_secondary": {
+          "label": "副文字色",
+          "desc": "淺色模式下的次要文字顏色"
+        },
+        "border_color": {
+          "label": "邊框色",
+          "desc": "淺色模式下的邊框顏色"
+        },
+        "accent_color": {
+          "label": "強調色",
+          "desc": "淺色模式下的強調色（按鈕、連結、選取高亮）",
+          "note": "寫 #RRGGBB 或 rgb()/rgba()；寫成顏色名（如 red）時選取與高亮底色會回落成預設藍"
+        },
+        "hover_color": {
+          "label": "懸停色",
+          "desc": "結果列表選取項與滑鼠懸停的底色",
+          "note": "底欄、插件面板等處的懸停底色也用這個顏色"
+        },
+        "dark_bg_primary": {
+          "label": "主背景色",
+          "desc": "深色模式下的主背景顏色"
+        },
+        "dark_bg_secondary": {
+          "label": "副背景色",
+          "desc": "深色模式下的次要背景顏色"
+        },
+        "dark_text_primary": {
+          "label": "主文字色",
+          "desc": "深色模式下的主要文字顏色"
+        },
+        "dark_text_secondary": {
+          "label": "副文字色",
+          "desc": "深色模式下的次要文字顏色"
+        },
+        "dark_border_color": {
+          "label": "邊框色",
+          "desc": "深色模式下的邊框顏色"
+        },
+        "dark_accent_color": {
+          "label": "強調色",
+          "desc": "深色模式下的強調/連結顏色",
+          "note": "寫 #RRGGBB 或 rgb()/rgba()；寫成顏色名（如 red）時選取與高亮底色會回落成預設藍"
+        },
+        "dark_hover_color": {
+          "label": "懸停色",
+          "desc": "深色模式下結果選取項與滑鼠懸停的底色"
+        },
+        "bg_image": {
+          "label": "背景圖片",
+          "desc": "搜尋視窗的背景圖片，從本機選圖後會被複製進應用資料，留空則不使用",
+          "note": "原圖刪掉不影響；支援 png/jpg/jpeg/webp/ico，單張最大 20MB"
+        },
+        "bg_image_dark": {
+          "label": "深色背景圖片",
+          "desc": "深色模式下的背景圖片，留空則回退到淺色背景圖"
+        },
+        "bg_size": {
+          "label": "背景尺寸",
+          "desc": "背景圖片的縮放方式",
+          "note": "覆蓋會裁掉邊緣、完整顯示可能留白；沒設背景圖片時不生效"
+        },
+        "bg_opacity": {
+          "label": "背景不透明度",
+          "desc": "背景圖片的不透明度（0 全透明 ~ 1 不透明）"
+        }
+      },
+      "actions": {
+        "list_fonts": {
+          "label": "列出系統字型",
+          "description": "掃描目前電腦上已安裝的字型"
+        }
+      }
+    },
+    "auto-refresh-config": {
+      "name": "定時重新整理",
+      "description": "按固定間隔自動重新整理搜尋索引（0 表示停用）",
+      "groups": {
+        "scheduledRefresh": "定時重新整理"
+      },
+      "fields": {
+        "auto_refresh_interval_mins": {
+          "label": "自動重新整理間隔（分鐘）",
+          "desc": "按固定間隔自動重新整理搜尋索引，0 表示停用定時重新整理",
+          "note": "安裝監控或手動重新整理之後會重新計時"
+        }
+      }
+    },
+    "bias-config": {
+      "name": "固定偏移量",
+      "description": "為程式設定固定權重偏移，調整其在搜尋結果中的位置",
+      "groups": {
+        "fixedOffset": "固定偏移量"
+      },
+      "fields": {
+        "entries": {
+          "label": "固定偏移量",
+          "desc": "為程式設定固定權重偏移：正值往上抬、負值往下壓",
+          "note": "點條目裡的搜尋選擇器挑程式；只影響排序，不改名稱和圖示"
+        },
+        "target": {
+          "label": "程式",
+          "desc": "目標程式，由搜尋選擇器填入"
+        },
+        "bias": {
+          "label": "偏移量",
+          "desc": "正值提升排名，負值降低排名"
+        },
+        "note": {
+          "label": "備註",
+          "desc": "可選備註資訊"
+        }
+      }
+    },
+    "exclusion-config": {
+      "name": "結果排除",
+      "description": "按完整目標、目錄或關鍵字統一排除搜尋結果，對所有資料來源與插件候選項生效",
+      "groups": {
+        "exclusion": "排除規則"
+      },
+      "fields": {
+        "rules": {
+          "label": "排除規則",
+          "desc": "命中的候選項不會出現在搜尋結果裡；右鍵隱藏與手加規則共用這張表",
+          "note": "精確只排這一條，目錄會連帶子目錄，關鍵字包含比的是目標或名稱裡的文字"
+        },
+        "kind": {
+          "label": "匹配方式",
+          "desc": "精確=僅該目標；目錄=該目錄及其子目錄；包含=目標或名稱含該關鍵字"
+        },
+        "target": {
+          "label": "規則值",
+          "desc": "規則值：精確與目錄填選中的目標，關鍵字包含填任意文字"
+        },
+        "note": {
+          "label": "備註",
+          "desc": "可選備註資訊"
+        }
+      },
+      "options": {
+        "kind": {
+          "exact": "精確匹配",
+          "path_prefix": "目錄（含子目錄）",
+          "contains": "關鍵字包含"
+        }
+      }
+    },
+    "candidate-registry-config": {
+      "name": "候選項登錄檔",
+      "description": "給設定裡的「搜尋程式」入口提供已索引程式資料，本身沒有可設定項",
+      "actions": {
+        "search_candidates": {
+          "label": "搜尋程式",
+          "description": "按名稱或路徑搜尋已索引的程式"
+        }
+      }
+    },
+    "general-config": {
+      "name": "通用",
+      "description": "應用通用行為設定，包括除錯模式等",
+      "groups": {
+        "general": "通用"
+      },
+      "fields": {
+        "language": {
+          "label": "介面語言",
+          "desc": "介面顯示語言",
+          "note": "切換後介面、托盤選單與設定視窗標題立刻變更，不用重新啟動"
+        },
+        "is_auto_start": {
+          "label": "開機自啟動",
+          "desc": "登入目前使用者時自動啟動 Hare",
+          "note": "實際寫入的是工作排程器的工作（最低權限）；工作裡記著目前的程式路徑，挪動程式目錄後關閉再開啟一次才會指向新位置"
+        },
+        "is_debug_mode": {
+          "label": "除錯模式",
+          "desc": "啟用後設定頁多出「除錯」頁，可查看耗時與分數明細",
+          "note": "除錯頁還能看關鍵詞生成結果與 AI 助理的提問軌跡；關閉後這些入口全部消失，不影響正常搜尋"
+        },
+        "log_level": {
+          "label": "日誌級別",
+          "desc": "控制日誌輸出的詳細程度",
+          "note": "改完立刻生效，不用重新啟動；只影響本程式自己的日誌檔，不含第三方插件處理程序"
+        },
+        "reset_session_on_wake": {
+          "label": "喚醒時重置會話",
+          "desc": "啟用後，每次顯示啟動器時恢復初始搜尋介面（引數面板和行內參數模式始終恢復）。關閉後，插件面板狀態可在隱藏/顯示間保持。"
+        },
+        "is_show_tray_icon": {
+          "label": "顯示系統托盤圖示",
+          "desc": "啟用後在系統托盤顯示圖示；關閉後托盤不再顯示圖示（仍可透過搜尋欄視窗的右鍵選單開啟設定視窗）"
+        },
+        "enable_cli_server": {
+          "label": "本機 CLI 服務",
+          "desc": "允許 hare 命令列工具透過本機唯讀 HTTP 介面查詢搜尋工作階段、插件與設定（只監聽 127.0.0.1，連接埠隨機）",
+          "note": "唯讀介面，連線 token 寫入資料目錄的 cli-token.json；改完立刻生效，不用重新啟動"
+        }
+      }
+    },
+    "model-config": {
+      "name": "模型管理",
+      "description": "統一管理全域預設模型與多執行個體 OpenAI 相容 / Ollama 模型提供者",
+      "groups": {
+        "defaults": "全域預設模型",
+        "providers": "模型提供者"
+      },
+      "fields": {
+        "defaults": {
+          "label": "全域預設模型",
+          "desc": "為未單獨指定模型的插件和功能指定全域預設對話與向量模型",
+          "chat_model": {
+            "label": "預設對話模型",
+            "desc": "全域預設使用的對話（chat）模型 ID（格式為 提供者ID/模型名，留空表示未指定）"
+          },
+          "embedding_model": {
+            "label": "預設向量模型",
+            "desc": "全域預設使用的向量（embedding）模型 ID（格式為 提供者ID/模型名，留空表示未指定）"
+          }
+        },
+        "providers": {
+          "label": "提供者清單",
+          "desc": "設定一個或多個 OpenAI 相容或 Ollama 模型服務執行個體及其納管模型",
+          "id": {
+            "label": "提供者 ID",
+            "desc": "穩定唯一識別碼（僅含小寫字母、數字、_ 或 -，作為模型全域 ID 前綴）"
+          },
+          "name": {
+            "label": "顯示名稱",
+            "desc": "在模型選擇清單與管理介面中顯示的提供者名稱"
+          },
+          "protocol": {
+            "label": "通訊協定",
+            "desc": "服務使用的存取協定（OpenAI 相容或 Ollama 原生協定）"
+          },
+          "base_url": {
+            "label": "服務位址",
+            "desc": "API 根位址（OpenAI 相容含版本路徑如 /v1，Ollama 為根位址）"
+          },
+          "api_key": {
+            "label": "API Key",
+            "desc": "用於認證的存取金鑰（敏感欄位；本機免認證服務或 Ollama 可留空）"
+          },
+          "enabled": {
+            "label": "啟用狀態",
+            "desc": "停用後隱藏該提供者下所有模型，保留設定不遺失"
+          },
+          "models": {
+            "label": "模型清單",
+            "desc": "該提供者下納管的對話與向量模型條目清單"
+          }
+        },
+        "models": {
+          "name": {
+            "label": "模型 ID",
+            "desc": "提供者服務端識別的模型原始識別碼，如 deepseek-chat、anthropic/claude-3.5-sonnet"
+          },
+          "display_name": {
+            "label": "顯示名稱",
+            "desc": "可選顯示別名；留空則直接使用模型 ID"
+          },
+          "kind": {
+            "label": "模型角色",
+            "desc": "對話（chat）用於文字生成，向量（embedding）用於語意嵌入"
+          },
+          "enabled": {
+            "label": "啟用狀態",
+            "desc": "關閉後從可用模型清單隱藏，已調校參數保留"
+          },
+          "temperature": {
+            "label": "採樣溫度 (temperature)",
+            "desc": "採樣隨機性（0 – 2）；留空表示不傳送該參數，跟隨服務端預設"
+          },
+          "max_tokens": {
+            "label": "最大輸出 token",
+            "desc": "單次生成輸出 token 上限（≥ 1）；留空表示不限制"
+          },
+          "top_p": {
+            "label": "核採樣 (top_p)",
+            "desc": "核採樣機率閾值（0 – 1）；留空表示不傳送該參數，跟隨服務端預設"
+          },
+          "reasoning_effort": {
+            "label": "思考檔位",
+            "desc": "深度思考檔位（關閉時不傳送 reasoning_effort 欄位）"
+          },
+          "chat_capabilities": {
+            "label": "對話能力",
+            "desc": "聲明模型支援的對話請求能力（推理檔位與工具呼叫）"
+          },
+          "context_length": {
+            "label": "最大上下文長度",
+            "desc": "服務端聲明的最大上下文視窗（由 Ollama 中繼資料自動寫入，唯讀）"
+          },
+          "dimensions": {
+            "label": "原生向量維度",
+            "desc": "模型輸出向量的原生維度（≥ 1）；留空表示跟隨服務端預設"
+          },
+          "similarity": {
+            "label": "相似度計算方式",
+            "desc": "計算向量相似度時使用的度量方式（需與模型訓練約定一致）"
+          },
+          "embedding_capabilities": {
+            "label": "向量能力",
+            "desc": "聲明模型支援的向量能力（如輸出維度裁剪 outputDimensions）"
+          }
+        }
+      },
+      "protocols": {
+        "openai_compatible": "OpenAI 相容",
+        "ollama": "Ollama"
+      },
+      "kinds": {
+        "chat": "對話",
+        "embedding": "向量"
+      },
+      "efforts": {
+        "none": "關閉",
+        "low": "低",
+        "medium": "中",
+        "high": "高"
+      },
+      "similarities": {
+        "cosine": "餘弦相似度",
+        "dot_product": "點積",
+        "euclidean": "歐氏距離"
+      },
+      "capabilities": {
+        "reasoning": "深度思考 (reasoning)",
+        "tools": "工具呼叫 (tools)",
+        "output_dimensions": "輸出維度裁剪 (outputDimensions)"
+      }
+    },
+    "help-agent-config": {
+      "name": "AI 助理",
+      "description": "用自然語言詢問設定用法：助理依設定說明書與你的目前設定作答，並在確認後協助導覽或調整設定",
+      "groups": {
+        "assistant": "助理"
+      },
+      "fields": {
+        "model_id": {
+          "label": "助理模型",
+          "desc": "選擇 AI 助理使用的聊天模型；留空時跟隨「模型管理」中的全域預設對話模型",
+          "note": "所選模型需支援工具呼叫；若全域預設模型與此處均未設定或已停用，助理將不可用"
+        }
+      },
+      "actions": {
+        "list_chat_models": {
+          "label": "重新整理模型清單",
+          "description": "從宿主模型清單重新讀取可選聊天模型"
+        }
+      }
+    },
+    "hotkey-config": {
+      "name": "快速鍵設定",
+      "description": "設定全域喚醒快速鍵，以及搜尋視窗內的清單導覽與結果動作快速鍵",
+      "groups": {
+        "globalHotkeys": "全域性快速鍵",
+        "navigationHotkeys": "清單導覽快速鍵",
+        "actionHotkeys": "結果動作快速鍵"
+      },
+      "fields": {
+        "open_search_bar": {
+          "label": "開啟搜尋欄",
+          "desc": "點擊後按下組合鍵完成錄製，留空則不設定全域快速鍵",
+          "note": "建議用帶 Ctrl/Alt 的組合；單鍵（如 A、空格）會搶走日常打字，被別的程式佔用的組合也可能註冊不上。純 Wayland 下目前依賴的 global-hotkey 僅支援 X11，全域快速鍵不可用（可改用 XWayland，或等待 XDG GlobalShortcuts portal）"
+        },
+        "double_click_ctrl": {
+          "label": "雙擊 Ctrl 開啟搜尋欄",
+          "desc": "啟用後快速雙擊 Ctrl 可開啟搜尋欄",
+          "note": "與「開啟搜尋欄」的快速鍵並存；Linux 上僅 X11（含 XWayland）可用。純 Wayland 因安全模型禁止普通客戶端全域聽鍵，XDG GlobalShortcuts / libei 也不覆蓋「雙擊修飾鍵」，故保持降級"
+        },
+        "move_up_key": {
+          "label": "向上選擇鍵",
+          "desc": "將選中項移動到上一項（預設 Ctrl+K，搜尋與參數面板均生效）；清空後僅保留方向鍵"
+        },
+        "move_down_key": {
+          "label": "向下選擇鍵",
+          "desc": "將選中項移動到下一項（預設 Ctrl+J，搜尋與參數面板均生效）；清空後僅保留方向鍵"
+        },
+        "open_folder_key": {
+          "label": "開啟所在資料夾",
+          "desc": "在檔案管理員中定位或開啟選取項目所在目錄（預設 Ctrl+Enter，清空可停用此快速鍵）",
+          "note": "僅在搜尋視窗內生效；停用快速鍵後仍可透過 Tab 或 Ctrl+1..9 觸發該動作"
+        },
+        "activate_window_key": {
+          "label": "喚醒已開啟視窗",
+          "desc": "切換至目標程式已開啟的視窗（預設 Shift+Enter，清空可停用此快速鍵）",
+          "note": "僅在搜尋視窗內生效；Linux Wayland 下受合成器安全模型限制無法跨應用啟用視窗，將依策略回退"
+        },
+        "run_as_admin_key": {
+          "label": "以系統管理員身分執行",
+          "desc": "以提權身分啟動選取的可執行程式（預設 Alt+Enter，清空可停用此快速鍵）",
+          "note": "僅在搜尋視窗內生效；Windows 觸發 UAC，Linux 透過 pkexec 或圖形 sudo -A 提權"
+        },
+        "copy_path_key": {
+          "label": "複製完整路徑",
+          "desc": "在檔案搜尋（f）結果中複製選取項目的完整路徑（預設 Ctrl+Shift+C，清空可停用此快速鍵）",
+          "note": "僅作用於內建檔案搜尋插件的清單結果；停用快速鍵後仍可透過 Tab 或 Ctrl+1..9 觸發"
+        }
+      }
+    },
+    "icon-override-config": {
+      "name": "圖示覆蓋",
+      "description": "為指定程式替換圖示",
+      "groups": {
+        "iconOverride": "圖示覆蓋"
+      },
+      "fields": {
+        "entries": {
+          "label": "圖示覆蓋",
+          "desc": "先在上面搜尋框搜到程式並點編輯，再在彈窗裡挑新圖示檔案",
+          "note": "支援 .exe/.lnk/.png/.ico；選完立刻寫入圖示快取，不儲存檔案路徑"
+        },
+        "target": {
+          "label": "程式",
+          "desc": "目標程式路徑"
+        },
+        "target_type": {
+          "label": "目標型別",
+          "desc": "目標型別，由更換圖示流程自動判定"
+        },
+        "icon_request_json": {
+          "label": "圖示請求",
+          "desc": "原始圖示請求，由更換圖示流程自動寫入"
+        },
+        "custom_icon_path": {
+          "label": "圖示檔案",
+          "desc": "選擇新的圖示檔案（支援 .exe、.lnk、.png、.ico 等格式）"
+        },
+        "note": {
+          "label": "備註",
+          "desc": "可選備註資訊"
+        }
+      },
+      "actions": {
+        "apply_override": {
+          "label": "應用圖示",
+          "description": "立即將選擇的圖示檔案處理後寫入快取，不儲存檔案路徑"
+        }
+      }
+    },
+    "installation-monitor-config": {
+      "name": "安裝監控設定",
+      "description": "監控軟體安裝並自動更新搜尋索引",
+      "groups": {
+        "installationMonitor": "安裝監控"
+      },
+      "fields": {
+        "enable_installation_monitor": {
+          "label": "啟用安裝監控",
+          "desc": "啟用後，自動監控檔案系統變化（如開始選單），檢測程式的安裝和解除安裝",
+          "note": "預設開啟；開關即時生效，不用重新啟動"
+        },
+        "monitor_debounce_secs": {
+          "label": "去抖等待時間（秒）",
+          "desc": "變化停下並安靜滿這麼久才重掃一次索引",
+          "note": "期間再有變化就重新計時；只在啟用安裝監控時有效"
+        },
+        "monitor_watch_paths": {
+          "label": "監控路徑",
+          "desc": "要監控的目錄，每行一個；留空用系統開始選單",
+          "note": "留空時用公共開始選單與目前使用者開始選單；路徑不存在會被跳過；只在啟用安裝監控時有效"
+        }
+      }
+    },
+    "window-behavior-config": {
+      "name": "視窗行為",
+      "description": "定製搜尋視窗的開啟、隱藏和焦點行為",
+      "groups": {
+        "windowBehavior": "視窗行為",
+        "windowPosition": "視窗位置"
+      },
+      "fields": {
+        "is_esc_hide_window_priority": {
+          "label": "ESC 優先隱藏",
+          "desc": "啟用後，按下 ESC 鍵直接隱藏視窗，不再先清空輸入內容",
+          "note": "只作用於搜尋列表；行內參數與參數面板的 ESC 仍是退出該面板"
+        },
+        "space_is_enter": {
+          "label": "空格鍵確認",
+          "desc": "啟用後空格直接啟動選取項（只在搜尋列表生效）",
+          "note": "代價是搜尋框裡打不出空格，多詞搜尋與「觸發詞加空格」進參數模式都會失效"
+        },
+        "is_wake_on_fullscreen": {
+          "label": "全屏時允許彈出",
+          "desc": "啟用後，前臺程式全屏時仍可彈出搜尋欄（會打斷全屏體驗）"
+        },
+        "launch_new_on_failure": {
+          "label": "啟用失敗時啟動新例項",
+          "desc": "啟用後，喚醒失敗時自動啟動程式新例項（回車與 Shift+Enter 共用此策略）"
+        },
+        "wake_existing_first": {
+          "label": "回車等同 Shift+Enter",
+          "desc": "啟用後，回車與 Shift+Enter 行為一致：先喚醒已執行例項，喚醒失敗時按上一項決定是否啟動。關閉時回車直接啟動新例項"
+        },
+        "is_show_home_on_empty_query": {
+          "label": "空查詢時顯示常用候選項",
+          "desc": "啟用後，搜尋框為空（喚出視窗或清空輸入）時顯示按啟動歷史排序的常用候選項，可直接回車或點擊啟動"
+        },
+        "is_enable_drag_window": {
+          "label": "啟用視窗拖動",
+          "desc": "啟用後，可拖動搜尋欄視窗並記住位置。下次喚醒時恢復到上次拖動的位置",
+          "note": "Windows 與 Linux X11 會跨次喚醒恢復位置；Linux Wayland 僅支援當次顯示期間拖動，受協定限制無法記憶並恢復視窗座標"
+        },
+        "show_pos_follow_mouse": {
+          "label": "跟隨滑鼠顯示器",
+          "desc": "啟用後，喚醒搜尋欄時自動定位到滑鼠所在的顯示器（多顯示器環境有效）。優先順序低於「啟用視窗拖動」",
+          "note": "開了視窗拖動但還沒拖過位置時，視窗會回到主顯示器置中"
+        },
+        "window_position_x": {
+          "label": "視窗位置 X",
+          "desc": "拖動記住的視窗橫座標（唯讀，由拖動寫入）",
+          "note": "只在「啟用視窗拖動」開啟時用作視窗位置"
+        },
+        "window_position_y": {
+          "label": "視窗位置 Y",
+          "desc": "拖動記住的視窗縱座標（唯讀，由拖動寫入）",
+          "note": "只在「啟用視窗拖動」開啟時用作視窗位置"
+        }
+      }
+    },
+    "bookmark-source": {
+      "name": "書籤資料來源",
+      "description": "從瀏覽器書籤中搜尋網址",
+      "fields": {
+        "sources": {
+          "label": "書籤源",
+          "desc": "要索引的瀏覽器書籤來源，點「自動檢測瀏覽器」掃描後新增",
+          "note": "檢測出來的每條預設是關閉的，要自己勾選啟用"
+        },
+        "name": {
+          "label": "瀏覽器名稱",
+          "desc": "瀏覽器與設定檔名稱（自動檢測填入，無法手動修改）"
+        },
+        "bookmarks_path": {
+          "label": "書籤檔案路徑",
+          "desc": "書籤檔案路徑（自動檢測填入，無法手動修改）",
+          "note": "只支援 Chrome/Edge 這類 Bookmarks JSON 檔案，不支援 Firefox 的 places.sqlite"
+        },
+        "enabled": {
+          "label": "啟用",
+          "desc": "是否啟用此書籤源"
+        },
+        "overrides": {
+          "label": "覆蓋設定",
+          "desc": "某條書籤的排除與自定義標題",
+          "note": "在書籤源列表裡選中來源後點「讀取書籤」，在彈出的書籤列表裡逐條勾選或編輯"
+        },
+        "url": {
+          "label": "URL",
+          "desc": "要匹配的書籤 URL（整條精確匹配，忽略大小寫與末尾斜線）",
+          "note": "由「讀取書籤」自動填入；只填片段匹配不上"
+        },
+        "excluded": {
+          "label": "排除",
+          "desc": "是否排除此書籤"
+        },
+        "custom_title": {
+          "label": "自定義標題",
+          "desc": "替換原始標題的自定義標題，留空則使用原始標題"
+        }
+      },
+      "actions": {
+        "detectBrowsers": {
+          "label": "自動偵測瀏覽器",
+          "desc": "掃描系統中已安裝的瀏覽器書籤路徑"
+        },
+        "readBookmarks": {
+          "label": "讀取書籤",
+          "desc": "讀取指定瀏覽器書籤檔案中的所有書籤"
+        }
+      },
+      "groups": {
+        "bookmarkSource": "書籤來源"
+      }
+    },
+    "command-source": {
+      "name": "自定義命令資料來源",
+      "description": "執行使用者自定義的快捷命令",
+      "fields": {
+        "commands": {
+          "label": "自定義命令",
+          "desc": "自定義命令列表",
+          "note": "名稱與命令都要填，任意一個為空這條會被跳過；名稱同時是結果顯示文字與預設觸發詞"
+        },
+        "name": {
+          "label": "名稱",
+          "desc": "命令的顯示名稱"
+        },
+        "command": {
+          "label": "命令",
+          "desc": "交給 cmd.exe 執行的命令列",
+          "note": "可以寫程式路徑加參數，也能用 cd、&& 這類 shell 語法；命令裡寫大括號佔位就能接收參數（也支援 clip、hwnd、selection 這三種內建佔位），替換時按空格拆開、路徑帶空格要自己加引號；於背景靜默執行、看不到輸出，工作目錄是程式啟動時的目錄"
+        },
+        "triggerKeywords": {
+          "label": "觸發關鍵詞",
+          "desc": "英文逗號分隔的觸發詞列表；輸入觸發詞加空格進入參數模式",
+          "note": "不能用空格分隔；為空時預設用名稱當觸發詞"
+        }
+      },
+      "groups": {
+        "commandConfig": "命令設定"
+      }
+    },
+    "program-source": {
+      "name": "路徑程式資料來源",
+      "description": "掃描使用者指定路徑中的應用程式",
+      "fields": {
+        "directories": {
+          "label": "掃描目錄",
+          "desc": "要掃描的程式目錄規則",
+          "note": "預設已預置開始選單與桌面若干條；改完儲存後立即重新掃描，不用重新啟動"
+        },
+        "root_path": {
+          "label": "目錄路徑",
+          "desc": "要掃描的根目錄",
+          "note": "留空這條規則不掃描任何東西"
+        },
+        "max_depth": {
+          "label": "掃描深度",
+          "desc": "子目錄遞迴深度",
+          "note": "1 表示只看根目錄裡的檔案，數字越大掃得越深"
+        },
+        "pattern": {
+          "label": "檔案模式",
+          "desc": "要匹配的檔案類型，如 *.exe, *.lnk",
+          "note": "只按檔案名匹配，不看所在目錄"
+        },
+        "pattern_type": {
+          "label": "匹配方式",
+          "desc": "檔案模式的語法：萬用字元或正規表示式",
+          "note": "兩種語法都只作用於檔案名"
+        },
+        "excluded_keywords": {
+          "label": "排除關鍵字",
+          "desc": "檔案名含這些關鍵字就跳過",
+          "note": "只比檔案名不比所在目錄；要整目錄不掃用「禁止路徑」"
+        },
+        "forbidden_paths": {
+          "label": "禁止路徑",
+          "desc": "這些目錄及其子目錄不掃描",
+          "note": "填完整路徑；不存在的路徑不會命中"
+        },
+        "symlink_mode": {
+          "label": "符號連結模式",
+          "desc": "符號連結的處理方式",
+          "note": "只認以 .symlink 結尾的條目時不跟隨真實符號連結；自動模式會把真實符號連結也收進來"
+        }
+      },
+      "groups": {
+        "directoryScan": "目錄掃描"
+      }
+    },
+    "url-source": {
+      "name": "網頁資料來源",
+      "description": "使用關鍵字快速開啟預設網頁",
+      "fields": {
+        "web_pages": {
+          "label": "索引網頁",
+          "desc": "網頁快捷方式列表",
+          "note": "名稱與網址都要填，任意一個為空這條會被跳過；名稱同時是搜尋依據與預設觸發詞"
+        },
+        "name": {
+          "label": "名稱",
+          "desc": "網頁的顯示名稱"
+        },
+        "url": {
+          "label": "URL",
+          "desc": "完整網址，要帶 http:// 或 https://",
+          "note": "不帶協定會被當成本機檔案打不開；網址裡寫大括號佔位就能接收參數，也支援 clip、hwnd、selection 這三種內建佔位"
+        },
+        "triggerKeywords": {
+          "label": "觸發關鍵詞",
+          "desc": "英文逗號分隔的觸發詞列表；輸入觸發詞加空格進入參數模式",
+          "note": "不能用空格分隔；為空時預設用名稱當觸發詞"
+        }
+      },
+      "groups": {
+        "webIndex": "網頁索引"
+      }
+    },
+    "alias-optimizer": {
+      "name": "別名",
+      "description": "為指定程式補幾個別名關鍵詞，輸入別名也能搜到它",
+      "groups": {
+        "alias": "別名"
+      },
+      "fields": {
+        "entries": {
+          "label": "別名設定",
+          "desc": "別名設定",
+          "note": "先用搜尋框選目標程式，再逐個輸入別名（回車確認）；別名和程式名一樣參與模糊匹配與排序"
+        },
+        "target": {
+          "label": "程式",
+          "desc": "目標程式（由搜尋框選入，無需手動修改）"
+        },
+        "aliases": {
+          "label": "別名",
+          "desc": "這個程式的別名，可以加多個，輸入後回車確認",
+          "note": "匹配方式和程式名一樣是模糊匹配；別名太短容易連帶上別的程式"
+        },
+        "note": {
+          "label": "備註",
+          "desc": "可選備註資訊"
+        }
+      }
+    },
+    "first-letter-extractor": {
+      "name": "首字母提取器",
+      "description": "提取關鍵詞各段的首字作為縮寫，支援 qyl 這類模糊匹配",
+      "fields": {
+        "priority": {
+          "label": "優先順序",
+          "desc": "最佳化器執行優先順序，數值越小越先執行",
+          "note": "數值相同時先後不確定，想固定順序就給不同的數值；引用別的最佳化器輸出時，被引用的那台數值必須更小，否則本台拿不到輸入"
+        },
+        "input_source": {
+          "label": "輸入來源",
+          "desc": "從哪一層關鍵詞取詞",
+          "note": "原始名稱＝帶大小寫的程式名，只處理一次；正規化小寫基＝去掉版本號、把連續空格折疊成一個之後的小寫名；精化關鍵詞池＝此刻已生成的全部關鍵詞，逐條再加工；其他最佳化器的輸出＝取「生產者」那台最佳化器產出的關鍵詞。選錯層本最佳化器就不產出關鍵詞"
+        },
+        "producer_id": {
+          "label": "生產者",
+          "desc": "生產者最佳化器的 id，如 pinyin-converter",
+          "note": "只在輸入來源選「其他最佳化器的輸出」時需要填，並且它的數值要更小（更先執行）；留空會退回精化關鍵詞池，填了不存在的 id 本最佳化器就沒有輸入、也不產出關鍵詞"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名稱",
+          "normalized_base": "正規化小寫基",
+          "refined": "精化關鍵詞池",
+          "optimizer_output": "其他最佳化器的輸出"
+        }
+      }
+    },
+    "pinyin-converter": {
+      "name": "拼音轉換器",
+      "description": "把關鍵詞裡的漢字轉成不帶聲調的拼音，支援拼音搜尋",
+      "fields": {
+        "priority": {
+          "label": "優先順序",
+          "desc": "最佳化器執行優先順序，數值越小越先執行",
+          "note": "數值相同時先後不確定，想固定順序就給不同的數值；引用別的最佳化器輸出時，被引用的那台數值必須更小，否則本台拿不到輸入"
+        },
+        "input_source": {
+          "label": "輸入來源",
+          "desc": "從哪一層關鍵詞取詞",
+          "note": "原始名稱＝帶大小寫的程式名，只處理一次；正規化小寫基＝去掉版本號、把連續空格折疊成一個之後的小寫名；精化關鍵詞池＝此刻已生成的全部關鍵詞，逐條再加工；其他最佳化器的輸出＝取「生產者」那台最佳化器產出的關鍵詞。選錯層本最佳化器就不產出關鍵詞"
+        },
+        "producer_id": {
+          "label": "生產者",
+          "desc": "生產者最佳化器的 id，如 pinyin-converter",
+          "note": "只在輸入來源選「其他最佳化器的輸出」時需要填，並且它的數值要更小（更先執行）；留空會退回精化關鍵詞池，填了不存在的 id 本最佳化器就沒有輸入、也不產出關鍵詞"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名稱",
+          "normalized_base": "正規化小寫基",
+          "refined": "精化關鍵詞池",
+          "optimizer_output": "其他最佳化器的輸出"
+        }
+      }
+    },
+    "space-normalizer": {
+      "name": "空格規範化器",
+      "description": "去掉關鍵詞首尾空格並把連續空格折疊成一個（預設來源已折疊過，改到精化關鍵詞池才會再加工）",
+      "fields": {
+        "priority": {
+          "label": "優先順序",
+          "desc": "最佳化器執行優先順序，數值越小越先執行",
+          "note": "數值相同時先後不確定，想固定順序就給不同的數值；引用別的最佳化器輸出時，被引用的那台數值必須更小，否則本台拿不到輸入"
+        },
+        "input_source": {
+          "label": "輸入來源",
+          "desc": "從哪一層關鍵詞取詞",
+          "note": "原始名稱＝帶大小寫的程式名，只處理一次；正規化小寫基＝去掉版本號、把連續空格折疊成一個之後的小寫名；精化關鍵詞池＝此刻已生成的全部關鍵詞，逐條再加工；其他最佳化器的輸出＝取「生產者」那台最佳化器產出的關鍵詞。選錯層本最佳化器就不產出關鍵詞"
+        },
+        "producer_id": {
+          "label": "生產者",
+          "desc": "生產者最佳化器的 id，如 pinyin-converter",
+          "note": "只在輸入來源選「其他最佳化器的輸出」時需要填，並且它的數值要更小（更先執行）；留空會退回精化關鍵詞池，填了不存在的 id 本最佳化器就沒有輸入、也不產出關鍵詞"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名稱",
+          "normalized_base": "正規化小寫基",
+          "refined": "精化關鍵詞池",
+          "optimizer_output": "其他最佳化器的輸出"
+        }
+      }
+    },
+    "space-remover": {
+      "name": "空格移除器",
+      "description": "移除關鍵詞中的空格以支援緊湊匹配",
+      "fields": {
+        "priority": {
+          "label": "優先順序",
+          "desc": "最佳化器執行優先順序，數值越小越先執行",
+          "note": "數值相同時先後不確定，想固定順序就給不同的數值；引用別的最佳化器輸出時，被引用的那台數值必須更小，否則本台拿不到輸入"
+        },
+        "input_source": {
+          "label": "輸入來源",
+          "desc": "從哪一層關鍵詞取詞",
+          "note": "原始名稱＝帶大小寫的程式名，只處理一次；正規化小寫基＝去掉版本號、把連續空格折疊成一個之後的小寫名；精化關鍵詞池＝此刻已生成的全部關鍵詞，逐條再加工；其他最佳化器的輸出＝取「生產者」那台最佳化器產出的關鍵詞。選錯層本最佳化器就不產出關鍵詞"
+        },
+        "producer_id": {
+          "label": "生產者",
+          "desc": "生產者最佳化器的 id，如 pinyin-converter",
+          "note": "只在輸入來源選「其他最佳化器的輸出」時需要填，並且它的數值要更小（更先執行）；留空會退回精化關鍵詞池，填了不存在的 id 本最佳化器就沒有輸入、也不產出關鍵詞"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名稱",
+          "normalized_base": "正規化小寫基",
+          "refined": "精化關鍵詞池",
+          "optimizer_output": "其他最佳化器的輸出"
+        }
+      }
+    },
+    "symbol-remover": {
+      "name": "符號移除器",
+      "description": "只保留關鍵詞裡的字母和數字，生成緊湊寫法",
+      "fields": {
+        "priority": {
+          "label": "優先順序",
+          "desc": "最佳化器執行優先順序，數值越小越先執行",
+          "note": "數值相同時先後不確定，想固定順序就給不同的數值；引用別的最佳化器輸出時，被引用的那台數值必須更小，否則本台拿不到輸入"
+        },
+        "input_source": {
+          "label": "輸入來源",
+          "desc": "從哪一層關鍵詞取詞",
+          "note": "原始名稱＝帶大小寫的程式名，只處理一次；正規化小寫基＝去掉版本號、把連續空格折疊成一個之後的小寫名；精化關鍵詞池＝此刻已生成的全部關鍵詞，逐條再加工；其他最佳化器的輸出＝取「生產者」那台最佳化器產出的關鍵詞。選錯層本最佳化器就不產出關鍵詞"
+        },
+        "producer_id": {
+          "label": "生產者",
+          "desc": "生產者最佳化器的 id，如 pinyin-converter",
+          "note": "只在輸入來源選「其他最佳化器的輸出」時需要填，並且它的數值要更小（更先執行）；留空會退回精化關鍵詞池，填了不存在的 id 本最佳化器就沒有輸入、也不產出關鍵詞"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名稱",
+          "normalized_base": "正規化小寫基",
+          "refined": "精化關鍵詞池",
+          "optimizer_output": "其他最佳化器的輸出"
+        }
+      }
+    },
+    "upper-case-letter-extractor": {
+      "name": "大寫字母提取器",
+      "description": "提取程式名裡的大寫字母作為縮寫關鍵詞（程式名含非 ASCII 字元時不產出）",
+      "fields": {
+        "priority": {
+          "label": "優先順序",
+          "desc": "最佳化器執行優先順序，數值越小越先執行",
+          "note": "數值相同時先後不確定，想固定順序就給不同的數值；引用別的最佳化器輸出時，被引用的那台數值必須更小，否則本台拿不到輸入"
+        },
+        "input_source": {
+          "label": "輸入來源",
+          "desc": "從哪一層關鍵詞取詞",
+          "note": "原始名稱＝帶大小寫的程式名，只處理一次；正規化小寫基＝去掉版本號、把連續空格折疊成一個之後的小寫名；精化關鍵詞池＝此刻已生成的全部關鍵詞，逐條再加工；其他最佳化器的輸出＝取「生產者」那台最佳化器產出的關鍵詞。選錯層本最佳化器就不產出關鍵詞"
+        },
+        "producer_id": {
+          "label": "生產者",
+          "desc": "生產者最佳化器的 id，如 pinyin-converter",
+          "note": "只在輸入來源選「其他最佳化器的輸出」時需要填，並且它的數值要更小（更先執行）；留空會退回精化關鍵詞池，填了不存在的 id 本最佳化器就沒有輸入、也不產出關鍵詞"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名稱",
+          "normalized_base": "正規化小寫基",
+          "refined": "精化關鍵詞池",
+          "optimizer_output": "其他最佳化器的輸出"
+        }
+      }
+    },
+    "version-number-remover": {
+      "name": "版本號移除器",
+      "description": "移除關鍵詞裡的版本號（預設來源已去過版本號，改到原始名稱才會生效）",
+      "fields": {
+        "priority": {
+          "label": "優先順序",
+          "desc": "最佳化器執行優先順序，數值越小越先執行",
+          "note": "數值相同時先後不確定，想固定順序就給不同的數值；引用別的最佳化器輸出時，被引用的那台數值必須更小，否則本台拿不到輸入"
+        },
+        "input_source": {
+          "label": "輸入來源",
+          "desc": "從哪一層關鍵詞取詞",
+          "note": "原始名稱＝帶大小寫的程式名，只處理一次；正規化小寫基＝去掉版本號、把連續空格折疊成一個之後的小寫名；精化關鍵詞池＝此刻已生成的全部關鍵詞，逐條再加工；其他最佳化器的輸出＝取「生產者」那台最佳化器產出的關鍵詞。選錯層本最佳化器就不產出關鍵詞"
+        },
+        "producer_id": {
+          "label": "生產者",
+          "desc": "生產者最佳化器的 id，如 pinyin-converter",
+          "note": "只在輸入來源選「其他最佳化器的輸出」時需要填，並且它的數值要更小（更先執行）；留空會退回精化關鍵詞池，填了不存在的 id 本最佳化器就沒有輸入、也不產出關鍵詞"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名稱",
+          "normalized_base": "正規化小寫基",
+          "refined": "精化關鍵詞池",
+          "optimizer_output": "其他最佳化器的輸出"
+        }
+      }
+    },
+    "history-booster": {
+      "name": "歷史記錄增強器",
+      "description": "根據歷史選擇頻率提升常用候選項的排名",
+      "groups": {
+        "weight": "權重設定",
+        "decay": "衰減設定"
+      },
+      "fields": {
+        "history_weight": {
+          "label": "歷史權重",
+          "desc": "歷史總啟動次數的權重，越大影響越強",
+          "note": "0 表示關掉這一項"
+        },
+        "recent_habit_weight": {
+          "label": "近期習慣權重",
+          "desc": "最近 7 天啟動習慣的權重，越大影響越強",
+          "note": "0 表示關掉這一項"
+        },
+        "temporal_weight": {
+          "label": "短期熱度權重",
+          "desc": "短期熱度的權重，越大影響越強",
+          "note": "只看距上次啟動過了多久，從沒啟動過的沒有這一項；0 表示關掉"
+        },
+        "temporal_decay": {
+          "label": "熱度衰減常數(秒)",
+          "desc": "短期熱度的衰減時間常數，越大衰減越慢"
+        }
+      }
+    },
+    "query-affinity-booster": {
+      "name": "查詢親和度增強器",
+      "description": "記住你以前用哪個查詢啟動過哪個程式，目前輸入與那條查詢相同或作為前綴時給它加分",
+      "groups": {
+        "weight": "權重設定",
+        "decay": "衰減設定",
+        "cooldown": "冷卻設定"
+      },
+      "fields": {
+        "query_affinity_weight": {
+          "label": "查詢親和權重",
+          "desc": "查詢親和度的權重，越大影響越強",
+          "note": "只有以前用同一條查詢啟動過的程式才有這個分；0 表示關掉"
+        },
+        "query_affinity_time_decay": {
+          "label": "親和衰減常數(秒)",
+          "desc": "親和度的時間衰減常數，越大衰減越慢"
+        },
+        "query_affinity_cooldown": {
+          "label": "親和冷卻時間(秒)",
+          "desc": "同一程式配同一條查詢，這段時間內重複啟動不重複計數"
+        }
+      }
+    },
+    "standard-search-model": {
+      "groups": {
+        "bm25": "BM25 匹配設定"
+      },
+      "fields": {
+        "bm25_k1": {
+          "label": "詞頻飽和係數 k1",
+          "desc": "越大則詞頻收益越晚飽和；經典值 1.2"
+        },
+        "bm25_b": {
+          "label": "長度歸一化係數 b",
+          "desc": "0 表示關閉長度歸一化，越大越懲罰長關鍵詞；預設 0.3（低於經典 0.75，因為關鍵詞都很短且長度已被長度比率與溢出懲罰連罰兩輪）"
+        }
+      }
+    },
+    "translator": {
+      "name": "翻譯",
+      "description": "在搜尋欄裡翻譯：輸入 fy（或 tr、翻譯）加空格再接內容",
+      "groups": {
+        "basic": "基礎",
+        "engine": "引擎"
+      },
+      "fields": {
+        "translate_mode": {
+          "label": "翻譯觸發",
+          "desc": "即時：輸入即翻譯；按 Enter：確認後才請求，節省 token"
+        },
+        "default_target": {
+          "label": "預設目標語言",
+          "desc": "未寫語言碼時的目標語（源語自動檢測；若與源語相同則回退到另一常用語）"
+        },
+        "request_timeout_ms": {
+          "label": "超時（毫秒）",
+          "desc": "整次翻譯請求的超時時間",
+          "note": "超時直接報翻譯超時，不會換別的引擎重試"
+        },
+        "live_debounce_secs": {
+          "label": "即時翻譯防抖（秒）",
+          "desc": "即時模式下輸入後的防抖等待時間，減少冗餘請求"
+        },
+        "model_id": {
+          "label": "翻譯模型",
+          "desc": "用於翻譯的聊天模型；留空時跟隨「模型管理」中的全域預設對話模型",
+          "note": "可在「模型管理」設定全域預設模型，或在此處為翻譯單獨指定模型"
+        }
+      },
+      "options": {
+        "translate_mode": {
+          "live": "即時",
+          "on_enter": "按 Enter"
+        }
+      },
+      "row": {
+        "copyResult": "複製譯文"
+      },
+      "trigger": {
+        "label": "翻譯文字",
+        "desc": "將輸入文字傳送至翻譯面板"
+      },
+      "actions": {
+        "listModels": {
+          "label": "重新整理模型清單",
+          "desc": "取得宿主已設定的聊天模型清單（經插件控制代碼存取宿主模型服務）"
+        }
+      }
+    },
+    "calculator": {
+      "name": "計算器",
+      "description": "在搜尋欄裡算數：直接輸入數學算式即時預覽結果，或輸入 = 加空格開啟計算面板",
+      "row": {
+        "copyResult": "複製結果"
+      },
+      "trigger": {
+        "label": "快速計算",
+        "desc": "直接輸入數學算式即時預覽結果，按 Enter 複製",
+        "copyResult": "複製結果",
+        "openPanel": "開啟計算器"
+      }
+    },
+    "cmd-run": {
+      "name": "cmd 執行",
+      "description": "輸入 > 加空格後接命令列，按 Enter 即在 cmd 視窗中執行",
+      "fields": {
+        "close_after_run": {
+          "label": "執行結束後關閉視窗",
+          "desc": "開啟後命令執行完立即自動關閉視窗；關閉則保留視窗，方便查看輸出或繼續輸入命令"
+        }
+      },
+      "row": {
+        "actionRun": "執行",
+        "subtitleKeepOpen": "在 cmd 中執行，結束後保留視窗",
+        "subtitleCloseAfterRun": "在 cmd 中執行，結束後關閉視窗"
+      }
+    },
+    "path-detect": {
+      "name": "路徑偵測",
+      "description": "輸入形如本機路徑時，在候選項中直接提供開啟與開啟所在資料夾的入口",
+      "triggerDescription": "輸入形如本機路徑時自動作為第一候選項出現，無需觸發詞",
+      "trigger": {
+        "label": "開啟本機路徑",
+        "desc": "直接開啟偵測到的檔案或目錄，或開啟其所在資料夾",
+        "open": "開啟",
+        "openFolder": "開啟所在資料夾"
+      }
+    },
+    "url-detect": {
+      "name": "網址偵測",
+      "description": "輸入形如網址時，在候選項中直接提供以瀏覽器開啟的入口",
+      "triggerDescription": "輸入形如網址時自動作為第一候選項出現，無需觸發詞",
+      "trigger": {
+        "label": "在瀏覽器中開啟",
+        "desc": "使用預設瀏覽器直接開啟偵測到的網址",
+        "open": "開啟"
+      },
+      "fields": {
+        "bare_domain_enabled": {
+          "label": "辨識裸網域",
+          "desc": "開啟後，形如 github.com 的輸入也會被視為網址",
+          "note": "檔案名稱（如 main.rs）與少見後綴的兩段輸入不算網址；帶 http:// 的一直辨識"
+        }
+      }
+    },
+    "smart-trigger-config": {
+      "name": "智慧觸發",
+      "description": "管理第一候選項智慧觸發的插件停用清單（不影響短指令與全域快速鍵）",
+      "groups": {
+        "smartTrigger": "第一候選項智慧觸發"
+      },
+      "fields": {
+        "disabled_plugins": {
+          "label": "停用智慧觸發的插件",
+          "desc": "清單中的插件不會在主搜尋列自動作為第一候選項觸發，仍可透過短指令或快速鍵喚起"
+        }
+      }
+    },
+    "file-search": {
+      "name": "檔案搜尋",
+      "description": "輸入 f 加空格極速檢索本機檔案與目錄；支援 Everything 語法篩選、NTFS 全碟索引服務與本機回退目錄模式",
+      "groups": {
+        "search": "檢索行為",
+        "service": "NTFS 極速索引服務（Windows）",
+        "fallback": "本機目錄回退索引"
+      },
+      "fields": {
+        "max_results": {
+          "label": "最大傳回結果數",
+          "desc": "單次檔案搜尋在候選清單中最多顯示的結果筆數（10 – 200）"
+        },
+        "debounce_ms": {
+          "label": "輸入防抖延遲（毫秒）",
+          "desc": "連續鍵入停頓多少毫秒後向引擎發起一次檢索（0 – 300 ms）"
+        },
+        "enable_pinyin": {
+          "label": "啟用中文拼音比對",
+          "desc": "允許使用全拼（如 baogao）或首字母（如 bg）檢索含中文檔名，純英文名稱零額外記憶體開銷；使用 case:、diacritics: 或 regex: 時自動略過拼音比對"
+        },
+        "action_check_status": {
+          "label": "檢查索引狀態",
+          "desc": "檢查 Windows 服務狀態、命名管道連線能力與各磁碟區已索引條目總數"
+        },
+        "action_install_service": {
+          "label": "安裝或升級 NTFS 索引服務",
+          "desc": "請求管理員 UAC 授權，安裝並啟動本機特權索引服務以實現全碟 NTFS 毫秒級檢索",
+          "note": "此選用服務僅在本機為桌面互動使用者提供檔名、路徑、大小與修改時間檢索，絕不讀取檔案內容；共用電腦使用者可維持未安裝以僅使用依使用者的本機目錄回退"
+        },
+        "action_uninstall_service": {
+          "label": "解除安裝 NTFS 索引服務",
+          "desc": "請求管理員 UAC 授權，停止並移除 Windows 背景索引服務及相關受保護程式與資料目錄"
+        },
+        "action_rebuild_index": {
+          "label": "立即重建索引",
+          "desc": "通知正在執行的 NTFS 守護程式或本機回退引擎重新掃描並重新整理檔案索引"
+        },
+        "fallback_directories": {
+          "label": "回退索引目錄",
+          "desc": "未安裝 NTFS 索引服務或執行於非 NTFS 路徑時掃描並監聽的個人目錄",
+          "note": "預設包含目前使用者的桌面、文件與下載目錄；修改後對依使用者的回退模式生效"
+        },
+        "fallback_exclude_dirs": {
+          "label": "排除目錄名稱",
+          "desc": "在本機目錄回退掃描與監聽時自動略過的資料夾名稱"
+        }
+      },
+      "actions": {
+        "check_status": {
+          "label": "檢查索引狀態",
+          "desc": "探測服務控制管理員與命名管道狀態並彙總磁碟區索引進度"
+        },
+        "install_service": {
+          "label": "安裝 / 升級 NTFS 服務",
+          "desc": "透過 UAC 提權安裝並啟動 HareFileSearch 系統服務"
+        },
+        "uninstall_service": {
+          "label": "解除安裝 NTFS 服務",
+          "desc": "透過 UAC 提權停止並移除 HareFileSearch 系統服務"
+        },
+        "rebuild_index": {
+          "label": "重建索引",
+          "desc": "向目前作用中的檔案檢索後端傳送全量重掃請求"
+        }
+      },
+      "row": {
+        "open": "開啟",
+        "reveal": "開啟所在資料夾",
+        "copy_path": "複製完整路徑",
+        "run_as_admin": "以系統管理員身分執行"
+      }
+    }
+  },
+  "pluginPanel": {
+    "unavailable": {
+      "title": "插件面板不可用",
+      "desc": "插件未提供面板介面（manifest.toml 缺少 [ui].panelEntry），無法渲染面板內容。",
+      "type": "類型: {type}"
+    },
+    "loadError": "面板載入失敗: {message}"
+  },
+  "pluginSettings": {
+    "loadError": "設定面板載入失敗: {message}"
+  }
+}

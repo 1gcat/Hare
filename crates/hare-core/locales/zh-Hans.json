@@ -1,0 +1,2240 @@
+{
+  "common": {
+    "add": "添加",
+    "delete": "删除",
+    "actions": "操作",
+    "search": "搜索",
+    "edit": "编辑",
+    "cancel": "取消",
+    "save": "保存",
+    "selectItem": "选择一个项目",
+    "confirm": "确定",
+    "notAvailable": "—",
+    "secondsShort": "秒",
+    "ready": "就绪",
+    "open": "打开",
+    "openFolder": "打开所在文件夹",
+    "runAsAdmin": "以管理员身份运行",
+    "activateWindow": "唤醒窗口",
+    "run": "执行",
+    "name": "名称",
+    "expand": "展开",
+    "collapse": "收起",
+    "back": "返回"
+  },
+  "search": {
+    "placeholder": "输入关键词搜索...",
+    "noResults": "无结果",
+    "pluginPanelLoadFailed": "插件脚本界面无法加载",
+    "pluginUninstalled": "插件已卸载",
+    "pluginUnavailable": "插件当前不可用",
+    "pluginLoading": "正在加载插件…",
+    "ready": "就绪",
+    "candidates": "{count} 个候选项",
+    "translationStarted": "已开始翻译，请稍候…",
+    "paramLabel": "参数 {n}",
+    "paramPlaceholder": "输入第 {n} 个参数",
+    "paramHint": "请填写参数后按 Enter 执行",
+    "paramHintMulti": "按 Enter 跳到下一项，末项按 Enter 执行",
+    "paramIncomplete": "请先填写全部参数",
+    "paramCountHint": "输入 {n} 个参数（空格分隔，\\ 转义空格）",
+    "typeToSearch": "输入关键字开始搜索",
+    "refreshDatabase": "刷新数据库",
+    "refreshDone": "数据库已刷新",
+    "openSettings": "打开设置",
+    "hideResult": "不再显示",
+    "excludeExactLabel": "仅屏蔽这一项",
+    "excludeExactDesc": "只排除该目标本身，其他目录下的同名程序不受影响",
+    "excludeFolderLabel": "屏蔽所在文件夹",
+    "excludeFolderDesc": "该文件夹及其子文件夹内的所有项都会被排除",
+    "excludeKeywordLabel": "按关键字屏蔽",
+    "excludeKeywordDesc": "目标路径或名称包含该关键字的候选项都会被排除",
+    "excludeKeywordPlaceholder": "输入关键字",
+    "excludeFolderUnavailable": "此候选项没有所在文件夹",
+    "excludeAdvancedHint": "如果想要更精细的调控，请前往数据源的配置页中设置"
+  },
+  "translator": {
+    "title": "翻译",
+    "usageHint": "用法示例：",
+    "usageAutoDetect": "自动检测源语",
+    "usageSpecifyTarget": "指定目标语",
+    "usageSpecifyBoth": "指定源语与目标语",
+    "pressEnterToTranslate": "按 Enter 翻译",
+    "pressEnterToRetry": "按 Enter 重试",
+    "translating": "正在翻译…",
+    "moreSenses": "更多释义",
+    "autoDetect": "自动检测",
+    "translateFailed": "翻译失败，请稍后重试",
+    "computerSense": "计算机",
+    "sectionBasic": "基础",
+    "translateTrigger": "翻译触发",
+    "triggerHint": "即时：输入即翻译；按 Enter：确认后才请求，节省 token",
+    "defaultTargetLanguage": "默认目标语言",
+    "timeoutMs": "超时（毫秒）",
+    "liveDebounceSecs": "即时翻译防抖（秒）",
+    "liveDebounceHint": "即时模式下输入后的防抖等待时间，减少冗余请求",
+    "sectionEngine": "引擎",
+    "modelId": "翻译模型",
+    "modelIdPlaceholder": "请选择宿主模型",
+    "modelIdHint": "选择宿主「模型管理」中已配置的聊天模型",
+    "modelLoadFailed": "模型列表加载失败",
+    "modelLoadRetry": "重试",
+    "apply": "应用",
+    "modeLive": "即时翻译",
+    "modeOnEnter": "按 Enter 翻译",
+    "defaultTargetInvalid": "当前保存的默认目标语言不在可用选项中，请重新选择"
+  },
+  "calculator": {
+    "emptyExpression": "输入表达式…"
+  },
+  "file-search": {
+    "service": {
+      "resolveExeFailed": "无法定位当前主程序路径",
+      "daemonNotFound": "未在主程序同级目录找到索引守护进程 hare-fs-daemon.exe",
+      "scmTaskPanicked": "查询系统服务状态任务异常: {error}",
+      "state": {
+        "notInstalled": "未安装",
+        "disabled": "已禁用",
+        "stopped": "已停止",
+        "starting": "正在启动",
+        "running": "运行中",
+        "stopping": "正在停止",
+        "paused": "已暂停"
+      },
+      "elevatedTaskFailed": "提权服务任务异常中断: {error}",
+      "installSuccess": "NTFS 极速索引服务已安装并启动",
+      "installNonZero": "NTFS 服务安装进程返回非零退出码: {code}",
+      "installCancelled": "已取消管理员授权，NTFS 服务未安装",
+      "installFailed": "NTFS 服务安装失败: {error}",
+      "windowsOnly": "NTFS 极速索引服务仅支持 Windows 平台",
+      "uninstallSuccess": "NTFS 极速索引服务已卸载",
+      "uninstallNonZero": "NTFS 服务卸载进程返回非零退出码: {code}",
+      "uninstallCancelled": "已取消管理员授权，NTFS 服务保持原状",
+      "uninstallFailed": "NTFS 服务卸载失败: {error}"
+    },
+    "fallback": {
+      "engineUnavailable": "本地回退索引引擎尚未接入，且当前无法连接 NTFS 服务",
+      "disabledSkipped": "文件搜索插件已禁用，未触发本地回退索引重建",
+      "rebuildTriggered": "已触发本地回退目录索引重建",
+      "rebuildFailed": "触发回退索引重建失败: {error}",
+      "label": "本地回退引擎"
+    },
+    "daemon": {
+      "upgradeHint": "发现新版本服务（守护进程 v{daemon_version}，当前主程序 v{host_version}），建议前往设置重新安装/升级服务",
+      "rescanTriggered": "已通知 NTFS 索引守护进程开始全量重扫",
+      "rescanDeclined": "守护进程暂未接受重扫请求（可能正处于 60 秒冷却期）"
+    },
+    "guidance": {
+      "daemonSyncingTitle": "NTFS 极速索引正在同步（已索引 {entries} 项，结果可能不完整）",
+      "daemonSyncingSubtitle": "请直接输入文件名、扩展名或过滤条件，索引将在后台持续补全",
+      "daemonReadyTitle": "NTFS 极速索引已就绪 · {volumes} 个卷 · 共 {entries} 项",
+      "daemonReadySubtitle": "输入关键词开始全盘极速搜索（支持拼音与 Everything 过滤语法）",
+      "daemonConnectedTitle": "已连接 NTFS 索引服务（{server}）",
+      "daemonConnectedSubtitle": "输入文件名或路径关键字开始搜索",
+      "protocolMismatchTitle": "NTFS 索引服务协议不兼容，已安全降级",
+      "untrustedPipeTitle": "命名管道安全校验未通过，已拒绝连接",
+      "fallbackSyncingTitle": "本地回退索引正在同步 · {dirs} 个目录 · 已索引 {entries} 项",
+      "fallbackSyncingSubtitle": "当前处于无特权目录回退模式；可在「设置 → 插件 → 文件搜索」安装 NTFS 全盘服务",
+      "fallbackReadyTitle": "本地回退索引已就绪 · {dirs} 个目录 · 共 {entries} 项",
+      "fallbackReadySubtitle": "输入关键词或 Everything 语法检索配置目录（安装 NTFS 服务可升级为全盘极速搜索）",
+      "offlineTitle": "未连接到 NTFS 全盘索引服务",
+      "offlineSubtitle": "可在「设置 → 插件 → 文件搜索」一键安装并启动服务，或直接输入关键词启用本地回退索引",
+      "syntaxTitle": "常用搜索语法提示"
+    },
+    "unavailable": {
+      "protocolMismatchTitle": "NTFS 索引服务协议版本不兼容，请更新或重装服务",
+      "untrustedPipeTitle": "拒绝连接到不受信任的命名管道",
+      "offlineTitle": "文件索引服务未启动（当前暂无可用本地索引结果）",
+      "offlineSubtitle": "请前往「设置 → 插件 → 文件搜索」安装或检查 NTFS 服务状态"
+    },
+    "incomplete": {
+      "title": "索引仍在构建或重扫中（结果可能不完整）",
+      "subtitle": "后台扫描完成后将恢复完整命中（当前已匹配 {matched} 项）"
+    },
+    "status": {
+      "scmQueryFailed": "SCM 查询失败: {error}",
+      "nonWindowsScm": "非 Windows 平台（无 Windows 服务）",
+      "scmLabel": "系统服务状态",
+      "daemonLabel": "守护进程",
+      "totalEntriesLabel": "已索引条目总数",
+      "daemonUpgradeAvailable": "NTFS 服务运行中（建议升级：守护进程 v{daemon_version}，主程序 v{host_version}）· {entries} 项",
+      "daemonSyncing": "NTFS 服务已连接，索引仍在同步（{entries} 项）",
+      "daemonHealthy": "NTFS 服务运行正常 · {volumes} 个卷 · {entries} 项",
+      "daemonNoSnapshot": "已连接 NTFS 守护进程，但暂未取得卷状态摘要",
+      "protocolMismatch": "NTFS 守护进程协议版本不兼容，请更新或重新安装服务",
+      "pipeUntrusted": "管道安全校验失败（非特权归属），已按 Fail-Closed 拒绝连接",
+      "pipeOfflineDetail": "管道未连接：尚未安装或启动 hare-fs-daemon 服务",
+      "daemonOffline": "NTFS 守护进程未连接（{scm}）"
+    },
+    "query": {
+      "invalidSyntaxTitle": "搜索语法错误"
+    }
+  },
+  "footer": {
+    "settings": "设置",
+    "about": "关于",
+    "exit": "退出"
+  },
+  "settings": {
+    "title": "设置",
+    "assistant": {
+      "title": "问 AI",
+      "subtitle": "可咨询设置与用法、直接跳转到指定页面，或在经你弹窗确认后代为修改配置与控制开关",
+      "empty": "问点什么？比如某个功能在哪开、带我去外观设置，或帮我关闭结果副标题。",
+      "sample1": "怎么关闭副标题？",
+      "sample2": "怎么改唤出快捷键？",
+      "sample3": "标准搜索模型的 BM25 参数在哪调？",
+      "placeholder": "输入问题…",
+      "send": "发送",
+      "enterHint": "Enter 发送，Shift+Enter 换行",
+      "thinking": "正在思考（首次调用需加载模型，可能较慢）…",
+      "noModel": "AI 助手尚未配置模型",
+      "failed": "AI 助手暂时无法回答，请稍后重试",
+      "configure": "去配置",
+      "modelToolHint": "需要选择支持工具调用（Tool Calling）的模型，否则提问会失败",
+      "directJump": "直接跳转",
+      "clear": "清空对话",
+      "copy": "复制答复",
+      "copied": "已复制到剪贴板",
+      "copyFailed": "复制失败",
+      "unreachable": "该设置项不在设置页分类中（可在插件管理页查看）",
+      "newChat": "新建对话",
+      "searchPlaceholder": "搜索对话…",
+      "historyEmpty": "暂无历史对话",
+      "searchNoMatches": "没有匹配的对话",
+      "rename": "重命名",
+      "pin": "置顶",
+      "unpin": "取消置顶",
+      "delete": "删除",
+      "moreActions": "更多操作",
+      "clearAll": "清空历史",
+      "clearAllConfirmTitle": "清空全部历史对话？",
+      "clearAllConfirmDesc": "此操作不可恢复，将永久删除全部已保存的问 AI 对话记录。",
+      "clearAllConfirmOk": "清空",
+      "collapseSidebar": "收起历史栏",
+      "expandSidebar": "展开历史栏",
+      "stop": "停止生成",
+      "stopping": "正在停止…",
+      "stoppedNote": "已停止生成",
+      "intermediatesToggle": "思考过程（{count} 步）",
+      "historySaveFailed": "保存对话失败：{message}",
+      "historySaveFailedTitle": "保存对话失败",
+      "toolRunningGetSettings": "正在读取设置…",
+      "toolRunningReadWiki": "正在查阅使用手册…",
+      "toolRunningOpenIssue": "正在创建议题草稿…",
+      "toolRunningNavigate": "正在跳转页面…",
+      "toolRunningProposeSettings": "正在准备修改提案…",
+      "toolRunningProposeAction": "正在准备操作确认…",
+      "confirmDialogTitleSettings": "确认应用 AI 设置修改",
+      "confirmDialogTitleAction": "确认执行 AI 操作",
+      "confirmDialogCancel": "取消",
+      "confirmDialogApply": "确认应用",
+      "confirmDialogExecute": "确认执行",
+      "confirmDialogReset": "确认重置",
+      "confirmDialogComponent": "目标组件",
+      "confirmDialogReason": "变更说明",
+      "confirmDialogChanges": "字段变更",
+      "confirmActionEnablePlugin": "启用插件「{name}」",
+      "confirmActionDisablePlugin": "停用插件「{name}」",
+      "confirmActionEnableComponent": "启用组件「{name}」",
+      "confirmActionDisableComponent": "停用组件「{name}」",
+      "confirmActionResetComponent": "重置组件「{name}」为默认配置",
+      "confirmActionRefreshCandidates": "刷新搜索候选项索引",
+      "confirmActionShowSearch": "唤起主搜索框",
+      "actionApplied": "已执行 AI 提议的更改",
+      "actionFailed": "执行 AI 操作失败：{message}",
+      "actionFailedTitle": "执行 AI 操作失败",
+      "streamDisconnectedTitle": "回复意外中断",
+      "timeJustNow": "刚刚",
+      "timeMinutesAgo": "{n} 分钟前",
+      "timeHoursAgo": "{n} 小时前",
+      "timeYesterday": "昨天",
+      "timeDate": "{month}-{day}"
+    },
+    "sidebar": {
+      "general": "常规设置",
+      "appearance": "外观设置",
+      "models": "模型管理",
+      "plugins": "插件",
+      "pipeline": "搜索管道",
+      "debug": "调试工具",
+      "about": "关于",
+      "assistant": "问 AI",
+      "groupCore": "基础",
+      "groupExtensions": "扩展",
+      "groupSystem": "系统"
+    },
+    "models": {
+      "title": "模型管理",
+      "saving": "正在保存…",
+      "saved": "已保存",
+      "saveFailedTitle": "保存模型配置失败",
+      "followDefaultWithModel": "跟随全局默认（{model}）",
+      "followDefaultUnset": "跟随全局默认（未设置）",
+      "presets": {
+        "openai": "OpenAI",
+        "deepseek": "DeepSeek",
+        "openrouter": "OpenRouter",
+        "siliconflow": "硅基流动",
+        "zhipu": "智谱 AI",
+        "dashscope": "阿里云百炼",
+        "moonshot": "月之暗面 (Kimi)",
+        "lmstudio": "LM Studio",
+        "ollama": "Ollama"
+      },
+      "protocols": {
+        "openaiCompatible": "OpenAI 兼容",
+        "ollama": "Ollama"
+      },
+      "defaults": {
+        "title": "全局默认模型",
+        "chatLabel": "默认对话模型",
+        "embeddingLabel": "默认向量模型",
+        "unset": "未设置",
+        "unavailableTag": "当前不可用",
+        "unavailableSuffix": "（当前不可用）",
+        "staleWarning": "当前默认模型对应的提供商或模型已停用，消费方将无法调用。",
+        "clear": "清除",
+        "noModelsHint": "添加并启用模型后可设为默认"
+      },
+      "empty": {
+        "title": "还没有配置模型提供商",
+        "desc": "选择一个常用厂商快速开始，或添加自定义 OpenAI 兼容 / Ollama 服务。",
+        "moreCustom": "更多 / 自定义…"
+      },
+      "providers": {
+        "filterPlaceholder": "筛选提供商…",
+        "noMatches": "没有匹配的提供商",
+        "disabledTag": "已停用",
+        "summary": "{protocol} · {enabled}/{total}",
+        "summaryDisabled": "{protocol} · 已停用",
+        "enableToggle": "启用提供商",
+        "addButton": "添加提供商…",
+        "enable": "启用",
+        "disable": "停用",
+        "rename": "重命名…",
+        "resetUrl": "恢复预设地址",
+        "delete": "删除提供商…",
+        "selectPrompt": "从左侧选择一个提供商进行配置",
+        "moreActions": "更多操作"
+      },
+      "detail": {
+        "disabledBanner": "该提供商已停用，其下模型不会出现在全局默认与消费方列表中（配置已保留）。"
+      },
+      "connection": {
+        "title": "连接配置",
+        "baseUrlLabel": "API 地址",
+        "ollamaUrlLabel": "服务地址",
+        "baseUrlPlaceholder": "https://api.example.com/v1",
+        "ollamaUrlPlaceholder": "http://localhost:11434",
+        "apiKeyLabel": "API Key",
+        "apiKeyPlaceholder": "留空则不发送认证头",
+        "test": "测试连接",
+        "testing": "正在测试…",
+        "testSuccess": "连接正常 · 发现 {count} 个模型 · {latency} ms",
+        "testFailed": "连接失败：{error}"
+      },
+      "list": {
+        "title": "模型（{enabled}/{total}）",
+        "filterAll": "全部",
+        "filterChat": "对话",
+        "filterEmbedding": "向量",
+        "searchPlaceholder": "搜索模型…",
+        "fetchButton": "获取模型…",
+        "manualAddButton": "手动添加…",
+        "empty": "尚未添加模型，可点「获取模型…」从服务端拉取或手动添加。",
+        "noMatches": "没有匹配的模型",
+        "defaultChatTag": "默认对话",
+        "defaultEmbeddingTag": "默认向量",
+        "setDefaultChat": "设为默认对话模型",
+        "setDefaultEmbedding": "设为默认向量模型",
+        "editAction": "编辑模型…",
+        "editTooltip": "编辑模型参数",
+        "removeAction": "移除",
+        "moreActions": "更多操作",
+        "enableToggle": "启用模型",
+        "dimensionsShort": "{dimensions}d"
+      },
+      "kinds": {
+        "chat": "对话",
+        "embedding": "向量"
+      },
+      "efforts": {
+        "none": "关闭",
+        "low": "低",
+        "medium": "中",
+        "high": "高"
+      },
+      "similarities": {
+        "cosine": "余弦相似度",
+        "dot_product": "点积",
+        "euclidean": "欧氏距离"
+      },
+      "capabilities": {
+        "toolsShort": "工具",
+        "reasoningShort": "思考",
+        "outputDimensionsShort": "可裁剪维度"
+      },
+      "dialogs": {
+        "cancel": "取消",
+        "save": "保存",
+        "add": "添加",
+        "addProvider": {
+          "title": "添加模型提供商",
+          "presetsLabel": "选择预设或自定义协议",
+          "customOpenAi": "自定义 OpenAI 兼容",
+          "customOllama": "自定义 Ollama",
+          "nameLabel": "显示名称",
+          "namePlaceholder": "如 DeepSeek、公司代理",
+          "protocolLabel": "通信协议",
+          "baseUrlLabel": "API 地址",
+          "baseUrlPlaceholder": "https://api.example.com/v1",
+          "nameRequired": "请填写提供商名称。",
+          "urlInvalid": "请输入以 http:// 或 https:// 开头的有效地址。"
+        },
+        "fetchModels": {
+          "title": "从「{name}」获取模型",
+          "loading": "正在拉取远端模型列表…",
+          "retry": "重试",
+          "failed": "拉取失败：{error}",
+          "empty": "远端未返回可用模型。",
+          "searchPlaceholder": "搜索远端模型…",
+          "selectAll": "全选当前",
+          "clearSelection": "取消全选",
+          "addedTag": "已添加",
+          "noMatches": "没有匹配的远端模型",
+          "confirm": "添加已选 ({count})",
+          "syncMetadata": "同步元数据"
+        },
+        "manualAdd": {
+          "title": "手动添加模型",
+          "idLabel": "模型 ID",
+          "idPlaceholder": "如 deepseek-chat、anthropic/claude-3.5-sonnet",
+          "displayNameLabel": "显示名称（可选）",
+          "displayNamePlaceholder": "留空则直接使用模型 ID",
+          "kindLabel": "模型角色",
+          "idRequired": "请填写模型 ID。",
+          "idDuplicate": "该提供商下已存在同名模型。"
+        },
+        "editModel": {
+          "title": "编辑模型",
+          "modelIdLabel": "模型 ID",
+          "routeIdLabel": "全局路由 ID",
+          "displayNameLabel": "显示名称",
+          "displayNamePlaceholder": "留空则直接使用模型 ID",
+          "kindLabel": "模型角色",
+          "capabilitiesLabel": "支持能力",
+          "reasoningCap": "深度思考 (reasoning)",
+          "toolsCap": "工具调用 (tools)",
+          "outputDimensionsCap": "输出维度裁剪 (outputDimensions)",
+          "temperatureLabel": "采样温度 (temperature)",
+          "temperaturePlaceholder": "留空跟随服务端默认（0 – 2）",
+          "maxTokensLabel": "最大输出 token",
+          "maxTokensPlaceholder": "留空不限制（≥ 1）",
+          "topPLabel": "核采样 (top_p)",
+          "topPPlaceholder": "留空跟随服务端默认（0 – 1）",
+          "reasoningEffortLabel": "思考档位",
+          "reasoningEffortDisabledHint": "需先勾选「深度思考」能力",
+          "similarityLabel": "相似度计算方式",
+          "dimensionsLabel": "原生向量维度",
+          "dimensionsPlaceholder": "留空跟随服务端原生维度（≥ 1）",
+          "contextLengthLabel": "最大上下文长度",
+          "contextLengthUnset": "未获取（由 Ollama 元数据填入）",
+          "resetDefaults": "恢复默认参数",
+          "invalidTemperature": "温度须为 0 到 2 之间的数字。",
+          "invalidMaxTokens": "最大输出 token 须为大于 0 的整数。",
+          "invalidTopP": "核采样须为 0 到 1 之间的数字。",
+          "invalidDimensions": "向量维度须为大于 0 的整数。"
+        },
+        "renameProvider": {
+          "title": "重命名提供商",
+          "nameLabel": "显示名称",
+          "nameRequired": "请填写提供商名称。"
+        },
+        "deleteProvider": {
+          "title": "删除「{name}」？",
+          "bodyBase": "将删除该提供商及其下的 {count} 个模型配置，此操作不可撤销。",
+          "bodyWithDefaults": "将删除该提供商及其下的 {count} 个模型配置，并清除所关联的全局默认设置（{slots}）。此操作不可撤销。",
+          "confirm": "删除"
+        }
+      }
+    },
+    "filterPlaceholder": "筛选设置…",
+    "unsavedIndicator": "有未保存的更改",
+    "themeShort": {
+      "system": "系统",
+      "light": "浅色",
+      "dark": "深色"
+    },
+    "general": "常规",
+    "searchPipeline": "搜索管道",
+    "plugins": "插件",
+    "appearance": "外观",
+    "aboutPage": {
+      "tagline": "极致精准、轻量纯粹的 Windows 应用程序启动器",
+      "stackLabel": "技术栈",
+      "stackValue": "Rust + GPUI",
+      "licenseLabel": "开源协议",
+      "licenseValue": "GPL-3.0",
+      "authorLabel": "作者",
+      "authorValue": "1gcat",
+      "website": "官网",
+      "github": "GitHub",
+      "gitee": "Gitee",
+      "wiki": "Wiki 文档",
+      "issues": "问题反馈",
+      "copyright": "© 2026 1gcat",
+      "openFailed": "打开链接失败",
+      "logsTitle": "运行日志",
+      "exportLogs": "导出日志…",
+      "exportLogsHint": "打包当前日志，方便随问题反馈提交",
+      "exportLogsFilter": "Zip 压缩包",
+      "exportLogsSuccess": "日志已导出到 {path}",
+      "exportLogsSuccessTitle": "日志已导出",
+      "exportLogsFailed": "导出日志失败：{message}",
+      "exportLogsFailedTitle": "导出日志失败"
+    },
+    "save": "应用",
+    "searchPlaceholder": "搜索设置项",
+    "searchNoResults": "没有匹配的设置项",
+    "discard": "丢弃修改",
+    "loading": "加载中…",
+    "add": "添加",
+    "delete": "删除",
+    "noEntries": "暂无条目",
+    "itemCount": "共 {count} 条",
+    "pathSelectDirectory": "选择文件夹",
+    "toggleFailed": "切换启用状态失败",
+    "invalidNumber": "数字格式无效",
+    "invalidInteger": "整数格式无效",
+    "cancel": "取消",
+    "reset": "重置为默认",
+    "autoSave": "修改将自动保存",
+    "unsupportedSchemaVersion": "前端不支持 schema 版本 {version}",
+    "enabled": "已启用",
+    "disabled": "已禁用",
+    "dataSource": "数据源",
+    "keywordOptimizer": "关键词优化器",
+    "searchEngine": "检索引擎",
+    "scoreBooster": "评分增强器",
+    "actionExecutor": "执行器",
+    "noComponents": "无可用组件",
+    "noConfigurableFields": "该组件暂无可配置的设置项",
+    "fieldFilterBanner": "已定位设置项：{field}",
+    "showAllFields": "显示全部设置项",
+    "selectComponent": "从左侧选择一个组件查看配置",
+    "core": "核心",
+    "saveSuccess": "配置已保存",
+    "resetSuccess": "已重置为默认值",
+    "saveFailed": "配置保存失败",
+    "colorInvalid": "颜色格式无效（支持 #RGB、#RRGGBB、#RRGGBBAA、rgb()、rgba()）",
+    "closeConfirm": {
+      "title": "有未保存的更改",
+      "body": "当前设置尚未保存，关闭将丢失这些修改。是否放弃修改并关闭？",
+      "cancel": "取消",
+      "discard": "放弃并关闭"
+    },
+    "navConfirm": {
+      "title": "放弃未保存的更改？",
+      "body": "离开当前页面将丢失尚未保存的修改。是否放弃修改并切换？",
+      "invalidTitle": "放弃无效输入？",
+      "invalidBody": "当前页面存在格式无效的输入，离开后这些内容将不会被保存。是否放弃并切换？",
+      "discard": "放弃并切换"
+    },
+    "copyDetails": "复制详情",
+    "discardSuccess": "已丢弃未保存的更改",
+    "retry": "重试",
+    "refresh": "刷新",
+    "clear": "清除",
+    "noOptions": "暂无选项",
+    "selectPlaceholder": "请选择…",
+    "entryExists": "条目已存在",
+    "actionSuccess": "操作“{label}”已完成",
+    "actionFailed": "操作“{label}”失败：{message}",
+    "actionFailedTitle": "操作「{label}」失败",
+    "actionFailedDefault": "操作返回失败",
+    "selectPath": "选择路径",
+    "pathNotSelected": "未选择",
+    "drop": {
+      "usePath": "松手使用该路径",
+      "addEntries": "松手添加为扫描目录",
+      "kindMismatch": "只能拖入{kind}",
+      "directory": "文件夹",
+      "file": "文件",
+      "added": "已添加 {count} 条",
+      "updated": "已合并 {count} 条模式",
+      "skipped": "已存在，跳过 {count} 条",
+      "unreadable": "{count} 条路径不可读",
+      "limitReached": "已达到条目上限"
+    },
+    "imageSelect": "选择图片",
+    "imageReselect": "重新选择",
+    "imageClear": "清除",
+    "imageLoadFailed": "图片加载失败",
+    "imageUploadFailed": "图片上传失败",
+    "imageUploadSuccess": "图片已上传",
+    "imageSet": "已设置",
+    "fontFollowSystem": "跟随系统",
+    "fontLoadFailed": "字体列表加载失败",
+    "hotkeyPressToRecord": "按下快捷键组合…",
+    "hotkeyPlaceholder": "点击后按下快捷键录制",
+    "hotkeyNeedModifier": "全局快捷键需包含 Ctrl / Alt / Shift / Win",
+    "unsupportedSchema": "字段“{field}”无法渲染：{reason}",
+    "schemaBuildFailed": "字段 schema 无法构建：{error}",
+    "unsupportedArray": "数组字段“{field}”无法渲染：{reason}",
+    "arrayItemsMissing": "数组 schema 缺少 items 定义",
+    "unsupportedWidget": "{schemaType} schema 不支持 {widget} widget",
+    "unknownSchemaType": "未知 schema 类型：{type}",
+    "arrayUnknownItemType": "未知数组 item schema 类型：{type}",
+    "arrayTagsStringOnly": "tags widget 只支持 string 数组",
+    "arrayObjectOnly": "{widget} widget 只支持 object 数组",
+    "arraySearchObjectOnly": "searchTable widget 只支持 object 数组",
+    "detailActionUnsupportedArray": "detailAction 只支持 masterDetail widget",
+    "searchActionMissing": "数组字段缺少搜索 action",
+    "searchActionFailed": "搜索失败：{message}",
+    "searchActionInvalid": "搜索 action 返回了非数组数据",
+    "searchValueRequired": "搜索结果缺少 schema 要求的值字段",
+    "searchMaxItems": "已达到数组允许的最大条目数",
+    "icon": "图标",
+    "editEntry": "编辑 {label}",
+    "schemaValidationFailed": "配置不符合 schema：{path}",
+    "enableComponent": "启用 {name}",
+    "enableComponentHint": "关闭后将暂停此组件，已保存的设置会保留",
+    "resetSectionTitle": "恢复默认设置",
+    "resetSectionDesc": "将「{name}」的所有设置恢复为初始默认值",
+    "resetConfirmTitle": "确认重置",
+    "resetConfirmContent": "将恢复此组件的所有设置为默认值，确定继续？",
+    "resetConfirmAction": "确认重置",
+    "resetConfirmPositive": "确定",
+    "resetConfirmNegative": "取消",
+    "unsavedTitle": "有未保存的修改",
+    "unsavedContent": "当前配置尚未保存，是否丢弃？",
+    "unsavedDiscard": "丢弃",
+    "resetFailed": "配置重置失败",
+    "detailSearchPlaceholder": "搜索...",
+    "detailCustomLabel": "自定义",
+    "detailNoMatches": "无匹配结果",
+    "detailNoData": "暂无数据",
+    "detailEditOverride": "编辑覆盖",
+    "detailUrl": "URL",
+    "detailOriginalTitle": "原始标题",
+    "detailCustomTitle": "自定义标题",
+    "detailCustomTitlePlaceholder": "留空则使用原始标题",
+    "detailExcluded": "排除",
+    "thirdPartyPlugins": {
+      "title": "插件管理",
+      "intro": "插件介绍",
+      "introWhatTitle": "插件是什么",
+      "introWhatBody": "Hare 支持通过插件扩展功能，插件随宿主一同运行。插件来源分两类：内置插件随应用分发（如计算器、翻译）；第三方插件由社区独立开发，可在本页直接拖入 .zip 插件包或从本地目录安装。按界面形态，插件分为「行内插件」与「独立插件」两种。",
+      "introFormTitle": "插件的两种形态",
+      "inlineName": "行内插件",
+      "panelName": "独立插件",
+      "introInlineBody": "与搜索栏共存的轻量插件。输入「触发词 + 空格 + 内容」（如翻译插件的 fy hello）即自动启用，无需手动选择，结果与面板显示在搜索栏下方。适合即时、单一的小任务。",
+      "introPanelBody": "拥有完整界面控制权的插件。需要先手动唤出：在候选项中选择该插件，或按插件声明的全局快捷键（如 Everything 文件搜索插件）。唤出后插件接管整个搜索窗口，界面与交互完全由插件定制。",
+      "introDiffTitle": "两者区别",
+      "diffWake": "唤醒方式",
+      "diffUi": "界面形态",
+      "diffUse": "适用场景",
+      "diffWakeInline": "输入触发词 + 空格 + 内容即启用",
+      "diffWakePanel": "选中候选项或按插件全局快捷键",
+      "diffUiInline": "面板嵌入搜索窗口，保留搜索栏",
+      "diffUiPanel": "接管整个搜索窗口，界面由插件定制",
+      "diffUseInline": "轻量即时的单任务（如计算器、翻译）",
+      "diffUsePanel": "复杂界面与高频操作（如 Everything 文件搜索）",
+      "introSeeDetail": "插件所属形态会显示在本页插件「详情」中。",
+      "fieldMode": "插件形态",
+      "modeInlineHint": "输入触发词即启用，面板嵌入搜索窗口（保留搜索栏）。",
+      "modePanelHint": "经候选项或全局快捷键唤出，接管整个搜索窗口。",
+      "installFromFile": "从本地文件安装",
+      "installDialogTitle": "安装插件",
+      "dropHint": "将 .zip 插件包或插件目录拖到此处",
+      "chooseFile": "点击选择文件 / 目录",
+      "chooseDir": "选择插件目录",
+      "zipFilterLabel": "插件包",
+      "inspectFailed": "读取插件信息失败",
+      "retry": "重试",
+      "installConfirmPositive": "安装",
+      "installConfirmNegative": "取消",
+      "installRiskTitle": "安全提示",
+      "installRiskContent": "第三方插件以与本应用同等的权限运行，其界面在宿主窗口内执行（仅样式隔离）。请仅安装来自可信来源的插件。",
+      "empty": "暂无插件",
+      "config": "配置",
+      "noConfig": "无配置",
+      "loadListFailed": "加载插件列表失败",
+      "installSuccess": "插件安装成功",
+      "installFailed": "安装失败",
+      "alreadyInstalled": "该插件已安装",
+      "overwriteDialogTitle": "覆盖安装",
+      "overwriteConfirmContent": "插件 {name} 已安装，是否覆盖为新版本？",
+      "overwriteConfirmPositive": "覆盖安装",
+      "upgradeDialogTitle": "覆盖升级插件",
+      "upgradeVersionHint": "已安装 {old}，将覆盖升级为 {new}（保留现有用户配置）",
+      "upgradeConfirmAction": "覆盖升级 ({old} → {new})",
+      "fieldPluginId": "插件 ID",
+      "fieldAuthor": "作者",
+      "fieldHomepage": "项目主页",
+      "fieldComponents": "提供组件",
+      "permissionsTitle": "申请的宿主权限",
+      "noHighRiskPermissions": "未申请高危宿主权限（仅使用基础隔离能力）",
+      "riskCritical": "极高风险",
+      "riskHigh": "高风险",
+      "riskMedium": "中风险",
+      "permissionShellName": "Shell 与命令执行",
+      "permissionShellDesc": "可打开文件、目录、外部链接并执行本机系统命令。",
+      "permissionElevationName": "管理员提权（UAC）",
+      "permissionElevationDesc": "可请求以管理员权限执行系统命令，拥有最高系统控制权。",
+      "permissionModelName": "AI 模型调用",
+      "permissionModelDesc": "可调用宿主已配置的大模型对话、向量嵌入与相似度计算（可能产生调用费用）。",
+      "permissionClipboardName": "剪贴板与上下文读取",
+      "permissionClipboardDesc": "可写入系统剪贴板并解析当前剪贴板或选中内容参数。",
+      "permissionWindowName": "窗口激活控制",
+      "permissionWindowDesc": "可按进程名、PID 或标题查找并前置切换其他应用窗口。",
+      "permissionAppsName": "已安装应用枚举与启动",
+      "permissionAppsDesc": "可枚举本机已安装应用列表并启动任意应用程序。",
+      "permissionEventsName": "全局快捷键与系统事件订阅",
+      "permissionEventsDesc": "可注册全局快捷键并监听窗口焦点切换、应用安装等系统事件。",
+      "permissionPathExternalName": "外部用户目录与快捷方式",
+      "permissionPathExternalDesc": "可解析桌面/文档等外部用户目录、快捷方式目标及本地化路径名。",
+      "scriptUiNoticeTitle": "包含自定义脚本界面",
+      "scriptUiNoticeBody": "该插件声明了自定义界面脚本（{entries}），将在宿主窗口的受限脚本环境中渲染。",
+      "scriptUiPanelLabel": "面板界面",
+      "scriptUiSettingsLabel": "设置页面",
+      "componentPlugin": "主插件",
+      "componentDataSource": "数据源",
+      "componentActionExecutor": "动作执行器",
+      "componentSearchEngine": "搜索引擎",
+      "componentScoreBooster": "排序增强器",
+      "componentKeywordOptimizer": "内容处理器",
+      "componentKeywordInjector": "关键词注入器",
+      "componentIdCollision": "组件 ID 与已注册组件冲突",
+      "reloadSuccess": "插件已重新加载",
+      "reloadFailed": "重载失败",
+      "uninstallSuccess": "插件已卸载",
+      "uninstallFailed": "卸载失败",
+      "uninstallConfirmTitle": "卸载插件",
+      "uninstallConfirmContent": "将停止插件 {name} 并删除其原安装目录，此操作不可撤销。",
+      "toggleEnabledSuccess": "插件已启用",
+      "toggleDisabledSuccess": "插件已禁用",
+      "toggleFailed": "切换状态失败",
+      "onlyZipOrDir": "仅支持 .zip 文件或插件目录",
+      "singleFileOnly": "一次仅支持安装一个插件，其余文件已忽略",
+      "logsTitle": "插件日志",
+      "logFor": "插件: {name}",
+      "noLogs": "暂无日志",
+      "loadLogsFailed": "加载日志失败",
+      "copyLogs": "复制日志",
+      "copyLogsSuccess": "日志已复制到剪贴板",
+      "copyLogsFailed": "复制日志失败",
+      "colName": "名称",
+      "colVersion": "版本",
+      "colAuthor": "作者",
+      "colState": "状态",
+      "colSmartTrigger": "智能触发",
+      "colEnabled": "启用",
+      "colActions": "操作",
+      "smartTriggerEnabled": "已开启智能触发",
+      "smartTriggerDisabled": "已关闭智能触发",
+      "smartTriggerToggleFailed": "切换智能触发失败",
+      "smartTriggerRulesPrefix": "智能触发",
+      "stateRunning": "运行中",
+      "stateEnabled": "已启用",
+      "stateDisabled": "已禁用",
+      "installFromDir": "从目录安装",
+      "settings": "设置",
+      "settingsLoadFailed": "插件设置界面加载失败",
+      "settingsClosedUnavailable": "插件已停用或失效，已关闭脚本设置页",
+      "windowHotkeyPrefix": "搜索窗快捷键",
+      "hotkeyConflictHint": "与 {winner} 冲突，未生效",
+      "schemaFallback": "插件无脚本设置界面，已回退到 schema 表单",
+      "noSettings": "该插件没有可配置项",
+      "shellUnavailable": "插件脚本宿主不可用",
+      "logs": "日志",
+      "reload": "重载",
+      "uninstall": "卸载",
+      "details": "详情",
+      "detailTitle": "插件详情",
+      "loadDetailFailed": "加载插件详情失败",
+      "fieldTriggerKeywords": "触发词",
+      "noTriggerKeywords": "无触发词",
+      "fieldTriggerDescription": "触发条件",
+      "fieldDescription": "描述",
+      "fieldPluginId": "插件 ID",
+      "fieldLicense": "许可证",
+      "fieldSupportedOs": "支持平台",
+      "fieldHomepage": "主页",
+      "fieldProvides": "能力",
+      "fieldPriority": "优先级",
+      "fieldRuntimeState": "运行状态",
+      "fieldRuntime": "运行信息",
+      "fieldCommand": "启动命令",
+      "fieldArgs": "启动参数",
+      "fieldAutoRestart": "自动重启",
+      "fieldStartupTimeout": "启动超时（秒）",
+      "fieldMaxRestart": "最大重启次数",
+      "rawManifest": "查看原始 manifest",
+      "builtin": "内置",
+      "openHomepageFailed": "打开主页失败",
+      "stateStarting": "启动中",
+      "stateStopped": "已停止",
+      "stateCrashed": "已崩溃",
+      "stateDisabled": "已禁用",
+      "stateError": "启动错误",
+      "stateUnknown": "状态未知",
+      "invalidHomepageUrl": "主页地址无效：仅支持 http/https 链接",
+      "modeInline": "行内",
+      "modePanel": "面板",
+      "refreshLogs": "刷新",
+      "openLogFile": "打开日志文件",
+      "openLogFileFailed": "无法打开日志文件",
+      "diagPid": "PID",
+      "diagRestarts": "重启次数",
+      "diagLastError": "最近错误",
+      "diagRestartShort": "重启 {count} 次",
+      "installPackageBtn": "安装插件包…",
+      "installPackageTip": "从本地 .zip 插件包安装",
+      "installDirBtn": "从目录安装…",
+      "installDirTip": "从包含 manifest.toml 的已构建插件目录安装",
+      "uninstallConfirmDialogTitle": "卸载「{name}」？",
+      "errorDialogInspectTitle": "无法安装此插件",
+      "errorDialogInstallTitle": "插件安装失败",
+      "errorFieldSource": "所选路径",
+      "errorFieldDetails": "技术详情",
+      "errorActionReselect": "重新选择…",
+      "errorActionClose": "关闭",
+      "errorActionViewLogs": "查看日志",
+      "errorActionCopyDetails": "复制详情",
+      "errorActionBackToPlugins": "返回插件列表",
+      "errorSummaryMissingManifestDir": "所选目录中未找到 manifest.toml 插件清单。",
+      "errorHintMissingManifestDir": "请选择包含 manifest.toml 的插件根目录；如果要安装 .zip 插件包，请点击「安装插件包…」。",
+      "errorSummaryMissingManifestZip": "所选压缩包中未找到 manifest.toml 插件清单。",
+      "errorHintMissingManifestZip": "请确认这是有效的 Hare 插件包（manifest.toml 须位于压缩包根目录或单层顶层目录下）。",
+      "errorSummaryMissingExecutable": "插件包中缺少清单声明的可执行文件 {command}。",
+      "errorHintMissingExecutable": "源码工程需先编译构建。可使用命令 hare plugins pack <插件目录> --build 自动编译并打包，或将编译产物放入 {command} 后再安装。",
+      "errorSummaryFileNotFound": "找不到所选插件文件或目录，它可能已被移动或删除。",
+      "errorSummaryUnsupportedFormat": "不支持此文件格式。",
+      "errorHintUnsupportedFormat": "请选择 .zip 插件包或包含 manifest.toml 的本地插件目录。",
+      "errorSummaryAlreadyInstalled": "插件 {id} 已安装。",
+      "errorSummaryInvalidPackage": "插件包格式、清单或安全校验未通过。",
+      "errorSummaryCollision": "插件提供的组件 ID「{id}」与已注册组件冲突，已拒绝加载。",
+      "errorSummaryInstallGeneric": "安装或启动插件时发生错误。若为覆盖升级，已自动回滚到先前版本。",
+      "errorSummaryInspectGeneric": "读取插件包信息时发生错误。"
+    },
+    "contentProcessor": "内容处理器",
+    "keywordInjector": "关键字注入器",
+    "biasRule": "固定偏移量",
+    "exclusionRule": "结果排除",
+    "pipelineFlow": {
+      "title": "搜索管道处理流程",
+      "steps": {
+        "dataSource": "提供候选",
+        "contentProcessor": "处理搜索词",
+        "keywordInjector": "注入别名等",
+        "biasRule": "预设权重",
+        "exclusionRule": "过滤候选项",
+        "searchEngine": "初筛与算分",
+        "scoreBooster": "加权与排序",
+        "actionExecutor": "回车执行动作"
+      }
+    }
+  },
+  "error": {
+    "invalidQuery": "查询无效",
+    "componentNotFound": "组件未找到",
+    "validationFailed": "验证失败",
+    "actionFailed": "操作失败",
+    "pluginError": "插件错误",
+    "configError": "配置错误",
+    "networkError": "网络错误",
+    "internalError": "内部错误",
+    "copy": "复制",
+    "copied": "已复制到剪贴板",
+    "copyFailed": "复制失败"
+  },
+  "inspector": {
+    "title": "插件检查器",
+    "refresh": "刷新",
+    "disabledTag": "检查器已禁用（需在设置中开启调试模式）",
+    "pluginsTitle": "已注册插件（{count}）",
+    "queriesTitle": "最近查询（{count} / {total}）",
+    "colId": "ID",
+    "colName": "名称",
+    "colType": "类型",
+    "colStatus": "状态",
+    "enabled": "启用",
+    "disabled": "禁用",
+    "emptyPlugins": "暂无已注册插件",
+    "emptyQueries": "暂无查询记录",
+    "time": "时间",
+    "query": "查询",
+    "mode": "模式",
+    "resultCount": "结果数",
+    "durationMs": "耗时(ms)",
+    "owner": "归属",
+    "colKind": "来源",
+    "colState": "运行态",
+    "colPid": "PID",
+    "colRestarts": "重启",
+    "kindBuiltin": "内置",
+    "kindThirdParty": "第三方",
+    "traceId": "Trace",
+    "confidence": "置信度",
+    "triggers": "触发规则"
+  },
+  "debug": {
+    "title": "调试工具",
+    "queryFailed": "查询失败，请稍后重试",
+    "descSearchTime": "测量一次搜索查询的耗时与候选规模",
+    "descIndexTime": "测量候选项重新采集与索引的耗时",
+    "descKeywordGen": "查看关键词优化器对名称的分解结果",
+    "descSearchDetail": "查看搜索结果排名与分数分解明细",
+    "searchTime": "搜索性能测试",
+    "searchTimePlaceholder": "输入查询词...",
+    "run": "运行",
+    "duration": "耗时",
+    "totalCandidates": "候选总数",
+    "resultCount": "结果数",
+    "indexTime": "索引性能测试",
+    "runIndex": "运行索引",
+    "keywordGen": "搜索关键字生成",
+    "namePlaceholder": "输入程序名称...",
+    "generate": "生成",
+    "searchDetail": "搜索匹配详情",
+    "search": "搜索",
+    "copy": "复制",
+    "copied": "已复制到剪贴板",
+    "noResult": "暂无结果可复制",
+    "colRank": "#",
+    "colId": "ID",
+    "colName": "名称",
+    "colScore": "总分",
+    "colType": "类型",
+    "colTarget": "目标",
+    "colKeywords": "关键词",
+    "scoreWeight": "× {weight}",
+    "agentTrace": "AI 助手轨迹",
+    "descAgentTrace": "查看最近几次 AI 助手提问下发给模型的上下文与工具调用结果",
+    "refresh": "刷新",
+    "agentEmpty": "暂无记录，先在「问 AI」里提一个问题",
+    "agentContext": "上下文",
+    "agentTools": "可用工具",
+    "agentRound": "第 {n} 轮",
+    "agentNoToolCalls": "本轮未调用工具",
+    "agentToolCall": "调用 {name}",
+    "agentToolResult": "返回结果",
+    "agentError": "调用失败"
+  },
+  "tray": {
+    "showSettings": "设置窗口",
+    "refreshDatabase": "刷新数据库",
+    "reregisterHotkeys": "重新注册快捷键",
+    "gameMode": "游戏模式",
+    "exitProgram": "退出程序"
+  },
+  "components": {
+    "appearance-config": {
+      "name": "外观",
+      "description": "自定义外观主题、配色、背景图片与搜索窗口各部分的尺寸字体（界面语言在通用设置里）",
+      "groups": {
+        "theme": "主题",
+        "searchBar": "搜索栏",
+        "resultList": "结果列表",
+        "footer": "底栏",
+        "window": "窗口",
+        "colorsLight": "浅色配色",
+        "colorsDark": "深色配色",
+        "background": "背景图片"
+      },
+      "options": {
+        "theme": {
+          "system": "跟随系统",
+          "light": "浅色",
+          "dark": "深色"
+        },
+        "bg_size": {
+          "cover": "覆盖（铺满）",
+          "contain": "完整显示",
+          "auto": "原始尺寸"
+        }
+      },
+      "fields": {
+        "theme": {
+          "label": "主题",
+          "desc": "选择浅色、深色或跟随系统主题"
+        },
+        "search_bar_height": {
+          "label": "搜索栏高度",
+          "desc": "搜索栏的高度(px)",
+          "note": "搜索栏字体大小按这个高度乘比例算"
+        },
+        "search_bar_font_ratio": {
+          "label": "搜索栏字体比例",
+          "desc": "字体大小 = 搜索栏高度 × 此比例"
+        },
+        "search_bar_font_family": {
+          "label": "搜索栏字体",
+          "desc": "从系统已安装字体中选择，留空则跟随系统",
+          "note": "先在字段右侧点「列出系统字体」再选"
+        },
+        "search_bar_placeholder": {
+          "label": "搜索栏占位符",
+          "desc": "搜索栏空着时显示的灰色提示文字",
+          "note": "只在普通搜索下显示；进入参数模式后会换成固定的参数提示"
+        },
+        "result_item_height": {
+          "label": "结果项高度",
+          "desc": "单条结果的高度(px)",
+          "note": "标题、副标题与图标的字号都按这个高度乘比例算"
+        },
+        "result_item_font_ratio": {
+          "label": "结果标题字体比例",
+          "desc": "标题字体大小 = 结果项高度 × 此比例",
+          "note": "这个字号也用于参数面板的候选项名和设置页的分组标题"
+        },
+        "result_item_subtitle_font_ratio": {
+          "label": "结果副标题字体比例",
+          "desc": "副标题字体大小 = 结果项高度 × 此比例",
+          "note": "搜索栏里的触发词小标签也用这个字号"
+        },
+        "result_item_icon_ratio": {
+          "label": "图标大小比例",
+          "desc": "图标大小 = 结果项高度 × 此比例",
+          "note": "改完对已显示的结果不生效，重新搜索一次才更新"
+        },
+        "result_item_font_family": {
+          "label": "结果栏字体",
+          "desc": "从系统已安装字体中选择，留空则跟随系统",
+          "note": "先在字段右侧点「列出系统字体」再选"
+        },
+        "max_visible_results": {
+          "label": "最大可见结果数",
+          "desc": "不滚动时最多显示的结果条数"
+        },
+        "show_subtitle": {
+          "label": "显示副标题",
+          "desc": "在结果项里显示副标题（程序路径、网址或命令原文）",
+          "note": "关掉后长路径就没有悬停看完整值的提示了；改完要重新搜索才生效"
+        },
+        "footer_height": {
+          "label": "底栏高度",
+          "desc": "底栏高度(px)",
+          "note": "调得很小时底栏那行仍占一点高度、设置按钮还在；底栏高度同时是全局小号字的基准，设成 0 会让右键菜单、参数面板、插件面板和设置页里的小字都看不见"
+        },
+        "footer_font_ratio": {
+          "label": "底栏字体比例",
+          "desc": "全局小号字的比例（小号字 = 底栏高度 × 此比例）",
+          "note": "右键菜单、结果动作按钮、参数面板提示、插件面板与设置页说明都用这个字号"
+        },
+        "footer_font_family": {
+          "label": "底栏字体",
+          "desc": "从系统已安装字体中选择，留空则跟随系统",
+          "note": "先在字段右侧点「列出系统字体」再选"
+        },
+        "window_width": {
+          "label": "窗口宽度",
+          "desc": "搜索窗口的宽度(px)",
+          "note": "单位是逻辑像素，会按系统缩放折算；窗口比屏幕还宽时会超出屏幕两侧"
+        },
+        "window_corner_radius": {
+          "label": "窗口圆角",
+          "desc": "窗口圆角大小(px)"
+        },
+        "vertical_position_ratio": {
+          "label": "垂直位置比例",
+          "desc": "窗口顶边在屏幕上的垂直比例（0 贴顶部，1 会掉出屏幕）",
+          "note": "开了窗口拖动并记住过位置时，这个比例不生效"
+        },
+        "bg_primary": {
+          "label": "主背景色",
+          "desc": "浅色模式下的主背景颜色"
+        },
+        "bg_secondary": {
+          "label": "副背景色",
+          "desc": "浅色模式下的次要背景颜色"
+        },
+        "text_primary": {
+          "label": "主文字色",
+          "desc": "浅色模式下的主要文字颜色"
+        },
+        "text_secondary": {
+          "label": "副文字色",
+          "desc": "浅色模式下的次要文字颜色"
+        },
+        "border_color": {
+          "label": "边框色",
+          "desc": "浅色模式下的边框颜色"
+        },
+        "accent_color": {
+          "label": "强调色",
+          "desc": "浅色模式下的强调色（按钮、链接、选中高亮）",
+          "note": "写 #RRGGBB 或 rgb()/rgba()；写成颜色名（如 red）时选中与高亮底色会回落成默认蓝"
+        },
+        "hover_color": {
+          "label": "悬停色",
+          "desc": "结果列表选中项与鼠标悬停的底色",
+          "note": "底栏、插件面板等处的悬停底色也用这个色"
+        },
+        "dark_bg_primary": {
+          "label": "主背景色",
+          "desc": "深色模式下的主背景颜色"
+        },
+        "dark_bg_secondary": {
+          "label": "副背景色",
+          "desc": "深色模式下的次要背景颜色"
+        },
+        "dark_text_primary": {
+          "label": "主文字色",
+          "desc": "深色模式下的主要文字颜色"
+        },
+        "dark_text_secondary": {
+          "label": "副文字色",
+          "desc": "深色模式下的次要文字颜色"
+        },
+        "dark_border_color": {
+          "label": "边框色",
+          "desc": "深色模式下的边框颜色"
+        },
+        "dark_accent_color": {
+          "label": "强调色",
+          "desc": "深色模式下的强调/链接颜色",
+          "note": "写 #RRGGBB 或 rgb()/rgba()；写成颜色名（如 red）时选中与高亮底色会回落成默认蓝"
+        },
+        "dark_hover_color": {
+          "label": "悬停色",
+          "desc": "深色模式下结果选中项与鼠标悬停的底色"
+        },
+        "bg_image": {
+          "label": "背景图片",
+          "desc": "搜索窗口的背景图，从本地选图后会被复制进应用数据，留空不用图",
+          "note": "原图删掉不影响；支持 png/jpg/jpeg/webp/ico，单张最大 20MB"
+        },
+        "bg_image_dark": {
+          "label": "深色背景图片",
+          "desc": "深色模式下的背景图片，留空则回退到浅色背景图"
+        },
+        "bg_size": {
+          "label": "背景尺寸",
+          "desc": "背景图的缩放方式",
+          "note": "覆盖会裁掉边缘、完整显示可能留白；没设背景图时不生效"
+        },
+        "bg_opacity": {
+          "label": "背景不透明度",
+          "desc": "背景图的不透明度（0 全透明 ~ 1 不透明）"
+        }
+      },
+      "actions": {
+        "list_fonts": {
+          "label": "列出系统字体",
+          "description": "扫描当前电脑上已安装的字体"
+        }
+      }
+    },
+    "auto-refresh-config": {
+      "name": "定时刷新",
+      "description": "按固定间隔自动刷新搜索索引（0 表示禁用）",
+      "groups": {
+        "scheduledRefresh": "定时刷新"
+      },
+      "fields": {
+        "auto_refresh_interval_mins": {
+          "label": "自动刷新间隔（分钟）",
+          "desc": "按固定间隔自动刷新搜索索引，0 表示禁用定时刷新",
+          "note": "安装监控或手动刷新之后会重新计时"
+        }
+      }
+    },
+    "bias-config": {
+      "name": "固定偏移量",
+      "description": "为程序设置固定权重偏移，调整其在搜索结果中的位置",
+      "groups": {
+        "fixedOffset": "固定偏移量"
+      },
+      "fields": {
+        "entries": {
+          "label": "固定偏移量",
+          "desc": "为程序设置固定权重偏移：正值往上抬、负值往下压",
+          "note": "点条目里的搜索选择器挑程序；只影响排序，不改名称和图标"
+        },
+        "target": {
+          "label": "程序",
+          "desc": "目标程序，由搜索选择器填入"
+        },
+        "bias": {
+          "label": "偏移量",
+          "desc": "正值提升排名，负值降低排名"
+        },
+        "note": {
+          "label": "备注",
+          "desc": "可选备注信息"
+        }
+      }
+    },
+    "exclusion-config": {
+      "name": "结果排除",
+      "description": "按完整目标、目录或关键字统一排除搜索结果，对所有数据源与插件候选项生效",
+      "groups": {
+        "exclusion": "排除规则"
+      },
+      "fields": {
+        "rules": {
+          "label": "排除规则",
+          "desc": "命中的候选项不会出现在搜索结果里；右键隐藏与手加规则共用这张表",
+          "note": "精确只排这一条，目录会连带子目录，关键字包含比的是目标或名称里的文字"
+        },
+        "kind": {
+          "label": "匹配方式",
+          "desc": "精确=仅该目标；目录=该目录及其子目录；包含=目标或名称含该关键字"
+        },
+        "target": {
+          "label": "规则值",
+          "desc": "规则值：精确与目录填选中的目标，关键字包含填任意文字"
+        },
+        "note": {
+          "label": "备注",
+          "desc": "可选备注信息"
+        }
+      },
+      "options": {
+        "kind": {
+          "exact": "精确匹配",
+          "path_prefix": "目录（含子目录）",
+          "contains": "关键字包含"
+        }
+      }
+    },
+    "candidate-registry-config": {
+      "name": "候选项注册表",
+      "description": "给设置里的「搜索程序」入口提供已索引程序数据，本身没有可配置项",
+      "actions": {
+        "search_candidates": {
+          "label": "搜索程序",
+          "description": "按名称或路径搜索已索引的程序"
+        }
+      }
+    },
+    "general-config": {
+      "name": "通用",
+      "description": "应用通用行为设置，包括调试模式等",
+      "groups": {
+        "general": "通用"
+      },
+      "fields": {
+        "language": {
+          "label": "界面语言",
+          "desc": "界面显示语言",
+          "note": "切换后界面、托盘菜单与设置窗口标题立刻变，不用重启"
+        },
+        "is_auto_start": {
+          "label": "开机自启动",
+          "desc": "登录当前用户时自动启动 Hare",
+          "note": "写的是计划任务（最低权限）；任务里记着当前程序路径，挪动程序目录后关开一次才会指向新位置"
+        },
+        "is_debug_mode": {
+          "label": "调试模式",
+          "desc": "启用后设置页多出「调试」页，可查看耗时与分数明细",
+          "note": "调试页还能看关键词生成结果与 AI 助手的提问轨迹；关闭后这些入口全部消失，不影响正常搜索"
+        },
+        "log_level": {
+          "label": "日志级别",
+          "desc": "控制日志输出的详细程度",
+          "note": "改完立刻生效，不用重启；只影响本程序自己的日志文件，不含第三方插件进程"
+        },
+        "reset_session_on_wake": {
+          "label": "唤醒时重置会话",
+          "desc": "启用后，每次显示启动器时恢复初始搜索界面（参数面板和行内参数模式始终恢复）。关闭后，插件面板状态可在隐藏/显示间保持。"
+        },
+        "is_show_tray_icon": {
+          "label": "显示系统托盘图标",
+          "desc": "启用后在系统托盘显示图标；关闭后托盘不再显示图标（仍可通过搜索栏窗口的右键菜单打开设置窗口）"
+        },
+        "enable_cli_server": {
+          "label": "本机 CLI 服务",
+          "desc": "允许 hare 命令行工具通过本机只读 HTTP 接口查询搜索会话、插件与配置（只监听 127.0.0.1，端口随机）",
+          "note": "只读接口，连接 token 写入数据目录的 cli-token.json；改完立刻生效，不用重启"
+        }
+      }
+    },
+    "model-config": {
+      "name": "模型管理",
+      "description": "统一管理全局默认模型与多实例 OpenAI 兼容 / Ollama 模型提供商",
+      "groups": {
+        "defaults": "全局默认模型",
+        "providers": "模型提供商"
+      },
+      "fields": {
+        "defaults": {
+          "label": "全局默认模型",
+          "desc": "为未单独指定模型的插件和功能指定全局默认对话与向量模型",
+          "chat_model": {
+            "label": "默认对话模型",
+            "desc": "全局默认使用的对话（chat）模型 ID（格式为 提供商ID/模型名，留空表示未指定）"
+          },
+          "embedding_model": {
+            "label": "默认向量模型",
+            "desc": "全局默认使用的向量（embedding）模型 ID（格式为 提供商ID/模型名，留空表示未指定）"
+          }
+        },
+        "providers": {
+          "label": "提供商清单",
+          "desc": "配置一个或多个 OpenAI 兼容或 Ollama 模型服务实例及其纳管模型",
+          "id": {
+            "label": "提供商 ID",
+            "desc": "稳定唯一标识（仅含小写字母、数字、_ 或 -，作为模型全局 ID 前缀）"
+          },
+          "name": {
+            "label": "显示名称",
+            "desc": "在模型选择列表与管理界面中展示的提供商名称"
+          },
+          "protocol": {
+            "label": "通信协议",
+            "desc": "服务使用的接入协议（OpenAI 兼容或 Ollama 原生协议）"
+          },
+          "base_url": {
+            "label": "服务地址",
+            "desc": "API 根地址（OpenAI 兼容含版本路径如 /v1，Ollama 为根地址）"
+          },
+          "api_key": {
+            "label": "API Key",
+            "desc": "用于认证的访问密钥（敏感字段；本地免认证服务或 Ollama 可留空）"
+          },
+          "enabled": {
+            "label": "启用状态",
+            "desc": "停用后隐藏该提供商下所有模型，保留配置不丢失"
+          },
+          "models": {
+            "label": "模型清单",
+            "desc": "该提供商下纳管的对话与向量模型条目列表"
+          }
+        },
+        "models": {
+          "name": {
+            "label": "模型 ID",
+            "desc": "提供商服务端识别的模型原始标识，如 deepseek-chat、anthropic/claude-3.5-sonnet"
+          },
+          "display_name": {
+            "label": "显示名称",
+            "desc": "可选展示别名；留空则直接使用模型 ID"
+          },
+          "kind": {
+            "label": "模型角色",
+            "desc": "对话（chat）用于文本生成，向量（embedding）用于语义嵌入"
+          },
+          "enabled": {
+            "label": "启用状态",
+            "desc": "关闭后从可用模型列表隐藏，已调优参数保留"
+          },
+          "temperature": {
+            "label": "采样温度 (temperature)",
+            "desc": "采样随机性（0 – 2）；留空表示不发送该参数，跟随服务端默认"
+          },
+          "max_tokens": {
+            "label": "最大输出 token",
+            "desc": "单次生成输出 token 上限（≥ 1）；留空表示不限制"
+          },
+          "top_p": {
+            "label": "核采样 (top_p)",
+            "desc": "核采样概率阈值（0 – 1）；留空表示不发送该参数，跟随服务端默认"
+          },
+          "reasoning_effort": {
+            "label": "思考档位",
+            "desc": "深度思考档位（关闭时不发送 reasoning_effort 字段）"
+          },
+          "chat_capabilities": {
+            "label": "对话能力",
+            "desc": "声明模型支持的对话请求能力（推理档位与工具调用）"
+          },
+          "context_length": {
+            "label": "最大上下文长度",
+            "desc": "服务端声明的最大上下文窗口（由 Ollama 元数据自动写入，只读）"
+          },
+          "dimensions": {
+            "label": "原生向量维度",
+            "desc": "模型输出向量的原生维度（≥ 1）；留空表示跟随服务端默认"
+          },
+          "similarity": {
+            "label": "相似度计算方式",
+            "desc": "计算向量相似度时使用的度量方式（需与模型训练约定一致）"
+          },
+          "embedding_capabilities": {
+            "label": "向量能力",
+            "desc": "声明模型支持的向量能力（如输出维度裁剪 outputDimensions）"
+          }
+        }
+      },
+      "protocols": {
+        "openai_compatible": "OpenAI 兼容",
+        "ollama": "Ollama"
+      },
+      "kinds": {
+        "chat": "对话",
+        "embedding": "向量"
+      },
+      "efforts": {
+        "none": "关闭",
+        "low": "低",
+        "medium": "中",
+        "high": "高"
+      },
+      "similarities": {
+        "cosine": "余弦相似度",
+        "dot_product": "点积",
+        "euclidean": "欧氏距离"
+      },
+      "capabilities": {
+        "reasoning": "深度思考 (reasoning)",
+        "tools": "工具调用 (tools)",
+        "output_dimensions": "输出维度裁剪 (outputDimensions)"
+      }
+    },
+    "help-agent-config": {
+      "name": "AI 助手",
+      "description": "用自然语言询问设置用法：助手依据设置说明书与你的当前配置作答，并在确认后协助导航或调整设置",
+      "groups": {
+        "assistant": "助手"
+      },
+      "fields": {
+        "model_id": {
+          "label": "助手模型",
+          "desc": "选择 AI 助手使用的聊天模型；留空时跟随「模型管理」中的全局默认对话模型",
+          "note": "所选模型需支持工具调用；若全局默认模型与此处均未设置或已停用，助手将不可用"
+        }
+      },
+      "actions": {
+        "list_chat_models": {
+          "label": "刷新模型列表",
+          "description": "从宿主模型清单重新读取可选聊天模型"
+        }
+      }
+    },
+    "hotkey-config": {
+      "name": "快捷键配置",
+      "description": "设置全局唤醒热键，以及搜索窗口内的列表导航与结果动作快捷键",
+      "groups": {
+        "globalHotkeys": "全局快捷键",
+        "navigationHotkeys": "列表导航快捷键",
+        "actionHotkeys": "结果动作快捷键"
+      },
+      "fields": {
+        "open_search_bar": {
+          "label": "打开搜索栏",
+          "desc": "点击后按下组合键完成录制，留空则不设置全局快捷键",
+          "note": "建议用带 Ctrl/Alt 的组合；单键（如 A、空格）会抢走日常打字，被别的程序占用的组合也可能注册不上。纯 Wayland 下当前依赖的 global-hotkey 仅支持 X11，全局热键不可用（可改用 XWayland，或等待 XDG GlobalShortcuts portal）"
+        },
+        "double_click_ctrl": {
+          "label": "双击 Ctrl 打开搜索栏",
+          "desc": "启用后快速双击 Ctrl 可打开搜索栏",
+          "note": "与「打开搜索栏」的快捷键并存；Linux 上仅 X11（含 XWayland）可用。纯 Wayland 因安全模型禁止普通客户端全局听键，XDG GlobalShortcuts / libei 也不覆盖「双击修饰键」，故保持降级"
+        },
+        "move_up_key": {
+          "label": "向上选择键",
+          "desc": "将选中项移动到上一项（默认 Ctrl+K，搜索与参数面板均生效）；清空后仅保留方向键"
+        },
+        "move_down_key": {
+          "label": "向下选择键",
+          "desc": "将选中项移动到下一项（默认 Ctrl+J，搜索与参数面板均生效）；清空后仅保留方向键"
+        },
+        "open_folder_key": {
+          "label": "打开所在文件夹",
+          "desc": "在文件管理器中定位或打开选中项目所在目录（默认 Ctrl+Enter，清空可禁用该快捷键）",
+          "note": "仅在搜索窗口内生效；禁用快捷键后仍可通过 Tab 或 Ctrl+1..9 触发该动作"
+        },
+        "activate_window_key": {
+          "label": "唤醒已打开窗口",
+          "desc": "切换到目标程序已打开的窗口（默认 Shift+Enter，清空可禁用该快捷键）",
+          "note": "仅在搜索窗口内生效；Linux Wayland 下受合成器安全模型限制无法跨应用激活窗口，将按策略回退"
+        },
+        "run_as_admin_key": {
+          "label": "以管理员身份运行",
+          "desc": "以提权身份启动选中的可执行程序（默认 Alt+Enter，清空可禁用该快捷键）",
+          "note": "仅在搜索窗口内生效；Windows 触发 UAC，Linux 通过 pkexec 或图形 sudo -A 提权"
+        },
+        "copy_path_key": {
+          "label": "复制完整路径",
+          "desc": "在文件搜索（f）结果中复制选中条目的完整路径（默认 Ctrl+Shift+C，清空可禁用该快捷键）",
+          "note": "仅作用于内置文件搜索插件的列表结果；禁用快捷键后仍可通过 Tab 或 Ctrl+1..9 触发"
+        }
+      }
+    },
+    "icon-override-config": {
+      "name": "图标覆盖",
+      "description": "为指定程序替换图标",
+      "groups": {
+        "iconOverride": "图标覆盖"
+      },
+      "fields": {
+        "entries": {
+          "label": "图标覆盖",
+          "desc": "先在上面搜索框搜到程序并点编辑，再在弹窗里挑新图标文件",
+          "note": "支持 .exe/.lnk/.png/.ico；选完立刻写入图标缓存，不保存文件路径"
+        },
+        "target": {
+          "label": "程序",
+          "desc": "目标程序路径"
+        },
+        "target_type": {
+          "label": "目标类型",
+          "desc": "目标类型，由更换图标流程自动判定"
+        },
+        "icon_request_json": {
+          "label": "图标请求",
+          "desc": "原始图标请求，由更换图标流程自动写入"
+        },
+        "custom_icon_path": {
+          "label": "图标文件",
+          "desc": "选择新的图标文件（支持 .exe、.lnk、.png、.ico 等格式）"
+        },
+        "note": {
+          "label": "备注",
+          "desc": "可选备注信息"
+        }
+      },
+      "actions": {
+        "apply_override": {
+          "label": "应用图标",
+          "description": "立即将选择的图标文件处理后写入缓存，不保存文件路径"
+        }
+      }
+    },
+    "installation-monitor-config": {
+      "name": "安装监控配置",
+      "description": "监控软件安装并自动更新搜索索引",
+      "groups": {
+        "installationMonitor": "安装监控"
+      },
+      "fields": {
+        "enable_installation_monitor": {
+          "label": "启用安装监控",
+          "desc": "启用后，自动监控文件系统变化（如开始菜单），检测程序的安装和卸载",
+          "note": "默认开启；开关即时生效，不用重启"
+        },
+        "monitor_debounce_secs": {
+          "label": "去抖等待时间（秒）",
+          "desc": "变化停下并安静满这么久才重扫一次索引",
+          "note": "期间再有变化就重新计时；只在启用安装监控时有效"
+        },
+        "monitor_watch_paths": {
+          "label": "监控路径",
+          "desc": "要监控的目录，每行一个；留空用系统开始菜单",
+          "note": "留空时用公共开始菜单与当前用户开始菜单；路径不存在会被跳过；只在启用安装监控时有效"
+        }
+      }
+    },
+    "window-behavior-config": {
+      "name": "窗口行为",
+      "description": "定制搜索窗口的打开、隐藏和焦点行为",
+      "groups": {
+        "windowBehavior": "窗口行为",
+        "windowPosition": "窗口位置"
+      },
+      "fields": {
+        "is_esc_hide_window_priority": {
+          "label": "ESC 优先隐藏",
+          "desc": "启用后，按下 ESC 键直接隐藏窗口，不再先清空输入内容",
+          "note": "只作用于搜索列表；行内参数与参数面板的 ESC 仍是退出该面板"
+        },
+        "space_is_enter": {
+          "label": "空格键确认",
+          "desc": "启用后空格直接启动选中项（只在搜索列表生效）",
+          "note": "代价是搜索框里打不出空格，多词搜索与「触发词加空格」进参数模式都会失效"
+        },
+        "is_wake_on_fullscreen": {
+          "label": "全屏时允许弹出",
+          "desc": "启用后，前台程序全屏时仍可弹出搜索栏（会打断全屏体验）"
+        },
+        "launch_new_on_failure": {
+          "label": "激活失败时启动新实例",
+          "desc": "启用后，唤醒失败时自动启动程序新实例（回车与 Shift+Enter 共用此策略）"
+        },
+        "wake_existing_first": {
+          "label": "回车等同 Shift+Enter",
+          "desc": "启用后，回车与 Shift+Enter 行为一致：先唤醒已运行实例，唤醒失败时按上一项决定是否启动。关闭时回车直接启动新实例"
+        },
+        "is_show_home_on_empty_query": {
+          "label": "空查询时显示常用候选项",
+          "desc": "启用后，搜索框为空（唤出窗口或清空输入）时显示按启动历史排序的常用候选项，可直接回车或点击启动"
+        },
+        "is_enable_drag_window": {
+          "label": "启用窗口拖动",
+          "desc": "启用后，可拖动搜索栏窗口并记住位置。下次唤醒时恢复到上次拖动的位置",
+          "note": "Windows 与 Linux X11 会跨次唤醒恢复位置；Linux Wayland 仅支持当次显示期间拖动，受协议限制无法记忆并恢复窗口坐标"
+        },
+        "show_pos_follow_mouse": {
+          "label": "跟随鼠标显示器",
+          "desc": "启用后，唤醒搜索栏时自动定位到鼠标所在的显示器（多显示器环境有效）。优先级低于「启用窗口拖动」",
+          "note": "开了窗口拖动但还没拖过位置时，窗口会回到主显示器居中"
+        },
+        "window_position_x": {
+          "label": "窗口位置 X",
+          "desc": "拖动记住的窗口横坐标（只读，由拖动写入）",
+          "note": "只在「启用窗口拖动」打开时用作窗口位置"
+        },
+        "window_position_y": {
+          "label": "窗口位置 Y",
+          "desc": "拖动记住的窗口纵坐标（只读，由拖动写入）",
+          "note": "只在「启用窗口拖动」打开时用作窗口位置"
+        }
+      }
+    },
+    "bookmark-source": {
+      "name": "书签数据源",
+      "description": "从浏览器书签中搜索网址",
+      "fields": {
+        "sources": {
+          "label": "书签源",
+          "desc": "要索引的浏览器书签来源，点「自动检测浏览器」扫描后添加",
+          "note": "检测出来的每条默认是关闭的，要自己勾选启用"
+        },
+        "name": {
+          "label": "浏览器名称",
+          "desc": "浏览器与配置文件名称（自动检测填入，不能手改）"
+        },
+        "bookmarks_path": {
+          "label": "书签文件路径",
+          "desc": "书签文件路径（自动检测填入，不能手改）",
+          "note": "只支持 Chrome/Edge 这类 Bookmarks JSON 文件，不支持 Firefox 的 places.sqlite"
+        },
+        "enabled": {
+          "label": "启用",
+          "desc": "是否启用此书签源"
+        },
+        "overrides": {
+          "label": "覆盖配置",
+          "desc": "某条书签的排除与自定义标题",
+          "note": "在书签源列表里选中来源后点「读取书签」，在弹出的书签列表里逐条勾选或编辑"
+        },
+        "url": {
+          "label": "URL",
+          "desc": "要匹配的书签 URL（整条精确匹配，忽略大小写与末尾斜杠）",
+          "note": "由「读取书签」自动填入；只填片段匹配不上"
+        },
+        "excluded": {
+          "label": "排除",
+          "desc": "是否排除此书签"
+        },
+        "custom_title": {
+          "label": "自定义标题",
+          "desc": "替换原始标题的自定义标题，留空则使用原始标题"
+        }
+      },
+      "actions": {
+        "detectBrowsers": {
+          "label": "自动检测浏览器",
+          "desc": "扫描系统中已安装的浏览器书签路径"
+        },
+        "readBookmarks": {
+          "label": "读取书签",
+          "desc": "读取指定浏览器书签文件中的所有书签"
+        }
+      },
+      "groups": {
+        "bookmarkSource": "书签来源"
+      }
+    },
+    "command-source": {
+      "name": "自定义命令数据源",
+      "description": "执行用户自定义的快捷命令",
+      "fields": {
+        "commands": {
+          "label": "自定义命令",
+          "desc": "自定义命令列表",
+          "note": "名称与命令都要填，任意一个为空这条会被跳过；名称同时是结果显示文字与默认触发词"
+        },
+        "name": {
+          "label": "名称",
+          "desc": "命令的显示名称"
+        },
+        "command": {
+          "label": "命令",
+          "desc": "交给 cmd.exe 执行的命令行",
+          "note": "可以写程序路径加参数，也能用 cd、&& 这类 shell 语法；命令里写花括号占位就能接收参数（也支持 clip、hwnd、selection 这三种内置占位），替换时按空格拆开、路径带空格要自己加引号；后台静默运行、看不到输出，工作目录是程序启动时的目录"
+        },
+        "triggerKeywords": {
+          "label": "触发关键词",
+          "desc": "英文逗号分隔的触发词列表；输入触发词加空格进入参数模式",
+          "note": "不能用空格分隔；为空时默认用名称当触发词"
+        }
+      },
+      "groups": {
+        "commandConfig": "命令配置"
+      }
+    },
+    "program-source": {
+      "name": "路径程序数据源",
+      "description": "扫描用户指定路径中的应用程序",
+      "fields": {
+        "directories": {
+          "label": "扫描目录",
+          "desc": "要扫描的程序目录规则",
+          "note": "默认已预置开始菜单与桌面若干条；改完保存后立即重新扫描，不用重启"
+        },
+        "root_path": {
+          "label": "目录路径",
+          "desc": "要扫描的根目录",
+          "note": "留空这条规则不扫描任何东西"
+        },
+        "max_depth": {
+          "label": "扫描深度",
+          "desc": "子目录递归深度",
+          "note": "1 表示只看根目录里的文件，数字越大扫得越深"
+        },
+        "pattern": {
+          "label": "文件模式",
+          "desc": "要匹配的文件类型，如 *.exe, *.lnk",
+          "note": "只按文件名匹配，不看所在目录"
+        },
+        "pattern_type": {
+          "label": "匹配方式",
+          "desc": "文件模式的语法：通配符或正则表达式",
+          "note": "两种语法都只作用于文件名"
+        },
+        "excluded_keywords": {
+          "label": "排除关键字",
+          "desc": "文件名含这些关键字就跳过",
+          "note": "只比文件名不比所在目录；要整目录不扫用「禁止路径」"
+        },
+        "forbidden_paths": {
+          "label": "禁止路径",
+          "desc": "这些目录及其子目录不扫描",
+          "note": "填完整路径；不存在的路径不会命中"
+        },
+        "symlink_mode": {
+          "label": "符号链接模式",
+          "desc": "符号链接的处理方式",
+          "note": "只认以 .symlink 结尾的条目时不跟随真实符号链接；自动模式会把真实符号链接也收进来"
+        }
+      },
+      "groups": {
+        "directoryScan": "目录扫描"
+      }
+    },
+    "url-source": {
+      "name": "网页数据源",
+      "description": "使用关键字快速打开预设网页",
+      "fields": {
+        "web_pages": {
+          "label": "索引网页",
+          "desc": "网页快捷方式列表",
+          "note": "名称与网址都要填，任意一个为空这条会被跳过；名称同时是搜索依据与默认触发词"
+        },
+        "name": {
+          "label": "名称",
+          "desc": "网页的显示名称"
+        },
+        "url": {
+          "label": "URL",
+          "desc": "完整网址，要带 http:// 或 https://",
+          "note": "不带协议会被当成本地文件打不开；网址里写花括号占位就能接收参数，也支持 clip、hwnd、selection 这三种内置占位"
+        },
+        "triggerKeywords": {
+          "label": "触发关键词",
+          "desc": "英文逗号分隔的触发词列表；输入触发词加空格进入参数模式",
+          "note": "不能用空格分隔；为空时默认用名称当触发词"
+        }
+      },
+      "groups": {
+        "webIndex": "网页索引"
+      }
+    },
+    "alias-optimizer": {
+      "name": "别名",
+      "description": "为指定程序补几个别名关键词，输入别名也能搜到它",
+      "groups": {
+        "alias": "别名"
+      },
+      "fields": {
+        "entries": {
+          "label": "别名配置",
+          "desc": "别名配置",
+          "note": "先用搜索框选目标程序，再逐个输入别名（回车确认）；别名和程序名一样参与模糊匹配与排序"
+        },
+        "target": {
+          "label": "程序",
+          "desc": "目标程序（由搜索框选入，不用手改）"
+        },
+        "aliases": {
+          "label": "别名",
+          "desc": "这个程序的别名，可以加多个，输入后回车确认",
+          "note": "匹配方式和程序名一样是模糊匹配；别名太短容易连带上别的程序"
+        },
+        "note": {
+          "label": "备注",
+          "desc": "可选备注信息"
+        }
+      }
+    },
+    "first-letter-extractor": {
+      "name": "首字母提取器",
+      "description": "提取关键词各段的首字作为缩写，支持 qyl 这类模糊匹配",
+      "fields": {
+        "priority": {
+          "label": "优先级",
+          "desc": "优化器执行优先级，数值越小越先执行",
+          "note": "数值相同时先后不确定，想固定顺序就给不同的数值；引用别的优化器输出时，被引用的那台数值必须更小，否则本台拿不到输入"
+        },
+        "input_source": {
+          "label": "输入来源",
+          "desc": "从哪一层关键词取词",
+          "note": "原始名称＝带大小写的程序名，只处理一次；归一化小写基＝去掉版本号、把连续空格折叠成一个之后的小写名；精化关键词池＝此刻已生成的全部关键词，逐条再加工；其他优化器的输出＝取「生产者」那台优化器产出的关键词。选错层本优化器就不产出关键词"
+        },
+        "producer_id": {
+          "label": "生产者",
+          "desc": "生产者优化器的 id，如 pinyin-converter",
+          "note": "只在输入来源选「其他优化器的输出」时需要填，并且它的数值要更小（更先执行）；留空会退回精化关键词池，填了不存在的 id 本优化器就没有输入、也不产出关键词"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名称",
+          "normalized_base": "归一化小写基",
+          "refined": "精化关键词池",
+          "optimizer_output": "其他优化器的输出"
+        }
+      }
+    },
+    "pinyin-converter": {
+      "name": "拼音转换器",
+      "description": "把关键词里的汉字转成不带声调的拼音，支持拼音搜索",
+      "fields": {
+        "priority": {
+          "label": "优先级",
+          "desc": "优化器执行优先级，数值越小越先执行",
+          "note": "数值相同时先后不确定，想固定顺序就给不同的数值；引用别的优化器输出时，被引用的那台数值必须更小，否则本台拿不到输入"
+        },
+        "input_source": {
+          "label": "输入来源",
+          "desc": "从哪一层关键词取词",
+          "note": "原始名称＝带大小写的程序名，只处理一次；归一化小写基＝去掉版本号、把连续空格折叠成一个之后的小写名；精化关键词池＝此刻已生成的全部关键词，逐条再加工；其他优化器的输出＝取「生产者」那台优化器产出的关键词。选错层本优化器就不产出关键词"
+        },
+        "producer_id": {
+          "label": "生产者",
+          "desc": "生产者优化器的 id，如 pinyin-converter",
+          "note": "只在输入来源选「其他优化器的输出」时需要填，并且它的数值要更小（更先执行）；留空会退回精化关键词池，填了不存在的 id 本优化器就没有输入、也不产出关键词"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名称",
+          "normalized_base": "归一化小写基",
+          "refined": "精化关键词池",
+          "optimizer_output": "其他优化器的输出"
+        }
+      }
+    },
+    "space-normalizer": {
+      "name": "空格规范化器",
+      "description": "去掉关键词首尾空格并把连续空格折叠成一个（默认来源已折叠过，改到精化关键词池才会再加工）",
+      "fields": {
+        "priority": {
+          "label": "优先级",
+          "desc": "优化器执行优先级，数值越小越先执行",
+          "note": "数值相同时先后不确定，想固定顺序就给不同的数值；引用别的优化器输出时，被引用的那台数值必须更小，否则本台拿不到输入"
+        },
+        "input_source": {
+          "label": "输入来源",
+          "desc": "从哪一层关键词取词",
+          "note": "原始名称＝带大小写的程序名，只处理一次；归一化小写基＝去掉版本号、把连续空格折叠成一个之后的小写名；精化关键词池＝此刻已生成的全部关键词，逐条再加工；其他优化器的输出＝取「生产者」那台优化器产出的关键词。选错层本优化器就不产出关键词"
+        },
+        "producer_id": {
+          "label": "生产者",
+          "desc": "生产者优化器的 id，如 pinyin-converter",
+          "note": "只在输入来源选「其他优化器的输出」时需要填，并且它的数值要更小（更先执行）；留空会退回精化关键词池，填了不存在的 id 本优化器就没有输入、也不产出关键词"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名称",
+          "normalized_base": "归一化小写基",
+          "refined": "精化关键词池",
+          "optimizer_output": "其他优化器的输出"
+        }
+      }
+    },
+    "space-remover": {
+      "name": "空格移除器",
+      "description": "移除关键词中的空格以支持紧凑匹配",
+      "fields": {
+        "priority": {
+          "label": "优先级",
+          "desc": "优化器执行优先级，数值越小越先执行",
+          "note": "数值相同时先后不确定，想固定顺序就给不同的数值；引用别的优化器输出时，被引用的那台数值必须更小，否则本台拿不到输入"
+        },
+        "input_source": {
+          "label": "输入来源",
+          "desc": "从哪一层关键词取词",
+          "note": "原始名称＝带大小写的程序名，只处理一次；归一化小写基＝去掉版本号、把连续空格折叠成一个之后的小写名；精化关键词池＝此刻已生成的全部关键词，逐条再加工；其他优化器的输出＝取「生产者」那台优化器产出的关键词。选错层本优化器就不产出关键词"
+        },
+        "producer_id": {
+          "label": "生产者",
+          "desc": "生产者优化器的 id，如 pinyin-converter",
+          "note": "只在输入来源选「其他优化器的输出」时需要填，并且它的数值要更小（更先执行）；留空会退回精化关键词池，填了不存在的 id 本优化器就没有输入、也不产出关键词"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名称",
+          "normalized_base": "归一化小写基",
+          "refined": "精化关键词池",
+          "optimizer_output": "其他优化器的输出"
+        }
+      }
+    },
+    "symbol-remover": {
+      "name": "符号移除器",
+      "description": "只保留关键词里的字母和数字，生成紧凑写法",
+      "fields": {
+        "priority": {
+          "label": "优先级",
+          "desc": "优化器执行优先级，数值越小越先执行",
+          "note": "数值相同时先后不确定，想固定顺序就给不同的数值；引用别的优化器输出时，被引用的那台数值必须更小，否则本台拿不到输入"
+        },
+        "input_source": {
+          "label": "输入来源",
+          "desc": "从哪一层关键词取词",
+          "note": "原始名称＝带大小写的程序名，只处理一次；归一化小写基＝去掉版本号、把连续空格折叠成一个之后的小写名；精化关键词池＝此刻已生成的全部关键词，逐条再加工；其他优化器的输出＝取「生产者」那台优化器产出的关键词。选错层本优化器就不产出关键词"
+        },
+        "producer_id": {
+          "label": "生产者",
+          "desc": "生产者优化器的 id，如 pinyin-converter",
+          "note": "只在输入来源选「其他优化器的输出」时需要填，并且它的数值要更小（更先执行）；留空会退回精化关键词池，填了不存在的 id 本优化器就没有输入、也不产出关键词"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名称",
+          "normalized_base": "归一化小写基",
+          "refined": "精化关键词池",
+          "optimizer_output": "其他优化器的输出"
+        }
+      }
+    },
+    "upper-case-letter-extractor": {
+      "name": "大写字母提取器",
+      "description": "提取程序名里的大写字母作为缩写关键词（程序名含非 ASCII 字符时不产出）",
+      "fields": {
+        "priority": {
+          "label": "优先级",
+          "desc": "优化器执行优先级，数值越小越先执行",
+          "note": "数值相同时先后不确定，想固定顺序就给不同的数值；引用别的优化器输出时，被引用的那台数值必须更小，否则本台拿不到输入"
+        },
+        "input_source": {
+          "label": "输入来源",
+          "desc": "从哪一层关键词取词",
+          "note": "原始名称＝带大小写的程序名，只处理一次；归一化小写基＝去掉版本号、把连续空格折叠成一个之后的小写名；精化关键词池＝此刻已生成的全部关键词，逐条再加工；其他优化器的输出＝取「生产者」那台优化器产出的关键词。选错层本优化器就不产出关键词"
+        },
+        "producer_id": {
+          "label": "生产者",
+          "desc": "生产者优化器的 id，如 pinyin-converter",
+          "note": "只在输入来源选「其他优化器的输出」时需要填，并且它的数值要更小（更先执行）；留空会退回精化关键词池，填了不存在的 id 本优化器就没有输入、也不产出关键词"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名称",
+          "normalized_base": "归一化小写基",
+          "refined": "精化关键词池",
+          "optimizer_output": "其他优化器的输出"
+        }
+      }
+    },
+    "version-number-remover": {
+      "name": "版本号移除器",
+      "description": "移除关键词里的版本号（默认来源已去过版本号，改到原始名称才会生效）",
+      "fields": {
+        "priority": {
+          "label": "优先级",
+          "desc": "优化器执行优先级，数值越小越先执行",
+          "note": "数值相同时先后不确定，想固定顺序就给不同的数值；引用别的优化器输出时，被引用的那台数值必须更小，否则本台拿不到输入"
+        },
+        "input_source": {
+          "label": "输入来源",
+          "desc": "从哪一层关键词取词",
+          "note": "原始名称＝带大小写的程序名，只处理一次；归一化小写基＝去掉版本号、把连续空格折叠成一个之后的小写名；精化关键词池＝此刻已生成的全部关键词，逐条再加工；其他优化器的输出＝取「生产者」那台优化器产出的关键词。选错层本优化器就不产出关键词"
+        },
+        "producer_id": {
+          "label": "生产者",
+          "desc": "生产者优化器的 id，如 pinyin-converter",
+          "note": "只在输入来源选「其他优化器的输出」时需要填，并且它的数值要更小（更先执行）；留空会退回精化关键词池，填了不存在的 id 本优化器就没有输入、也不产出关键词"
+        }
+      },
+      "options": {
+        "input_source": {
+          "original_name": "原始名称",
+          "normalized_base": "归一化小写基",
+          "refined": "精化关键词池",
+          "optimizer_output": "其他优化器的输出"
+        }
+      }
+    },
+    "history-booster": {
+      "name": "历史记录增强器",
+      "description": "根据历史选择频率提升常用候选项的排名",
+      "groups": {
+        "weight": "权重配置",
+        "decay": "衰减配置"
+      },
+      "fields": {
+        "history_weight": {
+          "label": "历史权重",
+          "desc": "历史总启动次数的权重，越大影响越强",
+          "note": "0 表示关掉这一项"
+        },
+        "recent_habit_weight": {
+          "label": "近期习惯权重",
+          "desc": "最近 7 天启动习惯的权重，越大影响越强",
+          "note": "0 表示关掉这一项"
+        },
+        "temporal_weight": {
+          "label": "短期热度权重",
+          "desc": "短期热度的权重，越大影响越强",
+          "note": "只看距上次启动过了多久，从没启动过的没有这一项；0 表示关掉"
+        },
+        "temporal_decay": {
+          "label": "热度衰减常数(秒)",
+          "desc": "短期热度的衰减时间常数，越大衰减越慢"
+        }
+      }
+    },
+    "query-affinity-booster": {
+      "name": "查询亲和度增强器",
+      "description": "记住你以前用哪个查询启动过哪个程序，当前输入与那条查询相同或作为前缀时给它加分",
+      "groups": {
+        "weight": "权重配置",
+        "decay": "衰减配置",
+        "cooldown": "冷却配置"
+      },
+      "fields": {
+        "query_affinity_weight": {
+          "label": "查询亲和权重",
+          "desc": "查询亲和度的权重，越大影响越强",
+          "note": "只有以前用同一条查询启动过的程序才有这个分；0 表示关掉"
+        },
+        "query_affinity_time_decay": {
+          "label": "亲和衰减常数(秒)",
+          "desc": "亲和度的时间衰减常数，越大衰减越慢"
+        },
+        "query_affinity_cooldown": {
+          "label": "亲和冷却时间(秒)",
+          "desc": "同一程序配同一条查询，这段时间内重复启动不重复计数"
+        }
+      }
+    },
+    "standard-search-model": {
+      "groups": {
+        "bm25": "BM25 匹配配置"
+      },
+      "fields": {
+        "bm25_k1": {
+          "label": "词频饱和系数 k1",
+          "desc": "越大则词频收益越晚饱和；经典值 1.2"
+        },
+        "bm25_b": {
+          "label": "长度归一化系数 b",
+          "desc": "0 表示关闭长度归一化，越大越惩罚长关键词；默认 0.3（低于经典 0.75，因为关键词都很短且长度已被长度比率与溢出惩罚连罚两轮）"
+        }
+      }
+    },
+    "translator": {
+      "name": "翻译",
+      "description": "在搜索栏里翻译：输入 fy（或 tr、翻译）加空格再接内容",
+      "groups": {
+        "basic": "基础",
+        "engine": "引擎"
+      },
+      "fields": {
+        "translate_mode": {
+          "label": "翻译触发",
+          "desc": "即时：输入即翻译；按 Enter：确认后才请求，节省 token"
+        },
+        "default_target": {
+          "label": "默认目标语言",
+          "desc": "未写语言码时的目标语（源语自动检测；若与源语相同则回退到另一常用语）"
+        },
+        "request_timeout_ms": {
+          "label": "超时（毫秒）",
+          "desc": "整次翻译请求的超时时间",
+          "note": "超时直接报翻译超时，不会换别的引擎重试"
+        },
+        "live_debounce_secs": {
+          "label": "即时翻译防抖（秒）",
+          "desc": "即时模式下输入后的防抖等待时间，减少冗余请求"
+        },
+        "model_id": {
+          "label": "翻译模型",
+          "desc": "用于翻译的聊天模型；留空时跟随「模型管理」中的全局默认对话模型",
+          "note": "可在「模型管理」配置全局默认模型，或在此处为翻译单独指定模型"
+        }
+      },
+      "options": {
+        "translate_mode": {
+          "live": "即时",
+          "on_enter": "按 Enter"
+        }
+      },
+      "row": {
+        "copyResult": "复制译文"
+      },
+      "trigger": {
+        "label": "翻译文本",
+        "desc": "将输入文本发送到翻译面板"
+      },
+      "actions": {
+        "listModels": {
+          "label": "刷新模型列表",
+          "desc": "拉取宿主已配置的聊天模型清单（经插件句柄访问宿主模型服务）"
+        }
+      }
+    },
+    "calculator": {
+      "name": "计算器",
+      "description": "在搜索栏里算数：直接输入数学表达式实时预览结果，或输入 = 加空格打开计算面板",
+      "row": {
+        "copyResult": "复制结果"
+      },
+      "trigger": {
+        "label": "快速计算",
+        "desc": "直接输入数学表达式实时预览结果，按 Enter 复制",
+        "copyResult": "复制结果",
+        "openPanel": "打开计算器"
+      }
+    },
+    "cmd-run": {
+      "name": "cmd 运行",
+      "description": "输入 > 加空格后跟命令行，回车即在 cmd 窗口中执行",
+      "fields": {
+        "close_after_run": {
+          "label": "运行结束后关闭窗口",
+          "desc": "开启后命令执行完立即自动关窗；关闭则保留窗口，便于查看输出或继续输入命令"
+        }
+      },
+      "row": {
+        "actionRun": "运行",
+        "subtitleKeepOpen": "在 cmd 中运行，结束后保留窗口",
+        "subtitleCloseAfterRun": "在 cmd 中运行，结束后关闭窗口"
+      }
+    },
+    "path-detect": {
+      "name": "路径检测",
+      "description": "输入形如本地路径时，在候选项中直接提供打开与打开所在文件夹入口",
+      "triggerDescription": "输入形如本地路径时自动作为第一候选项出现，无需触发词",
+      "trigger": {
+        "label": "打开本地路径",
+        "desc": "直接打开检测到的文件或目录，或打开其所在文件夹",
+        "open": "打开",
+        "openFolder": "打开所在文件夹"
+      }
+    },
+    "url-detect": {
+      "name": "网址检测",
+      "description": "输入形如网址时，在候选项中直接提供用浏览器打开的入口",
+      "triggerDescription": "输入形如网址时自动作为第一候选项出现，无需触发词",
+      "trigger": {
+        "label": "在浏览器中打开",
+        "desc": "使用默认浏览器直接打开检测到的网址",
+        "open": "打开"
+      },
+      "fields": {
+        "bare_domain_enabled": {
+          "label": "识别裸域名",
+          "desc": "开启后，形如 github.com 的输入也会被视为网址",
+          "note": "文件名（如 main.rs）与少见后缀的两段输入不算网址；带 http:// 的一直识别"
+        }
+      }
+    },
+    "smart-trigger-config": {
+      "name": "智能触发",
+      "description": "管理第一候选项智能触发的插件禁用清单（不影响短指令与全局热键）",
+      "groups": {
+        "smartTrigger": "第一候选项智能触发"
+      },
+      "fields": {
+        "disabled_plugins": {
+          "label": "禁用智能触发的插件",
+          "desc": "列表中的插件不会在主搜索栏自动作为第一候选项触发，仍可通过短指令或热键唤起"
+        }
+      }
+    },
+    "file-search": {
+      "name": "文件搜索",
+      "description": "输入 f 加空格极速检索本机文件与目录；支持 Everything 语法过滤、NTFS 全盘索引服务及本机回退目录模式",
+      "groups": {
+        "search": "检索行为",
+        "service": "NTFS 极速索引服务（Windows）",
+        "fallback": "本地目录回退索引"
+      },
+      "fields": {
+        "max_results": {
+          "label": "最大返回结果数",
+          "desc": "单次文件搜索在候选列表中最多展示的结果条数（10 – 200）"
+        },
+        "debounce_ms": {
+          "label": "输入防抖延迟（毫秒）",
+          "desc": "连续键入停顿多少毫秒后向引擎发起一次检索（0 – 300 ms）"
+        },
+        "enable_pinyin": {
+          "label": "启用中文拼音匹配",
+          "desc": "允许使用全拼（如 baogao）或首字母（如 bg）检索含中文文件名，纯英文名称零额外内存开销；使用 case:、diacritics: 或 regex: 时自动跳过拼音匹配"
+        },
+        "action_check_status": {
+          "label": "检查索引状态",
+          "desc": "检查 Windows 服务状态、命名管道连通性与各卷已索引条目总数"
+        },
+        "action_install_service": {
+          "label": "安装或升级 NTFS 索引服务",
+          "desc": "请求管理员 UAC 授权，安装并启动本地特权索引服务以实现全盘 NTFS 毫秒级检索",
+          "note": "该可选服务仅在本地为桌面交互用户提供文件名、路径、大小与修改时间检索，绝不读取文件内容；共用电脑用户可保持未安装以仅使用按用户的本地目录回退"
+        },
+        "action_uninstall_service": {
+          "label": "卸载 NTFS 索引服务",
+          "desc": "请求管理员 UAC 授权，停止并移除 Windows 后台索引服务及相关受保护程序与数据目录"
+        },
+        "action_rebuild_index": {
+          "label": "立即重建索引",
+          "desc": "通知正在运行的 NTFS 守护进程或本地回退引擎重新扫描并刷新文件索引"
+        },
+        "fallback_directories": {
+          "label": "回退索引目录",
+          "desc": "当未安装 NTFS 索引服务或运行于非 NTFS 路径时扫描并监听的个人目录",
+          "note": "默认包含当前用户的桌面、文档与下载目录；修改后对按用户的回退模式生效"
+        },
+        "fallback_exclude_dirs": {
+          "label": "排除目录名",
+          "desc": "在本地目录回退扫描与监听时自动跳过的文件夹名称"
+        }
+      },
+      "actions": {
+        "check_status": {
+          "label": "检查索引状态",
+          "desc": "探测服务控制管理器与命名管道状态并汇总卷索引进度"
+        },
+        "install_service": {
+          "label": "安装 / 升级 NTFS 服务",
+          "desc": "通过 UAC 提权安装并启动 HareFileSearch 系统服务"
+        },
+        "uninstall_service": {
+          "label": "卸载 NTFS 服务",
+          "desc": "通过 UAC 提权停止并移除 HareFileSearch 系统服务"
+        },
+        "rebuild_index": {
+          "label": "重建索引",
+          "desc": "向当前活动的文件检索后端发送全量重扫请求"
+        }
+      },
+      "row": {
+        "open": "打开",
+        "reveal": "打开所在文件夹",
+        "copy_path": "复制完整路径",
+        "run_as_admin": "以管理员身份运行"
+      }
+    }
+  },
+  "pluginPanel": {
+    "unavailable": {
+      "title": "插件面板不可用",
+      "desc": "插件未提供面板界面（manifest.toml 缺少 [ui].panelEntry），无法渲染面板内容。",
+      "type": "类型: {type}"
+    },
+    "loadError": "面板加载失败: {message}"
+  },
+  "pluginSettings": {
+    "loadError": "设置面板加载失败: {message}"
+  }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "hare-platform-linux"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Linux platform implementations of hare-plugin-api traits."
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+portable = []
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hare-plugin-api = { workspace = true, features = ["host-utils"] }
+async-trait.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tracing.workspace = true
+parking_lot.workspace = true
+once_cell.workspace = true
+dashmap.workspace = true
+url.workspace = true
+reqwest.workspace = true
+dirs.workspace = true
+notify.workspace = true
+arboard.workspace = true
+global-hotkey.workspace = true
+freedesktop-desktop-entry = "0.8.4"
+open = "5.4.5"
+x11rb = { version = "0.14.0", default-features = false, features = ["allow-unsafe-code"] }

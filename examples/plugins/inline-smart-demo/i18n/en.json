@@ -1,0 +1,19 @@
+{
+  "meta": {
+    "name": "Inline Smart Demo",
+    "description": "Demonstrates 3.0 matchRules(preview), [permissions], and HostError handling",
+    "triggerDescription": "Type smart <text>, #RRGGBB hex color, or haredocs"
+  },
+  "rule": {
+    "hexColor": "Color Converter",
+    "hexColorDesc": "Parse hex color and copy RGB to clipboard",
+    "docLookup": "Open Developer Docs",
+    "docLookupDesc": "Quickly open Hare or Rust documentation"
+  },
+  "action": {
+    "copyRgb": "Copy RGB",
+    "inspectColor": "Inspect Color Details",
+    "copyText": "Copy to Clipboard",
+    "openDocs": "Open in Browser"
+  }
+}

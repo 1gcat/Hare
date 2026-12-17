@@ -1,0 +1,224 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: CI (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            xtask -> xtask/target
+
+      - name: Validate commit messages
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          git fetch --no-tags origin "+refs/heads/$($env:BASE_REF):refs/remotes/origin/$($env:BASE_REF)"
+          npx --yes @commitlint/cli --from "origin/$env:BASE_REF" --to HEAD --verbose
+
+      - name: Check formatting
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path xtask/Cargo.toml -- --check
+
+      - name: Check workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo check --workspace --all-targets --all-features
+          cargo check --manifest-path xtask/Cargo.toml --all-targets
+
+      - name: Clippy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+
+      - name: Host API exposure audit
+        # 审计 PluginHandle 的每个能力是否都能被第三方插件调用（协议方法 + 分发分支 + SDK 代理），
+        # 或已在 crates/hare-core/tests/host_api_exposure.rs 的清单里显式声明原因。
+        run: cargo test -p hare-core --test host_api_exposure
+
+      - name: Run tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --workspace --all-features
+          cargo test --manifest-path xtask/Cargo.toml
+
+      - name: Verify plugin template and reference examples
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($pkg in @("plugin-template", "examples/plugins/inline-smart-demo", "examples/plugins/panel-ui-demo")) {
+            cargo fmt --manifest-path "$pkg/Cargo.toml" -- --check
+            cargo clippy --manifest-path "$pkg/Cargo.toml" --all-targets -- -D warnings
+            cargo test --manifest-path "$pkg/Cargo.toml"
+            cargo run -p hare-cli -- plugins validate $pkg
+          }
+
+      - name: Install Inno Setup
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer (main branch only)
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          Push-Location xtask
+          try {
+            cargo run --bin xtask build-installer --arch x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Upload artifacts (main branch only)
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-artifacts
+          path: |
+            *.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: CI (Linux)
+    runs-on: ubuntu-latest
+    # Private ubuntu-latest only guarantees ~14GB free. A full-debug
+    # cargo test --workspace here measured ~17GB target/; line-tables-only
+    # cuts that to ~11GB, and freeing unused SDKs adds headroom for apt +
+    # toolchain + cache restore before linking test binaries.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+      - name: Free disk space
+        run: |
+          echo "Disk before cleanup:"
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/powershell \
+            /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost || true
+          sudo docker image prune --all --force || true
+          echo "Disk after cleanup:"
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            gettext \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libx11-dev \
+            libxi-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-render0-dev \
+            libxcb-randr0-dev \
+            libxcb-xkb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            xvfb
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          # Bust caches built with full debuginfo so restore does not
+          # leave a huge target/ beside the new line-tables artifacts.
+          prefix-key: linux-line-tables-v1
+
+      - name: Check workspace
+        run: cargo check --workspace --all-targets --all-features
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        run: xvfb-run -a cargo test --workspace --all-features
+
+      - name: Verify plugin template and reference examples
+        run: |
+          set -euo pipefail
+          for pkg in plugin-template examples/plugins/inline-smart-demo examples/plugins/panel-ui-demo; do
+            cargo fmt --manifest-path "$pkg/Cargo.toml" -- --check
+            cargo clippy --manifest-path "$pkg/Cargo.toml" --all-targets -- -D warnings
+            cargo test --manifest-path "$pkg/Cargo.toml"
+            cargo run -p hare-cli -- plugins validate "$pkg"
+            rm -rf "$pkg/target"
+          done

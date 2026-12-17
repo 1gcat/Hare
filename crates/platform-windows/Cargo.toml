@@ -1,0 +1,69 @@
+[package]
+name = "hare-platform-windows"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Windows platform implementations of hare-plugin-api traits."
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+portable = []
+
+[target.'cfg(windows)'.dependencies]
+hare-plugin-api = { workspace = true, features = ["host-utils"] }
+async-trait.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tracing.workspace = true
+parking_lot.workspace = true
+once_cell.workspace = true
+widestring.workspace = true
+scraper.workspace = true
+dashmap.workspace = true
+encoding_rs.workspace = true
+image.workspace = true
+rand.workspace = true
+url.workspace = true
+ini.workspace = true
+reqwest.workspace = true
+
+dirs.workspace = true
+base64.workspace = true
+tempfile.workspace = true
+notify.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinInet",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
+    "Win32_System_LibraryLoader",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core.workspace = true
+winreg.workspace = true
+uiautomation.workspace = true
+arboard.workspace = true
+whoami.workspace = true
+lnk.workspace = true
+# 全局快捷键（自带 Windows 消息窗口，由本 crate 的专用线程驱动）
+global-hotkey.workspace = true
+
+

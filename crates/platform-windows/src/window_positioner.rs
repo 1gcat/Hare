@@ -1,0 +1,235 @@
+use hare_plugin_api::host::HostApiError;
+use hare_plugin_api::services::window::{
+    MonitorInfo, PositionRequest, WindowPosition, WindowPositioner,
+};
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
+
+/// Windows platform window position calculator.
+/// Uses Win32 APIs to detect cursor position and match it to available monitors.
+pub struct WindowsWindowPositioner;
+
+impl Default for WindowsWindowPositioner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowsWindowPositioner {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait::async_trait]
+impl WindowPositioner for WindowsWindowPositioner {
+    async fn compute_position(
+        &self,
+        request: PositionRequest,
+    ) -> Result<WindowPosition, HostApiError> {
+        if request.monitors.is_empty() {
+            return Err(HostApiError::WindowOperationFailed {
+                detail: "没有可用的显示器".to_string(),
+            });
+        }
+
+        let primary = primary_monitor(&request.monitors);
+
+        // Strategy 1: drag-window mode — use saved position if still valid
+        if request.enable_drag_window {
+            if let Some(saved) = request.saved_position {
+                if is_position_valid(&saved, &request.monitors) {
+                    return Ok(saved);
+                }
+                // Saved position is stale (e.g. external monitor disconnected);
+                // fall through to default centering.
+            }
+            return Ok(calculate_centered_position(
+                primary,
+                request.window_width,
+                request.vertical_position_ratio,
+            ));
+        }
+
+        // Strategy 2: follow-mouse — center on whichever monitor contains the cursor
+        if request.follow_mouse {
+            let best = get_best_monitor(&request.monitors).unwrap_or_else(|| primary.clone());
+            return Ok(calculate_centered_position(
+                &best,
+                request.window_width,
+                request.vertical_position_ratio,
+            ));
+        }
+
+        // Strategy 3: default — center on primary monitor
+        Ok(calculate_centered_position(
+            primary,
+            request.window_width,
+            request.vertical_position_ratio,
+        ))
+    }
+}
+
+/// Determine which monitor best represents where the user is currently working.
+///
+/// Uses `GetCursorPos` + `MonitorFromPoint` to find the monitor under the cursor.
+/// Falls back to `GetForegroundWindow` + `MonitorFromWindow` if the cursor
+/// monitor cannot be matched to any entry in the host monitor list.
+fn get_best_monitor(monitors: &[MonitorInfo]) -> Option<MonitorInfo> {
+    // Primary: cursor position
+    let mut cursor_pos = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut cursor_pos) }.is_ok() {
+        let hmonitor = unsafe { MonitorFromPoint(cursor_pos, MONITOR_DEFAULTTONEAREST) };
+        if let Some(m) = find_monitor_by_handle(monitors, hmonitor) {
+            return Some(m);
+        }
+    }
+
+    // Fallback: foreground window
+    let hwnd = unsafe { GetForegroundWindow() };
+    if !hwnd.0.is_null() {
+        let hmonitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if let Some(m) = find_monitor_by_handle(monitors, hmonitor) {
+            return Some(m);
+        }
+    }
+
+    None
+}
+
+/// Match a Win32 HMONITOR to a host-sourced MonitorInfo by comparing rects.
+fn find_monitor_by_handle(
+    monitors: &[MonitorInfo],
+    hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<MonitorInfo> {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmonitor, &mut mi) }.as_bool() {
+        // OK
+    } else {
+        return None;
+    }
+    let rc = mi.rcMonitor;
+    let w32_x = rc.left;
+    let w32_y = rc.top;
+    let w32_w = (rc.right - rc.left) as u32;
+    let w32_h = (rc.bottom - rc.top) as u32;
+
+    // Exact match first, then fuzzy (within 4px tolerance for DPI rounding)
+    monitors
+        .iter()
+        .find(|m| m.x == w32_x && m.y == w32_y && m.width == w32_w && m.height == w32_h)
+        .or_else(|| {
+            monitors.iter().find(|m| {
+                (m.x - w32_x).abs() <= 4
+                    && (m.y - w32_y).abs() <= 4
+                    && (m.width as i32 - w32_w as i32).abs() <= 4
+                    && (m.height as i32 - w32_h as i32).abs() <= 4
+            })
+        })
+        .cloned()
+}
+
+/// Check whether a saved window position still falls within at least one monitor's bounds.
+fn is_position_valid(pos: &WindowPosition, monitors: &[MonitorInfo]) -> bool {
+    monitors.iter().any(|m| {
+        pos.x >= m.x
+            && pos.x < m.x + m.width as i32
+            && pos.y >= m.y
+            && pos.y < m.y + m.height as i32
+    })
+}
+
+/// Pick the primary monitor (containing origin `(0, 0)` on Windows), falling back to the first entry.
+fn primary_monitor(monitors: &[MonitorInfo]) -> &MonitorInfo {
+    monitors
+        .iter()
+        .find(|m| m.x == 0 && m.y == 0)
+        .unwrap_or(&monitors[0])
+}
+
+/// Center a window on the given monitor horizontally, positioned vertically by ratio.
+///
+/// `window_width` is in logical pixels. It is converted to physical pixels
+/// via the monitor's `scale_factor` so the result aligns with the physical
+/// monitor bounds.
+fn calculate_centered_position(
+    monitor: &MonitorInfo,
+    window_width: i32,
+    vertical_ratio: f64,
+) -> WindowPosition {
+    let phys_width = (window_width as f64 * monitor.scale_factor) as i32;
+    let x = monitor.x + (monitor.width as i32 - phys_width) / 2;
+    let y = monitor.y + (monitor.height as f64 * vertical_ratio) as i32;
+    WindowPosition {
+        x: x.max(monitor.x),
+        y: y.max(monitor.y),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn defaults_to_primary_monitor_even_when_secondary_is_first() {
+        let positioner = WindowsWindowPositioner::new();
+        let secondary = MonitorInfo {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+        };
+        let primary = MonitorInfo {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_factor: 1.25,
+        };
+        let pos = positioner
+            .compute_position(PositionRequest {
+                enable_drag_window: false,
+                saved_position: None,
+                follow_mouse: false,
+                vertical_position_ratio: 0.28,
+                window_width: 680,
+                monitors: vec![secondary, primary],
+            })
+            .await
+            .expect("computed position");
+        // phys_width = 680 * 1.25 = 850 -> (2560 - 850) / 2 = 855
+        assert_eq!(pos.x, 855);
+        assert_eq!(pos.y, (1440.0 * 0.28) as i32);
+    }
+
+    #[tokio::test]
+    async fn restores_valid_saved_position_when_drag_enabled() {
+        let positioner = WindowsWindowPositioner::new();
+        let primary = MonitorInfo {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+        };
+        let pos = positioner
+            .compute_position(PositionRequest {
+                enable_drag_window: true,
+                saved_position: Some(WindowPosition { x: 420, y: 240 }),
+                follow_mouse: true,
+                vertical_position_ratio: 0.28,
+                window_width: 680,
+                monitors: vec![primary],
+            })
+            .await
+            .expect("restored position");
+        assert_eq!(pos, WindowPosition { x: 420, y: 240 });
+    }
+}

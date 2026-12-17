@@ -1,0 +1,156 @@
+use crate::config::configurable::Configurable;
+use crate::host::plugin_handle::PluginHandle;
+use crate::plugin::trigger::keyword_trigger_match;
+use crate::plugin::types::{
+    CandidateMatchOutcome, CandidateMatchRequest, PanelInteraction, PluginContext, PluginError,
+    Query, QueryResponse,
+};
+use async_trait::async_trait;
+use std::sync::Arc;
+
+/// 所有插件对象都需实现的核心契约。
+/// 服务于插件生命周期管理、查询处理与动作执行。
+/// 配置管理能力由 Configurable trait 提供。
+#[async_trait]
+pub trait Plugin: Configurable {
+    /// 插件初始化钩子。
+    ///
+    /// `handle` 为宿主注入的平台服务句柄：进程内（内置）插件持有
+    /// `Some(Arc<PluginHandle>)`；远端插件进程无宿主句柄（跨进程不可序列化），
+    /// 收到 `None`，平台能力经 SDK `host()` 的 host/* RPC 访问。
+    async fn init(
+        &self,
+        ctx: &PluginContext,
+        handle: Option<Arc<PluginHandle>>,
+    ) -> Result<(), PluginError>;
+
+    async fn query(&self, ctx: &PluginContext, query: &Query)
+        -> Result<QueryResponse, PluginError>;
+
+    /// 执行插件动作。
+    /// `action_id` 为插件在 `ListItem.actions` / `CustomPanel.actions` / 面板按键
+    /// 绑定 / 第一候选项 `TriggerAction` 中声明的动作标识；`payload` 形状由触发通道决定
+    /// （插件应按自身声明的通道兼容）：
+    /// - 候选确认通道（搜索栏结果列表 / 行内参数 / 参数面板确认）：
+    ///   `{"candidate_id": <u64>, "query_text": <str>, "user_args": [<str>]}`；
+    /// - 第一候选项直执行通道（`TriggerActionBehavior::Direct`）：
+    ///   `{"rule_id": <str>, "raw_query": <str>, "action_id": <str>}`；
+    /// - 面板动作通道（`PanelKeyAction::Custom` 面板按键绑定）：插件自定义自由 JSON，
+    ///   宿主原样透传。
+    async fn execute_action(
+        &self,
+        ctx: &PluginContext,
+        action_id: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), PluginError>;
+
+    /// 返回插件当前生效的交互策略（防抖延迟、提交行为等）。
+    /// 这是一次快速、同步的调用，不涉及 IO 或网络。
+    /// 默认返回无防抖、Execute 提交的交互策略。
+    fn interaction_policy(&self) -> PanelInteraction {
+        PanelInteraction::default()
+    }
+
+    /// 查询匹配：判定当前原始输入是否由本插件接管（行内插件路由的唯一判定入口）。
+    ///
+    /// 默认实现即**框架的关键词判定**：`declared_trigger_keywords`（宿主随判定请求传入的、
+    /// 该插件在清单/代码中声明的触发词）中任一项等于输入首词且其后有内容时返回 `true`。
+    /// 因此不覆盖本方法的插件行为与旧版关键词路由完全一致。
+    ///
+    /// 需要自定义判定的插件覆盖本方法即可（如形态检测器），自行决定何时返回 `true`。
+    ///
+    /// 契约：必须快速、**不涉及 IO 或网络**（每次按键都会执行，慢判定直接体现为输入延迟）；
+    /// 存在性/可达性等需要 IO 的判定放到 `query()` 内（那里是 async 且可自行超时）。
+    /// 远端插件经 `plugin/match_query` RPC 调用；旧 SDK 未实现该方法时宿主按
+    /// `METHOD_NOT_FOUND` 用同一份关键词判定兜底，失败/超时按不命中处理。
+    async fn match_query(&self, raw_query: &str, declared_trigger_keywords: &[String]) -> bool {
+        keyword_trigger_match(declared_trigger_keywords, raw_query).is_some()
+    }
+
+    /// 第一候选项精判与预览钩子（仅在对应 `MatchRule` 的 `refine != RefineMode::None` 且粗筛通过时调用）。
+    /// 契约：必须快速、不涉及网络/阻塞 IO；默认返回 `CandidateMatchOutcome::Unavailable`。
+    async fn match_candidate(
+        &self,
+        _ctx: &PluginContext,
+        _req: &CandidateMatchRequest,
+    ) -> CandidateMatchOutcome {
+        CandidateMatchOutcome::Unavailable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Plugin;
+    use crate::config::{ComponentCore, ComponentType, Configurable, SettingDefinition};
+    use crate::host::plugin_handle::PluginHandle;
+    use crate::plugin::types::{
+        CandidateMatchOutcome, CandidateMatchRequest, PluginContext, PluginError, Query,
+        QueryResponse,
+    };
+    use async_trait::async_trait;
+    use std::sync::Arc;
+
+    struct StubPlugin {
+        core: ComponentCore,
+    }
+
+    #[async_trait]
+    impl Configurable for StubPlugin {
+        fn core(&self) -> &ComponentCore {
+            &self.core
+        }
+
+        fn setting_schema(&self) -> Vec<SettingDefinition> {
+            Vec::new()
+        }
+    }
+
+    #[async_trait]
+    impl Plugin for StubPlugin {
+        async fn init(
+            &self,
+            _ctx: &PluginContext,
+            _handle: Option<Arc<PluginHandle>>,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        async fn query(
+            &self,
+            _ctx: &PluginContext,
+            _query: &Query,
+        ) -> Result<QueryResponse, PluginError> {
+            Ok(QueryResponse::Empty)
+        }
+
+        async fn execute_action(
+            &self,
+            _ctx: &PluginContext,
+            _action_id: &str,
+            _payload: serde_json::Value,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn default_match_candidate_returns_unavailable() {
+        let plugin = StubPlugin {
+            core: ComponentCore::new(
+                "stub".to_string(),
+                "Stub".to_string(),
+                String::new(),
+                ComponentType::Plugin,
+                100,
+            ),
+        };
+        let ctx = PluginContext::new("trace-stub");
+        let req = CandidateMatchRequest {
+            rule_id: "r1".to_string(),
+            raw_query: "https://example.com".to_string(),
+            is_paste: false,
+        };
+        let outcome = plugin.match_candidate(&ctx, &req).await;
+        assert!(matches!(outcome, CandidateMatchOutcome::Unavailable));
+    }
+}

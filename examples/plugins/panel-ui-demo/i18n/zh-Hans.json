@@ -1,0 +1,33 @@
+{
+  "meta": {
+    "name": "面板 UI 演示插件",
+    "description": "演示 Panel 形态、窗内热键 Ctrl+Shift+D 与 gpui-shell 自定义面板/设置页",
+    "triggerDescription": "输入 uidemo，或在搜索窗内按下 Ctrl+Shift+D 呼出"
+  },
+  "panel": {
+    "title": "快速便签演示面板",
+    "subtitle": "在 gpui-shell 脚本中调用 hare.query / hare.confirmAction / hare.hide",
+    "placeholder": "输入过滤词或新便签内容...",
+    "addNote": "添加便签",
+    "filterBtn": "查询刷新",
+    "closeBtn": "隐藏窗口",
+    "empty": "暂无便签记录",
+    "savedToast": "已提交便签保存动作"
+  },
+  "settings": {
+    "title": "面板 UI 演示设置",
+    "subtitle": "演示 hare.settings / hare.settingsSet / hare.settingsAction",
+    "maxItems": {
+      "label": "最大展示条数",
+      "description": "控制面板一次展示的便签数量上限"
+    },
+    "compactMode": {
+      "label": "紧凑显示模式",
+      "description": "在面板中以单行紧凑样式渲染条目"
+    },
+    "saveBtn": "保存设置",
+    "resetAction": "清空缓存便签",
+    "savedToast": "设置已保存",
+    "resetToast": "缓存便签已清空"
+  }
+}

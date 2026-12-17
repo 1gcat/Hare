@@ -1,0 +1,58 @@
+#!/usr/bin/env sh
+set -e
+
+echo "Running pre-commit checks..."
+
+UNSTAGED_FILES=$(git diff --name-only)
+UNTRACKED_FILES=$(git ls-files --others --exclude-standard)
+
+if [ -n "$UNSTAGED_FILES" ] || [ -n "$UNTRACKED_FILES" ]; then
+  echo "⚠️  检测到以下文件尚未被暂存："
+
+  if [ -n "$UNSTAGED_FILES" ]; then
+    echo "$UNSTAGED_FILES" | sed 's/^/  • 修改未暂存: /'
+  fi
+
+  if [ -n "$UNTRACKED_FILES" ]; then
+    echo "$UNTRACKED_FILES" | sed 's/^/  • 新文件未暂存: /'
+  fi
+
+  if [ -r /dev/tty ]; then
+    while true; do
+      printf "是否继续执行提交流程？[y/N]: "
+      read -r answer < /dev/tty
+
+      case "$answer" in
+        [Yy]|[Yy][Ee][Ss])
+          echo "继续执行提交流程..."
+          break
+          ;;
+        ""|[Nn]|[Nn][Oo])
+          echo "已终止提交。请先处理上述文件后再提交。"
+          exit 1
+          ;;
+        *)
+          echo "请输入 y 或 n。"
+          ;;
+      esac
+    done
+  else
+    echo "⚠️  非交互式终端，跳过未暂存文件确认提示。"
+  fi
+fi
+
+echo "🎨 Running Rust formatting check..."
+cargo fmt --all -- --check
+echo "📋 Running Rust clippy..."
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+echo "🧪 Running Rust tests..."
+cargo test --workspace --all-features
+
+if git diff --cached --name-only | grep -qE '^(xtask|installer)/'; then
+  echo "🔧 Checking xtask..."
+  cargo fmt --manifest-path xtask/Cargo.toml -- --check
+  cargo clippy --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+  cargo test --manifest-path xtask/Cargo.toml
+fi
+
+echo "✅ All pre-commit checks passed!"
