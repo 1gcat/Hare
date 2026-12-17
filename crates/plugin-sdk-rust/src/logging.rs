@@ -142,6 +142,89 @@ pub fn init_logging() -> mpsc::Receiver<LogEntry> {
     log_rx
 }
 
+/// 仅用于单元测试的静默占位 subscriber，仅限本文件测试辅助使用。
+///
+/// 始终返回 `Interest::never()` 且将 `max_level_hint()` 声明为 `LevelFilter::OFF`，
+/// 用于常驻保持活跃 dispatcher 数量大于等于 2，防止 `tracing-core` 在并行单测中走
+/// `Rebuilder::JustOne` 快路径并误用其他无 subscriber 线程的 `NoSubscriber` 覆盖
+/// 共享 callsite 兴趣缓存。
+#[cfg(test)]
+struct DisabledSentinel;
+
+#[cfg(test)]
+impl tracing::Subscriber for DisabledSentinel {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::never()
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::OFF)
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, _: &tracing::Event<'_>) {}
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// 确保进程内存在常驻 `OFF` 哨兵 dispatcher，使任意测试安装局部 subscriber 时
+/// `tracing-core` 始终以多 dispatcher 路径重建 callsite 兴趣缓存。
+///
+/// 无入参、无返回值、不会失败。
+#[cfg(test)]
+fn ensure_multi_dispatcher() {
+    static SENTINEL: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    let _ = SENTINEL.get_or_init(|| tracing::Dispatch::new(DisabledSentinel));
+}
+
+/// 在当前线程临时安装测试用 tracing subscriber 并执行同步闭包。
+///
+/// - 入参：`subscriber` 为本次测试要捕获日志/span 的 subscriber；`f` 为待执行同步闭包。
+/// - 返回：透传闭包 `f` 的返回值，不会额外产生错误。
+#[cfg(test)]
+pub(crate) fn with_test_subscriber<T, S>(subscriber: S, f: impl FnOnce() -> T) -> T
+where
+    S: tracing::Subscriber + Send + Sync + 'static,
+{
+    ensure_multi_dispatcher();
+    tracing::subscriber::with_default(subscriber, f)
+}
+
+/// 将测试用 tracing subscriber 绑定到异步 Future 的每次 poll 作用域。
+///
+/// - 入参：`subscriber` 为本次测试要捕获日志/span 的 subscriber；`fut` 为待执行异步任务。
+/// - 返回：附带该 subscriber 作用域的 `WithDispatch<F>`，不会额外产生错误。
+#[cfg(test)]
+pub(crate) fn with_test_subscriber_async<F, S>(
+    subscriber: S,
+    fut: F,
+) -> tracing::instrument::WithDispatch<F>
+where
+    F: std::future::Future,
+    S: tracing::Subscriber + Send + Sync + 'static,
+{
+    use tracing::instrument::WithSubscriber as _;
+
+    ensure_multi_dispatcher();
+    fut.with_subscriber(subscriber)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,7 +241,7 @@ mod tests {
             .with(parse_env_filter(Some("warn"), Some("debug")))
             .with(layer);
 
-        tracing::subscriber::with_default(subscriber, || {
+        with_test_subscriber(subscriber, || {
             tracing::info!("ignored info");
             tracing::warn!("first warn");
             tracing::error!(code = 42, "boom error");
@@ -211,7 +294,7 @@ mod tests {
         let sub = tracing_subscriber::Registry::default()
             .with(parse_env_filter(None, None))
             .with(CaptureLayer(rec));
-        tracing::subscriber::with_default(sub, || {
+        with_test_subscriber(sub, || {
             tracing::debug!("d");
             tracing::info!("i");
         });
@@ -223,10 +306,30 @@ mod tests {
         let sub = tracing_subscriber::Registry::default()
             .with(parse_env_filter(Some("debug"), Some("error")))
             .with(CaptureLayer(rec));
-        tracing::subscriber::with_default(sub, || {
+        with_test_subscriber(sub, || {
             tracing::debug!("d");
             tracing::info!("i");
         });
         assert_eq!(*recorded.lock().unwrap(), vec!["DEBUG", "INFO"]);
+    }
+
+    #[test]
+    fn cross_thread_callsite_registration_does_not_disable_scoped_subscriber() {
+        fn enter_probe_span() -> Option<&'static str> {
+            let span = tracing::info_span!("cross_thread_callsite_probe");
+            let _enter = span.enter();
+            tracing::Span::current().metadata().map(|m| m.name())
+        }
+
+        let subscriber = tracing_subscriber::Registry::default();
+        let observed = with_test_subscriber(subscriber, || {
+            // 让无局部 subscriber 的后台线程率先注册共享 callsite，验证常驻哨兵可避免
+            // tracing-core 将兴趣缓存误写为 Interest::never()。
+            let bg = std::thread::spawn(enter_probe_span);
+            let bg_seen = bg.join().expect("probe thread should not panic");
+            assert_eq!(bg_seen, None);
+            enter_probe_span()
+        });
+        assert_eq!(observed, Some("cross_thread_callsite_probe"));
     }
 }

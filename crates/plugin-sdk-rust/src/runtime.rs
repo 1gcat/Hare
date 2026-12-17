@@ -3403,7 +3403,6 @@ mod tests {
         let subscriber = tracing_subscriber::Registry::default().with(SpanCaptureLayer {
             trace_ids: Arc::clone(&trace_ids),
         });
-        let _guard = tracing::subscriber::set_default(subscriber);
 
         let mut ctx = PluginContext::new("trace-auto-123");
         ctx.with_plugin_id("com.example.trace".into());
@@ -3420,9 +3419,12 @@ mod tests {
             },
         })
         .unwrap();
-        dispatch(&app, plugin_methods::QUERY, Some(params.as_ref()))
-            .await
-            .expect("query should succeed");
+        crate::logging::with_test_subscriber_async(
+            subscriber,
+            dispatch(&app, plugin_methods::QUERY, Some(params.as_ref())),
+        )
+        .await
+        .expect("query should succeed");
 
         assert_eq!(observed.lock().unwrap().as_deref(), Some("plugin"));
         assert_eq!(*trace_ids.lock().unwrap(), vec!["trace-auto-123"]);
