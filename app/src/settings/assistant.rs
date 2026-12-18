@@ -799,11 +799,26 @@ impl SettingsShell {
             };
 
             const EFFORT_OPTIONS: [(Option<&str>, &str); 5] = [
-                (None, "components.help-agent-config.options.reasoning_effort.follow"),
-                (Some("none"), "components.help-agent-config.options.reasoning_effort.none"),
-                (Some("low"), "components.help-agent-config.options.reasoning_effort.low"),
-                (Some("medium"), "components.help-agent-config.options.reasoning_effort.medium"),
-                (Some("high"), "components.help-agent-config.options.reasoning_effort.high"),
+                (
+                    None,
+                    "components.help-agent-config.options.reasoning_effort.follow",
+                ),
+                (
+                    Some("none"),
+                    "components.help-agent-config.options.reasoning_effort.none",
+                ),
+                (
+                    Some("low"),
+                    "components.help-agent-config.options.reasoning_effort.low",
+                ),
+                (
+                    Some("medium"),
+                    "components.help-agent-config.options.reasoning_effort.medium",
+                ),
+                (
+                    Some("high"),
+                    "components.help-agent-config.options.reasoning_effort.high",
+                ),
             ];
             let effort_ix = EFFORT_OPTIONS
                 .iter()
@@ -941,12 +956,7 @@ impl SettingsShell {
                                         .child(effort_label),
                                 )
                                 .child(effort_tabs)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(effort_hint),
-                                ),
+                                .child(div().text_xs().text_color(muted).child(effort_hint)),
                         ),
                 )
                 .footer(footer)
@@ -3702,7 +3712,10 @@ mod tests {
             {
                 break;
             }
-            assert!(Instant::now() < deadline, "等待 help-agent-config 持久化超时");
+            assert!(
+                Instant::now() < deadline,
+                "等待 help-agent-config 持久化超时"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
 

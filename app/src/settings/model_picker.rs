@@ -388,7 +388,8 @@ mod tests {
         let labels = test_labels();
 
         // 1. 空模型池且未选值 -> EmptyPool
-        let (items, health) = build_model_picker_items(&[], "", &ModelPickerFilter::chat(), &labels);
+        let (items, health) =
+            build_model_picker_items(&[], "", &ModelPickerFilter::chat(), &labels);
         assert!(items.is_empty());
         assert_eq!(health, ModelSelectionHealth::EmptyPool);
 
@@ -445,12 +446,8 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(items[0].unavailable);
 
-        let (items, health) = build_model_picker_items(
-            &pool,
-            "openai/gpt-4o",
-            &ModelPickerFilter::chat(),
-            &labels,
-        );
+        let (items, health) =
+            build_model_picker_items(&pool, "openai/gpt-4o", &ModelPickerFilter::chat(), &labels);
         assert_eq!(health, ModelSelectionHealth::Unavailable);
         assert_eq!(items.len(), 2);
         assert!(items[0].unavailable);

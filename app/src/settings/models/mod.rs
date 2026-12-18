@@ -1680,10 +1680,7 @@ pub(super) fn apply_rename_provider(
 }
 
 /// 删除指定提供商。
-pub(super) fn apply_delete_provider(
-    settings: &mut ModelConfigSettings,
-    provider_id: &str,
-) -> bool {
+pub(super) fn apply_delete_provider(settings: &mut ModelConfigSettings, provider_id: &str) -> bool {
     let before = settings.providers.len();
     settings.providers.retain(|p| p.id != provider_id);
     settings.providers.len() != before
@@ -2147,7 +2144,8 @@ mod tests {
 
     #[test]
     fn connection_strip_stays_collapsed_on_listing_unsupported_and_expands_on_failure() {
-        let mut cloud = sample_provider("opencode-go", "OpenCode · Go", ProviderProtocol::Anthropic);
+        let mut cloud =
+            sample_provider("opencode-go", "OpenCode · Go", ProviderProtocol::Anthropic);
         cloud.preset_id = "opencode".into();
         cloud.plan_id = "go".into();
 
@@ -2297,7 +2295,11 @@ mod tests {
         let mut queue = ModelsPersistQueue::default();
         let snap1 = ModelConfigSettings::default();
         let snap2 = ModelConfigSettings {
-            providers: vec![sample_provider("a", "A", ProviderProtocol::OpenAiCompatible)],
+            providers: vec![sample_provider(
+                "a",
+                "A",
+                ProviderProtocol::OpenAiCompatible,
+            )],
         };
         let snap3 = ModelConfigSettings {
             providers: vec![sample_provider("b", "B", ProviderProtocol::Anthropic)],
@@ -2306,7 +2308,9 @@ mod tests {
         let first = queue.enqueue(snap1, 1, None);
         assert!(first.is_some());
         assert!(queue.enqueue(snap2, 2, None).is_none());
-        assert!(queue.enqueue(snap3, 3, Some(FlushTarget::CloseWindow)).is_none());
+        assert!(queue
+            .enqueue(snap3, 3, Some(FlushTarget::CloseWindow))
+            .is_none());
 
         match queue.on_finish(Ok(())) {
             PersistFinishAction::DispatchNext { next, prior_error } => {

@@ -30,13 +30,13 @@ use hare_plugin_protocol::messages::{
     CachePutParams, ClipboardSetTextParams, FocusSubscribeParams, FocusUnsubscribeParams,
     HotkeySubscribeParams, HotkeyUnsubscribeParams, IconRequestParams, InstallationSubscribeParams,
     InstallationUnsubscribeParams, LogParams, ModelInfoParams, ModelStreamCancelParams,
-    ModelStreamChatParams, NotifyParams, ParameterResolveParams,
-    ParameterTemplateParams, PathLocalizedNamesParams, PathResolveLnkParams, PathResolveParams,
-    ResourceDeleteParams, ResourceGetParams, ResourceListParams, ResourcePutParams,
-    ResourceUploadParams, SdkConfigUpdateParams, ShellExecuteCommandParams,
-    ShellExecuteElevationParams, ShellOpenFolderParams, ShellOpenParams, TimerCancelAllParams,
-    TimerCancelParams, TimerSetIntervalParams, TimerSetTimeoutParams,
-    WindowActivateByProcessParams, WindowActivateByTitleParams, WindowActivateParams,
+    ModelStreamChatParams, NotifyParams, ParameterResolveParams, ParameterTemplateParams,
+    PathLocalizedNamesParams, PathResolveLnkParams, PathResolveParams, ResourceDeleteParams,
+    ResourceGetParams, ResourceListParams, ResourcePutParams, ResourceUploadParams,
+    SdkConfigUpdateParams, ShellExecuteCommandParams, ShellExecuteElevationParams,
+    ShellOpenFolderParams, ShellOpenParams, TimerCancelAllParams, TimerCancelParams,
+    TimerSetIntervalParams, TimerSetTimeoutParams, WindowActivateByProcessParams,
+    WindowActivateByTitleParams, WindowActivateParams,
 };
 use hare_plugin_protocol::methods::{host, notify as notify_methods};
 use hare_plugin_protocol::{codes, JsonRpcError, RawValue};
@@ -258,7 +258,11 @@ impl ModelChatStream {
         })
         .map_err(|e| HostError::Encode(e.to_string()))?;
         self.transport
-            .send_request(host::MODEL_STREAM_CANCEL, Some(params), Duration::from_secs(5))
+            .send_request(
+                host::MODEL_STREAM_CANCEL,
+                Some(params),
+                Duration::from_secs(5),
+            )
             .await?;
         Ok(())
     }
@@ -1911,7 +1915,10 @@ mod tests {
                                 chunk: ModelStreamChunk::Delta("early-".into()),
                             })
                             .unwrap();
-                            assert!(events::dispatch(event::MODEL_STREAM_CHUNK, Some(ev.as_ref())));
+                            assert!(events::dispatch(
+                                event::MODEL_STREAM_CHUNK,
+                                Some(ev.as_ref())
+                            ));
                         }
                         Ok(None)
                     }
@@ -1982,7 +1989,10 @@ mod tests {
                 chunk,
             })
             .unwrap();
-            assert!(events::dispatch(event::MODEL_STREAM_CHUNK, Some(ev.as_ref())));
+            assert!(events::dispatch(
+                event::MODEL_STREAM_CHUNK,
+                Some(ev.as_ref())
+            ));
         }
 
         assert!(matches!(stream.recv().await, Some(ModelStreamChunk::Delta(s)) if s == "early-"));

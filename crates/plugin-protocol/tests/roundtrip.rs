@@ -712,7 +712,10 @@ fn model_stream_protocol_payloads_roundtrip() {
         model_id: "anthropic/claude-sonnet-5-5".into(),
     })
     .unwrap();
-    assert_eq!(info_val, serde_json::json!({ "modelId": "anthropic/claude-sonnet-5-5" }));
+    assert_eq!(
+        info_val,
+        serde_json::json!({ "modelId": "anthropic/claude-sonnet-5-5" })
+    );
 
     let params = ModelStreamChatParams {
         stream_id: "s-1".into(),
@@ -730,7 +733,10 @@ fn model_stream_protocol_payloads_roundtrip() {
     assert_eq!(raw["modelId"], "anthropic/claude-sonnet-5-5");
     let decoded_params: ModelStreamChatParams = serde_json::from_value(raw).unwrap();
     assert_eq!(decoded_params.stream_id, "s-1");
-    assert_eq!(decoded_params.request.model_id, "anthropic/claude-sonnet-5-5");
+    assert_eq!(
+        decoded_params.request.model_id,
+        "anthropic/claude-sonnet-5-5"
+    );
 
     let cancel_val = serde_json::to_value(ModelStreamCancelParams {
         stream_id: "s-1".into(),

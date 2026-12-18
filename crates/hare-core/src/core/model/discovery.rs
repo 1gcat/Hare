@@ -347,7 +347,9 @@ async fn request_openai_model_ids(
     })
     .await
     .map_err(|_| {
-        FetchModelsError::Failed("连接超时（超过 8 秒未响应），请检查服务地址与网络状态".to_string())
+        FetchModelsError::Failed(
+            "连接超时（超过 8 秒未响应），请检查服务地址与网络状态".to_string(),
+        )
     })??;
 
     parse_openai_models_response(&body).map_err(FetchModelsError::Failed)
@@ -390,7 +392,9 @@ async fn request_anthropic_model_ids(
     })
     .await
     .map_err(|_| {
-        FetchModelsError::Failed("连接超时（超过 8 秒未响应），请检查服务地址与网络状态".to_string())
+        FetchModelsError::Failed(
+            "连接超时（超过 8 秒未响应），请检查服务地址与网络状态".to_string(),
+        )
     })??;
 
     parse_openai_models_response(&body).map_err(FetchModelsError::Failed)

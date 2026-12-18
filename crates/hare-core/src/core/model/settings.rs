@@ -624,12 +624,10 @@ mod tests {
         // 非法 provider id：含 `/` 与空串
         assert!(validate_model_config_settings(&ModelConfigSettings {
             providers: vec![provider_with("a/b", vec![])],
-            ..Default::default()
         })
         .is_err());
         assert!(validate_model_config_settings(&ModelConfigSettings {
             providers: vec![provider_with("", vec![])],
-            ..Default::default()
         })
         .is_err());
 
@@ -639,14 +637,12 @@ mod tests {
                 provider_with("deepseek", vec![]),
                 provider_with("deepseek", vec![]),
             ],
-            ..Default::default()
         })
         .is_err());
 
         // 空模型名
         assert!(validate_model_config_settings(&ModelConfigSettings {
             providers: vec![provider_with("deepseek", vec![ModelEntryConfig::chat("")])],
-            ..Default::default()
         })
         .is_err());
 
@@ -659,7 +655,6 @@ mod tests {
                     ModelEntryConfig::chat("deepseek-chat"),
                 ],
             )],
-            ..Default::default()
         })
         .is_err());
 
@@ -677,7 +672,6 @@ mod tests {
                     },
                 }],
             )],
-            ..Default::default()
         })
         .is_err());
 
@@ -695,7 +689,6 @@ mod tests {
                     },
                 }],
             )],
-            ..Default::default()
         })
         .is_err());
     }
@@ -834,7 +827,10 @@ mod tests {
             (ProviderProtocol::Anthropic, "anthropic"),
             (ProviderProtocol::Ollama, "ollama"),
         ] {
-            assert_eq!(serde_json::to_value(proto).unwrap(), serde_json::json!(wire));
+            assert_eq!(
+                serde_json::to_value(proto).unwrap(),
+                serde_json::json!(wire)
+            );
             let decoded: ProviderProtocol =
                 serde_json::from_value(serde_json::json!(wire)).unwrap();
             assert_eq!(decoded, proto);

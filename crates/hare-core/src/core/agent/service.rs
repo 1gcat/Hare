@@ -917,8 +917,8 @@ mod tests {
             .await
             .unwrap();
 
-        let model = Arc::new(MockAgentModelService::new(false, Vec::new()).with_catalog(vec![
-            ModelInfo {
+        let model = Arc::new(
+            MockAgentModelService::new(false, Vec::new()).with_catalog(vec![ModelInfo {
                 model_id: "deepseek/deepseek-chat".to_string(),
                 name: "deepseek-chat".to_string(),
                 kind: ModelKind::Chat {
@@ -929,8 +929,8 @@ mod tests {
                 },
                 provider: "deepseek".to_string(),
                 provider_name: "DeepSeek".to_string(),
-            },
-        ]));
+            }]),
+        );
         let service = AgentService::new(store, model.clone(), config.clone(), i18n, handle);
 
         // 1. 助手 model_id 为空 -> 不再回退全局默认，返回 false

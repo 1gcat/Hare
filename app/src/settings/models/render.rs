@@ -123,7 +123,9 @@ impl ModelRowLabels {
             remove_action: shell.tr("settings.models.list.removeAction").into(),
             enable_toggle: shell.tr("settings.models.list.enableToggle").into(),
             tools_short: shell.tr("settings.models.capabilities.toolsShort").into(),
-            reasoning_short: shell.tr("settings.models.capabilities.reasoningShort").into(),
+            reasoning_short: shell
+                .tr("settings.models.capabilities.reasoningShort")
+                .into(),
             output_dimensions_short: shell
                 .tr("settings.models.capabilities.outputDimensionsShort")
                 .into(),
@@ -325,9 +327,7 @@ impl SettingsShell {
             .border_1()
             .border_color(transparent)
             .styles(move |styles| {
-                styles.selected(move |style| {
-                    style.bg(sidebar_accent).text_color(sidebar_accent_fg)
-                })
+                styles.selected(move |style| style.bg(sidebar_accent).text_color(sidebar_accent_fg))
             })
             .hover(move |style| {
                 if all_selected {
@@ -558,9 +558,9 @@ impl SettingsShell {
                             )
                             .when_some(plan_badge, |this, badge| {
                                 this.child(
-                                    div().flex_shrink_0().child(
-                                        Tag::secondary().outline().xsmall().child(badge),
-                                    ),
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(Tag::secondary().outline().xsmall().child(badge)),
                                 )
                             }),
                     )
@@ -1084,36 +1084,37 @@ impl SettingsShell {
                     }
                 }));
 
-            let anthropic_auth_col = (provider.protocol == ProviderProtocol::Anthropic).then(|| {
-                let auth_ix = ANTHROPIC_AUTH_MODES
-                    .iter()
-                    .position(|mode| *mode == provider.anthropic_auth)
-                    .unwrap_or(0);
-                let auth_provider_id = provider.id.clone();
-                let auth_tabs = TabBar::new("models-connection-anthropic-auth")
-                    .segmented()
-                    .small()
-                    .selected_index(auth_ix)
-                    .children([
-                        Tab::new().label(self.tr("settings.models.anthropicAuth.xApiKey")),
-                        Tab::new().label(self.tr("settings.models.anthropicAuth.bearer")),
-                    ])
-                    .on_click(cx.listener(move |this, ix: &usize, window, cx| {
-                        if let Some(&auth) = ANTHROPIC_AUTH_MODES.get(*ix) {
-                            this.models_set_anthropic_auth(&auth_provider_id, auth, window, cx);
-                        }
-                    }));
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(muted)
-                            .child(self.tr("settings.models.anthropicAuth.label")),
-                    )
-                    .child(auth_tabs)
-            });
+            let anthropic_auth_col =
+                (provider.protocol == ProviderProtocol::Anthropic).then(|| {
+                    let auth_ix = ANTHROPIC_AUTH_MODES
+                        .iter()
+                        .position(|mode| *mode == provider.anthropic_auth)
+                        .unwrap_or(0);
+                    let auth_provider_id = provider.id.clone();
+                    let auth_tabs = TabBar::new("models-connection-anthropic-auth")
+                        .segmented()
+                        .small()
+                        .selected_index(auth_ix)
+                        .children([
+                            Tab::new().label(self.tr("settings.models.anthropicAuth.xApiKey")),
+                            Tab::new().label(self.tr("settings.models.anthropicAuth.bearer")),
+                        ])
+                        .on_click(cx.listener(move |this, ix: &usize, window, cx| {
+                            if let Some(&auth) = ANTHROPIC_AUTH_MODES.get(*ix) {
+                                this.models_set_anthropic_auth(&auth_provider_id, auth, window, cx);
+                            }
+                        }));
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(muted)
+                                .child(self.tr("settings.models.anthropicAuth.label")),
+                        )
+                        .child(auth_tabs)
+                });
 
             let url_label: SharedString = self
                 .tr(match provider.protocol {
@@ -1213,15 +1214,9 @@ impl SettingsShell {
                         .child(
                             v_flex()
                                 .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(muted)
-                                        .child(self.tr(
-                                            "settings.models.dialogs.addProvider.protocolLabel",
-                                        )),
-                                )
+                                .child(div().text_xs().font_medium().text_color(muted).child(
+                                    self.tr("settings.models.dialogs.addProvider.protocolLabel"),
+                                ))
                                 .child(protocol_tabs),
                         )
                         .when_some(anthropic_auth_col, |this, col| this.child(col)),
@@ -1571,12 +1566,7 @@ impl SettingsShell {
                             )
                             .when(meta_summary != labels.not_available.as_ref(), |this| {
                                 this.child(div().text_xs().text_color(muted).child("·"))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(meta_summary),
-                                    )
+                                    .child(div().text_xs().text_color(muted).child(meta_summary))
                             }),
                     )
                     .test_support(),

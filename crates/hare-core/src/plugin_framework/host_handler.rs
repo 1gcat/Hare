@@ -1178,9 +1178,11 @@ impl HostCallHandler for PluginHostCallHandler {
                         stream_id: stream_id.clone(),
                         token,
                     };
-                    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<ModelStreamChunk>(32);
-                    let mut stream_fut =
-                        Some(Box::pin(async move { handle.model_stream_chat(req, chunk_tx).await }));
+                    let (chunk_tx, mut chunk_rx) =
+                        tokio::sync::mpsc::channel::<ModelStreamChunk>(32);
+                    let mut stream_fut = Some(Box::pin(async move {
+                        handle.model_stream_chat(req, chunk_tx).await
+                    }));
                     let mut stream_res: Option<Result<(), ModelError>> = None;
                     let mut rx_closed = false;
                     let mut terminal_sent = false;
@@ -3087,9 +3089,13 @@ mod tests {
         assert_eq!(fifth_err.code, codes::QUOTA_EXCEEDED);
 
         // 3. 显式 stream_cancel 立即中止 s-0 并释放 1 个许可
-        call_host_json(&handler, host::MODEL_STREAM_CANCEL, json!({ "streamId": "s-0" }))
-            .await
-            .unwrap();
+        call_host_json(
+            &handler,
+            host::MODEL_STREAM_CANCEL,
+            json!({ "streamId": "s-0" }),
+        )
+        .await
+        .unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while handler.model_semaphore.available_permits() < 1 {
             assert!(

@@ -753,7 +753,8 @@ impl Render for AddProviderDialogView {
                 for plan in vendor.plans {
                     let is_active = self.plan.is_some_and(|cur| cur.id == plan.id);
                     let plan_name = tr(&self.state, plan.name_key);
-                    let badge = (!plan.badge_key.is_empty()).then(|| tr(&self.state, plan.badge_key));
+                    let badge =
+                        (!plan.badge_key.is_empty()).then(|| tr(&self.state, plan.badge_key));
                     let key_hint = (!plan.key_hint.is_empty()).then_some(plan.key_hint);
                     let card_border = if is_active {
                         cx.theme().primary
@@ -889,7 +890,9 @@ impl Render for AddProviderDialogView {
         });
 
         let url_label = match self.protocol {
-            ProviderProtocol::Ollama => tr(&self.state, "settings.models.connection.ollamaUrlLabel"),
+            ProviderProtocol::Ollama => {
+                tr(&self.state, "settings.models.connection.ollamaUrlLabel")
+            }
             _ => tr(
                 &self.state,
                 "settings.models.dialogs.addProvider.baseUrlLabel",
@@ -1096,11 +1099,7 @@ impl FetchModelsDialogView {
     }
 
     /// 渲染模型勾选列表（`Loaded` 与 `SuggestedFallback` 共用）。
-    fn render_selectable_list(
-        &self,
-        is_recommended: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_selectable_list(&self, is_recommended: bool, cx: &mut Context<Self>) -> AnyElement {
         let filtered = self.model.filtered_items();
         let chat_kind_label = tr(&self.state, "settings.models.kinds.chat");
         let emb_kind_label = tr(&self.state, "settings.models.kinds.embedding");
@@ -2234,7 +2233,11 @@ fn is_valid_http_url(raw: &str) -> bool {
 }
 
 /// 解析闭区间 `[min, max]` 内的可选有限浮点数（空串解析为 `Ok(None)`）。
-pub(super) fn parse_optional_f64_in_range(raw: &str, min: f64, max: f64) -> Result<Option<f64>, ()> {
+pub(super) fn parse_optional_f64_in_range(
+    raw: &str,
+    min: f64,
+    max: f64,
+) -> Result<Option<f64>, ()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -2549,7 +2552,7 @@ mod tests {
     ) {
         let dir = TempConfigDir::new();
         cx.executor().allow_parking();
-        cx.update(|cx| gpui_kit::init(cx));
+        cx.update(gpui_kit::init);
         let state = build_test_app_state(dir.0.clone(), ModelConfigSettings::default());
 
         let state_for_win = state.clone();

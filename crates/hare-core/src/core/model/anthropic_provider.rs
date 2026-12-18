@@ -572,10 +572,7 @@ where
 
         match payload.get("type").and_then(Value::as_str) {
             Some("content_block_start") => {
-                let index = payload
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
+                let index = payload.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(cb) = payload.get("content_block") {
                     match cb.get("type").and_then(Value::as_str) {
                         Some("thinking") => {
@@ -638,10 +635,7 @@ where
                 Ok((None, false))
             }
             Some("content_block_delta") => {
-                let index = payload
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
+                let index = payload.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(delta) = payload.get("delta") {
                     match delta.get("type").and_then(Value::as_str) {
                         Some("text_delta") => {
@@ -927,7 +921,11 @@ mod tests {
     /// 验证系统提示、工具定义、连续工具结果合并、思考块排序、thinking/max_tokens 约束与互斥鉴权头。
     #[tokio::test]
     async fn anthropic_chat_maps_system_tools_adjacent_tool_results_and_exclusive_auth_headers() {
-        let captured_headers = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>, Option<String>)>::new()));
+        let captured_headers = Arc::new(Mutex::new(Vec::<(
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>::new()));
         let captured_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
 
         let app = Router::new().route(

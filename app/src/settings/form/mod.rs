@@ -2378,12 +2378,7 @@ impl SettingsShell {
     }
 
     /// 就地同步单个 `WidgetHint::Model` 选择器的实时模型池选项与选中值。
-    fn sync_single_model_select(
-        &self,
-        key: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn sync_single_model_select(&self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(select) = self.form.model_selects.get(key).cloned() else {
             return;
         };

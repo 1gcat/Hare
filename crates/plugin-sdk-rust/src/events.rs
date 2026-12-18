@@ -25,8 +25,8 @@ use hare_plugin_api::services::installation_monitor::types::InstallationEvent;
 use hare_plugin_api::services::model::ModelStreamChunk;
 use hare_plugin_protocol::methods::event;
 use hare_plugin_protocol::{
-    parse_raw, FocusEventParams, HotkeyEventParams, InstallationEventParams,
-    ModelStreamChunkEvent, RawValue, TimerFiredParams,
+    parse_raw, FocusEventParams, HotkeyEventParams, InstallationEventParams, ModelStreamChunkEvent,
+    RawValue, TimerFiredParams,
 };
 use tokio::sync::mpsc;
 

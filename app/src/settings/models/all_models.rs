@@ -269,11 +269,7 @@ impl SettingsShell {
                                 this.child(Tag::secondary().outline().xsmall().child(badge))
                             })
                             .when(!provider.enabled, |this| {
-                                this.child(
-                                    Tag::secondary()
-                                        .xsmall()
-                                        .child(disabled_tag.clone()),
-                                )
+                                this.child(Tag::secondary().xsmall().child(disabled_tag.clone()))
                             }),
                     )
                     .child(

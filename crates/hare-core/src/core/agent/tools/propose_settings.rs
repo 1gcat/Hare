@@ -500,7 +500,9 @@ mod tests {
                 assert_eq!(items[0].old_value, json!(""));
                 assert_eq!(items[0].new_value, json!("deepseek/deepseek-chat"));
             }
-            other => panic!("预期收到 help-agent-config.model_id 的 UpdateSettings 提案，实际: {other:?}"),
+            other => panic!(
+                "预期收到 help-agent-config.model_id 的 UpdateSettings 提案，实际: {other:?}"
+            ),
         }
     }
 }

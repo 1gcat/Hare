@@ -12,12 +12,12 @@ use crate::services::app::AppInfo;
 use crate::services::focus_monitor::FocusCallback;
 use crate::services::hotkey::types::{HotkeyCallback, HotkeyEventFilter};
 use crate::services::installation_monitor::types::InstallationCallback;
+#[cfg(feature = "host-utils")]
+use crate::services::model::ModelStreamChunk;
 use crate::services::model::{
     ModelChatRequest, ModelChatResponse, ModelEmbeddingRequest, ModelEmbeddingResponse, ModelError,
     ModelInfo, ModelSimilarityRequest, ModelSimilarityResponse,
 };
-#[cfg(feature = "host-utils")]
-use crate::services::model::ModelStreamChunk;
 use crate::services::parameter::types::ParameterSnapshot;
 use crate::services::path::path_resolver::KnownPath;
 use crate::services::shell::CommandRunMode;

@@ -727,7 +727,11 @@ mod tests {
                 vendor.id
             );
             assert!(!vendor.name_key.is_empty());
-            assert!(!vendor.plans.is_empty(), "厂商 {} 必须至少含 1 个套餐", vendor.id);
+            assert!(
+                !vendor.plans.is_empty(),
+                "厂商 {} 必须至少含 1 个套餐",
+                vendor.id
+            );
             assert_eq!(find_vendor(vendor.id), Some(vendor));
 
             let mut seen_plan_ids = HashSet::new();
@@ -774,14 +778,25 @@ mod tests {
         assert_eq!(oc_api.base_url, "https://opencode.ai/inference/anthropic");
         assert_eq!(oc_api.anthropic_auth, AnthropicAuthMode::Bearer);
 
-        let oc_go_oai = find_endpoint("opencode", "go", ProviderProtocol::OpenAiCompatible).unwrap();
-        assert_eq!(oc_go_oai.base_url, "https://opencode.ai/inference/go/openai/v1");
+        let oc_go_oai =
+            find_endpoint("opencode", "go", ProviderProtocol::OpenAiCompatible).unwrap();
+        assert_eq!(
+            oc_go_oai.base_url,
+            "https://opencode.ai/inference/go/openai/v1"
+        );
         let oc_go_anth = find_endpoint("opencode", "go", ProviderProtocol::Anthropic).unwrap();
-        assert_eq!(oc_go_anth.base_url, "https://opencode.ai/inference/go/anthropic");
+        assert_eq!(
+            oc_go_anth.base_url,
+            "https://opencode.ai/inference/go/anthropic"
+        );
         assert_eq!(oc_go_anth.anthropic_auth, AnthropicAuthMode::Bearer);
 
-        let dash_tp =
-            find_endpoint("dashscope", "token-plan", ProviderProtocol::OpenAiCompatible).unwrap();
+        let dash_tp = find_endpoint(
+            "dashscope",
+            "token-plan",
+            ProviderProtocol::OpenAiCompatible,
+        )
+        .unwrap();
         assert_eq!(
             dash_tp.base_url,
             "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
@@ -806,11 +821,19 @@ mod tests {
             zhipu_cp.base_url,
             "https://open.bigmodel.cn/api/coding/paas/v4"
         );
-        let kimi_cp =
-            find_endpoint("moonshot", "coding-plan", ProviderProtocol::OpenAiCompatible).unwrap();
+        let kimi_cp = find_endpoint(
+            "moonshot",
+            "coding-plan",
+            ProviderProtocol::OpenAiCompatible,
+        )
+        .unwrap();
         assert_eq!(kimi_cp.base_url, "https://api.kimi.com/coding/v1");
-        let ark_cp =
-            find_endpoint("volcengine", "coding-plan", ProviderProtocol::OpenAiCompatible).unwrap();
+        let ark_cp = find_endpoint(
+            "volcengine",
+            "coding-plan",
+            ProviderProtocol::OpenAiCompatible,
+        )
+        .unwrap();
         assert_eq!(
             ark_cp.base_url,
             "https://ark.cn-beijing.volces.com/api/coding/v3"

@@ -919,7 +919,8 @@ impl SettingsShell {
                                 .ghost()
                                 .small()
                                 .on_click(move |_, window, cx| {
-                                    reset_view.update(cx, |view, cx| view.reset_defaults(window, cx));
+                                    reset_view
+                                        .update(cx, |view, cx| view.reset_defaults(window, cx));
                                 }),
                         ),
                 )
