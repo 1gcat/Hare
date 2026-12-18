@@ -1,43 +1,32 @@
-//! AI 助手配置组件：声明助手使用哪个模型。
+//! AI 助手配置组件：声明「问 AI」所选对话模型与可选思考深度覆盖。
 //!
-//! 配置 id 与设置结构由消费侧（`core/agent/settings.rs`）拥有，本组件只承载
-//! schema、下拉选项加载与持久化；模型选项经 `list_chat_models` 配置动作从宿主
-//! 模型清单动态获取（与 ai-search 的模型选择同机制），用户无需手写模型 id。
+//! 配置 id 与设置结构由消费侧（`core/agent/settings.rs`）拥有，本组件仅承载
+//! schema、校验与持久化；界面由「问 AI」内部设置抽屉承载，不再挂靠常规设置页。
 
 use crate::core::agent::{HelpAgentSettings, HELP_AGENT_CONFIG_ID};
 use crate::core::config::setting_builders::SchemaBuilder;
-use crate::core::i18n::I18nManager;
-use crate::core::model::build_chat_model_options;
 use crate::plugin_framework::builtin_registry::{ConfigEntry, InventoryContext};
 use async_trait::async_trait;
 use hare_plugin_api::config::{
-    ComponentCore, ComponentType, ConfigActionDef, ConfigError, Configurable, DataActionBinding,
-    SettingDefinition,
+    ComponentCore, ComponentType, ConfigError, Configurable, ModelPickerFilter, SettingDefinition,
 };
-use hare_plugin_api::host::PluginHandle;
 use parking_lot::RwLock;
 use std::sync::Arc;
 
-/// 列出可选聊天模型的配置动作标识（字段级 data action）。
-const ACTION_LIST_CHAT_MODELS: &str = "list_chat_models";
+/// 允许的思考深度覆盖取值集合（空串表示跟随模型默认设置）。
+const ALLOWED_REASONING_EFFORTS: &[&str] = &["", "none", "low", "medium", "high"];
 
 /// AI 助手配置组件。
 pub struct HelpAgentConfigComponent {
     /// 提供组件 ID、名称、类型等基础元数据。
     core: ComponentCore,
-    /// 仅 apply_settings 写入。
+    /// 仅 `apply_settings` 写入的强类型配置快照。
     settings: RwLock<HelpAgentSettings>,
-    /// 宿主能力入口：读取模型清单与全局默认模型，用于生成下拉选项。
-    plugin_handle: Arc<PluginHandle>,
-    /// 后端翻译服务：生成「跟随全局默认」首选项文案。
-    i18n: Arc<I18nManager>,
 }
 
 impl HelpAgentConfigComponent {
-    /// 创建组件。
-    ///
-    /// 参数：`plugin_handle` - 宿主能力句柄（读取模型清单与全局默认）；`i18n` - 后端翻译服务。
-    pub fn new(plugin_handle: Arc<PluginHandle>, i18n: Arc<I18nManager>) -> Self {
+    /// 创建 AI 助手配置组件实例。
+    pub fn new() -> Self {
         Self {
             core: ComponentCore::new(
                 HELP_AGENT_CONFIG_ID.to_string(),
@@ -47,9 +36,13 @@ impl HelpAgentConfigComponent {
                 55,
             ),
             settings: RwLock::new(HelpAgentSettings::default()),
-            plugin_handle,
-            i18n,
         }
+    }
+}
+
+impl Default for HelpAgentConfigComponent {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -60,36 +53,69 @@ impl Configurable for HelpAgentConfigComponent {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![SchemaBuilder::select(
-            "model_id",
-            t_key!("help-agent-config", "fields.model_id.label"),
-            t_key!("help-agent-config", "fields.model_id.desc"),
-        )
-        .note(t_key!("help-agent-config", "fields.model_id.note"))
-        .group(t_key!("help-agent-config", "groups.assistant"))
-        .order(0)
-        .default("")
-        // 选项由 list_chat_models 动态返回（labelField/valueField 映射，随模型配置变化刷新）
-        .data_action(DataActionBinding {
-            action: ACTION_LIST_CHAT_MODELS.to_string(),
-            component: None,
-            label_field: "name".to_string(),
-            label_field_label: String::new(),
-            value_field: "modelId".to_string(),
-            merge_key: None,
-            field_mapping: Vec::new(),
-        })
-        .build()]
+        vec![
+            SchemaBuilder::model(
+                "model_id",
+                t_key!("help-agent-config", "fields.model_id.label"),
+                t_key!("help-agent-config", "fields.model_id.desc"),
+                ModelPickerFilter::chat(),
+            )
+            .note(t_key!("help-agent-config", "fields.model_id.note"))
+            .group(t_key!("help-agent-config", "groups.assistant"))
+            .order(0)
+            .default("")
+            .build(),
+            SchemaBuilder::select(
+                "reasoning_effort",
+                t_key!("help-agent-config", "fields.reasoning_effort.label"),
+                t_key!("help-agent-config", "fields.reasoning_effort.desc"),
+            )
+            .options_with_labels(&[
+                (
+                    "",
+                    t_key!("help-agent-config", "options.reasoning_effort.follow"),
+                ),
+                (
+                    "none",
+                    t_key!("help-agent-config", "options.reasoning_effort.none"),
+                ),
+                (
+                    "low",
+                    t_key!("help-agent-config", "options.reasoning_effort.low"),
+                ),
+                (
+                    "medium",
+                    t_key!("help-agent-config", "options.reasoning_effort.medium"),
+                ),
+                (
+                    "high",
+                    t_key!("help-agent-config", "options.reasoning_effort.high"),
+                ),
+            ])
+            .group(t_key!("help-agent-config", "groups.assistant"))
+            .order(1)
+            .default("")
+            .build(),
+        ]
     }
 
     fn get_settings(&self) -> serde_json::Value {
-        serde_json::to_value(self.settings.read().clone()).unwrap_or_default()
+        let current = self.settings.read().clone();
+        serde_json::json!({
+            "model_id": current.model_id,
+            "reasoning_effort": current.reasoning_effort.unwrap_or_default(),
+        })
     }
 
     async fn apply_settings(&self, settings: serde_json::Value) -> Result<(), ConfigError> {
         // 解析失败返回错误拒绝保存：静默回退默认会清空已保存的助手模型。
-        let parsed: HelpAgentSettings = serde_json::from_value(settings)
+        let mut parsed: HelpAgentSettings = serde_json::from_value(settings)
             .map_err(|e| ConfigError::ValidationFailed(format!("AI 助手配置解析失败: {e}")))?;
+        parsed.model_id = parsed.model_id.trim().to_string();
+        parsed.reasoning_effort = parsed
+            .reasoning_effort
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         *self.settings.write() = parsed;
         Ok(())
     }
@@ -103,35 +129,21 @@ impl Configurable for HelpAgentConfigComponent {
                 ));
             }
         }
-        Ok(())
-    }
-
-    fn config_actions(&self) -> Vec<ConfigActionDef> {
-        vec![ConfigActionDef {
-            action: ACTION_LIST_CHAT_MODELS.to_string(),
-            label: t_key!("help-agent-config", "actions.list_chat_models.label").to_string(),
-            description: t_key!("help-agent-config", "actions.list_chat_models.description")
-                .to_string(),
-        }]
-    }
-
-    /// 只读动作：返回当前可选的聊天模型，不修改任何状态（供下拉选项加载/刷新）。
-    async fn execute_config_action(
-        &self,
-        action: &str,
-        _params: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        match action {
-            ACTION_LIST_CHAT_MODELS => {
-                let options = build_chat_model_options(
-                    self.plugin_handle.model_list(),
-                    &self.plugin_handle.model_defaults(),
-                    &self.i18n,
-                );
-                serde_json::to_value(options).map_err(|e| format!("序列化模型选项失败: {e}"))
+        if let Some(val) = settings.get("reasoning_effort") {
+            if !val.is_null() {
+                let Some(effort) = val.as_str() else {
+                    return Err(ConfigError::ValidationFailed(
+                        "reasoning_effort 必须为字符串或 null".to_string(),
+                    ));
+                };
+                if !ALLOWED_REASONING_EFFORTS.contains(&effort.trim()) {
+                    return Err(ConfigError::ValidationFailed(format!(
+                        "不支持的 reasoning_effort 取值: {effort}"
+                    )));
+                }
             }
-            other => Err(format!("Unknown config action: {other}")),
         }
+        Ok(())
     }
 
     fn default_enabled(&self) -> bool {
@@ -139,11 +151,8 @@ impl Configurable for HelpAgentConfigComponent {
     }
 }
 
-fn build_help_agent_config(ctx: &InventoryContext) -> Arc<dyn Configurable> {
-    Arc::new(HelpAgentConfigComponent::new(
-        ctx.get_handle(HELP_AGENT_CONFIG_ID),
-        ctx.i18n_manager(),
-    ))
+fn build_help_agent_config(_ctx: &InventoryContext) -> Arc<dyn Configurable> {
+    Arc::new(HelpAgentConfigComponent::new())
 }
 
 ::inventory::submit! {
@@ -157,196 +166,94 @@ fn build_help_agent_config(ctx: &InventoryContext) -> Arc<dyn Configurable> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hare_plugin_api::services::model::{ModelDefaults, ModelInfo, ModelKind};
-
-    /// 构造模型元数据。
-    fn model(model_id: &str, name: &str, kind: ModelKind) -> ModelInfo {
-        ModelInfo {
-            model_id: model_id.to_string(),
-            name: name.to_string(),
-            kind,
-            provider: model_id
-                .split_once('/')
-                .map(|(provider, _)| provider.to_string())
-                .unwrap_or_default(),
-            provider_name: String::new(),
-        }
-    }
-
-    /// 聊天模型元数据（能力不参与下拉选项生成）。
-    fn chat_kind() -> ModelKind {
-        ModelKind::Chat {
-            context_window: None,
-            max_output: None,
-            supports_stream: true,
-            capabilities: Vec::new(),
-        }
-    }
-
-    fn test_i18n_zh_hans() -> Arc<I18nManager> {
-        let i18n =
-            I18nManager::load(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("locales"));
-        i18n.set_language("zh-Hans");
-        i18n
-    }
+    use hare_plugin_api::config::WidgetHint;
 
     #[test]
-    fn chat_model_options_keeps_only_chat_models() {
-        let i18n = test_i18n_zh_hans();
-        let options = build_chat_model_options(
-            vec![
-                model("ollama/ornith-1.5:9b", "Ornith 1.5 9B", chat_kind()),
-                model(
-                    "ollama/qwen3-embedding:0.6b",
-                    "Qwen3 Embedding",
-                    ModelKind::Embedding {
-                        context_window: None,
-                        dimensions: Some(1024),
-                        similarity: Default::default(),
-                        capabilities: Vec::new(),
-                    },
-                ),
-                model("openai/gpt-4o-mini", "GPT-4o mini", chat_kind()),
-            ],
-            &ModelDefaults::default(),
-            &i18n,
+    fn help_agent_schema_exposes_native_model_picker_and_reasoning_effort() {
+        let component = HelpAgentConfigComponent::new();
+        assert!(
+            component.config_actions().is_empty(),
+            "原生模型选择器不再需要 list_chat_models 动作"
         );
-        assert_eq!(options.len(), 3);
-        assert_eq!(options[0].model_id, "");
-        assert_eq!(options[1].name, "ollama · Ornith 1.5 9B");
-        assert_eq!(options[1].model_id, "ollama/ornith-1.5:9b");
-        assert_eq!(options[2].model_id, "openai/gpt-4o-mini");
-        // 前端按 name / modelId 两键取用，序列化键名是契约的一部分
+        let contribution = component
+            .settings_contribution()
+            .expect("help-agent-config schema 应合法");
+        contribution
+            .validate_values(&component.get_settings())
+            .expect("默认设置应通过 schema 校验");
+
+        let model_meta = contribution
+            .ui
+            .iter()
+            .find(|item| item.pointer == "/model_id")
+            .expect("model_id 元数据应存在");
         assert_eq!(
-            serde_json::to_value(&options[1]).unwrap(),
-            serde_json::json!({ "name": "ollama · Ornith 1.5 9B", "modelId": "ollama/ornith-1.5:9b" })
+            model_meta.widget,
+            Some(WidgetHint::Model {
+                filter: ModelPickerFilter::chat(),
+            })
         );
-    }
+        assert!(model_meta.action.is_none());
 
-    #[test]
-    fn chat_model_options_returns_unset_default_without_chat_models() {
-        let i18n = test_i18n_zh_hans();
-        let options = build_chat_model_options(Vec::new(), &ModelDefaults::default(), &i18n);
-        assert_eq!(options.len(), 1);
-        assert_eq!(options[0].model_id, "");
-        assert_eq!(options[0].name, "跟随全局默认（未设置）");
+        let effort_meta = contribution
+            .ui
+            .iter()
+            .find(|item| item.pointer == "/reasoning_effort")
+            .expect("reasoning_effort 元数据应存在");
+        assert_eq!(effort_meta.widget, Some(WidgetHint::Select));
     }
 
     #[tokio::test]
-    async fn chat_model_options_prepends_global_default_and_includes_provider_name() {
-        use crate::sdk::HostApi;
-        use async_trait::async_trait;
-        use hare_plugin_api::mock::helpers::mock_platform_services;
-        use hare_plugin_api::mock::{StubParameterResolver, StubStorageService};
-        use hare_plugin_api::services::model::{
-            ModelChatRequest, ModelChatResponse, ModelDefaults, ModelEmbeddingRequest,
-            ModelEmbeddingResponse, ModelError, ModelService, ModelSimilarityRequest,
-            ModelSimilarityResponse, ModelStreamChunk,
-        };
-        use hare_plugin_api::services::resource::AppResourceService;
-        use hare_plugin_api::services::theme::{Theme, ThemeProvider};
-        use hare_plugin_api::services::timer::TokioTimerManager;
-        use hare_plugin_api::HostApiError;
+    async fn help_agent_validate_and_apply_normalizes_reasoning_effort() {
+        let component = HelpAgentConfigComponent::new();
 
-        struct StubThemeProvider;
-        impl ThemeProvider for StubThemeProvider {
-            fn current_system_theme(&self) -> Result<Theme, HostApiError> {
-                Ok(Theme::Light)
-            }
-        }
-        struct CatalogService {
-            models: Vec<ModelInfo>,
-            defaults: ModelDefaults,
-        }
-        #[async_trait]
-        impl ModelService for CatalogService {
-            fn list_models(&self) -> Vec<ModelInfo> {
-                self.models.clone()
-            }
-            fn model_info(&self, id: &str) -> Option<ModelInfo> {
-                self.models.iter().find(|m| m.model_id == id).cloned()
-            }
-            fn default_models(&self) -> ModelDefaults {
-                self.defaults.clone()
-            }
-            async fn chat(&self, _: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
-                Err(ModelError::NotSupported)
-            }
-            async fn stream_chat(
-                &self,
-                _: ModelChatRequest,
-                _: tokio::sync::mpsc::Sender<ModelStreamChunk>,
-            ) -> Result<(), ModelError> {
-                Err(ModelError::NotSupported)
-            }
-            async fn embedding(
-                &self,
-                _: ModelEmbeddingRequest,
-            ) -> Result<ModelEmbeddingResponse, ModelError> {
-                Err(ModelError::NotSupported)
-            }
-            async fn similarity(
-                &self,
-                _: ModelSimilarityRequest,
-            ) -> Result<ModelSimilarityResponse, ModelError> {
-                Err(ModelError::NotSupported)
-            }
-        }
-
-        let mut platform = mock_platform_services();
-        platform.theme_provider = Arc::new(StubThemeProvider);
-        let model_service = Arc::new(CatalogService {
-            models: vec![
-                ModelInfo {
-                    model_id: "deepseek/deepseek-chat".to_string(),
-                    name: "deepseek-chat".to_string(),
-                    kind: chat_kind(),
-                    provider: "deepseek".to_string(),
-                    provider_name: "DeepSeek".to_string(),
-                },
-                ModelInfo {
-                    model_id: "ollama/qwen3:8b".to_string(),
-                    name: "qwen3:8b".to_string(),
-                    kind: chat_kind(),
-                    provider: "ollama".to_string(),
-                    provider_name: String::new(),
-                },
-            ],
-            defaults: ModelDefaults {
-                chat_model: Some("deepseek/deepseek-chat".to_string()),
-                embedding_model: None,
-            },
-        });
-        let host_api = Arc::new(
-            HostApi::builder("mock_icons".to_string())
-                .platform(platform)
-                .parameter_resolver(Arc::new(StubParameterResolver))
-                .timer_manager(Arc::new(TokioTimerManager::new()))
-                .storage_service(Arc::new(StubStorageService))
-                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
-                .model_service(model_service)
-                .notify_callback(|_, _| {})
-                .hide_window_callback(|| {})
-                .show_window_callback(|| {})
-                .is_window_visible_callback(|| false)
-                .set_window_position_callback(|_, _| {})
-                .build()
-                .unwrap(),
-        );
-        let handle = host_api.register(HELP_AGENT_CONFIG_ID, Default::default());
-        let component = HelpAgentConfigComponent::new(handle, test_i18n_zh_hans());
-        let value = component
-            .execute_config_action(ACTION_LIST_CHAT_MODELS, &serde_json::json!({}))
+        component
+            .validate_settings(&serde_json::json!({
+                "model_id": "anthropic/claude-sonnet-5-5",
+                "reasoning_effort": "medium"
+            }))
             .await
             .unwrap();
-        let items = value.as_array().unwrap();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0]["modelId"], "");
-        assert_eq!(items[0]["name"], "跟随全局默认（DeepSeek · deepseek-chat）");
-        assert_eq!(items[1]["modelId"], "deepseek/deepseek-chat");
-        assert_eq!(items[1]["name"], "DeepSeek · deepseek-chat");
-        assert_eq!(items[2]["modelId"], "ollama/qwen3:8b");
-        assert_eq!(items[2]["name"], "ollama · qwen3:8b");
-        host_api.unregister(HELP_AGENT_CONFIG_ID);
+        component
+            .apply_settings(serde_json::json!({
+                "model_id": " anthropic/claude-sonnet-5-5 ",
+                "reasoning_effort": "medium"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            component.get_settings(),
+            serde_json::json!({
+                "model_id": "anthropic/claude-sonnet-5-5",
+                "reasoning_effort": "medium"
+            })
+        );
+
+        // 空串归一化为跟随模型（输出 "" 以对齐 select schema）
+        component
+            .apply_settings(serde_json::json!({
+                "model_id": "anthropic/claude-sonnet-5-5",
+                "reasoning_effort": ""
+            }))
+            .await
+            .unwrap();
+        assert_eq!(component.settings.read().reasoning_effort, None);
+        assert_eq!(component.get_settings()["reasoning_effort"], "");
+
+        // 非法值被拦截
+        assert!(component
+            .validate_settings(&serde_json::json!({
+                "model_id": "invalid-without-slash",
+                "reasoning_effort": ""
+            }))
+            .await
+            .is_err());
+        assert!(component
+            .validate_settings(&serde_json::json!({
+                "model_id": "anthropic/claude-sonnet-5-5",
+                "reasoning_effort": "ultra"
+            }))
+            .await
+            .is_err());
     }
 }

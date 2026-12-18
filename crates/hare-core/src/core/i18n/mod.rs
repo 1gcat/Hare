@@ -773,51 +773,79 @@ mod tests {
         }
     }
 
-    /// 校验模型管理重构新增的全部三语 i18n 键存在、译文非空、占位符完整，且已清除废弃旧键。
+    /// 校验纯模型池重构新增的全部三语 i18n 键存在、译文非空、占位符完整，且已清除全局默认等废弃旧键。
     #[test]
     fn model_redesign_locale_keys_exist_and_obsolete_removed() {
         let locales_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("locales");
         let mgr = I18nManager::load(locales_dir.clone());
 
-        let mut required_keys: Vec<String> = crate::core::model::builtin_presets()
-            .iter()
-            .map(|p| p.name_key.to_string())
-            .collect();
+        let mut required_keys: Vec<String> = Vec::new();
+        for vendor in crate::core::model::builtin_vendors() {
+            required_keys.push(vendor.name_key.to_string());
+            for plan in vendor.plans {
+                required_keys.push(plan.name_key.to_string());
+                if !plan.badge_key.is_empty() {
+                    required_keys.push(plan.badge_key.to_string());
+                }
+            }
+        }
         required_keys.extend(
             [
-                "settings.models.followDefaultWithModel",
-                "settings.models.followDefaultUnset",
-                "settings.models.defaults.title",
-                "settings.models.defaults.chatLabel",
-                "settings.models.defaults.embeddingLabel",
-                "settings.models.defaults.staleWarning",
+                "settings.models.protocols.openaiCompatible",
+                "settings.models.protocols.anthropic",
+                "settings.models.protocols.ollama",
+                "settings.models.anthropicAuth.label",
+                "settings.models.anthropicAuth.xApiKey",
+                "settings.models.anthropicAuth.bearer",
+                "settings.models.picker.placeholder",
+                "settings.models.picker.emptyPool",
+                "settings.models.picker.unavailable",
+                "settings.models.picker.goToModels",
+                "settings.models.allModels.title",
+                "settings.models.allModels.empty",
                 "settings.models.empty.title",
                 "settings.models.empty.moreCustom",
                 "settings.models.providers.addButton",
+                "settings.models.providers.enabledTag",
+                "settings.models.providers.disabledTag",
                 "settings.models.connection.test",
+                "settings.models.connection.edit",
+                "settings.models.connection.collapse",
+                "settings.models.connection.testListingUnsupported",
                 "settings.models.list.fetchButton",
                 "settings.models.list.manualAddButton",
                 "settings.models.dialogs.addProvider.title",
+                "settings.models.dialogs.addProvider.createOnly",
+                "settings.models.dialogs.addProvider.createAndFetch",
                 "settings.models.dialogs.fetchModels.title",
+                "settings.models.dialogs.fetchModels.listingUnsupportedTitle",
                 "settings.models.dialogs.manualAdd.title",
                 "settings.models.dialogs.editModel.title",
                 "settings.models.dialogs.renameProvider.title",
                 "settings.models.dialogs.deleteProvider.title",
+                "settings.assistant.settingsTitle",
+                "settings.assistant.modelLabel",
+                "settings.assistant.reasoningEffortLabel",
+                "settings.assistant.openModelManagement",
                 "components.model-config.name",
                 "components.model-config.description",
-                "components.model-config.groups.defaults",
                 "components.model-config.groups.providers",
-                "components.model-config.fields.defaults.label",
-                "components.model-config.fields.defaults.chat_model.label",
-                "components.model-config.fields.defaults.embedding_model.label",
                 "components.model-config.fields.providers.label",
                 "components.model-config.fields.providers.api_key.label",
+                "components.model-config.fields.providers.anthropic_auth.label",
+                "components.model-config.fields.providers.preset_id.label",
+                "components.model-config.fields.providers.plan_id.label",
                 "components.model-config.fields.models.name.label",
                 "components.model-config.protocols.openai_compatible",
+                "components.model-config.protocols.anthropic",
                 "components.model-config.protocols.ollama",
+                "components.model-config.anthropic_auth.x_api_key",
+                "components.model-config.anthropic_auth.bearer",
                 "components.model-config.kinds.chat",
                 "components.model-config.kinds.embedding",
                 "components.help-agent-config.fields.model_id.desc",
+                "components.help-agent-config.fields.reasoning_effort.label",
+                "components.help-agent-config.options.reasoning_effort.follow",
                 "components.translator.fields.model_id.desc",
             ]
             .into_iter()
@@ -828,6 +856,20 @@ mod tests {
             "components.model-openai-config.",
             "components.model-ollama-config.",
             "components.model-entry.",
+            "settings.models.defaults.",
+            "components.model-config.fields.defaults.",
+        ];
+        let obsolete_exact = [
+            "settings.models.followDefaultWithModel",
+            "settings.models.followDefaultUnset",
+            "settings.models.list.defaultChatTag",
+            "settings.models.list.defaultEmbeddingTag",
+            "settings.models.list.setDefaultChat",
+            "settings.models.list.setDefaultEmbedding",
+            "settings.models.dialogs.deleteProvider.bodyWithDefaults",
+            "components.model-config.groups.defaults",
+            "components.help-agent-config.actions.list_chat_models.label",
+            "components.translator.actions.listModels.label",
         ];
 
         for lang in SUPPORTED_LANGUAGES {
@@ -841,12 +883,17 @@ mod tests {
                     .unwrap_or_else(|| panic!("语言包 {lang}.json 缺少键: {key}"));
                 assert!(!val.trim().is_empty(), "键 {key} 在 {lang}.json 中不得为空");
             }
-            let follow_tpl = catalog
-                .get("settings.models.followDefaultWithModel")
+            let unavail_tpl = catalog.get("settings.models.picker.unavailable").unwrap();
+            assert!(
+                unavail_tpl.contains("{id}"),
+                "{lang}.json picker.unavailable 必须包含 {{id}} 占位符"
+            );
+            let unsup_tpl = catalog
+                .get("settings.models.connection.testListingUnsupported")
                 .unwrap();
             assert!(
-                follow_tpl.contains("{model}"),
-                "{lang}.json followDefaultWithModel 必须包含 {{model}} 占位符"
+                unsup_tpl.contains("{latency}"),
+                "{lang}.json testListingUnsupported 必须包含 {{latency}} 占位符"
             );
 
             for key in catalog.keys() {
@@ -856,6 +903,12 @@ mod tests {
                         "语言包 {lang}.json 不得再残留旧模型键: {key}"
                     );
                 }
+            }
+            for key in obsolete_exact {
+                assert!(
+                    !catalog.contains_key(key),
+                    "语言包 {lang}.json 不得再残留已移除键: {key}"
+                );
             }
         }
     }

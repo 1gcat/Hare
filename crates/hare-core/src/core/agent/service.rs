@@ -16,7 +16,8 @@ use tokio::sync::{mpsc, watch};
 use crate::core::agent::{
     ask_from_config_stream, AgentAnswer, AgentHistoryStore, AgentPluginSummary, AgentReference,
     AgentStreamEvent, AskRequest, AssistantConversation, AssistantConversationSummary,
-    AssistantHistoryMessage, AssistantMessageRole, ComponentNavigation, ManualHit, SettingsManual,
+    AssistantHistoryMessage, AssistantMessageRole, ComponentNavigation, HelpAgentSettings,
+    ManualHit, SettingsManual,
 };
 use crate::core::config::ConfigManager;
 use crate::core::i18n::I18nManager;
@@ -167,10 +168,16 @@ impl AgentService {
         }
     }
 
-    /// 检查 AI 助手是否已解析到可用模型 ID（`help-agent-config.model_id` 非空，或全局默认 chat 模型有效）。
+    /// 读取并归一化当前 AI 助手设置（`model_id` 与可选 `reasoning_effort`）。
     ///
-    /// 返回：助手单独指定了非空 `model_id`，或留空时全局默认对话模型已激活，返回 `true`；
-    /// 两者皆空或全局默认对应提供商/模型已停用时返回 `false`。
+    /// 返回：供设置页或「问 AI」内部设置抽屉展示的强类型 `HelpAgentSettings`。
+    pub fn configured_settings(&self) -> HelpAgentSettings {
+        super::configured_agent_settings(&self.config)
+    }
+
+    /// 检查 AI 助手是否已绑定模型池中已启用的可用对话模型。
+    ///
+    /// 返回：仅当 `help-agent-config.model_id` 非空且模型池中存在对应 `ModelKind::Chat` 模型时返回 `true`。
     pub fn is_model_configured(&self) -> bool {
         super::configured_agent_model_id(&self.config, self.model_service.as_ref()).is_some()
     }
@@ -548,7 +555,7 @@ mod tests {
     use crate::core::agent::tests::{test_agent_env, MockAgentModelService, MockRoundBehavior};
     use crate::core::agent::{
         AgentAnswer, AgentHistoryStore, AgentReference, AgentStreamEvent, AssistantMessageRole,
-        HELP_AGENT_CONFIG_ID,
+        HelpAgentSettings, HELP_AGENT_CONFIG_ID,
     };
     use crate::core::config::setting_builders::SchemaBuilder;
 
@@ -895,59 +902,23 @@ mod tests {
         }
     }
 
-    /// 验证 `AgentService::is_model_configured()` 支持全局默认 chat 模型回退，并在默认被停用时返回 `false`。
+    /// 验证 `AgentService::is_model_configured()` 与 `configured_settings()` 仅在显式绑定且模型池可用时返回 `true`。
     #[tokio::test]
-    async fn is_model_configured_falls_back_to_global_default_and_respects_disablement() {
-        use crate::core::agent::HelpAgentSettings;
-        use hare_plugin_api::services::model::{
-            ChatCapability, ModelDefaults, ModelInfo, ModelKind,
-        };
+    async fn is_model_configured_requires_explicit_enabled_chat_model() {
+        use crate::builtin_plugin::config::help_agent_config::HelpAgentConfigComponent;
+        use hare_plugin_api::services::model::{ChatCapability, ModelInfo, ModelKind};
 
         let (dir, config, i18n, handle) = test_agent_env().await;
         let store = Arc::new(AgentHistoryStore::open(
             dir.path().join("assistant_history.json"),
         ));
-
-        struct EmptyHelpAgentConfig {
-            core: ComponentCore,
-            model_id: parking_lot::RwLock<String>,
-        }
-        #[async_trait]
-        impl Configurable for EmptyHelpAgentConfig {
-            fn core(&self) -> &ComponentCore {
-                &self.core
-            }
-            fn setting_schema(&self) -> Vec<SettingDefinition> {
-                vec![SchemaBuilder::select("model_id", "Model", "")
-                    .default("")
-                    .build()]
-            }
-            fn get_settings(&self) -> Value {
-                json!({ "model_id": self.model_id.read().clone() })
-            }
-            async fn apply_settings(&self, settings: Value) -> Result<(), ConfigError> {
-                let parsed: HelpAgentSettings = serde_json::from_value(settings)
-                    .map_err(|e| ConfigError::ValidationFailed(e.to_string()))?;
-                *self.model_id.write() = parsed.model_id;
-                Ok(())
-            }
-        }
         config
-            .register(Arc::new(EmptyHelpAgentConfig {
-                core: ComponentCore::new(
-                    HELP_AGENT_CONFIG_ID.to_string(),
-                    "Help Agent".to_string(),
-                    String::new(),
-                    ComponentType::Core,
-                    1,
-                ),
-                model_id: parking_lot::RwLock::new(String::new()),
-            }))
+            .register(Arc::new(HelpAgentConfigComponent::new()))
             .await
             .unwrap();
 
-        let model = Arc::new(MockAgentModelService::new(false, Vec::new()).with_catalog(
-            vec![ModelInfo {
+        let model = Arc::new(MockAgentModelService::new(false, Vec::new()).with_catalog(vec![
+            ModelInfo {
                 model_id: "deepseek/deepseek-chat".to_string(),
                 name: "deepseek-chat".to_string(),
                 kind: ModelKind::Chat {
@@ -958,35 +929,42 @@ mod tests {
                 },
                 provider: "deepseek".to_string(),
                 provider_name: "DeepSeek".to_string(),
-            }],
-            ModelDefaults {
-                chat_model: Some("deepseek/deepseek-chat".to_string()),
-                embedding_model: None,
             },
-        ));
+        ]));
         let service = AgentService::new(store, model.clone(), config.clone(), i18n, handle);
 
-        // 1. 助手 model_id 为空 + 全局默认有效 -> true
-        assert!(
-            service.is_model_configured(),
-            "存在可用全局默认 chat 模型时 is_model_configured() 应返回 true"
-        );
-
-        // 2. 全局默认被禁用/清除 (defaults.chat_model = None) + 助手 model_id 为空 -> false
-        model.set_defaults(ModelDefaults::default());
+        // 1. 助手 model_id 为空 -> 不再回退全局默认，返回 false
         assert!(
             !service.is_model_configured(),
-            "全局默认已停用且助手未单独指定模型时应返回 false"
+            "未选择助手模型时 is_model_configured() 应返回 false"
         );
+        assert_eq!(service.configured_settings(), HelpAgentSettings::default());
 
-        // 3. 单独指定模型覆盖 -> true
+        // 2. 显式绑定已启用模型与思考深度 -> true 且 configured_settings() 准确返回
         config
             .apply_settings(
                 HELP_AGENT_CONFIG_ID,
-                json!({ "model_id": "deepseek/deepseek-chat" }),
+                json!({
+                    "model_id": "deepseek/deepseek-chat",
+                    "reasoning_effort": "low"
+                }),
             )
             .await
             .unwrap();
         assert!(service.is_model_configured());
+        assert_eq!(
+            service.configured_settings(),
+            HelpAgentSettings {
+                model_id: "deepseek/deepseek-chat".to_string(),
+                reasoning_effort: Some("low".to_string()),
+            }
+        );
+
+        // 3. 所选模型在模型池中被停用/删除 -> false
+        model.set_models(Vec::new());
+        assert!(
+            !service.is_model_configured(),
+            "已绑定模型从模型池移除后 is_model_configured() 应返回 false"
+        );
     }
 }

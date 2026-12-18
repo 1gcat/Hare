@@ -447,6 +447,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 .map(finish_reason_str),
             usage,
             tool_calls,
+            thinking_blocks: Vec::new(),
         })
     }
 
@@ -539,12 +540,14 @@ mod tests {
                     arguments: r#"{"component_id":"demo"}"#.to_string(),
                 }],
                 tool_call_id: None,
+                thinking_blocks: Vec::new(),
             },
             ModelChatMessage {
                 role: ModelChatRole::Tool,
                 content: "结果".to_string(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("call-1".to_string()),
+                thinking_blocks: Vec::new(),
             },
         ];
         let mapped = to_openai_messages(&messages).unwrap();

@@ -316,6 +316,7 @@ impl ModelProvider for OllamaProvider {
             finish_reason: None,
             usage: None,
             tool_calls: map_tool_calls(resp.message.tool_calls),
+            thinking_blocks: Vec::new(),
         })
     }
 
@@ -440,12 +441,14 @@ mod tests {
                         arguments: r#"{"component_id":"demo"}"#.to_string(),
                     }],
                     tool_call_id: None,
+                    thinking_blocks: Vec::new(),
                 },
                 ModelChatMessage {
                     role: ModelChatRole::Tool,
                     content: "结果".to_string(),
                     tool_calls: Vec::new(),
                     tool_call_id: Some("call-1".to_string()),
+                    thinking_blocks: Vec::new(),
                 },
             ],
             temperature: None,
@@ -520,6 +523,7 @@ mod tests {
                     },
                 },
             ],
+            ..Default::default()
         });
 
         let models = provider.list_models().await.unwrap();
@@ -614,6 +618,7 @@ mod tests {
                 content: "a".repeat(5000),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                thinking_blocks: Vec::new(),
             }],
             temperature: None,
             max_tokens: None,
@@ -640,6 +645,7 @@ mod tests {
                 content: "abc".to_string(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                thinking_blocks: Vec::new(),
             }],
             ..request
         };

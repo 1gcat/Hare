@@ -249,7 +249,16 @@
       "timeMinutesAgo": "{n}m ago",
       "timeHoursAgo": "{n}h ago",
       "timeYesterday": "Yesterday",
-      "timeDate": "{month}-{day}"
+      "timeDate": "{month}-{day}",
+      "settingsTitle": "Ask AI Settings",
+      "settingsButton": "Ask AI settings",
+      "modelLabel": "Chat model",
+      "reasoningEffortLabel": "Reasoning effort",
+      "reasoningEffortHint": "Applies only to models with Reasoning enabled; “Follow model” uses the model’s configured level",
+      "openModelManagement": "Open Model Management →",
+      "modelUnset": "Select model…",
+      "modelUnavailable": "Model unavailable",
+      "noModelPoolHint": "No enabled chat models in the model pool yet. Add and enable one in Model Management."
     },
     "sidebar": {
       "general": "General Settings",
@@ -269,42 +278,77 @@
       "saving": "Saving…",
       "saved": "Saved",
       "saveFailedTitle": "Couldn’t save model settings",
-      "followDefaultWithModel": "Follow global default ({model})",
-      "followDefaultUnset": "Follow global default (not set)",
       "presets": {
+        "opencode": "OpenCode",
+        "dashscope": "Alibaba DashScope",
+        "xiaomi": "Xiaomi MiMo",
+        "zhipu": "Zhipu AI",
+        "moonshot": "Moonshot (Kimi)",
+        "volcengine": "Volcengine Ark",
+        "minimax": "MiniMax",
         "openai": "OpenAI",
+        "anthropic": "Anthropic",
         "deepseek": "DeepSeek",
         "openrouter": "OpenRouter",
         "siliconflow": "SiliconFlow",
-        "zhipu": "Zhipu AI",
-        "dashscope": "Alibaba DashScope",
-        "moonshot": "Moonshot (Kimi)",
-        "lmstudio": "LM Studio",
-        "ollama": "Ollama"
+        "ollama": "Ollama",
+        "lmstudio": "LM Studio"
+      },
+      "plans": {
+        "opencodeApi": "Console API (Pay-as-you-go)",
+        "opencodeGo": "Go Plan",
+        "standardApi": "Standard API (Pay-as-you-go)",
+        "tokenPlan": "Token Plan",
+        "codingPlan": "Coding Plan",
+        "kimiCode": "Kimi Code (Coding Plan)",
+        "minimaxCn": "China Mainland API",
+        "minimaxIntl": "International API",
+        "local": "Local server"
+      },
+      "badges": {
+        "api": "API",
+        "go": "Go",
+        "tokenPlan": "Token Plan",
+        "codingPlan": "Coding Plan",
+        "cn": "CN",
+        "intl": "Intl"
       },
       "protocols": {
         "openaiCompatible": "OpenAI-compatible",
+        "anthropic": "Anthropic",
         "ollama": "Ollama"
       },
-      "defaults": {
-        "title": "Global defaults",
-        "chatLabel": "Default chat model",
-        "embeddingLabel": "Default embedding model",
-        "unset": "Not set",
-        "unavailableTag": "Unavailable",
-        "unavailableSuffix": " (unavailable)",
-        "staleWarning": "The selected default model or its provider is disabled, so consumers cannot use it.",
-        "clear": "Clear",
-        "noModelsHint": "Add and enable a model to set a default"
+      "anthropicAuth": {
+        "label": "Authentication",
+        "xApiKey": "x-api-key (Standard)",
+        "bearer": "Bearer Token"
+      },
+      "picker": {
+        "placeholder": "Select model…",
+        "emptyPool": "No available models in pool",
+        "unavailable": "Model unavailable ({id})",
+        "clear": "Clear selection",
+        "goToModels": "Open Model Management…",
+        "searchPlaceholder": "Search models or providers…"
+      },
+      "allModels": {
+        "title": "All Models",
+        "subtitle": "All enabled models can be selected directly by Ask AI, Translate, and third-party plugins",
+        "summary": "{count} enabled models",
+        "empty": "No enabled models in the pool yet. Add a provider and enable a model first.",
+        "noMatches": "No matching models",
+        "providerColumn": "Provider",
+        "goToProvider": "Open provider"
       },
       "empty": {
         "title": "No model providers yet",
-        "desc": "Pick a preset provider to get started, or add a custom OpenAI-compatible or Ollama endpoint.",
+        "desc": "Pick a vendor and plan to get started, or add a custom OpenAI-compatible, Anthropic, or Ollama endpoint.",
         "moreCustom": "More / Custom…"
       },
       "providers": {
         "filterPlaceholder": "Filter providers…",
         "noMatches": "No matching providers",
+        "enabledTag": "Enabled",
         "disabledTag": "Disabled",
         "summary": "{protocol} · {enabled}/{total}",
         "summaryDisabled": "{protocol} · Disabled",
@@ -315,14 +359,18 @@
         "rename": "Rename…",
         "resetUrl": "Reset preset URL",
         "delete": "Delete provider…",
-        "selectPrompt": "Select a provider from the list to configure it",
+        "selectPrompt": "Select “All Models” or a provider from the sidebar",
         "moreActions": "More actions"
       },
       "detail": {
-        "disabledBanner": "This provider is disabled. Its models are hidden from defaults and consumers until re-enabled."
+        "disabledBanner": "This provider is disabled. Its models are hidden from the model pool and consumers until re-enabled."
       },
       "connection": {
         "title": "Connection",
+        "edit": "Edit connection",
+        "collapse": "Done editing",
+        "keyConfigured": "Key configured",
+        "keyNotSet": "No API key",
         "baseUrlLabel": "API URL",
         "ollamaUrlLabel": "Server URL",
         "baseUrlPlaceholder": "https://api.example.com/v1",
@@ -332,6 +380,7 @@
         "test": "Test connection",
         "testing": "Testing…",
         "testSuccess": "Connected · {count} models · {latency} ms",
+        "testListingUnsupported": "Endpoint reachable (model listing unsupported) · {latency} ms",
         "testFailed": "Connection failed: {error}"
       },
       "list": {
@@ -344,13 +393,9 @@
         "manualAddButton": "Add manually…",
         "empty": "No models yet. Fetch from the server or add one manually.",
         "noMatches": "No matching models",
-        "defaultChatTag": "Default chat",
-        "defaultEmbeddingTag": "Default embedding",
-        "setDefaultChat": "Set as default chat",
-        "setDefaultEmbedding": "Set as default embedding",
         "editAction": "Edit model…",
         "editTooltip": "Edit model settings",
-        "removeAction": "Remove",
+        "removeAction": "Remove model",
         "moreActions": "More actions",
         "enableToggle": "Enable model",
         "dimensionsShort": "{dimensions}d"
@@ -381,14 +426,20 @@
         "add": "Add",
         "addProvider": {
           "title": "Add model provider",
-          "presetsLabel": "Choose a preset or custom protocol",
+          "presetsLabel": "Choose a vendor",
+          "planLabel": "Choose a plan / endpoint",
           "customOpenAi": "Custom OpenAI-compatible",
+          "customAnthropic": "Custom Anthropic",
           "customOllama": "Custom Ollama",
           "nameLabel": "Display name",
           "namePlaceholder": "e.g. DeepSeek, Internal Proxy",
           "protocolLabel": "Protocol",
           "baseUrlLabel": "Base URL",
           "baseUrlPlaceholder": "https://api.example.com/v1",
+          "apiKeyLabel": "API Key (optional)",
+          "apiKeyPlaceholder": "Can also be entered after creating",
+          "createOnly": "Create only",
+          "createAndFetch": "Create & fetch models…",
           "nameRequired": "Enter a provider name.",
           "urlInvalid": "Enter a valid URL starting with http:// or https://."
         },
@@ -397,6 +448,11 @@
           "loading": "Fetching available models…",
           "retry": "Retry",
           "failed": "Couldn’t fetch models: {error}",
+          "listingUnsupportedTitle": "This endpoint does not support listing models",
+          "listingUnsupportedDesc": "Pick from recommended models below, or add a model ID manually.",
+          "listingUnsupportedNoSuggestions": "This endpoint does not support listing models. Add a model ID manually instead.",
+          "recommendedBadge": "Recommended",
+          "switchToManual": "Add manually…",
           "empty": "No models were returned by this endpoint.",
           "searchPlaceholder": "Search models…",
           "selectAll": "Select all",
@@ -409,7 +465,7 @@
         "manualAdd": {
           "title": "Add model manually",
           "idLabel": "Model ID",
-          "idPlaceholder": "e.g. deepseek-chat, anthropic/claude-3.5-sonnet",
+          "idPlaceholder": "e.g. deepseek-chat, claude-sonnet-5-5",
           "displayNameLabel": "Display name (optional)",
           "displayNamePlaceholder": "Leave blank to use the model ID",
           "kindLabel": "Model kind",
@@ -441,6 +497,7 @@
           "contextLengthLabel": "Context window",
           "contextLengthUnset": "Not fetched (populated from Ollama metadata)",
           "resetDefaults": "Reset parameters",
+          "removeModel": "Remove model",
           "invalidTemperature": "Temperature must be a number between 0 and 2.",
           "invalidMaxTokens": "Max output tokens must be an integer ≥ 1.",
           "invalidTopP": "Top-p must be a number between 0 and 1.",
@@ -454,7 +511,6 @@
         "deleteProvider": {
           "title": "Delete “{name}”?",
           "bodyBase": "This removes the provider and its {count} model configurations. This cannot be undone.",
-          "bodyWithDefaults": "This removes the provider, its {count} model configurations, and clears affected global defaults ({slots}). This cannot be undone.",
           "confirm": "Delete"
         }
       }
@@ -1255,27 +1311,14 @@
     },
     "model-config": {
       "name": "Model Management",
-      "description": "Configure global default models and multiple OpenAI-compatible or Ollama model providers",
+      "description": "Manage OpenAI-compatible, Anthropic, and Ollama model providers and the shared model pool",
       "groups": {
-        "defaults": "Global defaults",
         "providers": "Model providers"
       },
       "fields": {
-        "defaults": {
-          "label": "Global defaults",
-          "desc": "Default chat and embedding models used by plugins and features without a dedicated override",
-          "chat_model": {
-            "label": "Default chat model",
-            "desc": "Global default chat model ID (provider_id/model_name; empty means unset)"
-          },
-          "embedding_model": {
-            "label": "Default embedding model",
-            "desc": "Global default embedding model ID (provider_id/model_name; empty means unset)"
-          }
-        },
         "providers": {
           "label": "Providers",
-          "desc": "Configured OpenAI-compatible and Ollama service instances and their managed models",
+          "desc": "Configured OpenAI-compatible, Anthropic, and Ollama service instances and their managed models",
           "id": {
             "label": "Provider ID",
             "desc": "Stable unique identifier (lowercase ASCII letters, digits, _ or -; used as the global model ID prefix)"
@@ -1286,15 +1329,27 @@
           },
           "protocol": {
             "label": "Protocol",
-            "desc": "API protocol used by this provider (OpenAI-compatible or native Ollama)"
+            "desc": "API protocol used by this provider (OpenAI-compatible, native Anthropic, or native Ollama)"
           },
           "base_url": {
             "label": "Base URL",
-            "desc": "Service root URL (include the version path such as /v1 for OpenAI-compatible endpoints)"
+            "desc": "Service root URL (include version path such as /v1 for OpenAI-compatible endpoints)"
           },
           "api_key": {
             "label": "API Key",
             "desc": "Authentication key (sensitive field; leave empty for Ollama or local keyless servers)"
+          },
+          "preset_id": {
+            "label": "Vendor preset ID",
+            "desc": "Vendor preset identifier selected when creating this provider"
+          },
+          "plan_id": {
+            "label": "Plan preset ID",
+            "desc": "Plan or regional endpoint identifier selected when creating this provider"
+          },
+          "anthropic_auth": {
+            "label": "Anthropic authentication",
+            "desc": "Authentication header mode for Anthropic endpoints (x-api-key or Authorization: Bearer)"
           },
           "enabled": {
             "label": "Enabled",
@@ -1308,7 +1363,7 @@
         "models": {
           "name": {
             "label": "Model ID",
-            "desc": "Model identifier recognized by the provider, e.g. deepseek-chat or anthropic/claude-3.5-sonnet"
+            "desc": "Model identifier recognized by the provider, e.g. deepseek-chat or claude-sonnet-5-5"
           },
           "display_name": {
             "label": "Display name",
@@ -1320,7 +1375,7 @@
           },
           "enabled": {
             "label": "Enabled",
-            "desc": "Disabling hides the model from consumers while keeping tuned parameters"
+            "desc": "Disabling hides the model from the pool while keeping tuned parameters"
           },
           "temperature": {
             "label": "Temperature",
@@ -1362,7 +1417,12 @@
       },
       "protocols": {
         "openai_compatible": "OpenAI-compatible",
+        "anthropic": "Anthropic",
         "ollama": "Ollama"
+      },
+      "anthropic_auth": {
+        "x_api_key": "x-api-key (Standard)",
+        "bearer": "Bearer Token"
       },
       "kinds": {
         "chat": "Chat",
@@ -1394,14 +1454,21 @@
       "fields": {
         "model_id": {
           "label": "Assistant model",
-          "desc": "Chat model used by the AI assistant; leave empty to follow the global default chat model in Model Management",
-          "note": "The selected model must support tool calling; if neither a global default nor an override is active, the assistant is unavailable"
+          "desc": "Select a chat model from the model pool for Ask AI",
+          "note": "The selected model must support tool calling; switch or configure it anytime inside Ask AI"
+        },
+        "reasoning_effort": {
+          "label": "Reasoning effort",
+          "desc": "Optional reasoning depth override for Ask AI; leave empty to follow the model’s configured level"
         }
       },
-      "actions": {
-        "list_chat_models": {
-          "label": "Refresh model list",
-          "description": "Re-read the selectable chat models from the host model list"
+      "options": {
+        "reasoning_effort": {
+          "follow": "Follow model",
+          "none": "None",
+          "low": "Low",
+          "medium": "Medium",
+          "high": "High"
         }
       }
     },
@@ -2059,8 +2126,8 @@
         },
         "model_id": {
           "label": "Translation model",
-          "desc": "Chat model used for translation; leave empty to follow the global default chat model in Model Management",
-          "note": "Configure a global default in Model Management, or pick a dedicated model here"
+          "desc": "Select a chat model from the model pool for translation",
+          "note": "Add and enable a chat model in Model Management first, then select it here"
         }
       },
       "options": {
@@ -2075,12 +2142,6 @@
       "trigger": {
         "label": "Translate text",
         "desc": "Send the input text to the translator panel"
-      },
-      "actions": {
-        "listModels": {
-          "label": "Refresh model list",
-          "desc": "Retrieves the chat models configured in the host through the plugin handle"
-        }
       }
     },
     "calculator": {

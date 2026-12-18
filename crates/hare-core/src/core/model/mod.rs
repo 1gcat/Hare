@@ -1,8 +1,9 @@
 //! 宿主模型管理核心：聚合模型提供方，按 model_id 前缀路由调用。
 //!
-//! 内置提供方（OpenAI 兼容 / Ollama）由连接配置构建；未来第三方插件提供方
-//! 仍通过公共 `ModelProvider` SPI 接入。调用方经 `ModelService` 使用聚合模型目录。
+//! 内置提供方（OpenAI 兼容 / Anthropic / Ollama）由连接配置构建；未来第三方插件提供方
+//! 仍通过公共 `ModelProvider` SPI 接入。调用方经 `ModelService` 使用聚合模型池。
 
+mod anthropic_provider;
 mod compose;
 mod discovery;
 mod embedding_cache;
@@ -13,31 +14,31 @@ mod presets;
 mod settings;
 
 pub use discovery::{
-    fetch_remote_models, is_embedding_model_id, test_provider_connection, ConnectionTestResult,
-    DiscoveredModel, DiscoveredModelKind,
+    fetch_remote_models, is_embedding_model_id, test_provider_connection, ConnectionTestOutcome,
+    ConnectionTestResult, DiscoveredModel, DiscoveredModelKind, FetchModelsError,
 };
 pub use embedding_cache::EmbeddingCache;
 pub use presets::{
-    builtin_presets, find_preset, generate_provider_id, is_valid_provider_id, ProviderPreset,
+    builtin_vendors, default_provider_id_base, find_endpoint, find_plan, find_vendor,
+    generate_provider_id, is_valid_provider_id, PlanPreset, ProtocolEndpoint, VendorCategory,
+    VendorPreset,
 };
 pub use settings::{
-    validate_model_config_settings, ChatModelConfig, EmbeddingModelConfig, ModelConfigSettings,
-    ModelDefaultsSettings, ModelEntryConfig, ProviderConfig, ProviderProtocol, MODEL_CONFIG_ID,
+    validate_model_config_settings, AnthropicAuthMode, ChatModelConfig, EmbeddingModelConfig,
+    ModelConfigSettings, ModelEntryConfig, ProviderConfig, ProviderProtocol, MODEL_CONFIG_ID,
 };
 
 use self::compose::require_embedding_capability;
 use crate::core::config::{ConfigEvent, ConfigManager};
-use crate::core::i18n::I18nManager;
 use async_trait::async_trait;
 use hare_plugin_api::services::model::{
-    EmbeddingCapability, EmbeddingTemplateArgs, ModelChatRequest, ModelChatResponse, ModelDefaults,
+    EmbeddingCapability, EmbeddingTemplateArgs, ModelChatRequest, ModelChatResponse,
     ModelEmbeddingRequest, ModelEmbeddingResponse, ModelError, ModelInfo, ModelKind, ModelProvider,
     ModelService, ModelSimilarity, ModelSimilarityRequest, ModelSimilarityResponse,
     ModelStreamChunk,
 };
 use parking_lot::RwLock;
 use rayon::prelude::*;
-use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -61,77 +62,9 @@ pub fn format_model_option_label(info: &ModelInfo) -> String {
     }
 }
 
-/// 构造消费方「跟随全局默认」首选项的本地化展示文案。
-///
-/// 当全局默认对话模型已激活时返回 `"跟随全局默认（{provider_display} · {name}）"`；
-/// 未设置或对应提供商/模型已停用时返回 `"跟随全局默认（未设置）"`。
-/// 参数：`i18n` - 后端翻译管理器；`default_model` - 当前生效的全局默认对话模型元数据。
-/// 返回：本地化后的首选项显示文案。
-pub fn format_default_follow_label(
-    i18n: &I18nManager,
-    default_model: Option<&ModelInfo>,
-) -> String {
-    let lang = i18n.current_language();
-    match default_model {
-        Some(info) => {
-            let label = format_model_option_label(info);
-            i18n.t_args(
-                &lang,
-                "settings.models.followDefaultWithModel",
-                &[("model", &label)],
-            )
-        }
-        None => i18n.t(&lang, "settings.models.followDefaultUnset"),
-    }
-}
-
-/// 聊天模型下拉选项投影 —— 供 `help-agent-config` 与 `translator` 动态下拉动作复用。
-///
-/// 仅包含展示名 `name` 与全局模型 ID `modelId`（`""` 表示跟随全局默认对话模型）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ChatModelSelectOption {
-    /// 面向用户展示的模型选项文本（首项为跟随全局默认提示，其余为 `{provider_display} · {name}`）。
-    #[serde(rename = "name")]
-    pub name: String,
-    /// 全局模型 ID（`provider/model`；空串表示跟随全局默认对话模型）。
-    #[serde(rename = "modelId")]
-    pub model_id: String,
-}
-
-/// 从聚合模型清单与全局默认配置构造带首项「跟随全局默认」和提供商标签的聊天模型选项列表。
-///
-/// 仅保留 `ModelKind::Chat` 模型，过滤 embedding 模型；首项恒为 `modelId: ""` 的跟随全局默认项。
-/// 参数：`models` - 宿主模型清单；`defaults` - 当前生效的全局默认模型；`i18n` - 后端翻译管理器。
-/// 返回：按「跟随全局默认 + 可选聊天模型」排序的 `Vec<ChatModelSelectOption>`。
-pub fn build_chat_model_options(
-    models: Vec<ModelInfo>,
-    defaults: &ModelDefaults,
-    i18n: &I18nManager,
-) -> Vec<ChatModelSelectOption> {
-    let default_chat = defaults.chat_model.as_deref().and_then(|default_id| {
-        models
-            .iter()
-            .find(|m| m.model_id == default_id && matches!(m.kind, ModelKind::Chat { .. }))
-    });
-    let mut options = Vec::with_capacity(models.len() + 1);
-    options.push(ChatModelSelectOption {
-        name: format_default_follow_label(i18n, default_chat),
-        model_id: String::new(),
-    });
-    for info in models {
-        if matches!(info.kind, ModelKind::Chat { .. }) {
-            options.push(ChatModelSelectOption {
-                name: format_model_option_label(&info),
-                model_id: info.model_id,
-            });
-        }
-    }
-    options
-}
-
 /// 将单个提供商配置中已启用的模型条目投影为统一 `ModelInfo` 清单。
 ///
-/// 供 `OpenAiCompatibleProvider` 与 `OllamaProvider` 复用：
+/// 供 `OpenAiCompatibleProvider`、`AnthropicProvider` 与 `OllamaProvider` 复用：
 /// 跳过禁用条目与空白模型 ID，按 `{provider_id}/{model_name}` 组装全局标识（保留模型名内嵌 `/`）。
 /// 参数：`config` - 提供商实例配置。
 /// 返回：该提供商下处于启用状态的 `ModelInfo` 列表。
@@ -168,40 +101,7 @@ pub(super) fn list_configured_models(config: &ProviderConfig) -> Vec<ModelInfo> 
     models
 }
 
-/// 根据配置的默认模型 ID 与当前代次活跃模型清单解析有效全局默认模型。
-///
-/// 仅当目标模型存在于 `models` 且 `ModelKind` 匹配（chat / embedding）时返回 `Some(...)`；
-/// 当对应提供商或模型被禁用/删除时自动回落为 `None`，保留持久化配置供重新启用后恢复。
-/// 参数：`configured` - 持久化的全局默认模型 ID；`models` - 当前代次活跃模型元数据切片。
-/// 返回：解析后的 `ModelDefaults`。
-fn resolve_defaults(configured: &ModelDefaultsSettings, models: &[ModelInfo]) -> ModelDefaults {
-    let chat_id = configured.chat_model.trim();
-    let chat_model = (!chat_id.is_empty())
-        .then(|| {
-            models
-                .iter()
-                .find(|m| m.model_id == chat_id && matches!(m.kind, ModelKind::Chat { .. }))
-                .map(|m| m.model_id.clone())
-        })
-        .flatten();
-    let embedding_id = configured.embedding_model.trim();
-    let embedding_model = (!embedding_id.is_empty())
-        .then(|| {
-            models
-                .iter()
-                .find(|m| {
-                    m.model_id == embedding_id && matches!(m.kind, ModelKind::Embedding { .. })
-                })
-                .map(|m| m.model_id.clone())
-        })
-        .flatten();
-    ModelDefaults {
-        chat_model,
-        embedding_model,
-    }
-}
-
-/// 模型目录不可变快照：保证同一代次的提供方集合、模型清单与全局默认解析始终匹配。
+/// 模型目录不可变快照：保证同一代次的提供方集合与模型清单始终匹配。
 ///
 /// 仅限本文件内 `ModelManager` 使用；刷新拉取完成后整块替换，
 /// 读取与请求路由单次获取 `Arc` 句柄即可避免刷新期跨代撕裂。
@@ -211,8 +111,6 @@ struct ModelCatalogSnapshot {
     providers: HashMap<String, Arc<dyn ModelProvider>>,
     /// 当前代次内从上述提供方聚合得到的模型元数据列表。
     models: Vec<ModelInfo>,
-    /// 当前代次内解析有效的全局默认模型（已禁用或类型不匹配的默认值映射为 `None`）。
-    defaults: ModelDefaults,
 }
 
 impl ModelCatalogSnapshot {
@@ -243,15 +141,13 @@ impl ModelCatalogSnapshot {
     }
 }
 
-/// 模型管理器：聚合多实例内置提供方与插件提供方，按 model_id 前缀路由调用并解析全局默认模型。
+/// 模型管理器：聚合多实例内置提供方与插件提供方，按 model_id 前缀路由调用。
 pub struct ModelManager {
     /// 已注册提供方的待生效映射（由注册/解注册/内置提供方重建写入，刷新提交时切入 `catalog`）。
     registered_providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     /// 上一次由 `model-config` 写入的内置提供商 ID 集合（用于重载时清除已禁用或已删除的内置提供方，不误删第三方插件）。
     builtin_provider_ids: RwLock<HashSet<String>>,
-    /// 从 `model-config` 同步的全局默认模型 ID 配置（在 `refresh_locked` 中结合活跃模型列表解析为 `ModelDefaults`）。
-    configured_defaults: RwLock<ModelDefaultsSettings>,
-    /// 对外读路径使用的不可变目录快照（经短写锁整块替换，保证提供方、模型清单与默认模型同代一致）。
+    /// 对外读路径使用的不可变目录快照（经短写锁整块替换，保证提供方与模型清单同代一致）。
     catalog: RwLock<Arc<ModelCatalogSnapshot>>,
     /// 串行化异步刷新周期，防止并发配置变更导致的旧刷新覆盖新快照。
     refresh_lock: tokio::sync::Mutex<()>,
@@ -271,7 +167,6 @@ impl ModelManager {
         Self {
             registered_providers: RwLock::new(HashMap::new()),
             builtin_provider_ids: RwLock::new(HashSet::new()),
-            configured_defaults: RwLock::new(ModelDefaultsSettings::default()),
             catalog: RwLock::new(Arc::new(ModelCatalogSnapshot::default())),
             refresh_lock: tokio::sync::Mutex::new(()),
             cache: RwLock::new(None),
@@ -302,31 +197,35 @@ impl ModelManager {
 
     /// 探测指定模型服务配置端点的连通性与可用模型数量（委托给 `discovery` 模块）。
     ///
-    /// 参数：`protocol` - 接入协议类型；`base_url` - 服务根地址；`api_key` - 认证密钥（Ollama 忽略）。
+    /// 参数：`protocol` - 接入协议类型；`base_url` - 服务根地址；`api_key` - 认证密钥（Ollama 忽略）；
+    ///       `anthropic_auth` - Anthropic 协议鉴权头模式。
     /// 返回：成功返回 `ConnectionTestResult`；网络/鉴权/格式异常返回可读中文错误说明。
     pub async fn test_provider_connection(
         &self,
         protocol: ProviderProtocol,
         base_url: &str,
         api_key: &str,
+        anthropic_auth: AnthropicAuthMode,
     ) -> Result<ConnectionTestResult, String> {
-        discovery::test_provider_connection(protocol, base_url, api_key).await
+        discovery::test_provider_connection(protocol, base_url, api_key, anthropic_auth).await
     }
 
     /// 从远端模型服务拉取可选模型清单并补全建议类型与元数据（委托给 `discovery` 模块）。
     ///
-    /// 参数：`protocol` - 接入协议类型；`base_url` - 服务根地址；`api_key` - 认证密钥（Ollama 忽略）。
-    /// 返回：去重升序排列的 `Vec<DiscoveredModel>`；请求或解析失败返回可读中文错误说明。
+    /// 参数：`protocol` - 接入协议类型；`base_url` - 服务根地址；`api_key` - 认证密钥（Ollama 忽略）；
+    ///       `anthropic_auth` - Anthropic 协议鉴权头模式。
+    /// 返回：去重升序排列的 `Vec<DiscoveredModel>`；端点不开放 `/models` 返回 `ListingUnsupported`，其余异常返回 `Failed`。
     pub async fn fetch_remote_models(
         &self,
         protocol: ProviderProtocol,
         base_url: &str,
         api_key: &str,
-    ) -> Result<Vec<DiscoveredModel>, String> {
-        discovery::fetch_remote_models(protocol, base_url, api_key).await
+        anthropic_auth: AnthropicAuthMode,
+    ) -> Result<Vec<DiscoveredModel>, FetchModelsError> {
+        discovery::fetch_remote_models(protocol, base_url, api_key, anthropic_auth).await
     }
 
-    /// 按 ConfigManager 当前 `model-config` 配置重建全部启用的内置提供方并同步默认配置。
+    /// 按 ConfigManager 当前 `model-config` 配置重建全部启用的内置提供方。
     ///
     /// 参数：`cm` - 配置管理器。
     /// 返回：无；先摘除上一代不再启用或已删除的内置提供方 ID（保留第三方插件提供方），再注册当前启用的内置提供方。
@@ -349,16 +248,14 @@ impl ModelManager {
                 guard.insert(provider.provider_id(), provider);
             }
         }
-        *self.configured_defaults.write() = settings.defaults;
     }
 
     /// 并发拉取指定提供方映射的全部模型清单（单提供方 30s 超时）并构造新快照。
     ///
-    /// 参数：`providers` - 待查询的提供方快照映射；`configured_defaults` - 持久化的全局默认模型配置。
-    /// 返回：包含同一批提供方、模型清单及已解析默认模型的 `ModelCatalogSnapshot`。
+    /// 参数：`providers` - 待查询的提供方快照映射。
+    /// 返回：包含同一批提供方与模型清单的 `ModelCatalogSnapshot`。
     async fn fetch_snapshot(
         providers: HashMap<String, Arc<dyn ModelProvider>>,
-        configured_defaults: &ModelDefaultsSettings,
     ) -> ModelCatalogSnapshot {
         let provider_list: Vec<Arc<dyn ModelProvider>> = providers.values().cloned().collect();
         let all: Vec<Vec<ModelInfo>> =
@@ -382,19 +279,13 @@ impl ModelManager {
             }))
             .await;
         let models: Vec<ModelInfo> = all.into_iter().flatten().collect();
-        let defaults = resolve_defaults(configured_defaults, &models);
-        ModelCatalogSnapshot {
-            providers,
-            models,
-            defaults,
-        }
+        ModelCatalogSnapshot { providers, models }
     }
 
-    /// 持 `refresh_lock` 期间读取待生效提供方映射与默认配置、并发拉取清单并原子替换目录快照。
+    /// 持 `refresh_lock` 期间读取待生效提供方映射、并发拉取清单并原子替换目录快照。
     async fn refresh_locked(&self) {
         let providers = self.registered_providers.read().clone();
-        let configured_defaults = self.configured_defaults.read().clone();
-        let snapshot = Self::fetch_snapshot(providers, &configured_defaults).await;
+        let snapshot = Self::fetch_snapshot(providers).await;
         *self.catalog.write() = Arc::new(snapshot);
     }
 
@@ -468,6 +359,9 @@ fn build_builtin_providers(providers: &[ProviderConfig]) -> Vec<Arc<dyn ModelPro
             ProviderProtocol::OpenAiCompatible => Arc::new(
                 openai_compatible_provider::OpenAiCompatibleProvider::new(cloned),
             ),
+            ProviderProtocol::Anthropic => {
+                Arc::new(anthropic_provider::AnthropicProvider::new(cloned))
+            }
             ProviderProtocol::Ollama => Arc::new(ollama_provider::OllamaProvider::new(cloned)),
         };
         out.push(instance);
@@ -483,10 +377,6 @@ impl ModelService for ModelManager {
 
     fn model_info(&self, model_id: &str) -> Option<ModelInfo> {
         self.snapshot().model_info(model_id).cloned()
-    }
-
-    fn default_models(&self) -> ModelDefaults {
-        self.snapshot().defaults.clone()
     }
 
     async fn chat(&self, req: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
@@ -873,6 +763,7 @@ mod tests {
                     total_tokens: 3,
                 }),
                 tool_calls: Vec::new(),
+                thinking_blocks: Vec::new(),
             }),
             embedding_result: Err(ModelError::NotSupported),
             chat_calls: calls.clone(),
@@ -914,6 +805,7 @@ mod tests {
                 finish_reason: None,
                 usage: None,
                 tool_calls: Vec::new(),
+                thinking_blocks: Vec::new(),
             }),
             embedding_result: Err(ModelError::NotSupported),
             chat_calls: Arc::new(Default::default()),
@@ -1157,6 +1049,7 @@ mod tests {
                 finish_reason: Some("stop".to_string()),
                 usage: None,
                 tool_calls: Vec::new(),
+                thinking_blocks: Vec::new(),
             })
         }
 
@@ -1483,10 +1376,9 @@ mod tests {
         assert!(registry.model_info("custom/p1:m1").is_none());
     }
 
-    /// 验证内置提供方重载清理失效内置实例、保留第三方插件提供方并解析/恢复全局默认模型。
+    /// 验证内置提供方重载清理失效内置实例（含 Anthropic 协议）、并保留第三方插件提供方。
     #[tokio::test]
-    async fn reload_builtin_providers_replaces_stale_builtins_preserves_third_party_and_resolves_defaults(
-    ) {
+    async fn reload_builtin_providers_replaces_stale_builtins_and_preserves_third_party() {
         let dir = tempfile::tempdir().unwrap();
         let cm = ConfigManager::new(dir.path().to_path_buf());
         let component = Arc::new(ModelConfigComponent::new());
@@ -1510,10 +1402,6 @@ mod tests {
         }));
 
         let initial_settings = ModelConfigSettings {
-            defaults: ModelDefaultsSettings {
-                chat_model: "deepseek/deepseek-chat".to_string(),
-                embedding_model: "ollama/qwen3-embedding:0.6b".to_string(),
-            },
             providers: vec![
                 ProviderConfig {
                     id: "deepseek".to_string(),
@@ -1523,15 +1411,19 @@ mod tests {
                     api_key: "sk-1".to_string(),
                     enabled: true,
                     models: vec![ModelEntryConfig::chat("deepseek-chat")],
+                    ..Default::default()
                 },
                 ProviderConfig {
-                    id: "ollama".to_string(),
-                    name: "Ollama".to_string(),
-                    protocol: ProviderProtocol::Ollama,
-                    base_url: "http://127.0.0.1:1".to_string(),
-                    api_key: String::new(),
+                    id: "opencode-go".to_string(),
+                    name: "OpenCode Go".to_string(),
+                    protocol: ProviderProtocol::Anthropic,
+                    base_url: "https://opencode.ai/inference/go/anthropic".to_string(),
+                    api_key: "oc_sk_1".to_string(),
+                    preset_id: "opencode".to_string(),
+                    plan_id: "go".to_string(),
+                    anthropic_auth: AnthropicAuthMode::Bearer,
                     enabled: true,
-                    models: vec![ModelEntryConfig::embedding("qwen3-embedding:0.6b")],
+                    models: vec![ModelEntryConfig::chat("glm-5.1")],
                 },
             ],
         };
@@ -1543,19 +1435,11 @@ mod tests {
         .unwrap();
         registry.reload_builtin_providers_and_refresh(&cm).await;
 
-        let defaults = registry.default_models();
-        assert_eq!(
-            defaults.chat_model.as_deref(),
-            Some("deepseek/deepseek-chat")
-        );
-        assert_eq!(
-            defaults.embedding_model.as_deref(),
-            Some("ollama/qwen3-embedding:0.6b")
-        );
         assert!(registry.model_info("custom-plugin/ext-chat").is_some());
         assert!(registry.model_info("deepseek/deepseek-chat").is_some());
+        assert!(registry.model_info("opencode-go/glm-5.1").is_some());
 
-        // 禁用 deepseek 后：从 providers 移除、default_models().chat_model 立即回落 None，第三方提供方仍保留
+        // 禁用 deepseek 后：从 providers 移除，其余内置与第三方提供方仍保留
         let mut disabled_settings = initial_settings.clone();
         disabled_settings.providers[0].enabled = false;
         cm.apply_settings(
@@ -1568,25 +1452,8 @@ mod tests {
 
         assert!(registry.model_info("deepseek/deepseek-chat").is_none());
         assert!(!registry.snapshot().providers.contains_key("deepseek"));
-        assert_eq!(registry.default_models().chat_model, None);
-        assert_eq!(
-            registry.default_models().embedding_model.as_deref(),
-            Some("ollama/qwen3-embedding:0.6b")
-        );
+        assert!(registry.model_info("opencode-go/glm-5.1").is_some());
         assert!(registry.model_info("custom-plugin/ext-chat").is_some());
-
-        // 重新启用 deepseek 后：保留的全局默认 chat_model 自动恢复
-        cm.apply_settings(
-            MODEL_CONFIG_ID,
-            serde_json::to_value(&initial_settings).unwrap(),
-        )
-        .await
-        .unwrap();
-        registry.reload_builtin_providers_and_refresh(&cm).await;
-        assert_eq!(
-            registry.default_models().chat_model.as_deref(),
-            Some("deepseek/deepseek-chat")
-        );
     }
 
     /// 验证 `ModelManager` 对外探测与模型拉取入口正确委托给 `discovery` 模块并在非法地址时返回可读错误。
@@ -1594,13 +1461,25 @@ mod tests {
     async fn model_manager_discovery_entrypoints_delegate_validation() {
         let manager = ModelManager::new();
         assert!(manager
-            .test_provider_connection(ProviderProtocol::OpenAiCompatible, "   ", "")
+            .test_provider_connection(
+                ProviderProtocol::OpenAiCompatible,
+                "   ",
+                "",
+                AnthropicAuthMode::XApiKey,
+            )
             .await
             .is_err());
-        assert!(manager
-            .fetch_remote_models(ProviderProtocol::Ollama, "ftp://localhost:11434", "")
-            .await
-            .is_err());
+        assert!(matches!(
+            manager
+                .fetch_remote_models(
+                    ProviderProtocol::Ollama,
+                    "ftp://localhost:11434",
+                    "",
+                    AnthropicAuthMode::XApiKey,
+                )
+                .await,
+            Err(FetchModelsError::Failed(_))
+        ));
     }
 
     /// 验证 embedding 校验维度优先采信请求覆盖的 `req.dimensions`，仅在未指定时回退模型原生维度。
@@ -1698,9 +1577,7 @@ mod tests {
     }
 
     #[test]
-    fn format_option_and_default_follow_labels_across_locales() {
-        let i18n =
-            I18nManager::load(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("locales"));
+    fn format_model_option_label_uses_provider_display_or_id_fallback() {
         let chat_kind = ModelKind::Chat {
             context_window: None,
             max_output: None,
@@ -1728,36 +1605,6 @@ mod tests {
         assert_eq!(
             format_model_option_label(&unnamed_provider),
             "ollama · qwen3:8b"
-        );
-
-        i18n.set_language("zh-Hans");
-        assert_eq!(
-            format_default_follow_label(&i18n, Some(&named)),
-            "跟随全局默认（DeepSeek · DeepSeek Chat）"
-        );
-        assert_eq!(
-            format_default_follow_label(&i18n, None),
-            "跟随全局默认（未设置）"
-        );
-
-        i18n.set_language("zh-Hant");
-        assert_eq!(
-            format_default_follow_label(&i18n, Some(&named)),
-            "跟隨全域預設（DeepSeek · DeepSeek Chat）"
-        );
-        assert_eq!(
-            format_default_follow_label(&i18n, None),
-            "跟隨全域預設（未設定）"
-        );
-
-        i18n.set_language("en");
-        assert_eq!(
-            format_default_follow_label(&i18n, Some(&named)),
-            "Follow global default (DeepSeek · DeepSeek Chat)"
-        );
-        assert_eq!(
-            format_default_follow_label(&i18n, None),
-            "Follow global default (not set)"
         );
     }
 }

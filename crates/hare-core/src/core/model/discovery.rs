@@ -3,7 +3,8 @@
 //! 网络探测全部收敛在 `hare-core`，经 `ModelManager` 暴露给宿主设置页使用；
 //! GPUI 视图层禁止直接发起 `reqwest` / `ollama-rs` 请求。
 
-use super::settings::{default_chat_capabilities, ProviderProtocol};
+use super::anthropic_provider::{anthropic_endpoint, apply_anthropic_auth};
+use super::settings::{default_chat_capabilities, AnthropicAuthMode, ProviderProtocol};
 use futures_util::stream::{self, StreamExt};
 use hare_plugin_api::services::model::ChatCapability;
 use ollama_rs::error::OllamaError;
@@ -21,15 +22,38 @@ const OLLAMA_SHOW_TIMEOUT: Duration = Duration::from_secs(5);
 /// Ollama `/api/show` 有界并发上限（避免多模型时瞬时打满本地服务）。
 const OLLAMA_SHOW_CONCURRENCY: usize = 4;
 
+/// 提供商连接测试结果语义：区分「成功拉取模型清单」与「端点可达但不提供 `/models` 列表」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionTestOutcome {
+    /// 成功拉取到远端可用模型清单。
+    ModelsListed {
+        /// 远端服务返回的可用去重模型数量。
+        count: usize,
+    },
+    /// 端点可达且未被 401/403 拒绝，但服务端未开放 `/models` 列表接口（HTTP 404/405）。
+    ListingUnsupported,
+}
+
 /// 提供商连接测试结果（未持久化状态，仅供 UI 实时展示反馈）。
 ///
-/// 由 `test_provider_connection` 返回，用于告知用户端点可达性、模型数量与探测耗时。
+/// 由 `test_provider_connection` 返回，用于告知用户端点可达性、模型数量或列表不支持提示及探测耗时。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectionTestResult {
-    /// 远端服务返回的可用去重模型数量（OpenAI 兼容取 `/models` 条目数，Ollama 取 `/api/tags` 条目数）。
-    pub model_count: usize,
     /// 探测请求总往返耗时（毫秒）。
     pub latency_ms: u64,
+    /// 探测结果语义（成功列出模型或端点不开放列表）。
+    pub outcome: ConnectionTestOutcome,
+}
+
+/// 从远端拉取模型清单的结构化错误。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FetchModelsError {
+    /// 服务端点未开放 `/models` 列表接口（HTTP 404/405），消费方可降级为推荐模型或手动添加。
+    #[error("该服务端点不提供自动获取模型列表接口（HTTP 404/405）")]
+    ListingUnsupported,
+    /// 地址非法、超时、鉴权失败或网络/解析异常。
+    #[error("{0}")]
+    Failed(String),
 }
 
 /// 远端发现模型的建议种类 —— 用于「获取模型」弹窗初始归类。
@@ -105,36 +129,60 @@ pub fn is_embedding_model_id(id: &str) -> bool {
 
 /// 使用调用方传入的实时连接参数探测模型服务连通性（总超时 8 秒）。
 ///
-/// 参数：`protocol` - 接入协议类型；`base_url` - 服务根地址；`api_key` - 认证密钥（Ollama 忽略，OpenAI 兼容为空时不发送认证头）。
-/// 返回：成功返回 `ConnectionTestResult`（含可用模型数量与毫秒延迟）；参数非法、超时、鉴权失败或网络/解析异常返回可读中文错误。
+/// 对 OpenAI 兼容与 Anthropic 协议，若 `/models` 返回 HTTP 404/405（部分套餐端点不开放列表接口），
+/// 返回 `Ok(ConnectionTestResult { outcome: ListingUnsupported, .. })` 而非连接错误。
+/// 参数：`protocol` - 接入协议类型；`base_url` - 服务根地址；`api_key` - 认证密钥（Ollama 忽略）；
+///       `anthropic_auth` - Anthropic 协议鉴权头模式（非 Anthropic 协议忽略）。
+/// 返回：成功返回 `ConnectionTestResult`；参数非法、超时、鉴权失败或网络/解析异常返回可读中文错误。
 pub async fn test_provider_connection(
     protocol: ProviderProtocol,
     base_url: &str,
     api_key: &str,
+    anthropic_auth: AnthropicAuthMode,
 ) -> Result<ConnectionTestResult, String> {
     let started_at = Instant::now();
-    let model_count = match protocol {
+    let outcome = match protocol {
         ProviderProtocol::OpenAiCompatible => {
-            request_openai_model_ids(base_url, api_key).await?.len()
+            match request_openai_model_ids(base_url, api_key).await {
+                Ok(names) => ConnectionTestOutcome::ModelsListed { count: names.len() },
+                Err(FetchModelsError::ListingUnsupported) => {
+                    ConnectionTestOutcome::ListingUnsupported
+                }
+                Err(FetchModelsError::Failed(msg)) => return Err(msg),
+            }
         }
-        ProviderProtocol::Ollama => request_ollama_model_names(base_url).await?.1.len(),
+        ProviderProtocol::Anthropic => {
+            match request_anthropic_model_ids(base_url, api_key, anthropic_auth).await {
+                Ok(names) => ConnectionTestOutcome::ModelsListed { count: names.len() },
+                Err(FetchModelsError::ListingUnsupported) => {
+                    ConnectionTestOutcome::ListingUnsupported
+                }
+                Err(FetchModelsError::Failed(msg)) => return Err(msg),
+            }
+        }
+        ProviderProtocol::Ollama => ConnectionTestOutcome::ModelsListed {
+            count: request_ollama_model_names(base_url).await?.1.len(),
+        },
     };
     let latency_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(ConnectionTestResult {
-        model_count,
         latency_ms,
+        outcome,
     })
 }
 
 /// 从远端模型服务拉取可选模型清单并补全建议种类、能力与上下文/维度元数据。
 ///
-/// 参数：`protocol` - 接入协议类型；`base_url` - 服务根地址；`api_key` - 认证密钥。
-/// 返回：按模型 `name` 升序排列且去重后的 `Vec<DiscoveredModel>`；请求或解析失败返回可读中文错误。
+/// 参数：`protocol` - 接入协议类型；`base_url` - 服务根地址；`api_key` - 认证密钥；
+///       `anthropic_auth` - Anthropic 协议鉴权头模式。
+/// 返回：按模型 `name` 升序排列且去重后的 `Vec<DiscoveredModel>`；
+/// 端点不开放 `/models`（404/405）返回 `FetchModelsError::ListingUnsupported`，其余异常返回 `FetchModelsError::Failed`。
 pub async fn fetch_remote_models(
     protocol: ProviderProtocol,
     base_url: &str,
     api_key: &str,
-) -> Result<Vec<DiscoveredModel>, String> {
+    anthropic_auth: AnthropicAuthMode,
+) -> Result<Vec<DiscoveredModel>, FetchModelsError> {
     match protocol {
         ProviderProtocol::OpenAiCompatible => {
             let names = request_openai_model_ids(base_url, api_key).await?;
@@ -153,8 +201,23 @@ pub async fn fetch_remote_models(
                 })
                 .collect())
         }
+        ProviderProtocol::Anthropic => {
+            let names = request_anthropic_model_ids(base_url, api_key, anthropic_auth).await?;
+            Ok(names
+                .into_iter()
+                .map(|name| DiscoveredModel {
+                    name,
+                    suggested_kind: DiscoveredModelKind::Chat,
+                    context_length: None,
+                    dimensions: None,
+                    chat_capabilities: default_chat_capabilities(),
+                })
+                .collect())
+        }
         ProviderProtocol::Ollama => {
-            let (client, names) = request_ollama_model_names(base_url).await?;
+            let (client, names) = request_ollama_model_names(base_url)
+                .await
+                .map_err(FetchModelsError::Failed)?;
             let mut discovered: Vec<DiscoveredModel> = stream::iter(names)
                 .map(|name| {
                     let client = client.clone();
@@ -182,7 +245,7 @@ pub async fn fetch_remote_models(
 ///
 /// 参数：`base_url` - 用户输入的根地址字符串。
 /// 返回：去除尾部 `/` 后的标准 URL 字符串；非法时返回可读中文错误说明。
-fn normalize_and_validate_base_url(base_url: &str) -> Result<String, String> {
+pub(super) fn normalize_and_validate_base_url(base_url: &str) -> Result<String, String> {
     let trimmed = base_url.trim();
     if trimmed.is_empty() {
         return Err("服务地址不能为空，请填写以 http:// 或 https:// 开头的地址".to_string());
@@ -213,37 +276,45 @@ pub(super) fn build_ollama_client(base_url: &str) -> Result<Ollama, String> {
     Ok(Ollama::from_url(url))
 }
 
-/// 校验已裁剪的 OpenAI API Key 是否仅含合法 HTTP 请求头可见 ASCII 字符。
-///
-/// `http::HeaderValue::from_str` 仅拦截部分控制字符而放行 `0x80..=0xFF`，故同时校验 `to_str()`
-/// 以拒绝非 ASCII 字符与控制字符，避免运行时或 `async-openai` 构造请求头时异常或 panic。
-pub(super) fn validate_bearer_api_key(api_key: &str) -> Result<(), String> {
+/// 校验已裁剪的 API Key 是否仅含合法 HTTP 请求头可见 ASCII 字符（同时适配 `Bearer` 与 `x-api-key`）。
+pub(super) fn validate_header_api_key(api_key: &str) -> Result<(), String> {
     if api_key.is_empty() {
         return Ok(());
     }
-    let valid = reqwest::header::HeaderValue::from_str(&format!("Bearer {api_key}"))
+    let raw_valid = reqwest::header::HeaderValue::from_str(api_key)
         .ok()
         .is_some_and(|value| value.to_str().is_ok());
-    if valid {
+    let bearer_valid = reqwest::header::HeaderValue::from_str(&format!("Bearer {api_key}"))
+        .ok()
+        .is_some_and(|value| value.to_str().is_ok());
+    if raw_valid && bearer_valid {
         Ok(())
     } else {
         Err("API Key 包含非法请求头字符（仅允许可见 ASCII）".to_string())
     }
 }
 
+/// 校验已裁剪的 OpenAI API Key 是否仅含合法 HTTP 请求头可见 ASCII 字符。
+pub(super) fn validate_bearer_api_key(api_key: &str) -> Result<(), String> {
+    validate_header_api_key(api_key)
+}
+
 /// 请求 OpenAI 兼容 `/models` 接口并返回去重排序后的模型 ID 列表（总超时 8 秒）。
 ///
 /// 参数：`base_url` - 服务根地址；`api_key` - 可选认证密钥（为空或仅空白时不发 Bearer 头）。
-/// 返回：去重升序排列的模型名称列表；请求、状态码或响应解析失败时返回可读中文错误。
-async fn request_openai_model_ids(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
-    let normalized = normalize_and_validate_base_url(base_url)?;
+/// 返回：去重升序排列的模型名称列表；HTTP 404/405 返回 `FetchModelsError::ListingUnsupported`，其余失败返回 `Failed`。
+async fn request_openai_model_ids(
+    base_url: &str,
+    api_key: &str,
+) -> Result<Vec<String>, FetchModelsError> {
+    let normalized = normalize_and_validate_base_url(base_url).map_err(FetchModelsError::Failed)?;
     let trimmed_key = api_key.trim();
-    validate_bearer_api_key(trimmed_key)?;
+    validate_bearer_api_key(trimmed_key).map_err(FetchModelsError::Failed)?;
     let url = format!("{normalized}/models");
     let client = HttpClient::builder()
         .timeout(DISCOVERY_REQUEST_TIMEOUT)
         .build()
-        .map_err(|e| format!("创建模型发现 HTTP 客户端失败: {e}"))?;
+        .map_err(|e| FetchModelsError::Failed(format!("创建模型发现 HTTP 客户端失败: {e}")))?;
 
     let mut request = client.get(url);
     if !trimmed_key.is_empty() {
@@ -251,25 +322,78 @@ async fn request_openai_model_ids(base_url: &str, api_key: &str) -> Result<Vec<S
     }
 
     let body = tokio::time::timeout(DISCOVERY_REQUEST_TIMEOUT, async {
-        let response = request
-            .send()
-            .await
-            .map_err(|e| classify_reqwest_error(&e, ProviderProtocol::OpenAiCompatible))?;
-        if !response.status().is_success() {
-            return Err(classify_http_status_error(
-                response.status().as_u16(),
+        let response = request.send().await.map_err(|e| {
+            FetchModelsError::Failed(classify_reqwest_error(
+                &e,
                 ProviderProtocol::OpenAiCompatible,
-            ));
+            ))
+        })?;
+        let status = response.status().as_u16();
+        if matches!(status, 404 | 405) {
+            return Err(FetchModelsError::ListingUnsupported);
         }
-        response
-            .text()
-            .await
-            .map_err(|e| classify_reqwest_error(&e, ProviderProtocol::OpenAiCompatible))
+        if !response.status().is_success() {
+            return Err(FetchModelsError::Failed(classify_http_status_error(
+                status,
+                ProviderProtocol::OpenAiCompatible,
+            )));
+        }
+        response.text().await.map_err(|e| {
+            FetchModelsError::Failed(classify_reqwest_error(
+                &e,
+                ProviderProtocol::OpenAiCompatible,
+            ))
+        })
     })
     .await
-    .map_err(|_| "连接超时（超过 8 秒未响应），请检查服务地址与网络状态".to_string())??;
+    .map_err(|_| {
+        FetchModelsError::Failed("连接超时（超过 8 秒未响应），请检查服务地址与网络状态".to_string())
+    })??;
 
-    parse_openai_models_response(&body)
+    parse_openai_models_response(&body).map_err(FetchModelsError::Failed)
+}
+
+/// 请求 Anthropic `/v1/models` 接口并返回去重排序后的模型 ID 列表（总超时 8 秒）。
+///
+/// 遵循 `/v1` 路径去重规则与严格互斥鉴权头；HTTP 404/405 返回 `FetchModelsError::ListingUnsupported`。
+async fn request_anthropic_model_ids(
+    base_url: &str,
+    api_key: &str,
+    anthropic_auth: AnthropicAuthMode,
+) -> Result<Vec<String>, FetchModelsError> {
+    let normalized = normalize_and_validate_base_url(base_url).map_err(FetchModelsError::Failed)?;
+    let url = anthropic_endpoint(&normalized, "/models");
+    let client = HttpClient::builder()
+        .timeout(DISCOVERY_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| FetchModelsError::Failed(format!("创建模型发现 HTTP 客户端失败: {e}")))?;
+    let request = apply_anthropic_auth(client.get(url), api_key, anthropic_auth)
+        .map_err(FetchModelsError::Failed)?;
+
+    let body = tokio::time::timeout(DISCOVERY_REQUEST_TIMEOUT, async {
+        let response = request.send().await.map_err(|e| {
+            FetchModelsError::Failed(classify_reqwest_error(&e, ProviderProtocol::Anthropic))
+        })?;
+        let status = response.status().as_u16();
+        if matches!(status, 404 | 405) {
+            return Err(FetchModelsError::ListingUnsupported);
+        }
+        if !response.status().is_success() {
+            return Err(FetchModelsError::Failed(classify_http_status_error(
+                status,
+                ProviderProtocol::Anthropic,
+            )));
+        }
+        response.text().await.map_err(|e| {
+            FetchModelsError::Failed(classify_reqwest_error(&e, ProviderProtocol::Anthropic))
+        })
+    })
+    .await
+    .map_err(|_| {
+        FetchModelsError::Failed("连接超时（超过 8 秒未响应），请检查服务地址与网络状态".to_string())
+    })??;
+
+    parse_openai_models_response(&body).map_err(FetchModelsError::Failed)
 }
 
 /// 请求 Ollama `/api/tags` 接口并返回客户端实例与去重排序后的模型名称列表（总超时 8 秒）。
@@ -406,6 +530,10 @@ fn classify_http_status_error(status_code: u16, protocol: ProviderProtocol) -> S
         404 => match protocol {
             ProviderProtocol::OpenAiCompatible => {
                 "接口返回 HTTP 404：未找到 `/models` 端点，请检查服务地址是否包含版本路径（如 `/v1`）"
+                    .to_string()
+            }
+            ProviderProtocol::Anthropic => {
+                "接口返回 HTTP 404：未找到 Anthropic `/v1/models` 端点，请检查服务地址是否正确"
                     .to_string()
             }
             ProviderProtocol::Ollama => {
@@ -563,12 +691,23 @@ mod tests {
     /// 验证空地址与非法协议地址在发起网络请求前即被拒绝。
     #[tokio::test]
     async fn discovery_rejects_empty_and_invalid_urls() {
-        let empty = test_provider_connection(ProviderProtocol::OpenAiCompatible, "   ", "").await;
+        let empty = test_provider_connection(
+            ProviderProtocol::OpenAiCompatible,
+            "   ",
+            "",
+            AnthropicAuthMode::XApiKey,
+        )
+        .await;
         assert!(empty.is_err());
 
-        let bad_scheme =
-            fetch_remote_models(ProviderProtocol::Ollama, "ftp://localhost:11434", "").await;
-        assert!(bad_scheme.is_err());
+        let bad_scheme = fetch_remote_models(
+            ProviderProtocol::Ollama,
+            "ftp://localhost:11434",
+            "",
+            AnthropicAuthMode::XApiKey,
+        )
+        .await;
+        assert!(matches!(bad_scheme, Err(FetchModelsError::Failed(_))));
     }
 
     /// 验证 OpenAI 兼容端点连通性测试与模型发现（含 Bearer 鉴权、401 分类、去重排序及类型推断）。
@@ -616,14 +755,24 @@ mod tests {
                 panic!("mock OpenAI server exited early: {res:?}");
             }
             _ = async {
-                let ok = test_provider_connection(ProviderProtocol::OpenAiCompatible, &base_url, "sk-test")
-                    .await
-                    .unwrap();
-                assert_eq!(ok.model_count, 2);
+                let ok = test_provider_connection(
+                    ProviderProtocol::OpenAiCompatible,
+                    &base_url,
+                    "sk-test",
+                    AnthropicAuthMode::XApiKey,
+                )
+                .await
+                .unwrap();
+                assert_eq!(ok.outcome, ConnectionTestOutcome::ModelsListed { count: 2 });
 
-                let models = fetch_remote_models(ProviderProtocol::OpenAiCompatible, &base_url, "")
-                    .await
-                    .unwrap();
+                let models = fetch_remote_models(
+                    ProviderProtocol::OpenAiCompatible,
+                    &base_url,
+                    "",
+                    AnthropicAuthMode::XApiKey,
+                )
+                .await
+                .unwrap();
                 assert_eq!(models.len(), 2);
                 assert_eq!(models[0].name, "deepseek-chat");
                 assert_eq!(models[0].suggested_kind, DiscoveredModelKind::Chat);
@@ -635,10 +784,14 @@ mod tests {
                 assert_eq!(models[1].suggested_kind, DiscoveredModelKind::Embedding);
                 assert!(models[1].chat_capabilities.is_empty());
 
-                let auth_err =
-                    test_provider_connection(ProviderProtocol::OpenAiCompatible, &base_url, "bad-key")
-                        .await
-                        .unwrap_err();
+                let auth_err = test_provider_connection(
+                    ProviderProtocol::OpenAiCompatible,
+                    &base_url,
+                    "bad-key",
+                    AnthropicAuthMode::XApiKey,
+                )
+                .await
+                .unwrap_err();
                 assert!(auth_err.contains("401"));
 
                 let recorded = seen_auth.lock().unwrap().clone();
@@ -700,14 +853,27 @@ mod tests {
                 panic!("mock Ollama server exited early: {res:?}");
             }
             _ = async {
-                let test_res = test_provider_connection(ProviderProtocol::Ollama, &base_url, "")
-                    .await
-                    .unwrap();
-                assert_eq!(test_res.model_count, 2);
+                let test_res = test_provider_connection(
+                    ProviderProtocol::Ollama,
+                    &base_url,
+                    "",
+                    AnthropicAuthMode::XApiKey,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    test_res.outcome,
+                    ConnectionTestOutcome::ModelsListed { count: 2 }
+                );
 
-                let models = fetch_remote_models(ProviderProtocol::Ollama, &base_url, "")
-                    .await
-                    .unwrap();
+                let models = fetch_remote_models(
+                    ProviderProtocol::Ollama,
+                    &base_url,
+                    "",
+                    AnthropicAuthMode::XApiKey,
+                )
+                .await
+                .unwrap();
                 assert_eq!(models.len(), 2);
 
                 assert_eq!(models[0].name, "bge-m3:latest");
@@ -762,17 +928,135 @@ mod tests {
                 panic!("mock reverse-proxy Ollama server exited early: {res:?}");
             }
             _ = async {
-                let test_res = test_provider_connection(ProviderProtocol::Ollama, &base_url, "")
-                    .await
-                    .unwrap();
-                assert_eq!(test_res.model_count, 1);
+                let test_res = test_provider_connection(
+                    ProviderProtocol::Ollama,
+                    &base_url,
+                    "",
+                    AnthropicAuthMode::XApiKey,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    test_res.outcome,
+                    ConnectionTestOutcome::ModelsListed { count: 1 }
+                );
 
-                let models = fetch_remote_models(ProviderProtocol::Ollama, &format!("  {base_url}/  "), "")
-                    .await
-                    .unwrap();
+                let models = fetch_remote_models(
+                    ProviderProtocol::Ollama,
+                    &format!("  {base_url}/  "),
+                    "",
+                    AnthropicAuthMode::XApiKey,
+                )
+                .await
+                .unwrap();
                 assert_eq!(models.len(), 1);
                 assert_eq!(models[0].name, "qwen3:8b");
                 assert_eq!(models[0].context_length, Some(32768));
+            } => {}
+        }
+    }
+
+    /// Review Focus #4：OpenAI 兼容与 Anthropic 套餐端点返回 HTTP 404/405 时，
+    /// `test_provider_connection` 返回 `ListingUnsupported`（非错误），`fetch_remote_models` 返回 `FetchModelsError::ListingUnsupported`；
+    /// 401 返回 `Failed`，Anthropic `/v1/models` 正常列表携带互斥鉴权头。
+    #[tokio::test]
+    async fn discovery_treats_404_and_405_as_listing_unsupported_for_openai_and_anthropic() {
+        let app = Router::new()
+            .route("/oai-404/models", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/oai-405/models",
+                get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            )
+            .route(
+                "/anth-404/v1/models",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/anth-405/v1/models",
+                get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            )
+            .route(
+                "/anth-ok/v1/models",
+                get(|headers: HeaderMap| async move {
+                    let has_bearer = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        == Some("Bearer oc_sk_ok");
+                    let has_xkey = headers.contains_key("x-api-key");
+                    let has_ver = headers
+                        .get("anthropic-version")
+                        .and_then(|v| v.to_str().ok())
+                        == Some("2023-06-01");
+                    if !has_bearer || has_xkey || !has_ver {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "auth" })));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "data": [{ "id": "claude-sonnet-5-5" }] })),
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::select! {
+            res = axum::serve(listener, app) => {
+                panic!("mock discovery server exited early: {res:?}");
+            }
+            _ = async {
+                for (proto, path) in [
+                    (ProviderProtocol::OpenAiCompatible, "/oai-404"),
+                    (ProviderProtocol::OpenAiCompatible, "/oai-405"),
+                    (ProviderProtocol::Anthropic, "/anth-404"),
+                    (ProviderProtocol::Anthropic, "/anth-405"),
+                ] {
+                    let url = format!("http://{addr}{path}");
+                    let tested = test_provider_connection(proto, &url, "sk-k", AnthropicAuthMode::XApiKey)
+                        .await
+                        .expect("404/405 对 OpenAI/Anthropic 应视为 ListingUnsupported 非错误");
+                    assert_eq!(tested.outcome, ConnectionTestOutcome::ListingUnsupported);
+
+                    let fetched = fetch_remote_models(proto, &url, "sk-k", AnthropicAuthMode::XApiKey)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(fetched, FetchModelsError::ListingUnsupported);
+                }
+
+                // Anthropic Bearer 正常拉取 & 错误密钥返回 Failed(401)
+                let ok_url = format!("http://{addr}/anth-ok");
+                let ok_test = test_provider_connection(
+                    ProviderProtocol::Anthropic,
+                    &ok_url,
+                    "oc_sk_ok",
+                    AnthropicAuthMode::Bearer,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    ok_test.outcome,
+                    ConnectionTestOutcome::ModelsListed { count: 1 }
+                );
+                let ok_models = fetch_remote_models(
+                    ProviderProtocol::Anthropic,
+                    &ok_url,
+                    "oc_sk_ok",
+                    AnthropicAuthMode::Bearer,
+                )
+                .await
+                .unwrap();
+                assert_eq!(ok_models.len(), 1);
+                assert_eq!(ok_models[0].name, "claude-sonnet-5-5");
+
+                let unauth = fetch_remote_models(
+                    ProviderProtocol::Anthropic,
+                    &ok_url,
+                    "oc_sk_ok",
+                    AnthropicAuthMode::XApiKey,
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(unauth, FetchModelsError::Failed(msg) if msg.contains("401")));
             } => {}
         }
     }

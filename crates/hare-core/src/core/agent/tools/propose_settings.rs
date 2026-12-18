@@ -380,13 +380,14 @@ mod tests {
         }
     }
 
-    /// 验证 `model-config` 的密钥脱敏、敏感祖先键写入拦截以及非敏感嵌套键修改放行。
+    /// 验证 `model-config` 的密钥脱敏、敏感祖先键写入拦截以及非敏感组件字段修改放行。
     #[tokio::test]
     async fn propose_update_settings_rejects_sensitive_ancestor_key_and_allows_non_sensitive_nested_key(
     ) {
+        use crate::builtin_plugin::config::help_agent_config::HelpAgentConfigComponent;
         use crate::builtin_plugin::config::model_config::ModelConfigComponent;
         use crate::core::agent::tools::GetSettingsTool;
-        use crate::core::agent::MASK;
+        use crate::core::agent::{HELP_AGENT_CONFIG_ID, MASK};
         use crate::core::i18n::I18nManager;
         use crate::core::model::MODEL_CONFIG_ID;
 
@@ -394,10 +395,12 @@ mod tests {
         let cm = Arc::new(ConfigManager::new(dir.path().to_path_buf()));
         let model_cfg = Arc::new(ModelConfigComponent::new());
         cm.register(model_cfg).await.unwrap();
+        cm.register(Arc::new(HelpAgentConfigComponent::new()))
+            .await
+            .unwrap();
         cm.apply_settings(
             MODEL_CONFIG_ID,
             json!({
-                "defaults": { "chat_model": "", "embedding_model": "" },
                 "providers": [{
                     "id": "deepseek",
                     "name": "DeepSeek",
@@ -473,12 +476,12 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
 
-        // 3. 修改非敏感嵌套键 `defaults.chat_model` -> 允许通过预检并发出有效确认提案
+        // 3. 修改非敏感组件字段 `help-agent-config.model_id` -> 允许通过预检并发出有效确认提案
         let allow_res = propose_tool
             .execute(&json!({
-                "component_id": MODEL_CONFIG_ID,
-                "changes": { "defaults.chat_model": "deepseek/deepseek-chat" },
-                "reason": "设置全局默认对话模型"
+                "component_id": HELP_AGENT_CONFIG_ID,
+                "changes": { "model_id": "deepseek/deepseek-chat" },
+                "reason": "为问 AI 选择对话模型"
             }))
             .await;
         assert!(allow_res.contains("确认框"), "{allow_res}");
@@ -491,13 +494,13 @@ mod tests {
                         ..
                     },
             })) => {
-                assert_eq!(component_id, MODEL_CONFIG_ID);
+                assert_eq!(component_id, HELP_AGENT_CONFIG_ID);
                 assert_eq!(items.len(), 1);
-                assert_eq!(items[0].field_key, "defaults.chat_model");
+                assert_eq!(items[0].field_key, "model_id");
                 assert_eq!(items[0].old_value, json!(""));
                 assert_eq!(items[0].new_value, json!("deepseek/deepseek-chat"));
             }
-            other => panic!("预期收到 defaults.chat_model 的 UpdateSettings 提案，实际: {other:?}"),
+            other => panic!("预期收到 help-agent-config.model_id 的 UpdateSettings 提案，实际: {other:?}"),
         }
     }
 }

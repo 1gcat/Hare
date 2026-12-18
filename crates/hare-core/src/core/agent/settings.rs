@@ -10,10 +10,13 @@ use serde::{Deserialize, Serialize};
 pub const HELP_AGENT_CONFIG_ID: &str = "help-agent-config";
 
 /// 助手设置。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelpAgentSettings {
     /// 助手使用的模型全局 id（`{provider}/{model}`，如 `ollama/qwen3:8b`）；
     /// 空串表示未配置，助手不可用。
     #[serde(rename = "model_id", default)]
     pub model_id: String,
+    /// 可选思考深度覆盖（`none` / `low` / `medium` / `high`）；`None` 表示跟随模型默认配置。
+    #[serde(rename = "reasoning_effort", default)]
+    pub reasoning_effort: Option<String>,
 }

@@ -53,8 +53,9 @@ const EXPECTED_HOST_PERMISSIONS: &[(&str, &str)] = &[
     ("SHELL_EXECUTE_ELEVATION", "Elevation"),
     // model
     ("MODEL_LIST", "Model"),
-    ("MODEL_DEFAULTS", "Model"),
+    ("MODEL_INFO", "Model"),
     ("MODEL_CHAT", "Model"),
+    ("MODEL_STREAM_CHAT", "Model"),
     ("MODEL_EMBEDDING", "Model"),
     ("MODEL_SIMILARITY", "Model"),
     // clipboard
@@ -108,6 +109,7 @@ const DEFAULT_OPEN_BASE_CAPABILITIES: &[&str] = &[
     "HOTKEY_UNSUBSCRIBE",
     "INSTALLATION_UNSUBSCRIBE",
     "FOCUS_UNSUBSCRIBE",
+    "MODEL_STREAM_CANCEL",
 ];
 
 // ============================ 待审计源码路径 ============================

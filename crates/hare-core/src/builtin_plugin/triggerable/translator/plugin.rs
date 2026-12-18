@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use hare_plugin_api::config::{
-    ComponentCore, ComponentType, ConfigError, Configurable, DataActionBinding, SettingDefinition,
+    ComponentCore, ComponentType, ConfigError, Configurable, ModelPickerFilter, SettingDefinition,
 };
 use hare_plugin_api::host::PluginHandle;
 use hare_plugin_api::services::IconRequest;
@@ -16,8 +16,6 @@ use std::sync::Arc;
 use tracing::info;
 
 use crate::core::config::setting_builders::SchemaBuilder;
-use crate::core::i18n::I18nManager;
-use crate::core::model::build_chat_model_options;
 use crate::plugin_framework::builtin_registry::{BuiltinPluginSpec, InventoryContext, PluginEntry};
 use crate::plugin_framework::session_dispatcher::panel_policy::BuiltinPanelPolicy;
 
@@ -42,8 +40,6 @@ pub struct TranslatorPlugin {
     last_result_text: RwLock<Option<String>>,
     /// PluginHandle（init 时发放），供 execute_action 经句柄访问平台能力。
     handle: RwLock<Option<Arc<PluginHandle>>>,
-    /// 后端翻译服务（构造期经 `InventoryContext` 注入，用于渲染跟随全局默认选项）。
-    i18n: Arc<I18nManager>,
     /// 宿主模型引擎（init 时注入 handle，apply_settings 时同步 model_id）。
     host_provider: Arc<HostModelProvider>,
 }
@@ -96,8 +92,6 @@ struct TranslatorSettings {
 
 const TRANSLATE_MODE_LIVE: &str = "live";
 const TRANSLATE_MODE_ON_ENTER: &str = "on_enter";
-/// 拉取可选翻译模型的配置动作标识（字段级 data action）。
-const ACTION_LIST_MODELS: &str = "list_models";
 
 fn default_translate_mode() -> String {
     TRANSLATE_MODE_LIVE.into()
@@ -140,15 +134,8 @@ impl Default for TranslatorPlugin {
 }
 
 impl TranslatorPlugin {
-    /// 构造默认翻译插件实例（无翻译器上下文，仅供独立测试或 `Default` 使用）。
+    /// 构造翻译插件实例。
     pub fn new() -> Self {
-        Self::with_i18n(I18nManager::empty())
-    }
-
-    /// 通过宿主注入的 `I18nManager` 构造翻译插件实例（生产装配入口）。
-    ///
-    /// 参数：`i18n` - 宿主统一翻译管理器。
-    pub fn with_i18n(i18n: Arc<I18nManager>) -> Self {
         let host_provider = Arc::new(HostModelProvider::new());
 
         Self {
@@ -194,7 +181,6 @@ impl TranslatorPlugin {
             inner: RwLock::new(TranslatorSettings::default()),
             last_result_text: RwLock::new(None),
             handle: RwLock::new(None),
-            i18n,
             host_provider,
         }
     }
@@ -418,24 +404,16 @@ impl Configurable for TranslatorPlugin {
             .order(2)
             .default(0.5)
             .build(),
-            SchemaBuilder::select(
+            SchemaBuilder::model(
                 "model_id",
                 t_key!("translator", "fields.model_id.label"),
                 t_key!("translator", "fields.model_id.desc"),
+                ModelPickerFilter::chat(),
             )
             .note(t_key!("translator", "fields.model_id.note"))
             .group(t_key!("translator", "groups.engine"))
             .order(3)
             .default("")
-            .data_action(DataActionBinding {
-                action: ACTION_LIST_MODELS.to_string(),
-                component: None,
-                label_field: "name".to_string(),
-                label_field_label: String::new(),
-                value_field: "modelId".to_string(),
-                merge_key: None,
-                field_mapping: Vec::new(),
-            })
             .build(),
         ]
     }
@@ -476,37 +454,6 @@ impl Configurable for TranslatorPlugin {
 
     fn default_enabled(&self) -> bool {
         true
-    }
-
-    fn config_actions(&self) -> Vec<hare_plugin_api::config::ConfigActionDef> {
-        vec![hare_plugin_api::config::ConfigActionDef {
-            action: ACTION_LIST_MODELS.to_string(),
-            label: t_key!("translator", "actions.listModels.label").to_string(),
-            description: t_key!("translator", "actions.listModels.desc").to_string(),
-        }]
-    }
-
-    async fn execute_config_action(
-        &self,
-        action: &str,
-        _params: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        match action {
-            ACTION_LIST_MODELS => {
-                let handle = self
-                    .handle
-                    .read()
-                    .clone()
-                    .ok_or_else(|| "插件服务句柄不可用".to_string())?;
-                let options = build_chat_model_options(
-                    handle.model_list(),
-                    &handle.model_defaults(),
-                    &self.i18n,
-                );
-                serde_json::to_value(options).map_err(|e| format!("序列化模型列表失败: {e}"))
-            }
-            _ => Err(format!("Unknown config action: {action}")),
-        }
     }
 }
 
@@ -732,10 +679,10 @@ fn translator_panel_policy() -> BuiltinPanelPolicy {
 
 /// 构造 `translator` 内置插件装配规格并注入面板策略。
 ///
-/// 参数：`ctx` - 内置组件工厂上下文（注入 `I18nManager`）。
+/// 参数：`_ctx` - 内置组件工厂上下文。
 /// 返回：包含翻译占位与加载态判定策略的 `BuiltinPluginSpec`。
-fn build_translator_plugin(ctx: &InventoryContext) -> BuiltinPluginSpec {
-    let plugin = Arc::new(TranslatorPlugin::with_i18n(ctx.i18n_manager()));
+fn build_translator_plugin(_ctx: &InventoryContext) -> BuiltinPluginSpec {
+    let plugin = Arc::new(TranslatorPlugin::new());
     let metadata = plugin.metadata.clone();
     let configurable: Arc<dyn Configurable> = plugin.clone();
     let plugin: Arc<dyn Plugin> = plugin;
@@ -939,8 +886,8 @@ mod tests {
     }
 
     #[test]
-    fn model_id_schema_uses_select_with_list_models_data_action() {
-        use hare_plugin_api::config::{FieldAction, WidgetHint};
+    fn model_id_schema_uses_native_model_widget_without_list_models_action() {
+        use hare_plugin_api::config::WidgetHint;
 
         let plugin = TranslatorPlugin::new();
         let contribution = plugin
@@ -951,59 +898,21 @@ mod tests {
             .iter()
             .find(|item| item.pointer == "/model_id")
             .expect("model_id UI 元数据应存在");
-        assert!(matches!(meta.widget, Some(WidgetHint::Select)));
-        match meta.action.as_ref() {
-            Some(FieldAction::Data(binding)) => {
-                assert_eq!(binding.action, ACTION_LIST_MODELS);
-                assert_eq!(binding.label_field, "name");
-                assert_eq!(binding.value_field, "modelId");
-            }
-            other => panic!("model_id 应绑定 DataActionBinding，实际: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn filter_chat_models_keeps_only_chat_models_with_provider_prefix() {
-        use hare_plugin_api::services::model::{ModelDefaults, ModelInfo, ModelKind};
-
-        let i18n =
-            I18nManager::load(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("locales"));
-        i18n.set_language("zh-Hans");
-        let options = build_chat_model_options(
-            vec![
-                ModelInfo {
-                    model_id: "openai/Index-Translate-35B-A3B".to_string(),
-                    name: "Index-Translate-35B-A3B".to_string(),
-                    kind: ModelKind::Chat {
-                        context_window: None,
-                        max_output: None,
-                        supports_stream: true,
-                        capabilities: Vec::new(),
-                    },
-                    provider: "openai".to_string(),
-                    provider_name: "OpenAI".to_string(),
-                },
-                ModelInfo {
-                    model_id: "openai/text-embedding-3-small".to_string(),
-                    name: "text-embedding-3-small".to_string(),
-                    kind: ModelKind::Embedding {
-                        context_window: None,
-                        dimensions: Some(1536),
-                        similarity: Default::default(),
-                        capabilities: Vec::new(),
-                    },
-                    provider: "openai".to_string(),
-                    provider_name: "OpenAI".to_string(),
-                },
-            ],
-            &ModelDefaults::default(),
-            &i18n,
+        assert_eq!(
+            meta.widget,
+            Some(WidgetHint::Model {
+                filter: ModelPickerFilter::chat(),
+            })
         );
-        assert_eq!(options.len(), 2);
-        assert_eq!(options[0].model_id, "");
-        let serialized = serde_json::to_value(&options[1]).unwrap();
-        assert_eq!(serialized["name"], "OpenAI · Index-Translate-35B-A3B");
-        assert_eq!(serialized["modelId"], "openai/Index-Translate-35B-A3B");
+        assert!(
+            meta.action.is_none(),
+            "原生模型选择器不再需要 DataActionBinding，实际: {:?}",
+            meta.action
+        );
+        assert!(
+            plugin.config_actions().is_empty(),
+            "翻译插件不应再注册 list_models 配置动作"
+        );
     }
 
     #[tokio::test]
@@ -1153,138 +1062,5 @@ mod tests {
         // file-search: refresh_on_hotkey_change == true
         assert!(dispatcher.refresh_on_hotkey_change_for("file-search"));
         assert!(!dispatcher.refresh_on_hotkey_change_for("translator"));
-    }
-
-    #[tokio::test]
-    async fn chat_model_options_prepends_global_default_and_includes_provider_name() {
-        use crate::sdk::HostApi;
-        use hare_plugin_api::mock::helpers::mock_platform_services;
-        use hare_plugin_api::mock::{StubParameterResolver, StubStorageService};
-        use hare_plugin_api::services::model::{
-            ModelChatRequest, ModelChatResponse, ModelDefaults, ModelEmbeddingRequest,
-            ModelEmbeddingResponse, ModelError, ModelInfo, ModelKind, ModelService,
-            ModelSimilarityRequest, ModelSimilarityResponse, ModelStreamChunk,
-        };
-        use hare_plugin_api::services::resource::AppResourceService;
-        use hare_plugin_api::services::theme::{Theme, ThemeProvider};
-        use hare_plugin_api::services::timer::TokioTimerManager;
-        use hare_plugin_api::HostApiError;
-
-        struct StubThemeProvider;
-        impl ThemeProvider for StubThemeProvider {
-            fn current_system_theme(&self) -> Result<Theme, HostApiError> {
-                Ok(Theme::Light)
-            }
-        }
-        struct CatalogService {
-            models: Vec<ModelInfo>,
-            defaults: ModelDefaults,
-        }
-        #[async_trait]
-        impl ModelService for CatalogService {
-            fn list_models(&self) -> Vec<ModelInfo> {
-                self.models.clone()
-            }
-            fn model_info(&self, id: &str) -> Option<ModelInfo> {
-                self.models.iter().find(|m| m.model_id == id).cloned()
-            }
-            fn default_models(&self) -> ModelDefaults {
-                self.defaults.clone()
-            }
-            async fn chat(&self, _: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
-                Err(ModelError::NotSupported)
-            }
-            async fn stream_chat(
-                &self,
-                _: ModelChatRequest,
-                _: tokio::sync::mpsc::Sender<ModelStreamChunk>,
-            ) -> Result<(), ModelError> {
-                Err(ModelError::NotSupported)
-            }
-            async fn embedding(
-                &self,
-                _: ModelEmbeddingRequest,
-            ) -> Result<ModelEmbeddingResponse, ModelError> {
-                Err(ModelError::NotSupported)
-            }
-            async fn similarity(
-                &self,
-                _: ModelSimilarityRequest,
-            ) -> Result<ModelSimilarityResponse, ModelError> {
-                Err(ModelError::NotSupported)
-            }
-        }
-
-        let mut platform = mock_platform_services();
-        platform.theme_provider = Arc::new(StubThemeProvider);
-        let model_service = Arc::new(CatalogService {
-            models: vec![
-                ModelInfo {
-                    model_id: "deepseek/deepseek-chat".to_string(),
-                    name: "deepseek-chat".to_string(),
-                    kind: ModelKind::Chat {
-                        context_window: None,
-                        max_output: None,
-                        supports_stream: true,
-                        capabilities: Vec::new(),
-                    },
-                    provider: "deepseek".to_string(),
-                    provider_name: "DeepSeek".to_string(),
-                },
-                ModelInfo {
-                    model_id: "openai/text-embedding-3-small".to_string(),
-                    name: "text-embedding-3-small".to_string(),
-                    kind: ModelKind::Embedding {
-                        context_window: None,
-                        dimensions: Some(1536),
-                        similarity: Default::default(),
-                        capabilities: Vec::new(),
-                    },
-                    provider: "openai".to_string(),
-                    provider_name: "OpenAI".to_string(),
-                },
-            ],
-            defaults: ModelDefaults {
-                chat_model: Some("deepseek/deepseek-chat".to_string()),
-                embedding_model: None,
-            },
-        });
-        let host_api = Arc::new(
-            HostApi::builder("mock_icons".to_string())
-                .platform(platform)
-                .parameter_resolver(Arc::new(StubParameterResolver))
-                .timer_manager(Arc::new(TokioTimerManager::new()))
-                .storage_service(Arc::new(StubStorageService))
-                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
-                .model_service(model_service)
-                .notify_callback(|_, _| {})
-                .hide_window_callback(|| {})
-                .show_window_callback(|| {})
-                .is_window_visible_callback(|| false)
-                .set_window_position_callback(|_, _| {})
-                .build()
-                .unwrap(),
-        );
-        let handle = host_api.register("translator", Default::default());
-        let i18n =
-            I18nManager::load(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("locales"));
-        i18n.set_language("zh-Hans");
-        let plugin = TranslatorPlugin::with_i18n(i18n);
-        plugin
-            .init(&PluginContext::new("test"), Some(handle))
-            .await
-            .unwrap();
-
-        let value = plugin
-            .execute_config_action(ACTION_LIST_MODELS, &serde_json::json!({}))
-            .await
-            .unwrap();
-        let items = value.as_array().unwrap();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0]["modelId"], "");
-        assert_eq!(items[0]["name"], "跟随全局默认（DeepSeek · deepseek-chat）");
-        assert_eq!(items[1]["modelId"], "deepseek/deepseek-chat");
-        assert_eq!(items[1]["name"], "DeepSeek · deepseek-chat");
-        host_api.unregister("translator");
     }
 }

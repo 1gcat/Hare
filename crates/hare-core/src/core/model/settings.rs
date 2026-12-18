@@ -1,7 +1,7 @@
 //! 内置模型服务的统一配置模型与领域校验规则。
 //!
-//! 连接配置与全局默认模型由 `model-config` 组件（`MODEL_CONFIG_ID`）单一权威持久化，
-//! 供 `ModelManager`、内置模型提供方（OpenAI 兼容 / Ollama）与 GPUI 模型管理页共用。
+//! 多实例提供商及纳管模型配置由 `model-config` 组件（`MODEL_CONFIG_ID`）单一权威持久化，
+//! 供 `ModelManager`、内置模型提供方（OpenAI 兼容 / Anthropic / Ollama）与 GPUI 模型管理页共用。
 
 use super::presets::is_valid_provider_id;
 use hare_plugin_api::services::model::{ChatCapability, EmbeddingCapability, ModelSimilarity};
@@ -331,7 +331,7 @@ impl ModelEntryConfig {
 /// 提供商接入协议类型 —— 区分内置模型服务的通信协议。
 ///
 /// 由 `core::model::presets`、`core::model::discovery`、`ProviderConfig`
-/// 及 GPUI 模型管理页共用；后续可扩展 Anthropic / Gemini 等原生变体。
+/// 及 GPUI 模型管理页共用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ProviderProtocol {
     /// OpenAI 兼容协议（`/v1/chat/completions`、`/v1/embeddings`、`/v1/models`）；
@@ -339,10 +339,28 @@ pub enum ProviderProtocol {
     #[default]
     #[serde(rename = "openai_compatible")]
     OpenAiCompatible,
+    /// Anthropic Messages 原生协议（`/v1/messages`、`/v1/models`）；
+    /// 序列化键 `"anthropic"`，支持扩展思考块透传、工具调用与严格互斥鉴权头。
+    #[serde(rename = "anthropic")]
+    Anthropic,
     /// Ollama 原生协议（`/api/chat`、`/api/embeddings`、`/api/tags`、`/api/show`）；
     /// 序列化键 `"ollama"`，供本机或局域网 Ollama 服务使用。
     #[serde(rename = "ollama")]
     Ollama,
+}
+
+/// Anthropic Messages 协议鉴权请求头模式（仅对 `ProviderProtocol::Anthropic` 生效）。
+///
+/// `x-api-key` 与 `Authorization: Bearer` 严格互斥二选一，避免部分兼容网关收到双鉴权头返回 HTTP 401。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AnthropicAuthMode {
+    /// 标准 Anthropic 请求头：`x-api-key: <key>`（Anthropic 官方、百炼、小米、智谱、Kimi、火山方舟、MiniMax）。
+    #[default]
+    #[serde(rename = "x_api_key")]
+    XApiKey,
+    /// Bearer 令牌请求头：`Authorization: Bearer <key>`（OpenCode Console/Go 及兼容代理网关）。
+    #[serde(rename = "bearer")]
+    Bearer,
 }
 
 /// 单个模型提供商实例的持久化配置。
@@ -351,22 +369,31 @@ pub enum ProviderProtocol {
 /// `ModelManager` 按 `enabled == true` 的实例构造运行时 `ModelProvider` 并以 `id` 路由调用。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderConfig {
-    /// 提供商实例稳定标识（如 `"deepseek"`、`"deepseek-2"`、`"openrouter"`）；
+    /// 提供商实例稳定标识（如 `"deepseek"`、`"opencode-go"`、`"openrouter"`）；
     /// 非空且仅含 ASCII `[a-z0-9_-]`（严禁包含 `/`），作为 `model_id` 的 `{provider}/` 前缀。
     #[serde(rename = "id", default)]
     pub id: String,
-    /// 用户可见的提供商展示名称（如 `"DeepSeek"`、`"公司代理 OpenAI"`）；允许随时重命名而不改变 `id`。
+    /// 用户可见的提供商展示名称（如 `"DeepSeek"`、`"OpenCode Go"`）；允许随时重命名而不改变 `id`。
     #[serde(rename = "name", default)]
     pub name: String,
-    /// 提供商通信协议类型（OpenAI 兼容或 Ollama 原生）。
+    /// 提供商通信协议类型（OpenAI 兼容、Anthropic 原生或 Ollama 原生）。
     #[serde(rename = "protocol", default)]
     pub protocol: ProviderProtocol,
-    /// API 服务根地址（OpenAI 兼容含版本路径如 `https://api.deepseek.com/v1`，Ollama 为根地址）。
+    /// API 服务根地址（OpenAI 兼容含版本路径，Anthropic 含或不含 `/v1`，Ollama 为根地址）。
     #[serde(rename = "base_url", default)]
     pub base_url: String,
-    /// 认证密钥（Ollama 忽略；OpenAI 兼容为空时不发送 Authorization 头；敏感字段）。
+    /// 认证密钥（Ollama 忽略；其余协议为空时不发送鉴权头；敏感字段）。
     #[serde(rename = "api_key", default)]
     pub api_key: String,
+    /// 关联的内置厂商预设 ID（空串表示自定义提供商）。
+    #[serde(rename = "preset_id", default)]
+    pub preset_id: String,
+    /// 关联的内置套餐预设 ID（空串表示无套餐区分或自定义）。
+    #[serde(rename = "plan_id", default)]
+    pub plan_id: String,
+    /// Anthropic 协议鉴权头模式（仅 `protocol == Anthropic` 时生效，默认 `XApiKey`）。
+    #[serde(rename = "anthropic_auth", default)]
+    pub anthropic_auth: AnthropicAuthMode,
     /// 是否启用该提供商实例；默认 `true`，禁用后从活跃模型目录中移除并保持配置不丢。
     #[serde(rename = "enabled", default = "default_true")]
     pub enabled: bool,
@@ -384,34 +411,21 @@ impl Default for ProviderConfig {
             protocol: ProviderProtocol::default(),
             base_url: String::new(),
             api_key: String::new(),
+            preset_id: String::new(),
+            plan_id: String::new(),
+            anthropic_auth: AnthropicAuthMode::default(),
             enabled: default_true(),
             models: Vec::new(),
         }
     }
 }
 
-/// 全局默认模型配置持久化结构。
-///
-/// 存储于 `ModelConfigSettings::defaults`；空字符串表示尚未指定，
-/// 运行时由 `ModelManager` 结合活跃模型清单解析为 `ModelDefaults`。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelDefaultsSettings {
-    /// 默认对话（chat）模型的全局 ID（格式 `{provider}/{model}`）；空串表示未指定。
-    #[serde(rename = "chat_model", default)]
-    pub chat_model: String,
-    /// 默认向量（embedding）模型的全局 ID（格式 `{provider}/{model}`）；空串表示未指定。
-    #[serde(rename = "embedding_model", default)]
-    pub embedding_model: String,
-}
-
 /// 统一模型服务的顶层持久化配置结构（对应组件 `model-config`）。
 ///
-/// 经 `ModelConfigComponent` 持久化为单一 JSON 对象，由 `ModelManager` 与 GPUI 模型管理页消费。
+/// 经 `ModelConfigComponent` 持久化为单一 JSON 对象，仅管理模型池内的多实例提供商，
+/// 不再持有任何全局默认模型字段；消费方各自声明并保存自己的模型选择。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfigSettings {
-    /// 全局默认 chat 与 embedding 模型配置。
-    #[serde(rename = "defaults", default)]
-    pub defaults: ModelDefaultsSettings,
     /// 多实例模型提供商配置列表；出厂默认为空列表。
     #[serde(rename = "providers", default)]
     pub providers: Vec<ProviderConfig>,
@@ -419,7 +433,6 @@ pub struct ModelConfigSettings {
 
 /// 校验 `ModelConfigSettings` 的领域不变量：提供商 ID 合法性/唯一性、模型名非空/同提供方唯一性与数值范围。
 ///
-/// 注意：允许 `defaults` 指向当前已禁用或暂未启用的提供商/模型，以便停用后再启用时无损恢复默认选择。
 /// 参数：`settings` - 待校验的统一模型配置结构引用。
 /// 返回：全部约束满足返回 `Ok(())`；任一约束违反返回可读中文错误说明。
 pub fn validate_model_config_settings(settings: &ModelConfigSettings) -> Result<(), String> {
@@ -503,23 +516,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn model_config_settings_roundtrip_and_missing_field_defaults() {
+    fn model_config_settings_has_only_providers_and_preserves_anthropic_auth_and_preset_ids() {
         let default_settings = ModelConfigSettings::default();
         assert!(default_settings.providers.is_empty());
-        assert_eq!(default_settings.defaults.chat_model, "");
-        assert_eq!(default_settings.defaults.embedding_model, "");
 
         let default_json = serde_json::to_value(&default_settings).unwrap();
-        assert_eq!(
-            default_json,
-            serde_json::json!({
-                "defaults": {
-                    "chat_model": "",
-                    "embedding_model": ""
-                },
-                "providers": []
-            })
-        );
+        assert_eq!(default_json, serde_json::json!({ "providers": [] }));
 
         let partial: ModelConfigSettings = serde_json::from_value(serde_json::json!({
             "providers": [
@@ -532,11 +534,16 @@ mod tests {
             ]
         }))
         .unwrap();
-        assert_eq!(partial.defaults.chat_model, "");
         assert_eq!(partial.providers.len(), 1);
         assert_eq!(
             partial.providers[0].protocol,
             ProviderProtocol::OpenAiCompatible
+        );
+        assert_eq!(partial.providers[0].preset_id, "");
+        assert_eq!(partial.providers[0].plan_id, "");
+        assert_eq!(
+            partial.providers[0].anthropic_auth,
+            AnthropicAuthMode::XApiKey
         );
         assert!(partial.providers[0].enabled);
         assert_eq!(partial.providers[0].models.len(), 1);
@@ -581,16 +588,15 @@ mod tests {
         );
 
         let full = ModelConfigSettings {
-            defaults: ModelDefaultsSettings {
-                chat_model: "deepseek/deepseek-chat".to_string(),
-                embedding_model: "ollama/qwen3-embedding:0.6b".to_string(),
-            },
             providers: vec![ProviderConfig {
-                id: "deepseek".to_string(),
-                name: "DeepSeek".to_string(),
-                protocol: ProviderProtocol::OpenAiCompatible,
-                base_url: "https://api.deepseek.com/v1".to_string(),
-                api_key: "sk-test".to_string(),
+                id: "opencode-go".to_string(),
+                name: "OpenCode Go".to_string(),
+                protocol: ProviderProtocol::Anthropic,
+                base_url: "https://opencode.ai/inference/go/anthropic".to_string(),
+                api_key: "oc_sk_test".to_string(),
+                preset_id: "opencode".to_string(),
+                plan_id: "go".to_string(),
+                anthropic_auth: AnthropicAuthMode::Bearer,
                 enabled: true,
                 models: vec![zero_temp_entry],
             }],
@@ -610,6 +616,7 @@ mod tests {
             api_key: String::new(),
             enabled: true,
             models,
+            ..Default::default()
         };
 
         assert!(validate_model_config_settings(&ModelConfigSettings::default()).is_ok());
@@ -790,17 +797,23 @@ mod tests {
 
         let cfg_json = serde_json::to_value(ModelConfigSettings::default()).unwrap();
         let cfg_obj = cfg_json.as_object().unwrap();
-        for key in ["defaults", "providers"] {
-            assert!(
-                cfg_obj.contains_key(key),
-                "ModelConfigSettings 缺少键 {key}"
-            );
-        }
+        assert_eq!(cfg_obj.len(), 1);
+        assert!(cfg_obj.contains_key("providers"));
+        assert!(!cfg_obj.contains_key("defaults"));
 
         let provider_json = serde_json::to_value(ProviderConfig::default()).unwrap();
         let provider_obj = provider_json.as_object().unwrap();
         for key in [
-            "id", "name", "protocol", "base_url", "api_key", "enabled", "models",
+            "id",
+            "name",
+            "protocol",
+            "base_url",
+            "api_key",
+            "preset_id",
+            "plan_id",
+            "anthropic_auth",
+            "enabled",
+            "models",
         ] {
             assert!(
                 provider_obj.contains_key(key),
@@ -809,28 +822,33 @@ mod tests {
         }
     }
 
-    /// 验证 ProviderProtocol 默认值与显式 snake_case 序列化往返。
+    /// 验证 ProviderProtocol 与 AnthropicAuthMode 默认值及显式 snake_case 序列化往返。
     #[test]
-    fn provider_protocol_roundtrips_with_explicit_snake_case_names() {
+    fn provider_protocol_and_anthropic_auth_roundtrip_with_explicit_snake_case_names() {
         assert_eq!(
             ProviderProtocol::default(),
             ProviderProtocol::OpenAiCompatible
         );
-        assert_eq!(
-            serde_json::to_value(ProviderProtocol::OpenAiCompatible).unwrap(),
-            serde_json::json!("openai_compatible")
-        );
-        assert_eq!(
-            serde_json::to_value(ProviderProtocol::Ollama).unwrap(),
-            serde_json::json!("ollama")
-        );
-        assert_eq!(
-            serde_json::from_str::<ProviderProtocol>(r#""openai_compatible""#).unwrap(),
-            ProviderProtocol::OpenAiCompatible
-        );
-        assert_eq!(
-            serde_json::from_str::<ProviderProtocol>(r#""ollama""#).unwrap(),
-            ProviderProtocol::Ollama
-        );
+        for (proto, wire) in [
+            (ProviderProtocol::OpenAiCompatible, "openai_compatible"),
+            (ProviderProtocol::Anthropic, "anthropic"),
+            (ProviderProtocol::Ollama, "ollama"),
+        ] {
+            assert_eq!(serde_json::to_value(proto).unwrap(), serde_json::json!(wire));
+            let decoded: ProviderProtocol =
+                serde_json::from_value(serde_json::json!(wire)).unwrap();
+            assert_eq!(decoded, proto);
+        }
+
+        assert_eq!(AnthropicAuthMode::default(), AnthropicAuthMode::XApiKey);
+        for (auth, wire) in [
+            (AnthropicAuthMode::XApiKey, "x_api_key"),
+            (AnthropicAuthMode::Bearer, "bearer"),
+        ] {
+            assert_eq!(serde_json::to_value(auth).unwrap(), serde_json::json!(wire));
+            let decoded: AnthropicAuthMode =
+                serde_json::from_value(serde_json::json!(wire)).unwrap();
+            assert_eq!(decoded, auth);
+        }
     }
 }

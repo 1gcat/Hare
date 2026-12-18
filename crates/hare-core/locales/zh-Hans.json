@@ -249,7 +249,16 @@
       "timeMinutesAgo": "{n} 分钟前",
       "timeHoursAgo": "{n} 小时前",
       "timeYesterday": "昨天",
-      "timeDate": "{month}-{day}"
+      "timeDate": "{month}-{day}",
+      "settingsTitle": "问 AI 设置",
+      "settingsButton": "问 AI 设置",
+      "modelLabel": "对话模型",
+      "reasoningEffortLabel": "思考深度",
+      "reasoningEffortHint": "仅对已开启深度思考能力的模型生效；选择「跟随模型」时沿用模型自身档位",
+      "openModelManagement": "打开模型管理 →",
+      "modelUnset": "选择模型…",
+      "modelUnavailable": "模型不可用",
+      "noModelPoolHint": "模型池暂无可用对话模型，请先前往模型管理添加并启用"
     },
     "sidebar": {
       "general": "常规设置",
@@ -269,42 +278,77 @@
       "saving": "正在保存…",
       "saved": "已保存",
       "saveFailedTitle": "保存模型配置失败",
-      "followDefaultWithModel": "跟随全局默认（{model}）",
-      "followDefaultUnset": "跟随全局默认（未设置）",
       "presets": {
+        "opencode": "OpenCode",
+        "dashscope": "阿里云百炼",
+        "xiaomi": "小米 MiMo",
+        "zhipu": "智谱 AI",
+        "moonshot": "月之暗面 (Kimi)",
+        "volcengine": "火山引擎方舟",
+        "minimax": "MiniMax",
         "openai": "OpenAI",
+        "anthropic": "Anthropic",
         "deepseek": "DeepSeek",
         "openrouter": "OpenRouter",
         "siliconflow": "硅基流动",
-        "zhipu": "智谱 AI",
-        "dashscope": "阿里云百炼",
-        "moonshot": "月之暗面 (Kimi)",
-        "lmstudio": "LM Studio",
-        "ollama": "Ollama"
+        "ollama": "Ollama",
+        "lmstudio": "LM Studio"
+      },
+      "plans": {
+        "opencodeApi": "Console API（按量）",
+        "opencodeGo": "Go 套餐",
+        "standardApi": "通用 API（按量）",
+        "tokenPlan": "Token Plan（套餐）",
+        "codingPlan": "Coding Plan（编程套餐）",
+        "kimiCode": "Kimi Code（编程套餐）",
+        "minimaxCn": "中国大陆 API",
+        "minimaxIntl": "国际版 API",
+        "local": "本地服务"
+      },
+      "badges": {
+        "api": "API",
+        "go": "Go",
+        "tokenPlan": "Token Plan",
+        "codingPlan": "Coding Plan",
+        "cn": "中国大陆",
+        "intl": "国际版"
       },
       "protocols": {
         "openaiCompatible": "OpenAI 兼容",
+        "anthropic": "Anthropic",
         "ollama": "Ollama"
       },
-      "defaults": {
-        "title": "全局默认模型",
-        "chatLabel": "默认对话模型",
-        "embeddingLabel": "默认向量模型",
-        "unset": "未设置",
-        "unavailableTag": "当前不可用",
-        "unavailableSuffix": "（当前不可用）",
-        "staleWarning": "当前默认模型对应的提供商或模型已停用，消费方将无法调用。",
-        "clear": "清除",
-        "noModelsHint": "添加并启用模型后可设为默认"
+      "anthropicAuth": {
+        "label": "鉴权方式",
+        "xApiKey": "x-api-key（标准）",
+        "bearer": "Bearer Token"
+      },
+      "picker": {
+        "placeholder": "选择模型…",
+        "emptyPool": "模型池暂无可用模型",
+        "unavailable": "当前模型不可用（{id}）",
+        "clear": "清除选择",
+        "goToModels": "前往模型管理…",
+        "searchPlaceholder": "搜索模型或提供商…"
+      },
+      "allModels": {
+        "title": "全部模型",
+        "subtitle": "所有已启用模型均可被「问 AI」、翻译与第三方插件直接选用",
+        "summary": "{count} 个已启用模型",
+        "empty": "模型池中还没有已启用的模型，请先添加提供商并启用模型。",
+        "noMatches": "没有匹配的模型",
+        "providerColumn": "提供商",
+        "goToProvider": "查看提供商"
       },
       "empty": {
         "title": "还没有配置模型提供商",
-        "desc": "选择一个常用厂商快速开始，或添加自定义 OpenAI 兼容 / Ollama 服务。",
+        "desc": "选择一个常用厂商与套餐快速接入，或添加自定义 OpenAI 兼容 / Anthropic / Ollama 服务。",
         "moreCustom": "更多 / 自定义…"
       },
       "providers": {
         "filterPlaceholder": "筛选提供商…",
         "noMatches": "没有匹配的提供商",
+        "enabledTag": "已启用",
         "disabledTag": "已停用",
         "summary": "{protocol} · {enabled}/{total}",
         "summaryDisabled": "{protocol} · 已停用",
@@ -315,14 +359,18 @@
         "rename": "重命名…",
         "resetUrl": "恢复预设地址",
         "delete": "删除提供商…",
-        "selectPrompt": "从左侧选择一个提供商进行配置",
+        "selectPrompt": "从左侧选择「全部模型」或任意提供商",
         "moreActions": "更多操作"
       },
       "detail": {
-        "disabledBanner": "该提供商已停用，其下模型不会出现在全局默认与消费方列表中（配置已保留）。"
+        "disabledBanner": "该提供商已停用，其下模型不会出现在模型池及各功能选择列表中（配置已保留）。"
       },
       "connection": {
         "title": "连接配置",
+        "edit": "编辑连接",
+        "collapse": "收起编辑",
+        "keyConfigured": "已配置 Key",
+        "keyNotSet": "未配置 Key",
         "baseUrlLabel": "API 地址",
         "ollamaUrlLabel": "服务地址",
         "baseUrlPlaceholder": "https://api.example.com/v1",
@@ -332,6 +380,7 @@
         "test": "测试连接",
         "testing": "正在测试…",
         "testSuccess": "连接正常 · 发现 {count} 个模型 · {latency} ms",
+        "testListingUnsupported": "端点可达（不支持自动列出模型）· {latency} ms",
         "testFailed": "连接失败：{error}"
       },
       "list": {
@@ -344,13 +393,9 @@
         "manualAddButton": "手动添加…",
         "empty": "尚未添加模型，可点「获取模型…」从服务端拉取或手动添加。",
         "noMatches": "没有匹配的模型",
-        "defaultChatTag": "默认对话",
-        "defaultEmbeddingTag": "默认向量",
-        "setDefaultChat": "设为默认对话模型",
-        "setDefaultEmbedding": "设为默认向量模型",
         "editAction": "编辑模型…",
         "editTooltip": "编辑模型参数",
-        "removeAction": "移除",
+        "removeAction": "移除模型",
         "moreActions": "更多操作",
         "enableToggle": "启用模型",
         "dimensionsShort": "{dimensions}d"
@@ -381,14 +426,20 @@
         "add": "添加",
         "addProvider": {
           "title": "添加模型提供商",
-          "presetsLabel": "选择预设或自定义协议",
+          "presetsLabel": "选择厂商",
+          "planLabel": "选择套餐 / 端点",
           "customOpenAi": "自定义 OpenAI 兼容",
+          "customAnthropic": "自定义 Anthropic",
           "customOllama": "自定义 Ollama",
           "nameLabel": "显示名称",
           "namePlaceholder": "如 DeepSeek、公司代理",
           "protocolLabel": "通信协议",
           "baseUrlLabel": "API 地址",
           "baseUrlPlaceholder": "https://api.example.com/v1",
+          "apiKeyLabel": "API Key（可选）",
+          "apiKeyPlaceholder": "也可创建后再填写",
+          "createOnly": "仅创建",
+          "createAndFetch": "创建并拉取模型…",
           "nameRequired": "请填写提供商名称。",
           "urlInvalid": "请输入以 http:// 或 https:// 开头的有效地址。"
         },
@@ -397,6 +448,11 @@
           "loading": "正在拉取远端模型列表…",
           "retry": "重试",
           "failed": "拉取失败：{error}",
+          "listingUnsupportedTitle": "该端点不支持自动列出模型",
+          "listingUnsupportedDesc": "可直接勾选下方官方推荐模型快速加入，或改用手动添加。",
+          "listingUnsupportedNoSuggestions": "该端点不支持自动列出模型，请使用手动添加录入模型 ID。",
+          "recommendedBadge": "推荐",
+          "switchToManual": "改为手动添加…",
           "empty": "远端未返回可用模型。",
           "searchPlaceholder": "搜索远端模型…",
           "selectAll": "全选当前",
@@ -409,7 +465,7 @@
         "manualAdd": {
           "title": "手动添加模型",
           "idLabel": "模型 ID",
-          "idPlaceholder": "如 deepseek-chat、anthropic/claude-3.5-sonnet",
+          "idPlaceholder": "如 deepseek-chat、claude-sonnet-5-5",
           "displayNameLabel": "显示名称（可选）",
           "displayNamePlaceholder": "留空则直接使用模型 ID",
           "kindLabel": "模型角色",
@@ -441,6 +497,7 @@
           "contextLengthLabel": "最大上下文长度",
           "contextLengthUnset": "未获取（由 Ollama 元数据填入）",
           "resetDefaults": "恢复默认参数",
+          "removeModel": "移除模型",
           "invalidTemperature": "温度须为 0 到 2 之间的数字。",
           "invalidMaxTokens": "最大输出 token 须为大于 0 的整数。",
           "invalidTopP": "核采样须为 0 到 1 之间的数字。",
@@ -454,7 +511,6 @@
         "deleteProvider": {
           "title": "删除「{name}」？",
           "bodyBase": "将删除该提供商及其下的 {count} 个模型配置，此操作不可撤销。",
-          "bodyWithDefaults": "将删除该提供商及其下的 {count} 个模型配置，并清除所关联的全局默认设置（{slots}）。此操作不可撤销。",
           "confirm": "删除"
         }
       }
@@ -1255,46 +1311,45 @@
     },
     "model-config": {
       "name": "模型管理",
-      "description": "统一管理全局默认模型与多实例 OpenAI 兼容 / Ollama 模型提供商",
+      "description": "统一管理多实例 OpenAI 兼容 / Anthropic / Ollama 模型提供商与模型池",
       "groups": {
-        "defaults": "全局默认模型",
         "providers": "模型提供商"
       },
       "fields": {
-        "defaults": {
-          "label": "全局默认模型",
-          "desc": "为未单独指定模型的插件和功能指定全局默认对话与向量模型",
-          "chat_model": {
-            "label": "默认对话模型",
-            "desc": "全局默认使用的对话（chat）模型 ID（格式为 提供商ID/模型名，留空表示未指定）"
-          },
-          "embedding_model": {
-            "label": "默认向量模型",
-            "desc": "全局默认使用的向量（embedding）模型 ID（格式为 提供商ID/模型名，留空表示未指定）"
-          }
-        },
         "providers": {
           "label": "提供商清单",
-          "desc": "配置一个或多个 OpenAI 兼容或 Ollama 模型服务实例及其纳管模型",
+          "desc": "配置一个或多个 OpenAI 兼容、Anthropic 或 Ollama 模型服务实例及其纳管模型",
           "id": {
             "label": "提供商 ID",
             "desc": "稳定唯一标识（仅含小写字母、数字、_ 或 -，作为模型全局 ID 前缀）"
           },
           "name": {
             "label": "显示名称",
-            "desc": "在模型选择列表与管理界面中展示的提供商名称"
+            "desc": "在模型池与管理界面中展示的提供商名称"
           },
           "protocol": {
             "label": "通信协议",
-            "desc": "服务使用的接入协议（OpenAI 兼容或 Ollama 原生协议）"
+            "desc": "服务使用的接入协议（OpenAI 兼容、Anthropic 原生或 Ollama 原生协议）"
           },
           "base_url": {
             "label": "服务地址",
-            "desc": "API 根地址（OpenAI 兼容含版本路径如 /v1，Ollama 为根地址）"
+            "desc": "API 根地址（OpenAI 兼容含版本路径如 /v1，Anthropic 与 Ollama 为服务端点根地址）"
           },
           "api_key": {
             "label": "API Key",
             "desc": "用于认证的访问密钥（敏感字段；本地免认证服务或 Ollama 可留空）"
+          },
+          "preset_id": {
+            "label": "预设厂商 ID",
+            "desc": "创建时所选厂商预设标识（用于恢复预设地址与推荐模型）"
+          },
+          "plan_id": {
+            "label": "预设套餐 ID",
+            "desc": "创建时所选套餐或区域端点标识"
+          },
+          "anthropic_auth": {
+            "label": "Anthropic 鉴权方式",
+            "desc": "Anthropic 协议使用的认证头方式（x-api-key 或 Authorization: Bearer）"
           },
           "enabled": {
             "label": "启用状态",
@@ -1308,7 +1363,7 @@
         "models": {
           "name": {
             "label": "模型 ID",
-            "desc": "提供商服务端识别的模型原始标识，如 deepseek-chat、anthropic/claude-3.5-sonnet"
+            "desc": "提供商服务端识别的模型原始标识，如 deepseek-chat、claude-sonnet-5-5"
           },
           "display_name": {
             "label": "显示名称",
@@ -1320,7 +1375,7 @@
           },
           "enabled": {
             "label": "启用状态",
-            "desc": "关闭后从可用模型列表隐藏，已调优参数保留"
+            "desc": "关闭后从模型池隐藏，已调优参数保留"
           },
           "temperature": {
             "label": "采样温度 (temperature)",
@@ -1362,7 +1417,12 @@
       },
       "protocols": {
         "openai_compatible": "OpenAI 兼容",
+        "anthropic": "Anthropic",
         "ollama": "Ollama"
+      },
+      "anthropic_auth": {
+        "x_api_key": "x-api-key（标准）",
+        "bearer": "Bearer Token"
       },
       "kinds": {
         "chat": "对话",
@@ -1394,14 +1454,21 @@
       "fields": {
         "model_id": {
           "label": "助手模型",
-          "desc": "选择 AI 助手使用的聊天模型；留空时跟随「模型管理」中的全局默认对话模型",
-          "note": "所选模型需支持工具调用；若全局默认模型与此处均未设置或已停用，助手将不可用"
+          "desc": "从模型池选择「问 AI」使用的聊天模型",
+          "note": "所选模型需支持工具调用；未选择或模型已停用时，可在「问 AI」右上角或设置抽屉内重新选择"
+        },
+        "reasoning_effort": {
+          "label": "思考深度",
+          "desc": "可选覆盖当前对话模型的思考深度；留空则沿用模型池中的默认设置"
         }
       },
-      "actions": {
-        "list_chat_models": {
-          "label": "刷新模型列表",
-          "description": "从宿主模型清单重新读取可选聊天模型"
+      "options": {
+        "reasoning_effort": {
+          "follow": "跟随模型",
+          "none": "关闭",
+          "low": "低",
+          "medium": "中",
+          "high": "高"
         }
       }
     },
@@ -2059,8 +2126,8 @@
         },
         "model_id": {
           "label": "翻译模型",
-          "desc": "用于翻译的聊天模型；留空时跟随「模型管理」中的全局默认对话模型",
-          "note": "可在「模型管理」配置全局默认模型，或在此处为翻译单独指定模型"
+          "desc": "从模型池选择用于翻译的聊天模型",
+          "note": "请先在「模型管理」添加并启用对话模型，再在此处选择"
         }
       },
       "options": {
@@ -2075,12 +2142,6 @@
       "trigger": {
         "label": "翻译文本",
         "desc": "将输入文本发送到翻译面板"
-      },
-      "actions": {
-        "listModels": {
-          "label": "刷新模型列表",
-          "desc": "拉取宿主已配置的聊天模型清单（经插件句柄访问宿主模型服务）"
-        }
       }
     },
     "calculator": {

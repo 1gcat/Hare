@@ -43,8 +43,9 @@ use crate::core::config::ConfigManager;
 use crate::core::i18n::I18nManager;
 use hare_plugin_api::host::PluginHandle;
 use hare_plugin_api::services::model::{
-    ModelChatMessage, ModelChatRequest, ModelChatResponse, ModelChatRole, ModelError, ModelKind,
-    ModelService, ModelStreamChunk, ModelTool, ModelToolCall,
+    ChatCapability, ModelChatMessage, ModelChatRequest, ModelChatResponse, ModelChatRole,
+    ModelError, ModelKind, ModelService, ModelStreamChunk, ModelThinkingBlock, ModelTool,
+    ModelToolCall,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -327,17 +328,12 @@ pub struct AskRequest<'a> {
     pub history: Vec<ModelChatMessage>,
 }
 
-/// 解析当前助手配置的有效模型 ID：优先使用 `help-agent-config.model_id`，留空时回退全局默认 chat 模型。
+/// 读取并归一化当前 AI 助手配置（反序列化失败时记录告警并回退默认值）。
 ///
-/// 当显式配置与全局默认均为空（或默认提供商/模型已被停用）时返回 `None`。
-/// 反序列化失败时输出 `tracing::warn!` 并按空配置处理（尝试回退全局默认）。
-/// 参数：`config` - 配置管理器；`service` - 模型服务。
-/// 返回：待查验有效性的目标模型 ID；均未配置时返回 `None`。
-pub(super) fn configured_agent_model_id(
-    config: &ConfigManager,
-    service: &dyn ModelService,
-) -> Option<String> {
-    let settings = match config.get_settings(HELP_AGENT_CONFIG_ID) {
+/// 参数：`config` - 配置管理器。
+/// 返回：已剔除首尾空白的 `HelpAgentSettings`（空串 `reasoning_effort` 统一归一化为 `None`）。
+pub(super) fn configured_agent_settings(config: &ConfigManager) -> HelpAgentSettings {
+    let mut settings = match config.get_settings(HELP_AGENT_CONFIG_ID) {
         Some(value) => match serde_json::from_value::<HelpAgentSettings>(value) {
             Ok(settings) => settings,
             Err(error) => {
@@ -351,37 +347,63 @@ pub(super) fn configured_agent_model_id(
         },
         None => HelpAgentSettings::default(),
     };
-    let override_id = settings.model_id.trim();
-    if !override_id.is_empty() {
-        return Some(override_id.to_string());
-    }
-    service
-        .default_models()
-        .chat_model
-        .map(|id| id.trim().to_string())
-        .filter(|id| !id.is_empty())
+    settings.model_id = settings.model_id.trim().to_string();
+    settings.reasoning_effort = settings
+        .reasoning_effort
+        .map(|effort| effort.trim().to_string())
+        .filter(|effort| !effort.is_empty());
+    settings
 }
 
-/// 校验提问内容与助手模型配置，解析可用于本轮提问的问题文本与 `model_id`。
+/// 解析当前助手配置的有效模型 ID：仅检查 `help-agent-config.model_id` 非空，
+/// 且在模型池中存在对应已启用 `ModelKind::Chat` 模型（不再回退全局默认）。
+///
+/// 参数：`config` - 配置管理器；`service` - 模型服务。
+/// 返回：模型池中当前可用的对话模型 ID；未选择或模型已停用/删除时返回 `None`。
+pub(super) fn configured_agent_model_id(
+    config: &ConfigManager,
+    service: &dyn ModelService,
+) -> Option<String> {
+    let settings = configured_agent_settings(config);
+    if settings.model_id.is_empty() {
+        return None;
+    }
+    let is_enabled_chat = matches!(
+        service.model_info(&settings.model_id).map(|info| info.kind),
+        Some(ModelKind::Chat { .. })
+    );
+    is_enabled_chat.then_some(settings.model_id)
+}
+
+/// 校验提问内容与助手模型配置，解析可用于本轮提问的问题文本、`model_id` 与生效思考深度。
 ///
 /// 参数：`question` - 原始提问；`config` - 配置管理器；`service` - 模型服务。
-/// 返回：去首尾空白后的问题与已注册聊天模型 id；问题为空、未配置或不在清单中时返回 `AgentError`。
+/// 返回：`(去首尾空白问题, 已注册聊天模型 id, 受模型 Reasoning 能力守卫的思考深度覆盖)`；
+/// 问题为空返回 `AgentError::QuestionEmpty`，未选择模型或模型已停用/不可用返回 `AgentError::ModelNotConfigured`。
 fn resolve_agent_model_id<'a>(
     question: &'a str,
     config: &ConfigManager,
     service: &dyn ModelService,
-) -> Result<(&'a str, String), AgentError> {
+) -> Result<(&'a str, String, Option<String>), AgentError> {
     let question = question.trim();
     if question.is_empty() {
         return Err(AgentError::QuestionEmpty);
     }
-    let Some(model_id) = configured_agent_model_id(config, service) else {
+    let settings = configured_agent_settings(config);
+    if settings.model_id.is_empty() {
+        return Err(AgentError::ModelNotConfigured);
+    }
+    let Some(info) = service.model_info(&settings.model_id) else {
         return Err(AgentError::ModelNotConfigured);
     };
-    if service.model_info(&model_id).is_none() {
-        return Err(AgentError::ModelUnknown(model_id));
-    }
-    Ok((question, model_id))
+    let ModelKind::Chat { capabilities, .. } = info.kind else {
+        return Err(AgentError::ModelNotConfigured);
+    };
+    let supports_reasoning = capabilities.contains(&ChatCapability::Reasoning);
+    let effective_reasoning_effort = settings
+        .reasoning_effort
+        .filter(|effort| effort == "none" || supports_reasoning);
+    Ok((question, settings.model_id, effective_reasoning_effort))
 }
 
 /// 按当前配置以流式事件驱动回答一个问题，支持工具调用过渡语、非流式降级与中途取消。
@@ -393,7 +415,7 @@ pub async fn ask_from_config_stream(
     tx: mpsc::Sender<AgentStreamEvent>,
     cancel: watch::Receiver<bool>,
 ) {
-    let (question, model_id) =
+    let (question, model_id, reasoning_effort) =
         match resolve_agent_model_id(request.question, &request.config, request.service.as_ref()) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -408,6 +430,7 @@ pub async fn ask_from_config_stream(
         request.i18n,
         request.handle,
     )
+    .with_reasoning_effort(reasoning_effort)
     .ask_stream(
         question,
         request.navigation,
@@ -420,12 +443,14 @@ pub async fn ask_from_config_stream(
     .await;
 }
 
-/// 设置助手：绑定模型服务、模型 id、配置/翻译来源与宿主句柄。
+/// 设置助手：绑定模型服务、模型 id、思考深度覆盖、配置/翻译来源与宿主句柄。
 pub struct SettingsAgent {
     /// 模型服务（按 model_id 路由到提供方）。
     service: Arc<dyn ModelService>,
     /// 使用的模型 id（全局 id，含 provider 前缀）。
     model_id: String,
+    /// 可选思考深度覆盖（`None` 表示跟随模型默认设置）。
+    reasoning_effort: Option<String>,
     /// 配置管理器：说明书 schema 与设置取值的来源。
     config: Arc<ConfigManager>,
     /// 后端翻译服务：说明书文案的来源。
@@ -448,10 +473,22 @@ impl SettingsAgent {
         Self {
             service,
             model_id,
+            reasoning_effort: None,
             config,
             i18n,
             handle,
         }
+    }
+
+    /// 设置本轮问答的思考深度覆盖（仅在模型支持 `Reasoning` 或值为 `"none"` 时传入）。
+    ///
+    /// 参数：`reasoning_effort` - 可选思考深度覆盖（`None` 表示跟随模型默认）。
+    /// 返回：带思考深度配置的 `SettingsAgent`。
+    pub fn with_reasoning_effort(mut self, reasoning_effort: Option<String>) -> Self {
+        self.reasoning_effort = reasoning_effort
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty());
+        self
     }
 
     /// 以流式事件方式回答一个问题，支持工具调用过渡语、非流式降级与取消中止。
@@ -477,14 +514,15 @@ impl SettingsAgent {
         let mut intermediates: Vec<String> = Vec::new();
 
         for _ in 0..MAX_ROUNDS {
-            let (raw_text, tool_calls) = match self
+            let (raw_text, tool_calls, thinking_blocks) = match self
                 .run_round_stream(&messages, &specs, &tx, &mut cancel)
                 .await
             {
                 Ok(StreamRoundOutcome::Finished {
                     raw_text,
                     tool_calls,
-                }) => (raw_text, tool_calls),
+                    thinking_blocks,
+                }) => (raw_text, tool_calls, thinking_blocks),
                 Ok(StreamRoundOutcome::Cancelled { cancel_raw_text }) => {
                     let answer = Self::finish(&cancel_raw_text, &manual, intermediates);
                     let _ = tx.send(AgentStreamEvent::Cancelled(answer)).await;
@@ -529,6 +567,7 @@ impl SettingsAgent {
                 content: raw_text,
                 tool_calls: tool_calls.clone(),
                 tool_call_id: None,
+                thinking_blocks,
             });
 
             for call in &tool_calls {
@@ -560,6 +599,7 @@ impl SettingsAgent {
                     content: output,
                     tool_calls: Vec::new(),
                     tool_call_id: Some(call.id.clone()),
+                    thinking_blocks: Vec::new(),
                 });
             }
         }
@@ -678,7 +718,7 @@ impl SettingsAgent {
                 messages: messages.to_vec(),
                 temperature: None,
                 max_tokens: None,
-                reasoning_effort: None,
+                reasoning_effort: self.reasoning_effort.clone(),
                 tools: tools.to_vec(),
             };
             let mut stream_fut = Some(self.service.stream_chat(req, chunk_tx));
@@ -686,6 +726,7 @@ impl SettingsAgent {
             let mut rx_closed = false;
             let mut raw_text = String::new();
             let mut tool_calls = Vec::new();
+            let mut thinking_blocks = Vec::new();
             let mut filter = StreamReferenceFilter::new();
             let mut received_any_chunk = false;
 
@@ -715,6 +756,10 @@ impl SettingsAgent {
                             Some(ModelStreamChunk::ToolCalls(calls)) => {
                                 received_any_chunk = true;
                                 tool_calls.extend(calls);
+                            }
+                            Some(ModelStreamChunk::ThinkingBlocks(blocks)) => {
+                                received_any_chunk = true;
+                                thinking_blocks.extend(blocks);
                             }
                             Some(ModelStreamChunk::Done { .. }) => {
                                 received_any_chunk = true;
@@ -756,6 +801,7 @@ impl SettingsAgent {
                     return Ok(StreamRoundOutcome::Finished {
                         raw_text,
                         tool_calls,
+                        thinking_blocks,
                     });
                 }
             }
@@ -782,6 +828,7 @@ impl SettingsAgent {
         Ok(StreamRoundOutcome::Finished {
             raw_text: response.content,
             tool_calls: response.tool_calls,
+            thinking_blocks: response.thinking_blocks,
         })
     }
 
@@ -797,7 +844,7 @@ impl SettingsAgent {
                 messages,
                 temperature: None,
                 max_tokens: None,
-                reasoning_effort: None,
+                reasoning_effort: self.reasoning_effort.clone(),
                 tools,
             })
             .await
@@ -818,12 +865,14 @@ impl SettingsAgent {
 ///
 /// 仅限本文件内 `SettingsAgent::ask_stream` 与 `run_round_stream` 之间传递结果。
 enum StreamRoundOutcome {
-    /// 本轮正常完成（携带原始正文与可能存在的工具调用）。
+    /// 本轮正常完成（携带原始正文、思考块与可能存在的工具调用）。
     Finished {
         /// 本轮原始响应正文（未经 `split_references` 剥离，供消息回填或最终引用解析）。
         raw_text: String,
         /// 本轮模型请求执行的工具调用列表；为空代表本轮即最终答复。
         tool_calls: Vec<ModelToolCall>,
+        /// 本轮助手消息产出的结构化思考块（用于多轮工具调用原样回传 Anthropic 等协议）。
+        thinking_blocks: Vec<ModelThinkingBlock>,
     },
     /// 外部触发取消信号，携带应保留并清洗的本轮截断原始正文。
     Cancelled {
@@ -1137,76 +1186,80 @@ pub(super) mod tests {
         NonStreamChat(ModelChatResponse),
     }
 
-    /// 仅测试用模型服务桩：按轮次队列回放流式或非流式模型响应，支持自定义模型列表与全局默认模型。
+    /// 仅测试用模型服务桩：按轮次队列回放流式或非流式模型响应，支持自定义模型列表与请求录制。
     pub(super) struct MockAgentModelService {
         /// 按请求顺序消费的轮次脚本队列（同步互斥锁，取完即释放不跨 await）。
         rounds: parking_lot::Mutex<std::collections::VecDeque<MockRoundBehavior>>,
         /// 可选模型清单（默认为单条 `mock/model`）。
-        models: Vec<hare_plugin_api::services::model::ModelInfo>,
-        /// 当前全局默认模型配置（可动态修改以模拟启用/停用默认模型）。
-        defaults: parking_lot::RwLock<hare_plugin_api::services::model::ModelDefaults>,
+        models: parking_lot::RwLock<Vec<hare_plugin_api::services::model::ModelInfo>>,
+        /// 录制的全部 chat / stream_chat 请求，用于断言多轮消息与 `reasoning_effort` 透传。
+        captured_requests: parking_lot::Mutex<Vec<ModelChatRequest>>,
     }
 
     impl MockAgentModelService {
         pub(super) fn new(supports_stream: bool, rounds: Vec<MockRoundBehavior>) -> Self {
             Self {
                 rounds: parking_lot::Mutex::new(rounds.into()),
-                models: vec![hare_plugin_api::services::model::ModelInfo {
-                    model_id: "mock/model".to_string(),
-                    name: "Mock".to_string(),
-                    kind: hare_plugin_api::services::model::ModelKind::Chat {
-                        context_window: None,
-                        max_output: None,
-                        supports_stream,
-                        capabilities: vec![hare_plugin_api::services::model::ChatCapability::Tools],
+                models: parking_lot::RwLock::new(vec![
+                    hare_plugin_api::services::model::ModelInfo {
+                        model_id: "mock/model".to_string(),
+                        name: "Mock".to_string(),
+                        kind: hare_plugin_api::services::model::ModelKind::Chat {
+                            context_window: None,
+                            max_output: None,
+                            supports_stream,
+                            capabilities: vec![
+                                hare_plugin_api::services::model::ChatCapability::Tools,
+                                hare_plugin_api::services::model::ChatCapability::Reasoning,
+                            ],
+                        },
+                        provider: "mock".to_string(),
+                        provider_name: String::new(),
                     },
-                    provider: "mock".to_string(),
-                    provider_name: String::new(),
-                }],
-                defaults: parking_lot::RwLock::new(
-                    hare_plugin_api::services::model::ModelDefaults::default(),
-                ),
+                ]),
+                captured_requests: parking_lot::Mutex::new(Vec::new()),
             }
         }
 
-        /// 配置模型列表并更新全局默认模型，供全局默认回退测试使用。
+        /// 配置模型池清单，供模型可用性校验测试使用。
         pub(super) fn with_catalog(
-            mut self,
+            self,
             models: Vec<hare_plugin_api::services::model::ModelInfo>,
-            defaults: hare_plugin_api::services::model::ModelDefaults,
         ) -> Self {
-            self.models = models;
-            *self.defaults.write() = defaults;
+            *self.models.write() = models;
             self
         }
 
-        /// 运行期动态更新全局默认模型（用于模拟禁用全局默认提供商/模型）。
-        pub(super) fn set_defaults(
-            &self,
-            defaults: hare_plugin_api::services::model::ModelDefaults,
-        ) {
-            *self.defaults.write() = defaults;
+        /// 运行期替换模型池清单（模拟停用或删除模型）。
+        pub(super) fn set_models(&self, models: Vec<hare_plugin_api::services::model::ModelInfo>) {
+            *self.models.write() = models;
+        }
+
+        /// 返回已录制的全部对话请求快照。
+        pub(super) fn captured_requests(&self) -> Vec<ModelChatRequest> {
+            self.captured_requests.lock().clone()
         }
     }
 
     #[async_trait::async_trait]
     impl ModelService for MockAgentModelService {
         fn list_models(&self) -> Vec<hare_plugin_api::services::model::ModelInfo> {
-            self.models.clone()
+            self.models.read().clone()
         }
 
         fn model_info(
             &self,
             model_id: &str,
         ) -> Option<hare_plugin_api::services::model::ModelInfo> {
-            self.models.iter().find(|m| m.model_id == model_id).cloned()
+            self.models
+                .read()
+                .iter()
+                .find(|m| m.model_id == model_id)
+                .cloned()
         }
 
-        fn default_models(&self) -> hare_plugin_api::services::model::ModelDefaults {
-            self.defaults.read().clone()
-        }
-
-        async fn chat(&self, _req: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
+        async fn chat(&self, req: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
+            self.captured_requests.lock().push(req);
             let next = self.rounds.lock().pop_front();
             match next {
                 Some(MockRoundBehavior::NonStreamChat(resp))
@@ -1217,9 +1270,10 @@ pub(super) mod tests {
 
         async fn stream_chat(
             &self,
-            _req: ModelChatRequest,
+            req: ModelChatRequest,
             tx: tokio::sync::mpsc::Sender<hare_plugin_api::services::model::ModelStreamChunk>,
         ) -> Result<(), ModelError> {
+            self.captured_requests.lock().push(req);
             let next = self.rounds.lock().pop_front();
             match next {
                 Some(MockRoundBehavior::Stream {
@@ -1405,6 +1459,7 @@ pub(super) mod tests {
                 finish_reason: Some("stop".to_string()),
                 usage: None,
                 tool_calls: Vec::new(),
+                thinking_blocks: Vec::new(),
             })],
         ));
         let agent_b = SettingsAgent::new(
@@ -1511,6 +1566,7 @@ pub(super) mod tests {
                     finish_reason: Some("stop".to_string()),
                     usage: None,
                     tool_calls: Vec::new(),
+                    thinking_blocks: Vec::new(),
                 },
             )],
         ));
@@ -1701,6 +1757,7 @@ pub(super) mod tests {
                         name: "read_wiki".to_string(),
                         arguments: r#"{"id":"Home"}"#.to_string(),
                     }],
+                    thinking_blocks: Vec::new(),
                 }),
                 MockRoundBehavior::NonStreamChat(ModelChatResponse {
                     model_id: "mock/model".to_string(),
@@ -1708,6 +1765,7 @@ pub(super) mod tests {
                     finish_reason: Some("stop".to_string()),
                     usage: None,
                     tool_calls: Vec::new(),
+                    thinking_blocks: Vec::new(),
                 }),
             ],
         ));
@@ -1751,6 +1809,7 @@ pub(super) mod tests {
                         name: "read_wiki".to_string(),
                         arguments: r#"{"id":"Home"}"#.to_string(),
                     }],
+                    thinking_blocks: Vec::new(),
                 })
             })
             .collect();
@@ -1760,6 +1819,7 @@ pub(super) mod tests {
             finish_reason: Some("stop".to_string()),
             usage: None,
             tool_calls: Vec::new(),
+            thinking_blocks: Vec::new(),
         }));
         let service_max = Arc::new(MockAgentModelService::new(false, rounds));
         let agent = SettingsAgent::new(service_max, "mock/model".to_string(), config, i18n, handle);
@@ -1889,101 +1949,163 @@ pub(super) mod tests {
         );
     }
 
-    /// 验证助手模型解析：空 `model_id` 回退全局默认 chat 模型、显式覆盖优先、默认停用返回 `ModelNotConfigured`。
+    /// 验证助手多轮工具调用原样回传 `thinking_blocks` 与受 `Reasoning` 能力守卫的 `reasoning_effort`，
+    /// 且空 `model_id` 或模型被停用/移除时均返回 `AgentError::ModelNotConfigured`。
     #[tokio::test]
-    async fn resolve_agent_model_id_falls_back_to_global_default_and_respects_override() {
-        use crate::core::config::setting_builders::SchemaBuilder;
-        use hare_plugin_api::config::{
-            ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
-        };
-        use hare_plugin_api::services::model::{ChatCapability, ModelDefaults, ModelInfo};
+    async fn agent_tool_loop_preserves_thinking_blocks_and_passes_reasoning_effort() {
+        use crate::builtin_plugin::config::help_agent_config::HelpAgentConfigComponent;
+        use hare_plugin_api::services::model::ModelInfo;
 
-        struct StubHelpAgentCfg {
-            core: ComponentCore,
-            model_id: parking_lot::RwLock<String>,
-        }
-        #[async_trait::async_trait]
-        impl Configurable for StubHelpAgentCfg {
-            fn core(&self) -> &ComponentCore {
-                &self.core
-            }
-            fn setting_schema(&self) -> Vec<SettingDefinition> {
-                vec![SchemaBuilder::select("model_id", "Model", "")
-                    .default("")
-                    .build()]
-            }
-            fn get_settings(&self) -> serde_json::Value {
-                serde_json::json!({ "model_id": self.model_id.read().clone() })
-            }
-            async fn apply_settings(&self, settings: serde_json::Value) -> Result<(), ConfigError> {
-                let parsed: HelpAgentSettings = serde_json::from_value(settings)
-                    .map_err(|e| ConfigError::ValidationFailed(e.to_string()))?;
-                *self.model_id.write() = parsed.model_id;
-                Ok(())
-            }
-        }
+        let (_dir, config, i18n, handle) = test_agent_env().await;
+        config
+            .register(Arc::new(HelpAgentConfigComponent::new()))
+            .await
+            .unwrap();
 
-        let dir = tempfile::tempdir().unwrap();
-        let cm = ConfigManager::new(dir.path().to_path_buf());
-        let cfg = Arc::new(StubHelpAgentCfg {
-            core: ComponentCore::new(
-                HELP_AGENT_CONFIG_ID.to_string(),
-                "Help Agent".to_string(),
-                String::new(),
-                ComponentType::Core,
-                1,
-            ),
-            model_id: parking_lot::RwLock::new(String::new()),
-        });
-        cm.register(cfg.clone()).await.unwrap();
-
-        let chat_model = |id: &str, name: &str, provider_name: &str| ModelInfo {
+        let mk_model = |id: &str, caps: Vec<ChatCapability>| ModelInfo {
             model_id: id.to_string(),
-            name: name.to_string(),
+            name: id.to_string(),
             kind: ModelKind::Chat {
                 context_window: None,
                 max_output: None,
                 supports_stream: true,
-                capabilities: vec![ChatCapability::Tools],
+                capabilities: caps,
             },
             provider: id.split('/').next().unwrap().to_string(),
-            provider_name: provider_name.to_string(),
+            provider_name: "Demo".to_string(),
         };
-        let service = MockAgentModelService::new(false, Vec::new()).with_catalog(
-            vec![
-                chat_model("deepseek/deepseek-chat", "deepseek-chat", "DeepSeek"),
-                chat_model("openai/gpt-4o-mini", "gpt-4o-mini", "OpenAI"),
-            ],
-            ModelDefaults {
-                chat_model: Some("deepseek/deepseek-chat".to_string()),
-                embedding_model: None,
+
+        let expected_thinking = vec![
+            ModelThinkingBlock::Thinking {
+                thinking: "先查阅 wiki".to_string(),
+                signature: "sig-xyz".to_string(),
             },
+            ModelThinkingBlock::Redacted {
+                data: "cipher-1".to_string(),
+            },
+        ];
+
+        let service = Arc::new(
+            MockAgentModelService::new(
+                true,
+                vec![
+                    MockRoundBehavior::Stream {
+                        chunks: vec![
+                            ModelStreamChunk::Delta("查一下手册".to_string()),
+                            ModelStreamChunk::ThinkingBlocks(expected_thinking.clone()),
+                            ModelStreamChunk::ToolCalls(vec![ModelToolCall {
+                                id: "tu-1".to_string(),
+                                name: "read_wiki".to_string(),
+                                arguments: r#"{"id":"Home"}"#.to_string(),
+                            }]),
+                            ModelStreamChunk::Done {
+                                finish_reason: Some("tool_use".to_string()),
+                            },
+                        ],
+                        pause_after_first_delta: None,
+                    },
+                    MockRoundBehavior::Stream {
+                        chunks: vec![
+                            ModelStreamChunk::Delta("已完成解答。".to_string()),
+                            ModelStreamChunk::Done {
+                                finish_reason: Some("end_turn".to_string()),
+                            },
+                        ],
+                        pause_after_first_delta: None,
+                    },
+                ],
+            )
+            .with_catalog(vec![
+                mk_model(
+                    "anthropic/claude-sonnet-5-5",
+                    vec![ChatCapability::Tools, ChatCapability::Reasoning],
+                ),
+                mk_model("openai/gpt-4o-mini", vec![ChatCapability::Tools]),
+            ]),
         );
 
-        // 1. model_id 为空 -> 回退全局默认 chat_model
-        let (q, resolved) = resolve_agent_model_id("  怎么改主题  ", &cm, &service)
-            .expect("空 model_id 应回退全局默认 chat 模型");
-        assert_eq!(q, "怎么改主题");
-        assert_eq!(resolved, "deepseek/deepseek-chat");
+        // 1. model_id 为空 -> ModelNotConfigured
+        assert!(matches!(
+            resolve_agent_model_id("怎么改主题", &config, service.as_ref()),
+            Err(AgentError::ModelNotConfigured)
+        ));
 
-        // 2. 显式配置非空 model_id -> 覆盖全局默认
-        cm.apply_settings(
-            HELP_AGENT_CONFIG_ID,
-            serde_json::json!({ "model_id": "openai/gpt-4o-mini" }),
-        )
-        .await
-        .unwrap();
-        let (_, overridden) = resolve_agent_model_id("怎么改主题", &cm, &service)
-            .expect("显式 model_id 应覆盖全局默认");
-        assert_eq!(overridden, "openai/gpt-4o-mini");
-
-        // 3. 切回跟随默认，再模拟全局默认提供商被停用（defaults.chat_model -> None）-> ModelNotConfigured
-        cm.apply_settings(HELP_AGENT_CONFIG_ID, serde_json::json!({ "model_id": "" }))
+        // 2. 配置支持 Reasoning 的模型 + reasoning_effort = "medium" -> 透传并在工具循环回填 thinking_blocks
+        config
+            .apply_settings(
+                HELP_AGENT_CONFIG_ID,
+                serde_json::json!({
+                    "model_id": "anthropic/claude-sonnet-5-5",
+                    "reasoning_effort": "medium"
+                }),
+            )
             .await
             .unwrap();
-        service.set_defaults(ModelDefaults::default());
-        let disabled_err = resolve_agent_model_id("怎么改主题", &cm, &service)
-            .expect_err("全局默认已停用时应返回 ModelNotConfigured");
-        assert!(matches!(disabled_err, AgentError::ModelNotConfigured));
+        let (q, mid, eff) = resolve_agent_model_id("  怎么改主题  ", &config, service.as_ref())
+            .expect("已启用推理模型应解析成功");
+        assert_eq!(q, "怎么改主题");
+        assert_eq!(mid, "anthropic/claude-sonnet-5-5");
+        assert_eq!(eff.as_deref(), Some("medium"));
+
+        let triggers = HashMap::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        ask_from_config_stream(
+            AskRequest {
+                service: service.clone(),
+                config: config.clone(),
+                i18n: i18n.clone(),
+                handle: handle.clone(),
+                question: "怎么改主题",
+                navigation: &[],
+                triggers: &triggers,
+                plugins: &[],
+                history: Vec::new(),
+            },
+            tx,
+            cancel_rx,
+        )
+        .await;
+        let mut completed = None;
+        while let Some(ev) = rx.recv().await {
+            if let AgentStreamEvent::Completed(ans) = ev {
+                completed = Some(ans);
+            }
+        }
+        assert_eq!(completed.expect("应正常完成").answer, "已完成解答。");
+
+        let reqs = service.captured_requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(reqs[1].reasoning_effort.as_deref(), Some("medium"));
+        let assistant_tool_msg = reqs[1]
+            .messages
+            .iter()
+            .find(|m| m.role == ModelChatRole::Assistant && !m.tool_calls.is_empty())
+            .expect("第 2 轮请求应包含首轮助手工具调用消息");
+        assert_eq!(assistant_tool_msg.thinking_blocks, expected_thinking);
+
+        // 3. 切换到不含 Reasoning 能力的模型 -> 自动省略 "medium" 避免触发 InvalidRequest
+        config
+            .apply_settings(
+                HELP_AGENT_CONFIG_ID,
+                serde_json::json!({
+                    "model_id": "openai/gpt-4o-mini",
+                    "reasoning_effort": "medium"
+                }),
+            )
+            .await
+            .unwrap();
+        let (_, mid2, eff2) = resolve_agent_model_id("怎么改主题", &config, service.as_ref())
+            .expect("不含 Reasoning 能力的模型也应解析成功");
+        assert_eq!(mid2, "openai/gpt-4o-mini");
+        assert_eq!(eff2, None);
+
+        // 4. 目标模型从模型池停用/移除 -> 返回 ModelNotConfigured
+        service.set_models(Vec::new());
+        assert!(matches!(
+            resolve_agent_model_id("怎么改主题", &config, service.as_ref()),
+            Err(AgentError::ModelNotConfigured)
+        ));
     }
 }

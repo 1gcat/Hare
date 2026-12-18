@@ -1,6 +1,6 @@
 //! 统一模型服务配置组件（`model-config`）。
 //!
-//! 持有全局默认模型（`defaults`）与多实例提供商列表（`providers`）的 schema、敏感字段声明与持久化校验；
+//! 持有模型池内多实例提供商列表（`providers`）的 schema、敏感字段声明与持久化校验；
 //! 仅由 `ConfigManager` 管理并经 `ModelManager` 消费，不直接发起网络探测。
 
 use crate::core::config::setting_builders::SchemaBuilder;
@@ -8,15 +8,13 @@ use crate::core::model::{validate_model_config_settings, ModelConfigSettings, MO
 use crate::plugin_framework::builtin_registry::{ConfigEntry, InventoryContext};
 use async_trait::async_trait;
 use hare_plugin_api::config::{
-    ComponentCore, ComponentType, ConfigError, Configurable, FieldUiMetadata, SchemaKind,
-    SchemaNode, SettingDefinition,
+    ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
 };
 use parking_lot::RwLock;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// 统一模型服务配置组件 —— 管理全局默认模型与多实例提供商配置清单。
+/// 统一模型服务配置组件 —— 管理模型池内的多实例提供商配置清单。
 ///
 /// 内部使用 `parking_lot::RwLock` 守护 `ModelConfigSettings` 快照：
 /// `get_settings()` 短读克隆，`apply_settings()` 校验通过后短写替换（不跨 `.await` 持锁）。
@@ -62,80 +60,6 @@ impl Default for ModelConfigComponent {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// 构造顶层嵌套 `Object` 类型的 `SettingDefinition`。
-///
-/// 参数：`key` - 顶层字段键名；`label`/`description` - 界面文案 key；`group` - 分组 key；
-///       `order` - 组内排序；`default` - 对象默认 JSON；`fields` - 嵌套子字段定义列表。
-/// 返回：符合 `SettingsContribution` 校验契约的对象 `SettingDefinition`。
-fn object_setting(
-    key: &str,
-    label: &str,
-    description: &str,
-    group: &str,
-    order: u32,
-    default: Value,
-    fields: Vec<SettingDefinition>,
-) -> SettingDefinition {
-    let mut properties = BTreeMap::new();
-    let mut ui = Vec::with_capacity(fields.len());
-    for field in fields {
-        ui.push(field.ui);
-        properties.insert(field.key, field.schema);
-    }
-    SettingDefinition {
-        key: key.to_string(),
-        schema: SchemaNode {
-            kind: SchemaKind::Object {
-                properties,
-                ui,
-                required: BTreeSet::new(),
-            },
-            default: Some(default),
-            nullable: false,
-        },
-        ui: FieldUiMetadata {
-            pointer: format!("/{key}"),
-            label: label.to_string(),
-            description: description.to_string(),
-            note: None,
-            group: Some(group.to_string()),
-            order,
-            visible: true,
-            read_only: false,
-            sensitive: false,
-            visible_when: None,
-            widget: None,
-            action: None,
-            detail_action: None,
-            drop: None,
-        },
-    }
-}
-
-/// 构造全局默认模型对象的嵌套字段 schema（对应 `ModelDefaultsSettings`）。
-///
-/// 返回：`chat_model` 与 `embedding_model` 字段定义列表。
-fn defaults_fields_schema() -> Vec<SettingDefinition> {
-    vec![
-        SchemaBuilder::text(
-            "chat_model",
-            t_key!("model-config", "fields.defaults.chat_model.label"),
-            t_key!("model-config", "fields.defaults.chat_model.desc"),
-        )
-        .order(0)
-        .default("")
-        .build(),
-        SchemaBuilder::text(
-            "embedding_model",
-            t_key!("model-config", "fields.defaults.embedding_model.label"),
-            t_key!("model-config", "fields.defaults.embedding_model.desc"),
-        )
-        .order(1)
-        .default("")
-        .build(),
-    ]
 }
 
 /// 构造单个模型条目的嵌套字段 schema（对应 `ModelEntryConfig`）。
@@ -336,6 +260,7 @@ fn provider_entry_schema() -> Vec<SettingDefinition> {
                 "openai_compatible",
                 t_key!("model-config", "protocols.openai_compatible"),
             ),
+            ("anthropic", t_key!("model-config", "protocols.anthropic")),
             ("ollama", t_key!("model-config", "protocols.ollama")),
         ])
         .default("openai_compatible")
@@ -358,12 +283,44 @@ fn provider_entry_schema() -> Vec<SettingDefinition> {
         .default("")
         .sensitive(true)
         .build(),
+        SchemaBuilder::text(
+            "preset_id",
+            t_key!("model-config", "fields.providers.preset_id.label"),
+            t_key!("model-config", "fields.providers.preset_id.desc"),
+        )
+        .order(5)
+        .default("")
+        .build(),
+        SchemaBuilder::text(
+            "plan_id",
+            t_key!("model-config", "fields.providers.plan_id.label"),
+            t_key!("model-config", "fields.providers.plan_id.desc"),
+        )
+        .order(6)
+        .default("")
+        .build(),
+        SchemaBuilder::select(
+            "anthropic_auth",
+            t_key!("model-config", "fields.providers.anthropic_auth.label"),
+            t_key!("model-config", "fields.providers.anthropic_auth.desc"),
+        )
+        .options_with_labels(&[
+            (
+                "x_api_key",
+                t_key!("model-config", "anthropic_auth.x_api_key"),
+            ),
+            ("bearer", t_key!("model-config", "anthropic_auth.bearer")),
+        ])
+        .default("x_api_key")
+        .visible_when("protocol", "anthropic")
+        .order(7)
+        .build(),
         SchemaBuilder::boolean(
             "enabled",
             t_key!("model-config", "fields.providers.enabled.label"),
             t_key!("model-config", "fields.providers.enabled.desc"),
         )
-        .order(5)
+        .order(8)
         .default(true)
         .build(),
         SchemaBuilder::array(
@@ -371,7 +328,7 @@ fn provider_entry_schema() -> Vec<SettingDefinition> {
             t_key!("model-config", "fields.providers.models.label"),
             t_key!("model-config", "fields.providers.models.desc"),
         )
-        .order(6)
+        .order(9)
         .object_items(model_entry_schema())
         .default(json!([]))
         .build(),
@@ -385,27 +342,16 @@ impl Configurable for ModelConfigComponent {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![
-            object_setting(
-                "defaults",
-                t_key!("model-config", "fields.defaults.label"),
-                t_key!("model-config", "fields.defaults.desc"),
-                t_key!("model-config", "groups.defaults"),
-                0,
-                json!({ "chat_model": "", "embedding_model": "" }),
-                defaults_fields_schema(),
-            ),
-            SchemaBuilder::array(
-                "providers",
-                t_key!("model-config", "fields.providers.label"),
-                t_key!("model-config", "fields.providers.desc"),
-            )
-            .group(t_key!("model-config", "groups.providers"))
-            .order(1)
-            .object_items(provider_entry_schema())
-            .default(json!([]))
-            .build(),
-        ]
+        vec![SchemaBuilder::array(
+            "providers",
+            t_key!("model-config", "fields.providers.label"),
+            t_key!("model-config", "fields.providers.desc"),
+        )
+        .group(t_key!("model-config", "groups.providers"))
+        .order(0)
+        .object_items(provider_entry_schema())
+        .default(json!([]))
+        .build()]
     }
 
     fn get_settings(&self) -> Value {
@@ -458,6 +404,7 @@ mod tests {
             .expect("model-config schema 应通过深度与结构校验");
 
         let defaults = component.get_settings();
+        assert!(!contribution.properties.contains_key("defaults"));
         component
             .validate_settings(&defaults)
             .await
@@ -514,17 +461,19 @@ mod tests {
         let manual = SettingsManual::build(&cm, &i18n);
         assert!(manual.field_is_sensitive(MODEL_CONFIG_ID, "providers.api_key"));
 
-        // 先应用一条合法配置，确认非法写入被拒绝后不会抹除已有状态。
+        // 先应用一条合法配置（含 Anthropic + Bearer 鉴权 + 预设/套餐字段），确认非法写入被拒绝后不会抹除已有状态。
         let valid_payload = json!({
-            "defaults": { "chat_model": "deepseek/deepseek-chat", "embedding_model": "" },
             "providers": [{
-                "id": "deepseek",
-                "name": "DeepSeek",
-                "protocol": "openai_compatible",
-                "base_url": "https://api.deepseek.com/v1",
+                "id": "opencode-go",
+                "name": "OpenCode Go",
+                "protocol": "anthropic",
+                "base_url": "https://opencode.ai/inference/go/anthropic",
                 "api_key": "sk-keep",
+                "preset_id": "opencode",
+                "plan_id": "go",
+                "anthropic_auth": "bearer",
                 "enabled": true,
-                "models": [{ "name": "deepseek-chat", "kind": "chat" }]
+                "models": [{ "name": "glm-5.1", "kind": "chat" }]
             }]
         });
         component
@@ -539,7 +488,6 @@ mod tests {
 
         let invalid_provider_id = component
             .apply_settings(json!({
-                "defaults": { "chat_model": "", "embedding_model": "" },
                 "providers": [{ "id": "a/b" }]
             }))
             .await;

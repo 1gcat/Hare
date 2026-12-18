@@ -362,26 +362,14 @@ impl TranslationProvider for HostModelProvider {
             }
         };
 
-        let override_id = self.model_id.read().trim().to_string();
-        let model_id = if !override_id.is_empty() {
-            override_id
-        } else {
-            match handle
-                .model_defaults()
-                .chat_model
-                .map(|id| id.trim().to_string())
-                .filter(|id| !id.is_empty())
-            {
-                Some(default_id) => default_id,
-                None => {
-                    return TranslationResult::err(
-                        PROVIDER_ID,
-                        "宿主模型",
-                        "未配置翻译模型：请在「模型管理」设置全局默认对话模型，或在「翻译设置」中单独指定模型",
-                    );
-                }
-            }
-        };
+        let model_id = self.model_id.read().trim().to_string();
+        if model_id.is_empty() {
+            return TranslationResult::err(
+                PROVIDER_ID,
+                "宿主模型",
+                "未选择翻译模型：请先在「模型管理」添加并启用对话模型，再前往「翻译设置」选择翻译模型",
+            );
+        }
 
         let chat_req = ModelChatRequest {
             model_id,
@@ -572,14 +560,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn translator_uses_global_default_when_model_id_empty_and_errors_when_both_empty() {
+    async fn translator_requires_explicit_model_id_and_routes_to_selected_model() {
         use crate::sdk::HostApi;
         use hare_plugin_api::mock::helpers::mock_platform_services;
         use hare_plugin_api::mock::{StubParameterResolver, StubStorageService};
         use hare_plugin_api::services::model::{
-            ModelChatResponse, ModelDefaults, ModelEmbeddingRequest, ModelEmbeddingResponse,
-            ModelInfo, ModelService, ModelSimilarityRequest, ModelSimilarityResponse,
-            ModelStreamChunk,
+            ModelChatResponse, ModelEmbeddingRequest, ModelEmbeddingResponse, ModelInfo,
+            ModelService, ModelSimilarityRequest, ModelSimilarityResponse, ModelStreamChunk,
         };
         use hare_plugin_api::services::resource::AppResourceService;
         use hare_plugin_api::services::theme::{Theme, ThemeProvider};
@@ -593,7 +580,6 @@ mod tests {
             }
         }
         struct RecordingModelService {
-            defaults: RwLock<ModelDefaults>,
             seen_model_ids: RwLock<Vec<String>>,
         }
         #[async_trait]
@@ -604,9 +590,6 @@ mod tests {
             fn model_info(&self, _: &str) -> Option<ModelInfo> {
                 None
             }
-            fn default_models(&self) -> ModelDefaults {
-                self.defaults.read().clone()
-            }
             async fn chat(&self, req: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
                 self.seen_model_ids.write().push(req.model_id.clone());
                 Ok(ModelChatResponse {
@@ -615,6 +598,7 @@ mod tests {
                     finish_reason: Some("stop".to_string()),
                     usage: None,
                     tool_calls: Vec::new(),
+                    thinking_blocks: Vec::new(),
                 })
             }
             async fn stream_chat(
@@ -641,10 +625,6 @@ mod tests {
         let mut platform = mock_platform_services();
         platform.theme_provider = Arc::new(StubThemeProvider);
         let model_service = Arc::new(RecordingModelService {
-            defaults: RwLock::new(ModelDefaults {
-                chat_model: Some("deepseek/deepseek-chat".to_string()),
-                embedding_model: None,
-            }),
             seen_model_ids: RwLock::new(Vec::new()),
         });
         let host_api = Arc::new(
@@ -668,48 +648,37 @@ mod tests {
         let provider = HostModelProvider::new();
         provider.set_handle(handle);
 
-        // 1. model_id 为空 + 全局默认可用 -> 自动路由到全局默认 chat 模型
-        let res_default = provider
+        // 1. model_id 为空 -> 不再回退全局默认，直接返回指向「翻译设置」与「模型管理」的清晰中文错误
+        let res_empty = provider
             .translate(&TranslateRequest {
                 text: "hello".into(),
                 source: "en".into(),
                 target: "zh".into(),
             })
             .await;
-        assert!(res_default.is_success(), "err={:?}", res_default.error);
-        assert_eq!(res_default.text, "你好");
+        assert!(!res_empty.is_success());
+        let err = res_empty.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("翻译设置") && err.contains("模型管理"),
+            "实际错误提示: {err}"
+        );
 
-        // 2. 显式设置 model_id -> 优先使用显式模型
+        // 2. 显式设置 model_id -> 直接路由到所选模型
         provider.set_model_id("openai/gpt-4o-mini");
-        let res_override = provider
+        let res_explicit = provider
             .translate(&TranslateRequest {
                 text: "world".into(),
                 source: "en".into(),
                 target: "zh".into(),
             })
             .await;
-        assert!(res_override.is_success(), "err={:?}", res_override.error);
+        assert!(res_explicit.is_success(), "err={:?}", res_explicit.error);
+        assert_eq!(res_explicit.text, "你好");
         assert_eq!(
             model_service.seen_model_ids.read().as_slice(),
-            &["deepseek/deepseek-chat", "openai/gpt-4o-mini"]
+            &["openai/gpt-4o-mini"]
         );
 
-        // 3. 切回空 model_id 且全局默认被禁用 -> 返回指向「模型管理」与「翻译」设置的可操作中文错误
-        provider.set_model_id("");
-        *model_service.defaults.write() = ModelDefaults::default();
-        let res_both_empty = provider
-            .translate(&TranslateRequest {
-                text: "hello".into(),
-                source: "en".into(),
-                target: "zh".into(),
-            })
-            .await;
-        assert!(!res_both_empty.is_success());
-        let err = res_both_empty.error.as_deref().unwrap_or("");
-        assert!(
-            err.contains("模型管理") && err.contains("翻译"),
-            "实际错误提示: {err}"
-        );
         host_api.unregister("translator-host-model-test");
     }
 }

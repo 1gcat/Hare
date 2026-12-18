@@ -6,7 +6,7 @@ use crate::core::host::Host;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -17,7 +17,8 @@ use hare_plugin_api::services::installation_monitor::types::{
     InstallationCallback, InstallationEvent,
 };
 use hare_plugin_api::services::model::{
-    ModelChatRequest, ModelEmbeddingRequest, ModelSimilarityRequest,
+    ModelChatRequest, ModelEmbeddingRequest, ModelError, ModelKind, ModelSimilarityRequest,
+    ModelStreamChunk,
 };
 use hare_plugin_api::services::parameter::types::ParameterSnapshot;
 use hare_plugin_api::services::path::KnownPath;
@@ -34,6 +35,7 @@ use hare_plugin_protocol::{
     FocusSubscribeParams, FocusUnsubscribeParams, HotkeyEventParams, HotkeySubscribeParams,
     HotkeyUnsubscribeParams, IconRequestParams, InstallationEventParams,
     InstallationSubscribeParams, InstallationUnsubscribeParams, JsonRpcError, LogParams,
+    ModelInfoParams, ModelStreamCancelParams, ModelStreamChatParams, ModelStreamChunkEvent,
     NotifyParams, ParameterResolveParams, ParameterTemplateParams, PathLocalizedNamesParams,
     PathResolveLnkParams, PathResolveParams, PluginPermission, RawValue, ResourceDeleteParams,
     ResourceGetParams, ResourceListParams, ResourcePutParams, ResourceUploadParams,
@@ -244,10 +246,51 @@ impl NotifyBucket {
     }
 }
 
-/// 事件推送通道、通道代际、订阅集合与定时器配额的联合状态（仅限本文件 `host_handler.rs` 内使用）。
+/// 跨进程模型流清理守卫（仅限本文件 `host_handler.rs` 内使用）。
+///
+/// 无论模型流正常结束、上游出错、主动取消、`detach_event_sink` 或慢消费中断，
+/// 离开作用域时均按唯一 `token` 精确摘除活跃流表项，防止并发复用同名 `stream_id` 时误删新流。
+struct ModelStreamCleanupGuard {
+    /// 指向所属处理器 `sink_state` 状态锁。
+    sink_state: Arc<Mutex<SinkState>>,
+    /// 当前流的插件侧标识。
+    stream_id: String,
+    /// 本次注册的单调代际令牌。
+    token: u64,
+}
+
+impl Drop for ModelStreamCleanupGuard {
+    fn drop(&mut self) {
+        let mut state = self.sink_state.lock();
+        if state
+            .active_model_streams
+            .get(&self.stream_id)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            state.active_model_streams.remove(&self.stream_id);
+        }
+    }
+}
+
+/// 等待跨进程模型流取消信号变为 `true`（或取消发送端被提前释放）。
+async fn wait_stream_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    if *cancel.borrow_and_update() {
+        return;
+    }
+    loop {
+        if cancel.changed().await.is_err() {
+            return;
+        }
+        if *cancel.borrow_and_update() {
+            return;
+        }
+    }
+}
+
+/// 事件推送通道、通道代际、订阅集合、定时器配额与活跃模型流的联合状态（仅限本文件 `host_handler.rs` 内使用）。
 ///
 /// 单一短同步锁守护全部状态不变式：每次 `attach_event_sink` / `detach_event_sink` 递增 `generation`，
-/// 任何跨 `.await` 或调用外部注册表的定时器/订阅操作在提交前核对 `generation` 未变，
+/// 任何跨 `.await` 或调用外部注册表的定时器/订阅/流式操作在提交前核对 `generation` 未变，
 /// 否则当场回滚刚创建的句柄并拒绝请求。
 #[derive(Default)]
 struct SinkState {
@@ -259,6 +302,10 @@ struct SinkState {
     subscriptions: Subscriptions,
     /// 活跃定时器配额与在途预占位状态。
     timers: TimerTracker,
+    /// 进行中的跨进程模型流取消表（`stream_id` → `(单调令牌, 取消信号发送端)`）。
+    active_model_streams: HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>,
+    /// 活跃模型流单调令牌分配器。
+    next_stream_token: u64,
 }
 
 /// 将插件的 `host/*` RPC 调用分发给本地的 `PluginHandle`。
@@ -1051,10 +1098,12 @@ impl HostCallHandler for PluginHostCallHandler {
                 self.require_permission(PluginPermission::Model, method)?;
                 to_rpc_raw(&handle.model_list())
             }
-            // 全局默认模型配置（chat / embedding）。
-            host::MODEL_DEFAULTS => {
+            // 按 model_id 查询单个已启用模型详情；未启用或不存在返回 null。
+            host::MODEL_INFO => {
                 self.require_permission(PluginPermission::Model, method)?;
-                to_rpc_raw(&handle.model_defaults())
+                let p: ModelInfoParams = parse_raw(params_ref)
+                    .map_err(|e| JsonRpcError::new(codes::INVALID_PARAMS, e.to_string()))?;
+                to_rpc_raw(&handle.model_info(&p.model_id))
             }
             // 按 model_id 调用文本生成。
             host::MODEL_CHAT => {
@@ -1064,6 +1113,185 @@ impl HostCallHandler for PluginHostCallHandler {
                 let _permit = self.acquire_model_permit()?;
                 let resp = handle.model_chat(req).await.map_err(model_error_to_rpc)?;
                 to_rpc_raw(&resp)
+            }
+            // 按 model_id 启动跨进程流式对话，经可靠事件通道顺序推送 `plugin/model.stream_chunk`。
+            host::MODEL_STREAM_CHAT => {
+                self.require_permission(PluginPermission::Model, method)?;
+                let p: ModelStreamChatParams = parse_raw(params_ref)
+                    .map_err(|e| JsonRpcError::new(codes::INVALID_PARAMS, e.to_string()))?;
+                if p.stream_id.trim().is_empty() {
+                    return Err(JsonRpcError::new(
+                        codes::INVALID_PARAMS,
+                        "streamId 不能为空",
+                    ));
+                }
+                match handle.model_info(&p.request.model_id) {
+                    None => {
+                        return Err(model_error_to_rpc(ModelError::ModelNotFound(
+                            p.request.model_id,
+                        )));
+                    }
+                    Some(info) => match info.kind {
+                        ModelKind::Chat {
+                            supports_stream: true,
+                            ..
+                        } => {}
+                        _ => {
+                            return Err(model_error_to_rpc(ModelError::NotSupported));
+                        }
+                    },
+                }
+
+                let permit = self.acquire_model_permit()?;
+                let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+                let (sink, token) = {
+                    let mut state = self.sink_state.lock();
+                    let sink = state.event_sink.clone().ok_or_else(|| {
+                        JsonRpcError::new(
+                            codes::PLUGIN_ERROR,
+                            "事件推送通道未就绪（插件进程未运行）",
+                        )
+                    })?;
+                    if state.active_model_streams.contains_key(&p.stream_id) {
+                        return Err(JsonRpcError::new(
+                            codes::INVALID_PARAMS,
+                            format!("重复的 streamId: {}", p.stream_id),
+                        ));
+                    }
+                    state.next_stream_token = state.next_stream_token.wrapping_add(1);
+                    let token = state.next_stream_token;
+                    state
+                        .active_model_streams
+                        .insert(p.stream_id.clone(), (token, cancel_tx));
+                    (sink, token)
+                };
+
+                let stream_id = p.stream_id;
+                let req = p.request;
+                let sink_state = Arc::clone(&self.sink_state);
+                let plugin_id = self.plugin_id.clone();
+
+                crate::runtime::spawn(async move {
+                    let _permit = permit;
+                    let _cleanup_guard = ModelStreamCleanupGuard {
+                        sink_state,
+                        stream_id: stream_id.clone(),
+                        token,
+                    };
+                    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<ModelStreamChunk>(32);
+                    let mut stream_fut =
+                        Some(Box::pin(async move { handle.model_stream_chat(req, chunk_tx).await }));
+                    let mut stream_res: Option<Result<(), ModelError>> = None;
+                    let mut rx_closed = false;
+                    let mut terminal_sent = false;
+
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = wait_stream_cancel(&mut cancel_rx) => {
+                                drop(stream_fut);
+                                return;
+                            }
+                            maybe_chunk = chunk_rx.recv(), if !rx_closed => {
+                                match maybe_chunk {
+                                    Some(chunk) => {
+                                        if matches!(
+                                            chunk,
+                                            ModelStreamChunk::Done { .. } | ModelStreamChunk::Error(_)
+                                        ) {
+                                            terminal_sent = true;
+                                        }
+                                        let raw = match to_raw(&ModelStreamChunkEvent {
+                                            stream_id: stream_id.clone(),
+                                            chunk,
+                                        }) {
+                                            Ok(raw) => raw,
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    plugin_id = %plugin_id,
+                                                    stream_id = %stream_id,
+                                                    error = %err,
+                                                    "序列化模型流式分片失败，中止流"
+                                                );
+                                                drop(stream_fut);
+                                                return;
+                                            }
+                                        };
+                                        let send_res = tokio::select! {
+                                            biased;
+                                            _ = wait_stream_cancel(&mut cancel_rx) => {
+                                                drop(stream_fut);
+                                                return;
+                                            }
+                                            res = sink.notify_reliable(event::MODEL_STREAM_CHUNK, Some(raw)) => res,
+                                        };
+                                        if let Err(err) = send_res {
+                                            tracing::warn!(
+                                                plugin_id = %plugin_id,
+                                                stream_id = %stream_id,
+                                                error = %err,
+                                                "可靠推送模型流式分片失败，立即中止上游流并释放并发许可"
+                                            );
+                                            drop(stream_fut);
+                                            return;
+                                        }
+                                    }
+                                    None => {
+                                        rx_closed = true;
+                                    }
+                                }
+                            }
+                            res = async {
+                                stream_fut
+                                    .as_mut()
+                                    .expect("stream_fut 存在时才会进入分支")
+                                    .await
+                            }, if stream_fut.is_some() => {
+                                stream_fut = None;
+                                stream_res = Some(res);
+                            }
+                        }
+                        if rx_closed && stream_fut.is_none() {
+                            break;
+                        }
+                    }
+
+                    if !terminal_sent {
+                        let fallback_chunk = match stream_res {
+                            Some(Err(err)) => ModelStreamChunk::Error(err.to_string()),
+                            _ => ModelStreamChunk::Done {
+                                finish_reason: None,
+                            },
+                        };
+                        if let Ok(raw) = to_raw(&ModelStreamChunkEvent {
+                            stream_id,
+                            chunk: fallback_chunk,
+                        }) {
+                            let _ = tokio::select! {
+                                biased;
+                                _ = wait_stream_cancel(&mut cancel_rx) => Ok(()),
+                                res = sink.notify_reliable(event::MODEL_STREAM_CHUNK, Some(raw)) => res,
+                            };
+                        }
+                    }
+                });
+
+                Ok(None)
+            }
+            // 取消本插件发起的在途模型流（基础清理能力，无需额外高危权限）。
+            host::MODEL_STREAM_CANCEL => {
+                let p: ModelStreamCancelParams = parse_raw(params_ref)
+                    .map_err(|e| JsonRpcError::new(codes::INVALID_PARAMS, e.to_string()))?;
+                let cancel_tx = self
+                    .sink_state
+                    .lock()
+                    .active_model_streams
+                    .remove(&p.stream_id)
+                    .map(|(_, tx)| tx);
+                if let Some(tx) = cancel_tx {
+                    let _ = tx.send(true);
+                }
+                Ok(None)
             }
             // 按 model_id 调用文本向量化。
             host::MODEL_EMBEDDING => {
@@ -1103,17 +1331,23 @@ impl HostCallHandler for PluginHostCallHandler {
         state.generation = state.generation.wrapping_add(1);
     }
 
-    /// 推送通道失效（进程卸载/崩溃）：清空通道、递增代际号、注销该插件的订阅回调，
-    /// 并有界（1s）等待取消其全部定时器完成（在 `HostApi::unregister` 之前调用）。
+    /// 推送通道失效（进程卸载/崩溃）：清空通道、递增代际号、中止全部活跃模型流、
+    /// 注销该插件的订阅回调，并有界（1s）等待取消其全部定时器完成（在 `HostApi::unregister` 之前调用）。
     async fn detach_event_sink(&self) {
-        let subs = {
+        let (subs, streams) = {
             let mut state = self.sink_state.lock();
             state.event_sink = None;
             state.generation = state.generation.wrapping_add(1);
             state.timers.active.clear();
             state.timers.early_fired.clear();
-            std::mem::take(&mut state.subscriptions)
+            (
+                std::mem::take(&mut state.subscriptions),
+                std::mem::take(&mut state.active_model_streams),
+            )
         };
+        for (_, (_, cancel_tx)) in streams {
+            let _ = cancel_tx.send(true);
+        }
         let Some(handle) = self.host_api.get_plugin_handle(&self.plugin_id) else {
             return;
         };
@@ -1253,8 +1487,17 @@ mod tests {
 
     struct NoopSink;
 
+    #[async_trait::async_trait]
     impl PluginEventSink for NoopSink {
         fn notify(&self, _method: &str, _params: Option<Box<RawValue>>) {}
+
+        async fn notify_reliable(
+            &self,
+            _method: &str,
+            _params: Option<Box<RawValue>>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     async fn call_host_json(
@@ -1586,12 +1829,28 @@ mod tests {
             ),
             // Model
             (host::MODEL_LIST, Value::Null),
-            (host::MODEL_DEFAULTS, Value::Null),
+            (
+                host::MODEL_INFO,
+                serde_json::to_value(ModelInfoParams {
+                    model_id: "stub/chat".into(),
+                })
+                .unwrap(),
+            ),
             (
                 host::MODEL_CHAT,
                 json!({
                     "modelId": "stub/chat",
                     "messages": [{ "role": "user", "content": "hi" }]
+                }),
+            ),
+            (
+                host::MODEL_STREAM_CHAT,
+                json!({
+                    "streamId": "s-denied",
+                    "request": {
+                        "modelId": "stub/chat",
+                        "messages": [{ "role": "user", "content": "hi" }]
+                    }
                 }),
             ),
             (
@@ -1912,7 +2171,13 @@ mod tests {
                 .unwrap(),
             ),
             (host::MODEL_LIST, Value::Null),
-            (host::MODEL_DEFAULTS, Value::Null),
+            (
+                host::MODEL_INFO,
+                serde_json::to_value(ModelInfoParams {
+                    model_id: "stub/chat".into(),
+                })
+                .unwrap(),
+            ),
             (
                 host::CLIPBOARD_SET_TEXT,
                 serde_json::to_value(ClipboardSetTextParams { text: "hi".into() }).unwrap(),
@@ -2198,6 +2463,7 @@ mod tests {
                     finish_reason: Some("stop".into()),
                     tool_calls: vec![],
                     usage: None,
+                    thinking_blocks: vec![],
                 })
             }
             async fn stream_chat(
@@ -2620,5 +2886,261 @@ mod tests {
             .await
             .unwrap();
         api.unregister(&plugin_id);
+    }
+
+    /// Review Focus #2：校验 `host/model.info`、`host/model.stream_chat` 与 `host/model.stream_cancel`
+    /// 的权限门控、4 路并发上限、显式取消、`detach_event_sink` 清理及慢消费 `notify_reliable` 返回错误时即时中止流并释放并发许可。
+    #[tokio::test]
+    async fn model_info_and_stream_chat_enforce_permission_quota_cancel_and_cleanup() {
+        use hare_plugin_api::services::model::{
+            ModelChatResponse, ModelEmbeddingResponse, ModelError, ModelInfo, ModelKind,
+            ModelService, ModelSimilarityResponse,
+        };
+        use hare_plugin_protocol::PluginPermission;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct ScriptedStreamModelService {
+            entered: Arc<Notify>,
+            dropped: Arc<AtomicUsize>,
+            send_chunks_then_hang: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl ModelService for ScriptedStreamModelService {
+            fn list_models(&self) -> Vec<ModelInfo> {
+                vec![self.model_info("demo/stream-model").unwrap()]
+            }
+
+            fn model_info(&self, model_id: &str) -> Option<ModelInfo> {
+                (model_id == "demo/stream-model").then(|| ModelInfo {
+                    model_id: "demo/stream-model".into(),
+                    name: "Stream Model".into(),
+                    kind: ModelKind::Chat {
+                        context_window: None,
+                        max_output: None,
+                        supports_stream: true,
+                        capabilities: vec![],
+                    },
+                    provider: "demo".into(),
+                    provider_name: "Demo".into(),
+                })
+            }
+
+            async fn chat(&self, _req: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
+                Err(ModelError::NotSupported)
+            }
+
+            async fn stream_chat(
+                &self,
+                _req: ModelChatRequest,
+                tx: tokio::sync::mpsc::Sender<ModelStreamChunk>,
+            ) -> Result<(), ModelError> {
+                struct DropCounter(Arc<AtomicUsize>);
+                impl Drop for DropCounter {
+                    fn drop(&mut self) {
+                        self.0.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let _counter = DropCounter(Arc::clone(&self.dropped));
+                self.entered.notify_one();
+                if self.send_chunks_then_hang.load(Ordering::SeqCst) {
+                    let _ = tx.send(ModelStreamChunk::Delta("chunk-1".into())).await;
+                }
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+
+            async fn embedding(
+                &self,
+                _req: ModelEmbeddingRequest,
+            ) -> Result<ModelEmbeddingResponse, ModelError> {
+                Err(ModelError::NotSupported)
+            }
+
+            async fn similarity(
+                &self,
+                _req: ModelSimilarityRequest,
+            ) -> Result<ModelSimilarityResponse, ModelError> {
+                Err(ModelError::NotSupported)
+            }
+        }
+
+        struct ToggleFailReliableSink {
+            fail_reliable: AtomicBool,
+            events: parking_lot::Mutex<Vec<ModelStreamChunkEvent>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PluginEventSink for ToggleFailReliableSink {
+            fn notify(&self, _method: &str, _params: Option<Box<RawValue>>) {}
+
+            async fn notify_reliable(
+                &self,
+                method: &str,
+                params: Option<Box<RawValue>>,
+            ) -> Result<(), String> {
+                if self.fail_reliable.load(Ordering::SeqCst) {
+                    return Err("slow consumer timed out".to_string());
+                }
+                if method == event::MODEL_STREAM_CHUNK {
+                    let ev: ModelStreamChunkEvent = parse_raw(params.as_deref()).unwrap();
+                    self.events.lock().push(ev);
+                }
+                Ok(())
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let svc = Arc::new(ScriptedStreamModelService {
+            entered: Arc::clone(&entered),
+            dropped: Arc::clone(&dropped),
+            send_chunks_then_hang: AtomicBool::new(true),
+        });
+
+        // 1. 缺 Model 权限拒绝 model.info 与 model.stream_chat
+        let (api_denied, denied_handler) =
+            test_handler_with(HashSet::new(), None, None, Some(svc.clone()));
+        denied_handler.attach_event_sink(Arc::new(NoopSink));
+        let info_denied = call_host_json(
+            &denied_handler,
+            host::MODEL_INFO,
+            json!({ "modelId": "demo/stream-model" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(info_denied.code, codes::PERMISSION_DENIED);
+        let stream_denied = call_host_json(
+            &denied_handler,
+            host::MODEL_STREAM_CHAT,
+            json!({
+                "streamId": "s0",
+                "modelId": "demo/stream-model",
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stream_denied.code, codes::PERMISSION_DENIED);
+        api_denied.unregister("com.test.timer");
+
+        // 2. 授权后查询 model.info，占满 4 路流式并发，第 5 路返回 QUOTA_EXCEEDED
+        let (api, handler) = test_handler_with(
+            HashSet::from([PluginPermission::Model]),
+            None,
+            None,
+            Some(svc.clone()),
+        );
+        let sink = Arc::new(ToggleFailReliableSink {
+            fail_reliable: AtomicBool::new(false),
+            events: parking_lot::Mutex::new(Vec::new()),
+        });
+        handler.attach_event_sink(sink.clone());
+
+        let info_val = call_host_json(
+            &handler,
+            host::MODEL_INFO,
+            json!({ "modelId": "demo/stream-model" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(info_val["modelId"], "demo/stream-model");
+        let missing_info = call_host_json(
+            &handler,
+            host::MODEL_INFO,
+            json!({ "modelId": "demo/nonexistent" }),
+        )
+        .await
+        .unwrap();
+        assert!(missing_info.is_null());
+
+        for i in 0..4 {
+            call_host_json(
+                &handler,
+                host::MODEL_STREAM_CHAT,
+                json!({
+                    "streamId": format!("s-{i}"),
+                    "modelId": "demo/stream-model",
+                    "messages": [{ "role": "user", "content": "hi" }]
+                }),
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("stream task should enter ModelService::stream_chat");
+        }
+        assert_eq!(handler.model_semaphore.available_permits(), 0);
+
+        let fifth_err = call_host_json(
+            &handler,
+            host::MODEL_STREAM_CHAT,
+            json!({
+                "streamId": "s-4",
+                "modelId": "demo/stream-model",
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(fifth_err.code, codes::QUOTA_EXCEEDED);
+
+        // 3. 显式 stream_cancel 立即中止 s-0 并释放 1 个许可
+        call_host_json(&handler, host::MODEL_STREAM_CANCEL, json!({ "streamId": "s-0" }))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while handler.model_semaphore.available_permits() < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stream_cancel 应在超时前释放信号量许可"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+        // 4. detach_event_sink 立即中止其余 3 条流并全部释放许可
+        handler.detach_event_sink().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while handler.model_semaphore.available_permits() < MAX_CONCURRENT_MODEL_CALLS {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detach_event_sink 应中止所有活跃流并释放全部 4 个许可"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 4);
+        assert!(handler.sink_state.lock().active_model_streams.is_empty());
+
+        // 5. 慢消费（notify_reliable 返回 Err）立即中止上游流并释放许可，绝不泄漏
+        sink.fail_reliable.store(true, Ordering::SeqCst);
+        handler.attach_event_sink(sink.clone());
+        call_host_json(
+            &handler,
+            host::MODEL_STREAM_CHAT,
+            json!({
+                "streamId": "s-slow",
+                "modelId": "demo/stream-model",
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+        )
+        .await
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while dropped.load(Ordering::SeqCst) < 5
+            || handler.model_semaphore.available_permits() < MAX_CONCURRENT_MODEL_CALLS
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "慢消费失败应立即中止上游流并归还许可，dropped={}, permits={}",
+                dropped.load(Ordering::SeqCst),
+                handler.model_semaphore.available_permits()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(handler.sink_state.lock().active_model_streams.is_empty());
+
+        api.unregister("com.test.timer");
     }
 }

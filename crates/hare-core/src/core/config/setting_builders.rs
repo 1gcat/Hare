@@ -26,8 +26,9 @@
 //! ```
 
 use hare_plugin_api::config::{
-    DataActionBinding, DropSpec, EffectActionBinding, FieldAction, FieldUiMetadata, PathMode,
-    PrimitiveType, SchemaKind, SchemaNode, SettingDefinition, VisibleWhen, WidgetHint,
+    DataActionBinding, DropSpec, EffectActionBinding, FieldAction, FieldUiMetadata,
+    ModelPickerFilter, PathMode, PrimitiveType, SchemaKind, SchemaNode, SettingDefinition,
+    VisibleWhen, WidgetHint,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,6 +70,21 @@ impl SchemaBuilder {
     /// 创建下拉选择字段（string + Select widget）。
     pub fn select(key: &str, label: &str, desc: &str) -> Self {
         Self::new(key, label, desc, SchemaNode::string(), WidgetHint::Select)
+    }
+
+    /// 创建模型池选择字段（string + `WidgetHint::Model`）。
+    ///
+    /// 界面直接从宿主模型池按 `filter` 筛选已启用模型；字段值持久化为 `{provider}/{model}`，空串表示未选择。
+    /// 参数：`key` - 字段键名；`label`/`desc` - 展示文案 key；`filter` - 模型种类与能力过滤条件。
+    /// 返回：字符串型 `SchemaBuilder`。
+    pub fn model(key: &str, label: &str, desc: &str, filter: ModelPickerFilter) -> Self {
+        Self::new(
+            key,
+            label,
+            desc,
+            SchemaNode::string(),
+            WidgetHint::Model { filter },
+        )
     }
     /// 创建多选复选框字段（字符串数组 + MultiSelect widget）。
     /// 选项经 `options_with_labels` 写入数组元素的 enum 约束。
@@ -912,6 +928,33 @@ mod tests {
             .is_ok());
         assert!(contribution
             .validate_values(&serde_json::json!({ "temperature": 0.7 }))
+            .is_ok());
+    }
+
+    /// 模型选择字段生成 string + WidgetHint::Model 并保留能力过滤条件。
+    #[test]
+    fn model_builder_sets_model_widget_and_filter() {
+        use hare_plugin_api::services::model::ChatCapability;
+        let def = SchemaBuilder::model(
+            "model_id",
+            "Model",
+            "Pick chat model",
+            ModelPickerFilter::chat_with(vec![ChatCapability::Tools]),
+        )
+        .default("")
+        .build();
+        assert_eq!(
+            def.ui.widget,
+            Some(WidgetHint::Model {
+                filter: ModelPickerFilter::Chat {
+                    required_capabilities: vec![ChatCapability::Tools],
+                }
+            })
+        );
+        let contribution = hare_plugin_api::config::SettingsContribution::from_entries(vec![def])
+            .expect("model widget definition should validate");
+        assert!(contribution
+            .validate_values(&serde_json::json!({ "model_id": "anthropic/claude-sonnet-5-5" }))
             .is_ok());
     }
 }
