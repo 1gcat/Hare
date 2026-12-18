@@ -4,6 +4,7 @@ mod about;
 mod assistant;
 mod debug;
 mod form;
+mod model_picker;
 mod models;
 mod plugins;
 mod schema;

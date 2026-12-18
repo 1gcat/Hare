@@ -14,7 +14,9 @@ use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
@@ -24,7 +26,7 @@ use gpui_kit::{
     div, point, px, rems, Anchor, AnyElement, App, AppContext as _, Context, Entity,
     Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
-    WeakEntity, Window,
+    TestSupportExt as _, WeakEntity, Window,
 };
 use hare_core::core::agent::{
     unsaved_message_from_terminal_event, AgentActionProposal, AgentAppAction, AgentService,
@@ -34,12 +36,19 @@ use hare_core::core::agent::{
     HELP_AGENT_CONFIG_ID,
 };
 use hare_core::runtime;
+use hare_core::state::app_state::AppState;
+use hare_plugin_api::config::ModelPickerFilter;
 use hare_plugin_api::services::model::ModelService as _;
+use std::sync::Arc;
 use tokio::sync::watch;
 
 use super::form::pipeline_type_label_key;
+use super::model_picker::{
+    build_model_picker_items, filter_pool_models, ModelPickerItem, ModelPickerLabels,
+    ModelSelectionHealth,
+};
 use super::shell::{
-    Category, FlushTarget, Page, SettingsShell, SettingsSubView, SubViewEscapeEffect,
+    tr, Category, FlushTarget, Page, SettingsShell, SettingsSubView, SubViewEscapeEffect,
     SubViewGuardState,
 };
 
@@ -83,19 +92,31 @@ pub(super) struct AssistantPage {
     pub(super) search_input: Entity<InputState>,
     /// 正在行内重命名的会话状态；`None` 表示未进入重命名。
     pub(super) renaming: Option<RenameConversationState>,
+    /// 顶栏与设置抽屉共享的对话模型下拉选择器状态。
+    pub(super) model_select: Entity<SelectState<SearchableVec<ModelPickerItem>>>,
+    /// 当前所选模型相对模型池的健康状态。
+    pub(super) model_health: ModelSelectionHealth,
+    /// 当前持久化的对话模型全局 ID（空串表示未选择）。
+    pub(super) model_id: String,
+    /// 当前持久化的思考深度覆盖值（`None` 表示跟随模型默认）。
+    pub(super) reasoning_effort: Option<String>,
     /// 消息区垂直滚动句柄（支持底部容差智能滚底）。
     pub(super) scroll_handle: ScrollHandle,
 }
 
 impl AssistantPage {
-    /// 构造「问 AI」子视图状态，创建输入框句柄并从后端同步最新历史快照。
+    /// 构造「问 AI」子视图状态，创建输入框与共享模型选择器句柄并同步最新历史与配置。
     ///
-    /// 参数：`service` - 问 AI 后端服务；`input` - 提问输入框实体；`search_input` - 历史搜索框实体。
+    /// 参数：`state` - 应用内核状态；`service` - 问 AI 后端服务；
+    /// `input` - 提问输入框实体；`search_input` - 历史搜索框实体；`window`/`cx` - GPUI 上下文。
     /// 返回：初始化完成的 `AssistantPage`。
     pub(super) fn new(
+        state: &Arc<AppState>,
         service: &AgentService,
         input: Entity<TextareaState>,
         search_input: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<SettingsShell>,
     ) -> Self {
         let mut ui = AssistantUiState::new();
         ui.reload_from_service(service, true);
@@ -103,11 +124,33 @@ impl AssistantPage {
         if ui.active.is_some() {
             scroll_handle.scroll_to_bottom();
         }
+        let configured = service.configured_settings();
+        let models = state.get_model_manager().list_models();
+        let labels = ModelPickerLabels::from_state(state);
+        let (items, model_health) = build_model_picker_items(
+            &models,
+            &configured.model_id,
+            &ModelPickerFilter::chat(),
+            &labels,
+        );
+        let model_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(items), None, window, cx).searchable(true)
+        });
+        let trimmed_model_id = configured.model_id.trim().to_string();
+        if !trimmed_model_id.is_empty() {
+            model_select.update(cx, |select, cx| {
+                select.set_selected_value(&trimmed_model_id, window, cx);
+            });
+        }
         Self {
             ui,
             input,
             search_input,
             renaming: None,
+            model_select,
+            model_health,
+            model_id: trimmed_model_id,
+            reasoning_effort: configured.reasoning_effort,
             scroll_handle,
         }
     }
@@ -592,24 +635,322 @@ impl SettingsShell {
         cx.notify();
     }
 
-    /// 未配置全局默认对话模型时跳转到「模型管理」工作台；
-    /// 否则（如助手显式配置了失效覆写模型）跳转到「AI 助手配置（`help-agent-config`）」设置页。
+    /// 模型池无可用对话模型时跳转到「模型管理」工作台；
+    /// 否则直接打开「问 AI 设置」右侧抽屉供用户就地选模。
     pub(super) fn assistant_open_model_settings(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if should_open_models_category_from_assistant(
-            self.state
-                .get_model_manager()
-                .default_models()
-                .chat_model
-                .is_none(),
-        ) {
+        let chat_pool_empty = filter_pool_models(
+            &self.state.get_model_manager().list_models(),
+            &ModelPickerFilter::chat(),
+        )
+        .is_empty();
+        if should_open_models_category_from_assistant(chat_pool_empty) {
             self.select_category(Category::Models, window, cx);
         } else {
-            self.select_component(HELP_AGENT_CONFIG_ID, None, window, cx);
+            self.open_assistant_settings_sheet(window, cx);
         }
+    }
+
+    /// 注册「问 AI」顶栏/抽屉共享模型选择器的变更订阅（仅在 `SettingsShell::new` 调用一次）。
+    pub(super) fn init_assistant_subscriptions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let model_sub = cx.subscribe_in(
+            &self.assistant.model_select,
+            window,
+            |this, _select, event, window, cx| {
+                let SelectEvent::Confirm(selected) = event;
+                let next_model = selected.clone().unwrap_or_default().trim().to_string();
+                if next_model == this.assistant.model_id {
+                    return;
+                }
+                let effort = this.assistant.reasoning_effort.clone();
+                this.assistant_apply_settings(next_model, effort, window, cx);
+            },
+        );
+        self.subscriptions.push(model_sub);
+    }
+
+    /// 从后端 `AgentService` 与 `ModelManager` 同步「问 AI」模型选择器与思考深度状态。
+    pub(super) fn assistant_sync_model_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let configured = self.state.agent_service().configured_settings();
+        let models = self.state.get_model_manager().list_models();
+        let labels = ModelPickerLabels::from_state(&self.state);
+        let trimmed_id = configured.model_id.trim().to_string();
+        let (items, health) =
+            build_model_picker_items(&models, &trimmed_id, &ModelPickerFilter::chat(), &labels);
+        self.assistant.model_id = trimmed_id.clone();
+        self.assistant.reasoning_effort = configured.reasoning_effort;
+        self.assistant.model_health = health;
+        self.assistant.model_select.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(items), window, cx);
+            if trimmed_id.is_empty() {
+                select.set_selected_index(None, window, cx);
+            } else {
+                select.set_selected_value(&trimmed_id, window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// 异步将「问 AI」对话模型与思考深度配置持久化至 `help-agent-config`，失败时回滚并弹出错误提示。
+    pub(super) fn assistant_apply_settings(
+        &mut self,
+        model_id: String,
+        reasoning_effort: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed_model = model_id.trim().to_string();
+        let normalized_effort = reasoning_effort
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+
+        self.assistant.model_id = trimmed_model.clone();
+        self.assistant.reasoning_effort = normalized_effort.clone();
+        let models = self.state.get_model_manager().list_models();
+        let labels = ModelPickerLabels::from_state(&self.state);
+        let (_, health) =
+            build_model_picker_items(&models, &trimmed_model, &ModelPickerFilter::chat(), &labels);
+        self.assistant.model_health = health;
+        cx.notify();
+
+        let payload = serde_json::json!({
+            "model_id": trimmed_model,
+            "reasoning_effort": normalized_effort.as_deref().unwrap_or(""),
+        });
+        let config_mgr = self.state.get_config_manager();
+        let (sender, receiver) = oneshot::channel();
+        runtime::spawn(async move {
+            let result = config_mgr
+                .apply_settings(HELP_AGENT_CONFIG_ID, payload)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.assistant_sync_model_picker(window, cx);
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        let title = this.tr("settings.saveFailed");
+                        this.push_settings_error_toast(
+                            "assistant-settings-save",
+                            &title,
+                            &error,
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        let title = this.tr("settings.saveFailed");
+                        let detail = this.tr("error.internalError");
+                        this.push_settings_error_toast(
+                            "assistant-settings-save",
+                            &title,
+                            &detail,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 打开「问 AI 设置」右侧抽屉：就地选择对话模型、调节思考深度并提供直达「模型管理」的快捷入口。
+    pub(super) fn open_assistant_settings_sheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) || window.has_active_sheet(cx) {
+            return;
+        }
+        self.assistant_sync_model_picker(window, cx);
+        let shell = cx.entity().downgrade();
+        let state = self.state.clone();
+        let title = self.tr("settings.assistant.settingsTitle");
+
+        window.open_sheet(cx, move |sheet, _window, cx| {
+            let Some(shell_entity) = shell.upgrade() else {
+                return sheet.title(title.clone());
+            };
+            let (model_select, health, current_model_id, current_effort) = {
+                let guard = shell_entity.read(cx);
+                (
+                    guard.assistant.model_select.clone(),
+                    guard.assistant.model_health,
+                    guard.assistant.model_id.clone(),
+                    guard.assistant.reasoning_effort.clone(),
+                )
+            };
+
+            const EFFORT_OPTIONS: [(Option<&str>, &str); 5] = [
+                (None, "components.help-agent-config.options.reasoning_effort.follow"),
+                (Some("none"), "components.help-agent-config.options.reasoning_effort.none"),
+                (Some("low"), "components.help-agent-config.options.reasoning_effort.low"),
+                (Some("medium"), "components.help-agent-config.options.reasoning_effort.medium"),
+                (Some("high"), "components.help-agent-config.options.reasoning_effort.high"),
+            ];
+            let effort_ix = EFFORT_OPTIONS
+                .iter()
+                .position(|(val, _)| *val == current_effort.as_deref())
+                .unwrap_or(0);
+
+            let model_label = tr(&state, "settings.assistant.modelLabel");
+            let model_placeholder = if health == ModelSelectionHealth::EmptyPool {
+                tr(&state, "settings.models.picker.emptyPool")
+            } else {
+                tr(&state, "settings.assistant.modelUnset")
+            };
+            let effort_label = tr(&state, "settings.assistant.reasoningEffortLabel");
+            let effort_hint = tr(&state, "settings.assistant.reasoningEffortHint");
+            let open_models_label = tr(&state, "settings.assistant.openModelManagement");
+
+            let muted = cx.theme().muted_foreground;
+            let warning = cx.theme().warning;
+
+            let health_hint = match health {
+                ModelSelectionHealth::Unavailable => {
+                    let i18n = state.get_i18n_manager();
+                    let msg = i18n.t_args(
+                        &i18n.current_language(),
+                        "settings.models.picker.unavailable",
+                        &[("id", &current_model_id)],
+                    );
+                    Some((IconName::TriangleAlert, warning, msg))
+                }
+                ModelSelectionHealth::EmptyPool => Some((
+                    IconName::Info,
+                    muted,
+                    tr(&state, "settings.assistant.noModelPoolHint"),
+                )),
+                ModelSelectionHealth::Valid | ModelSelectionHealth::Unset => None,
+            };
+
+            let shell_for_effort = shell.clone();
+            let effort_tabs = TabBar::new("assistant-sheet-reasoning-effort")
+                .segmented()
+                .small()
+                .selected_index(effort_ix)
+                .children(
+                    EFFORT_OPTIONS
+                        .iter()
+                        .map(|(_, label_key)| Tab::new().label(tr(&state, label_key))),
+                )
+                .on_click(move |ix: &usize, window, cx| {
+                    let Some((next_effort, _)) = EFFORT_OPTIONS.get(*ix) else {
+                        return;
+                    };
+                    let next_effort = next_effort.map(str::to_string);
+                    let _ = shell_for_effort.update(cx, |this, cx| {
+                        let model_id = this.assistant.model_id.clone();
+                        if this.assistant.reasoning_effort != next_effort {
+                            this.assistant_apply_settings(model_id, next_effort, window, cx);
+                        }
+                    });
+                });
+
+            let shell_for_models = shell.clone();
+            let footer = h_flex().w_full().justify_end().items_center().child(
+                Button::new("assistant-sheet-open-models")
+                    .label(open_models_label)
+                    .outline()
+                    .small()
+                    .on_click(move |_, window, cx| {
+                        window.close_sheet(cx);
+                        let _ = shell_for_models.update(cx, |this, cx| {
+                            this.select_category(Category::Models, window, cx);
+                        });
+                    }),
+            );
+
+            sheet
+                .title(title.clone())
+                .size(rems(26.))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_5()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(muted)
+                                        .child(model_label.clone()),
+                                )
+                                .child(
+                                    Select::new(&model_select)
+                                        .id("assistant-sheet-model-select")
+                                        .placeholder(model_placeholder)
+                                        .accessibility_label(model_label)
+                                        .cleanable(true)
+                                        .w_full()
+                                        .disabled(health == ModelSelectionHealth::EmptyPool),
+                                )
+                                .when_some(health_hint, |this, (icon, color, text)| {
+                                    this.child(
+                                        h_flex()
+                                            .id("assistant-sheet-model-hint")
+                                            .items_center()
+                                            .gap_1p5()
+                                            .pt_0p5()
+                                            .child(
+                                                Icon::new(icon)
+                                                    .xsmall()
+                                                    .flex_shrink_0()
+                                                    .text_color(color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(color)
+                                                    .child(text),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(muted)
+                                        .child(effort_label),
+                                )
+                                .child(effort_tabs)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(effort_hint),
+                                ),
+                        ),
+                )
+                .footer(footer)
+        });
     }
 
     /// 新建空白对话（保留其他会话正在后台生成的在途流），并聚焦提问输入框。
@@ -1625,19 +1966,80 @@ impl SettingsShell {
                             .child(title_widget),
                     )
                     .child(
-                        Button::new("assistant-top-new-chat")
-                            .icon(IconName::Plus)
-                            .label(self.tr("settings.assistant.newChat"))
-                            .outline()
-                            .small()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.assistant_new_chat(window, cx);
-                            })),
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div().w(rems(14.)).child(
+                                    Select::new(&self.assistant.model_select)
+                                        .id("assistant-quick-model-select")
+                                        .placeholder(self.tr(
+                                            if self.assistant.model_health
+                                                == ModelSelectionHealth::EmptyPool
+                                            {
+                                                "settings.models.picker.emptyPool"
+                                            } else {
+                                                "settings.assistant.modelUnset"
+                                            },
+                                        ))
+                                        .accessibility_label(
+                                            self.tr("settings.assistant.modelLabel"),
+                                        )
+                                        .small()
+                                        .cleanable(true)
+                                        .w_full()
+                                        .disabled(
+                                            self.assistant.model_health
+                                                == ModelSelectionHealth::EmptyPool,
+                                        ),
+                                ),
+                            )
+                            .child(
+                                Button::new("assistant-open-settings")
+                                    .icon(IconName::Settings)
+                                    .ghost()
+                                    .small()
+                                    .accessibility_label(
+                                        self.tr("settings.assistant.settingsButton"),
+                                    )
+                                    .tooltip(self.tr("settings.assistant.settingsButton"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_assistant_settings_sheet(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("assistant-top-new-chat")
+                                    .icon(IconName::Plus)
+                                    .label(self.tr("settings.assistant.newChat"))
+                                    .outline()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.assistant_new_chat(window, cx);
+                                    })),
+                            ),
                     ),
             )
             .when(!model_ready, |this| {
+                let (banner_icon, banner_color, banner_text) = match self.assistant.model_health {
+                    ModelSelectionHealth::Unavailable => (
+                        IconName::TriangleAlert,
+                        cx.theme().warning,
+                        self.tr_args(
+                            "settings.models.picker.unavailable",
+                            &[("id", &self.assistant.model_id)],
+                        ),
+                    ),
+                    ModelSelectionHealth::EmptyPool => (
+                        IconName::Info,
+                        muted,
+                        self.tr("settings.assistant.noModelPoolHint"),
+                    ),
+                    _ => (IconName::Info, muted, self.tr("settings.assistant.noModel")),
+                };
                 this.child(
                     h_flex()
+                        .id("assistant-no-model-banner")
                         .flex_shrink_0()
                         .px_5()
                         .py_2()
@@ -1653,14 +2055,14 @@ impl SettingsShell {
                                 .min_w_0()
                                 .items_center()
                                 .gap_2()
-                                .child(Icon::new(IconName::Info).small().text_color(muted))
+                                .child(Icon::new(banner_icon).small().text_color(banner_color))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .text_xs()
-                                        .text_color(muted)
-                                        .child(self.tr("settings.assistant.noModel")),
+                                        .text_color(banner_color)
+                                        .child(banner_text),
                                 ),
                         )
                         .child(
@@ -1671,7 +2073,8 @@ impl SettingsShell {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.assistant_open_model_settings(window, cx);
                                 })),
-                        ),
+                        )
+                        .test_support(),
                 )
             })
             .child(
@@ -2550,7 +2953,7 @@ fn format_navigation_path(
 ) -> String {
     let name = tr_fn(&component.component_name);
     match category_kind {
-        Category::Models => format!("{root} › {category}"),
+        Category::Models | Category::Assistant => format!("{root} › {category}"),
         Category::Pipeline => {
             if let Some(group_key) = pipeline_type_label_key(&component.component_type) {
                 let group_label = tr_fn(group_key);
@@ -2583,10 +2986,10 @@ fn format_navigation_path(
 
 /// 判断「问 AI」未配置模型横幅点击后是否应直接跳转到「模型管理」顶层分类。
 ///
-/// 当全局默认对话模型未设置或不可用时返回 `true`（引导先配置模型）；
-/// 否则返回 `false`（进入 `help-agent-config` 调整覆盖模型）。
-fn should_open_models_category_from_assistant(default_chat_missing: bool) -> bool {
-    default_chat_missing
+/// 当模型池暂无可用对话模型时返回 `true`（引导先到模型管理添加/启用）；
+/// 否则返回 `false`（直接展开「问 AI 设置」抽屉就地选模）。
+fn should_open_models_category_from_assistant(chat_pool_empty: bool) -> bool {
+    chat_pool_empty
 }
 
 #[cfg(test)]
@@ -3053,5 +3456,315 @@ mod tests {
             |k| k.to_string(),
         );
         assert_eq!(path, "设置 › 模型管理");
+
+        let agent_comp = hare_core::core::config::models::ComponentInfo {
+            component_id: hare_core::core::agent::HELP_AGENT_CONFIG_ID.to_string(),
+            component_name: "components.help-agent-config.name".to_string(),
+            component_description: "components.help-agent-config.description".to_string(),
+            component_type: hare_plugin_api::config::ComponentType::Core,
+            priority: 60,
+            enabled: true,
+            default_enabled: true,
+        };
+        let agent_path = super::format_navigation_path(
+            "设置",
+            super::Category::Assistant,
+            "问 AI",
+            &agent_comp,
+            &[],
+            "配置",
+            |k| k.to_string(),
+        );
+        assert_eq!(agent_path, "设置 › 问 AI");
+    }
+
+    #[gpui_kit::test]
+    async fn assistant_quick_model_picker_and_settings_sheet_persist_model_and_reasoning_effort(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{px, size, AppContext as _, Bounds, Point, WindowBounds, WindowOptions};
+        use hare_core::builtin_plugin::config::help_agent_config::HelpAgentConfigComponent;
+        use hare_core::builtin_plugin::config::model_config::ModelConfigComponent;
+        use hare_core::core::agent::{AgentHistoryStore, HELP_AGENT_CONFIG_ID};
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::core::model::{
+            ChatModelConfig, ModelConfigSettings, ModelEntryConfig, ProviderConfig,
+            ProviderProtocol, MODEL_CONFIG_ID,
+        };
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::runtime;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::host::GpuiHost;
+        use crate::settings::model_picker::ModelSelectionHealth;
+        use crate::settings::shell::{Category, SettingsShell};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-assistant-settings-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        cx.executor().allow_parking();
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+
+        let cm = Arc::new(ConfigManager::new(dir.clone()));
+        runtime::block_on(async {
+            cm.register(Arc::new(ModelConfigComponent::new()))
+                .await
+                .expect("register model-config");
+            cm.register(Arc::new(HelpAgentConfigComponent::new()))
+                .await
+                .expect("register help-agent-config");
+        });
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(cm.clone());
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let state_for_win = state.clone();
+        let host_for_win = host;
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(960.), px(640.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| SettingsShell::new(state_for_win, host_for_win, None, window, cx))
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+
+        // 1. help-agent-config 彻底移出常规设置（Category::Core），归属 Category::Assistant
+        cx.update_window(window, |_, window, cx| {
+            let shell = view.read(cx);
+            assert_eq!(
+                shell.category_for_component(HELP_AGENT_CONFIG_ID),
+                Category::Assistant
+            );
+            assert!(
+                !shell
+                    .category_components(Category::Core)
+                    .iter()
+                    .any(|c| c.component_id == HELP_AGENT_CONFIG_ID),
+                "常规设置页签不得再出现 help-agent-config"
+            );
+
+            // 空模型池时点击未配置模型横幅应跳转 Category::Models
+            view.update(cx, |shell, cx| {
+                shell.select_category(Category::Assistant, window, cx);
+                shell.assistant_open_model_settings(window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).category(), Category::Models);
+        })
+        .expect("verify routing and empty pool jump");
+
+        // 2. 向模型池加入 1 个 Chat 模型，未选模型时点横幅打开「问 AI 设置」Sheet
+        let with_chat = ModelConfigSettings {
+            providers: vec![ProviderConfig {
+                id: "deepseek".to_string(),
+                name: "DeepSeek".to_string(),
+                protocol: ProviderProtocol::OpenAiCompatible,
+                base_url: "https://api.deepseek.com/v1".to_string(),
+                api_key: "sk-test".to_string(),
+                preset_id: "deepseek".to_string(),
+                plan_id: "api".to_string(),
+                anthropic_auth: Default::default(),
+                enabled: true,
+                models: vec![ModelEntryConfig::Chat {
+                    name: "deepseek-chat".to_string(),
+                    display_name: String::new(),
+                    enabled: true,
+                    config: ChatModelConfig::default(),
+                }],
+            }],
+        };
+        runtime::block_on(async {
+            cm.apply_settings(
+                MODEL_CONFIG_ID,
+                serde_json::to_value(&with_chat).expect("serialize models"),
+            )
+            .await
+            .expect("apply models");
+            state
+                .get_model_manager()
+                .reload_builtin_providers_and_refresh(&cm)
+                .await;
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                shell.select_category(Category::Assistant, window, cx);
+                shell.assistant_sync_model_picker(window, cx);
+                shell.assistant_open_model_settings(window, cx);
+            });
+            window.render_frame(cx);
+            assert!(
+                window.has_active_sheet(cx),
+                "模型池非空时点击配置应直接展开「问 AI 设置」Sheet"
+            );
+            window.close_sheet(cx);
+            window.render_frame(cx);
+        })
+        .expect("open assistant settings sheet");
+
+        // 3. 持久化选择模型与 reasoning_effort
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                shell.assistant_apply_settings(
+                    "deepseek/deepseek-chat".to_string(),
+                    Some("high".to_string()),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .expect("apply assistant settings");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            cx.run_until_parked();
+            let configured = state.agent_service().configured_settings();
+            if configured.model_id == "deepseek/deepseek-chat"
+                && configured.reasoning_effort.as_deref() == Some("high")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "等待 help-agent-config 持久化超时");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 4. 停用模型池中的模型后，健康状态转为 Unavailable 且横幅恢复显示
+        let disabled_chat = ModelConfigSettings {
+            providers: vec![ProviderConfig {
+                id: "deepseek".to_string(),
+                name: "DeepSeek".to_string(),
+                protocol: ProviderProtocol::OpenAiCompatible,
+                base_url: "https://api.deepseek.com/v1".to_string(),
+                api_key: "sk-test".to_string(),
+                preset_id: "deepseek".to_string(),
+                plan_id: "api".to_string(),
+                anthropic_auth: Default::default(),
+                enabled: false,
+                models: vec![ModelEntryConfig::Chat {
+                    name: "deepseek-chat".to_string(),
+                    display_name: String::new(),
+                    enabled: true,
+                    config: ChatModelConfig::default(),
+                }],
+            }],
+        };
+        runtime::block_on(async {
+            cm.apply_settings(
+                MODEL_CONFIG_ID,
+                serde_json::to_value(&disabled_chat).expect("serialize disabled models"),
+            )
+            .await
+            .expect("apply disabled models");
+            state
+                .get_model_manager()
+                .reload_builtin_providers_and_refresh(&cm)
+                .await;
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                shell.assistant_sync_model_picker(window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).assistant.model_health,
+                ModelSelectionHealth::Unavailable
+            );
+            assert!(!view.read(cx).assistant_model_configured());
+            assert!(
+                window.try_find("assistant-no-model-banner").is_some(),
+                "所选模型被禁用后应重新显示不可用提示横幅"
+            );
+
+            // 5. select_component(HELP_AGENT_CONFIG_ID) 自动切到「问 AI」并打开设置 Sheet
+            view.update(cx, |shell, cx| {
+                shell.select_category(Category::Models, window, cx);
+                shell.select_component(HELP_AGENT_CONFIG_ID, None, window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).category(), Category::Assistant);
+            assert!(window.has_active_sheet(cx));
+        })
+        .expect("verify disabled fallback and select_component routing");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

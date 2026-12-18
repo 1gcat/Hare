@@ -348,7 +348,7 @@ pub struct SettingsShell {
     /// 关于页面子视图状态（域 6）。
     pub(super) about: AboutPage,
     /// 视图级订阅句柄。
-    subscriptions: Vec<Subscription>,
+    pub(super) subscriptions: Vec<Subscription>,
     /// 宿主事件监听任务。
     _event_task: Task<()>,
 }
@@ -380,9 +380,12 @@ impl SettingsShell {
             InputState::new(window, cx).placeholder(tr(&state, "settings.filterPlaceholder"))
         });
         let assistant = AssistantPage::new(
+            &state,
             &state.agent_service(),
             assistant_input,
             assistant_search_input,
+            window,
+            cx,
         );
         let components = state.get_config_manager().get_all_components();
         let selected_component = default_component_id(&components);
@@ -433,6 +436,7 @@ impl SettingsShell {
             _event_task: event_task,
         };
         view.init_models_subscriptions(window, cx);
+        view.init_assistant_subscriptions(window, cx);
 
         let assistant_subscription = cx.subscribe_in(
             &view.assistant.input,
@@ -1177,6 +1181,13 @@ impl SettingsShell {
             self.select_category(Category::Models, window, cx);
             return;
         }
+        if target_category == Category::Assistant {
+            self.select_category(Category::Assistant, window, cx);
+            if self.category == Category::Assistant && !window.has_active_dialog(cx) {
+                self.open_assistant_settings_sheet(window, cx);
+            }
+            return;
+        }
         if target_category == Category::Plugins {
             let config = self.state.get_config_manager();
             let owning_plugin = self
@@ -1437,6 +1448,9 @@ impl SettingsShell {
         if component_id == MODEL_CONFIG_ID {
             return Category::Models;
         }
+        if component_id == HELP_AGENT_CONFIG_ID {
+            return Category::Assistant;
+        }
         let Some(component) = self
             .components
             .iter()
@@ -1469,12 +1483,14 @@ impl SettingsShell {
                     component_id.as_str(),
                     MODEL_CONFIG_ID | HELP_AGENT_CONFIG_ID
                 ) {
-                    // 模型清单或助手模型变更后，动态下拉选项与问 AI 模型提示条需同步刷新。
+                    // 模型池或助手配置变更后，原生模型选择器、动态下拉与问 AI 顶栏选模需同步刷新。
                     self.form.data_options.clear();
                     self.form.data_options_attempted.clear();
                     if component_id == MODEL_CONFIG_ID {
+                        self.refresh_form_model_pickers(window, cx);
                         self.models_on_external_config_changed(window, cx);
                     }
+                    self.assistant_sync_model_picker(window, cx);
                     cx.notify();
                 }
                 if component_id == SMART_TRIGGER_CONFIG_ID {
@@ -1658,7 +1674,9 @@ impl SettingsShell {
         }
         self.form.data_options.clear();
         self.form.data_options_attempted.clear();
+        self.refresh_form_model_pickers(window, cx);
         self.models_on_external_config_changed(window, cx);
+        self.assistant_sync_model_picker(window, cx);
         if self.form.selected_component.is_some() && !self.form.has_pending_edits() {
             self.load_component(window, cx);
         }
@@ -2178,21 +2196,23 @@ pub(super) fn should_handle_unfocused_escape(
 /// 参数：`components` - 全部组件。
 /// 返回：优先 `general-config`，其次第一个核心组件，最后第一个组件。
 fn default_component_id(components: &[ComponentInfo]) -> Option<String> {
+    let is_dedicated = |component: &&ComponentInfo| {
+        matches!(
+            component.component_id.as_str(),
+            MODEL_CONFIG_ID | HELP_AGENT_CONFIG_ID
+        )
+    };
     components
         .iter()
-        .filter(|component| component.component_id != MODEL_CONFIG_ID)
+        .filter(|component| !is_dedicated(component))
         .find(|component| component.component_id == "general-config")
         .or_else(|| {
             components
                 .iter()
-                .filter(|component| component.component_id != MODEL_CONFIG_ID)
+                .filter(|component| !is_dedicated(component))
                 .find(|component| component.component_type == ComponentType::Core)
         })
-        .or_else(|| {
-            components
-                .iter()
-                .find(|component| component.component_id != MODEL_CONFIG_ID)
-        })
+        .or_else(|| components.iter().find(|component| !is_dedicated(component)))
         .map(|component| component.component_id.clone())
 }
 

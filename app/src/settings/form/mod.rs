@@ -27,14 +27,18 @@ use hare_core::state::app_state::AppState;
 use hare_plugin_api::common::ImageUtils;
 use hare_plugin_api::config::{
     ComponentType, DataActionBinding, DetailActionDef, EffectActionBinding, FieldAction,
-    FieldUiMetadata, PathMode, SchemaKind, SchemaNode, WidgetHint,
+    FieldUiMetadata, ModelPickerFilter, PathMode, SchemaKind, SchemaNode, WidgetHint,
 };
+use hare_plugin_api::services::model::ModelService as _;
 use serde_json::{json, Value};
 
 use crate::hotkey::{record_hotkey_keystroke, RecordedHotkeyOutcome};
 use crate::search::decode_icon;
 use crate::theme;
 
+use super::model_picker::{
+    build_model_picker_items, ModelPickerItem, ModelPickerLabels, ModelSelectionHealth,
+};
 use super::schema::{self, FieldPath, Segment};
 use super::shell::{
     resolve_post_flush_action, tr, FlushTarget, Page, PendingNavigation, PostFlushAction,
@@ -265,6 +269,10 @@ pub(in crate::settings) struct ComponentForm {
     pub(super) font_selects: HashMap<String, Entity<SelectState<SearchableVec<String>>>>,
     /// 通用下拉选择器（动态选项与长枚举字段复用）。
     pub(super) select_states: HashMap<String, Entity<SelectState<SearchableVec<SelectOptionItem>>>>,
+    /// 原生模型池下拉选择器缓存（供 `WidgetHint::Model` 字段使用）。
+    pub(super) model_selects: HashMap<String, Entity<SelectState<SearchableVec<ModelPickerItem>>>>,
+    /// 原生模型池下拉选择器的字段路径与过滤条件索引（供模型池变更时就地刷新）。
+    pub(super) model_select_filters: HashMap<String, (FieldPath, ModelPickerFilter)>,
     /// 已解码的图片预览缓存。
     pub(super) images: HashMap<String, Arc<Image>>,
     /// 正在加载的图片预览路径键集合。
@@ -321,6 +329,8 @@ impl ComponentForm {
             font_errors: HashMap::new(),
             font_selects: HashMap::new(),
             select_states: HashMap::new(),
+            model_selects: HashMap::new(),
+            model_select_filters: HashMap::new(),
             images: HashMap::new(),
             image_loading: HashSet::new(),
             image_attempted: HashSet::new(),
@@ -399,6 +409,8 @@ impl ComponentForm {
         self.font_errors.clear();
         self.font_selects.clear();
         self.select_states.clear();
+        self.model_selects.clear();
+        self.model_select_filters.clear();
         self.images.clear();
         self.image_loading.clear();
         self.image_attempted.clear();
@@ -488,6 +500,7 @@ impl ComponentForm {
             match &widget {
                 WidgetHint::Toggle
                 | WidgetHint::Select
+                | WidgetHint::Model { .. }
                 | WidgetHint::MultiSelect
                 | WidgetHint::Image { .. } => {}
                 WidgetHint::List
@@ -1323,6 +1336,8 @@ impl SettingsShell {
         self.form.color_pickers.clear();
         self.form.invalid_fields.clear();
         self.form.select_states.clear();
+        self.form.model_selects.clear();
+        self.form.model_select_filters.clear();
         self.form.field_subscriptions.clear();
         self.set_value(path, Value::Array(values), window, cx);
         self.prepare_inputs(window, cx);
@@ -1350,6 +1365,8 @@ impl SettingsShell {
         self.form.color_pickers.clear();
         self.form.invalid_fields.clear();
         self.form.select_states.clear();
+        self.form.model_selects.clear();
+        self.form.model_select_filters.clear();
         self.form.field_subscriptions.clear();
         self.set_value(path, Value::Array(values), window, cx);
         self.prepare_inputs(window, cx);
@@ -2278,6 +2295,110 @@ impl SettingsShell {
             .unwrap_or_default()
             .to_string();
         let items = build_select_items(options, &current, show_detail);
+        select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(items), window, cx);
+            if current.is_empty() {
+                state.set_selected_index(None, window, cx);
+            } else {
+                state.set_selected_value(&current, window, cx);
+            }
+        });
+    }
+
+    /// 取或创建原生模型池下拉选择器，并返回当前选值相对于实时模型池的健康状态。
+    ///
+    /// 参数：`path` - 字段路径；`filter` - 字段声明的模型过滤条件；`read_only` - 是否只读；`window`/`cx` - GPUI 上下文。
+    /// 返回：`(SelectState 实体句柄, 当前健康状态)`。
+    pub(super) fn model_select_state(
+        &mut self,
+        path: &[Segment],
+        filter: &ModelPickerFilter,
+        read_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<SelectState<SearchableVec<ModelPickerItem>>>,
+        ModelSelectionHealth,
+    ) {
+        let key = path_id(path);
+        let models = self.state.get_model_manager().list_models();
+        let current = self
+            .value(path)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let labels = ModelPickerLabels::from_state(&self.state);
+        let (items, health) = build_model_picker_items(&models, &current, filter, &labels);
+        if let Some(state) = self.form.model_selects.get(&key) {
+            return (state.clone(), health);
+        }
+        let searchable = !read_only;
+        let state = cx.new(|cx| {
+            let state = SelectState::new(SearchableVec::new(items), None, window, cx);
+            if searchable {
+                state.searchable(true)
+            } else {
+                state
+            }
+        });
+        let path_for_event = path.to_vec();
+        let key_for_event = key.clone();
+        let subscription = cx.subscribe_in(&state, window, move |this, _, event, window, cx| {
+            let SelectEvent::Confirm(selected) = event;
+            let next = selected.clone().unwrap_or_default();
+            this.set_value(&path_for_event, Value::String(next), window, cx);
+            this.sync_single_model_select(&key_for_event, window, cx);
+        });
+        self.form.field_subscriptions.push(subscription);
+        if !current.trim().is_empty() {
+            let trimmed = current.trim().to_string();
+            state.update(cx, |state, cx| {
+                state.set_selected_value(&trimmed, window, cx);
+            });
+        }
+        self.form.model_selects.insert(key.clone(), state.clone());
+        self.form
+            .model_select_filters
+            .insert(key, (path.to_vec(), filter.clone()));
+        (state, health)
+    }
+
+    /// 响应模型池变更事件（`MODEL_CONFIG_ID`），就地刷新当前表单中全部 `WidgetHint::Model` 选择器。
+    ///
+    /// 参数：`window`/`cx` - GPUI 上下文。
+    pub(in crate::settings) fn refresh_form_model_pickers(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keys: Vec<String> = self.form.model_select_filters.keys().cloned().collect();
+        for key in keys {
+            self.sync_single_model_select(&key, window, cx);
+        }
+    }
+
+    /// 就地同步单个 `WidgetHint::Model` 选择器的实时模型池选项与选中值。
+    fn sync_single_model_select(
+        &self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(select) = self.form.model_selects.get(key).cloned() else {
+            return;
+        };
+        let Some((path, filter)) = self.form.model_select_filters.get(key) else {
+            return;
+        };
+        let models = self.state.get_model_manager().list_models();
+        let current = self
+            .value(path)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let labels = ModelPickerLabels::from_state(&self.state);
+        let (items, _) = build_model_picker_items(&models, &current, filter, &labels);
         select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(items), window, cx);
             if current.is_empty() {
@@ -3373,6 +3494,7 @@ pub(super) fn is_inline_row_widget(widget: &WidgetHint, option_count: usize) -> 
         | WidgetHint::Text => true,
         WidgetHint::Select => option_count > 0 && option_count <= 4,
         WidgetHint::Textarea
+        | WidgetHint::Model { .. }
         | WidgetHint::Path { .. }
         | WidgetHint::Image { .. }
         | WidgetHint::MultiSelect
@@ -3437,8 +3559,8 @@ mod tests {
     use gpui_kit::{Keystroke, Modifiers};
     use hare_core::core::config::models::ComponentInfo;
     use hare_plugin_api::config::{
-        ComponentType, EffectActionBinding, FieldAction, PathMode, SchemaKind, SchemaNode,
-        WidgetHint,
+        ComponentType, EffectActionBinding, FieldAction, ModelPickerFilter, PathMode, SchemaKind,
+        SchemaNode, WidgetHint,
     };
     use serde_json::json;
 
@@ -3522,6 +3644,12 @@ mod tests {
         assert!(is_inline_row_widget(&WidgetHint::Select, 3));
         assert!(is_inline_row_widget(&WidgetHint::Select, 4));
         assert!(!is_inline_row_widget(&WidgetHint::Select, 5));
+        assert!(!is_inline_row_widget(
+            &WidgetHint::Model {
+                filter: ModelPickerFilter::chat(),
+            },
+            0
+        ));
         assert!(!is_inline_row_widget(&WidgetHint::Textarea, 0));
         assert!(!is_inline_row_widget(
             &WidgetHint::Path {
@@ -4445,6 +4573,268 @@ mod tests {
             assert_eq!(overrides[0]["excluded"], true);
             assert_eq!(overrides[0]["custom_title"], "Rust 官网");
         });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn widget_hint_model_renders_pool_shows_unavailable_warning_and_refreshes_on_pool_change(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{px, size, AppContext as _, Bounds, Point, WindowBounds, WindowOptions};
+        use hare_core::builtin_plugin::config::model_config::ModelConfigComponent;
+        use hare_core::builtin_plugin::triggerable::translator::TranslatorPlugin;
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::core::model::{
+            ChatModelConfig, ModelConfigSettings, ModelEntryConfig, ProviderConfig,
+            ProviderProtocol, MODEL_CONFIG_ID,
+        };
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::runtime;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::host::GpuiHost;
+        use crate::settings::shell::{Category, SettingsShell};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-model-widget-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        cx.executor().allow_parking();
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+
+        let cm = Arc::new(ConfigManager::new(dir.clone()));
+        let translator = Arc::new(TranslatorPlugin::new());
+        let initial_models = ModelConfigSettings {
+            providers: vec![ProviderConfig {
+                id: "deepseek".to_string(),
+                name: "DeepSeek".to_string(),
+                protocol: ProviderProtocol::OpenAiCompatible,
+                base_url: "https://api.deepseek.com/v1".to_string(),
+                api_key: "sk-test".to_string(),
+                preset_id: "deepseek".to_string(),
+                plan_id: "api".to_string(),
+                anthropic_auth: Default::default(),
+                enabled: true,
+                models: vec![ModelEntryConfig::Chat {
+                    name: "deepseek-chat".to_string(),
+                    display_name: String::new(),
+                    enabled: true,
+                    config: ChatModelConfig::default(),
+                }],
+            }],
+        };
+        runtime::block_on(async {
+            cm.register(Arc::new(ModelConfigComponent::new()))
+                .await
+                .expect("register model-config");
+            cm.register(translator).await.expect("register translator");
+            cm.apply_settings(
+                MODEL_CONFIG_ID,
+                serde_json::to_value(&initial_models).expect("serialize models"),
+            )
+            .await
+            .expect("apply models");
+            let mut tr_settings = cm.get_settings("translator").expect("translator settings");
+            tr_settings["model_id"] = json!("deepseek/removed-model");
+            cm.apply_settings("translator", tr_settings)
+                .await
+                .expect("apply translator model_id");
+            state
+                .get_model_manager()
+                .reload_builtin_providers_and_refresh(&cm)
+                .await;
+        });
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(cm.clone());
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let state_for_win = state.clone();
+        let host_for_win = host;
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(960.), px(960.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| SettingsShell::new(state_for_win, host_for_win, None, window, cx))
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+
+        // 1. 加载翻译组件并渲染：断言展示失效提示与「前往模型管理…」按钮，且当前回显为失效模型 ID
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                shell.form.selected_component = Some("translator".to_string());
+                shell.load_component(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("render model widget");
+
+        cx.update_window(window, |_, window, cx| {
+            assert!(
+                window.try_find("settings-model-hint-model_id").is_some(),
+                "指向已删除模型时应显示失效警示条"
+            );
+            assert!(
+                window.try_find("settings-model-goto-model_id").is_some(),
+                "应展示「前往模型管理…」跳转按钮"
+            );
+            let select = view.read(cx).form.model_selects["model_id"].clone();
+            assert_eq!(
+                select.read(cx).selected_value().map(String::as_str),
+                Some("deepseek/removed-model")
+            );
+            // 尚未加入 deepseek-reasoner 时，选择它不会命中任何选项
+            select.update(cx, |s, cx| {
+                s.set_selected_value(&"deepseek/deepseek-reasoner".to_string(), window, cx);
+            });
+            assert_ne!(
+                select.read(cx).selected_value().map(String::as_str),
+                Some("deepseek/deepseek-reasoner")
+            );
+        })
+        .expect("assert initial model widget");
+
+        // 2. 更新模型池并触发 refresh_form_model_pickers：新增模型立即可被下拉选中
+        let updated_models = ModelConfigSettings {
+            providers: vec![ProviderConfig {
+                id: "deepseek".to_string(),
+                name: "DeepSeek".to_string(),
+                protocol: ProviderProtocol::OpenAiCompatible,
+                base_url: "https://api.deepseek.com/v1".to_string(),
+                api_key: "sk-test".to_string(),
+                preset_id: "deepseek".to_string(),
+                plan_id: "api".to_string(),
+                anthropic_auth: Default::default(),
+                enabled: true,
+                models: vec![
+                    ModelEntryConfig::Chat {
+                        name: "deepseek-chat".to_string(),
+                        display_name: String::new(),
+                        enabled: true,
+                        config: ChatModelConfig::default(),
+                    },
+                    ModelEntryConfig::Chat {
+                        name: "deepseek-reasoner".to_string(),
+                        display_name: String::new(),
+                        enabled: true,
+                        config: ChatModelConfig::default(),
+                    },
+                ],
+            }],
+        };
+        runtime::block_on(async {
+            cm.apply_settings(
+                MODEL_CONFIG_ID,
+                serde_json::to_value(&updated_models).expect("serialize updated models"),
+            )
+            .await
+            .expect("apply updated models");
+            state
+                .get_model_manager()
+                .reload_builtin_providers_and_refresh(&cm)
+                .await;
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                shell.refresh_form_model_pickers(window, cx);
+            });
+            window.render_frame(cx);
+            let select = view.read(cx).form.model_selects["model_id"].clone();
+            select.update(cx, |s, cx| {
+                s.set_selected_value(&"deepseek/deepseek-reasoner".to_string(), window, cx);
+            });
+            assert_eq!(
+                select.read(cx).selected_value().map(String::as_str),
+                Some("deepseek/deepseek-reasoner"),
+                "模型池新增模型后下拉应就地刷新并可选中"
+            );
+        })
+        .expect("assert refreshed model widget");
+
+        // 3. 点击「前往模型管理…」跳转到 Category::Models
+        cx.update_window(window, |_, window, cx| {
+            window.click("settings-model-goto-model_id", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).category(), Category::Models);
+        })
+        .expect("click goto models");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

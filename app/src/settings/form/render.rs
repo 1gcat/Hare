@@ -23,16 +23,18 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, img, rems, rgb, Anchor, AnyElement, Context, Hsla, ImageSource, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement, StatefulInteractiveElement as _, Styled, Window,
+    IntoElement, MouseButton, ParentElement, StatefulInteractiveElement as _, Styled,
+    TestSupportExt as _, Window,
 };
 use hare_plugin_api::config::{
-    ComponentType, DataActionBinding, DetailActionDef, FieldAction, FieldUiMetadata, PathMode,
-    SchemaKind, SchemaNode, WidgetHint,
+    ComponentType, DataActionBinding, DetailActionDef, FieldAction, FieldUiMetadata,
+    ModelPickerFilter, PathMode, SchemaKind, SchemaNode, WidgetHint,
 };
 use serde_json::Value;
 
 use crate::theme;
 
+use super::super::model_picker::ModelSelectionHealth;
 use super::super::schema::{self, Segment};
 use super::super::shell::{Category, SettingsShell};
 use super::{
@@ -949,6 +951,9 @@ impl SettingsShell {
             WidgetHint::Select => self.render_select(
                 field, path, &current, read_only, inline_row, compact, window, cx,
             ),
+            WidgetHint::Model { filter } => {
+                self.render_model_picker(field, path, &filter, read_only, compact, window, cx)
+            }
             WidgetHint::MultiSelect => {
                 self.render_multi(field, path, &current, read_only, compact, cx)
             }
@@ -1636,6 +1641,96 @@ impl SettingsShell {
             );
         }
         row.into_any_element()
+    }
+
+    /// 渲染原生模型池选择器（`WidgetHint::Model`）：可搜索下拉 + 失效/空池提示与「前往模型管理…」直达按钮。
+    #[allow(clippy::too_many_arguments)]
+    fn render_model_picker(
+        &mut self,
+        field: &OwnedField,
+        path: &[Segment],
+        filter: &ModelPickerFilter,
+        read_only: bool,
+        compact: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (select, health) = self.model_select_state(path, filter, read_only, window, cx);
+        let current = self
+            .value(path)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let placeholder = match health {
+            ModelSelectionHealth::EmptyPool => self.tr("settings.models.picker.emptyPool"),
+            _ => self.tr("settings.models.picker.placeholder"),
+        };
+        let key = path_id(path);
+        let select_el = Select::new(&select)
+            .id(format!("settings-model-{key}"))
+            .placeholder(placeholder)
+            .accessibility_label(self.tr(&field.ui.label))
+            .cleanable(!read_only)
+            .when(compact, |this| this.small())
+            .w_full()
+            .disabled(read_only || health == ModelSelectionHealth::EmptyPool);
+
+        let mut container = v_flex()
+            .w_full()
+            .gap_1p5()
+            .child(div().w_full().max_w(rems(24.)).child(select_el));
+
+        if matches!(
+            health,
+            ModelSelectionHealth::EmptyPool | ModelSelectionHealth::Unavailable
+        ) {
+            let is_unavailable = health == ModelSelectionHealth::Unavailable;
+            let tone = if is_unavailable {
+                cx.theme().warning
+            } else {
+                cx.theme().muted_foreground
+            };
+            let icon = if is_unavailable {
+                IconName::TriangleAlert
+            } else {
+                IconName::Info
+            };
+            let hint_text = if is_unavailable {
+                self.tr_args("settings.models.picker.unavailable", &[("id", &current)])
+            } else {
+                self.tr("settings.models.picker.emptyPool")
+            };
+            container = container.child(
+                h_flex()
+                    .id(format!("settings-model-hint-{key}"))
+                    .w_full()
+                    .max_w(rems(28.))
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(icon).xsmall().flex_shrink_0().text_color(tone))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(tone)
+                            .child(hint_text),
+                    )
+                    .child(
+                        Button::new(format!("settings-model-goto-{key}"))
+                            .label(self.tr("settings.models.picker.goToModels"))
+                            .outline()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_category(Category::Models, window, cx);
+                            })),
+                    )
+                    .test_support(),
+            );
+        }
+
+        container.into_any_element()
     }
 
     /// 多选字段使用标准 `Checkbox` 复选组呈现。
