@@ -2983,7 +2983,7 @@ dependencies = [
 
 [[package]]
 name = "filesearch-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bincode-next",
  "blake3",
@@ -3005,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "filesearch-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap 4.6.10",
@@ -3027,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "filesearch-local"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "chrono",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "filesearch-winfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys 0.101.0",
 ]
@@ -4970,7 +4970,7 @@ dependencies = [
 
 [[package]]
 name = "hare-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap 4.6.10",
@@ -4988,7 +4988,7 @@ dependencies = [
 
 [[package]]
 name = "hare-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-openai",
@@ -5037,7 +5037,7 @@ dependencies = [
 
 [[package]]
 name = "hare-gpui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "dirs 7.0.0",
@@ -5066,7 +5066,7 @@ dependencies = [
 
 [[package]]
 name = "hare-platform-linux"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "async-trait",
@@ -5088,7 +5088,7 @@ dependencies = [
 
 [[package]]
 name = "hare-platform-windows"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "async-trait",
@@ -5121,7 +5121,7 @@ dependencies = [
 
 [[package]]
 name = "hare-plugin-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5149,7 +5149,7 @@ dependencies = [
 
 [[package]]
 name = "hare-plugin-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5175,7 +5175,7 @@ dependencies = [
 
 [[package]]
 name = "hare-plugin-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hare-plugin-api",
  "regex",
@@ -5190,7 +5190,7 @@ dependencies = [
 
 [[package]]
 name = "hare-plugin-sdk-rust"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",

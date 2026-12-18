@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "hare-plugin-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "hare-plugin-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hare-plugin-api",
  "regex",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "hare-plugin-sdk-rust"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64",
