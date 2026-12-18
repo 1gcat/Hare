@@ -21,9 +21,11 @@ use crate::services::focus_monitor::FocusCallback;
 use crate::services::hotkey::types::{HotkeyCallback, HotkeyEventFilter};
 use crate::services::installation_monitor::types::InstallationCallback;
 use crate::services::model::{
-    ModelChatRequest, ModelChatResponse, ModelDefaults, ModelEmbeddingRequest,
-    ModelEmbeddingResponse, ModelError, ModelInfo, ModelSimilarityRequest, ModelSimilarityResponse,
+    ModelChatRequest, ModelChatResponse, ModelEmbeddingRequest, ModelEmbeddingResponse, ModelError,
+    ModelInfo, ModelSimilarityRequest, ModelSimilarityResponse,
 };
+#[cfg(feature = "host-utils")]
+use crate::services::model::ModelStreamChunk;
 use crate::services::parameter::types::ParameterSnapshot;
 use crate::services::path::path_resolver::KnownPath;
 use crate::services::shell::CommandRunMode;
@@ -140,11 +142,19 @@ pub trait PluginHost: Send + Sync {
     /// 全网模型清单（聚合缓存，含所有已注册提供方）。
     fn model_list(&self) -> Vec<ModelInfo>;
 
-    /// 查询宿主配置的全局默认模型（chat / embedding）；未配置项为 `None`。
-    fn model_defaults(&self) -> ModelDefaults;
+    /// 按 model_id 查询单个已启用模型的元数据；不存在或已停用返回 `None`。
+    fn model_info(&self, model_id: &str) -> Option<ModelInfo>;
 
     /// 按 model_id 调用文本生成。
     async fn model_chat(&self, req: ModelChatRequest) -> Result<ModelChatResponse, ModelError>;
+
+    /// 按 model_id 调用流式文本生成：增量分片经 `tx` 顺序推送，完成后关闭通道。
+    #[cfg(feature = "host-utils")]
+    async fn model_stream_chat(
+        &self,
+        req: ModelChatRequest,
+        tx: tokio::sync::mpsc::Sender<ModelStreamChunk>,
+    ) -> Result<(), ModelError>;
 
     /// 按 model_id 调用文本向量化（task_type 必填，宿主对缺失/未知值返回 InvalidRequest）。
     async fn model_embedding(

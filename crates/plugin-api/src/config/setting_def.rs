@@ -1,4 +1,5 @@
 use crate::config::{DetailActionDef, FieldAction};
+use crate::services::model::{ChatCapability, EmbeddingCapability};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,67 @@ pub enum PathMode {
     /// 目录选择。
     #[serde(rename = "directory")]
     Directory,
+}
+
+/// 模型选择器过滤条件 — 声明某个配置字段从宿主模型池中挑选哪一类模型。
+///
+/// 与 `WidgetHint::Model` 配合使用，使内置组件与第三方插件无需手写动态下拉 action
+/// 即可复用原生模型池选择器；能力过滤列表采用前向兼容枚举。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind")]
+pub enum ModelPickerFilter {
+    /// 不限模型类型（列出模型池中全部已启用模型）。
+    #[default]
+    #[serde(rename = "any")]
+    Any,
+    /// 仅筛选对话（chat）模型，并可要求具备指定能力集合。
+    #[serde(rename = "chat")]
+    Chat {
+        /// 要求具备的对话能力列表；空列表表示不限能力。
+        #[serde(rename = "requiredCapabilities", default)]
+        required_capabilities: Vec<ChatCapability>,
+    },
+    /// 仅筛选向量（embedding）模型，并可要求具备指定能力集合。
+    #[serde(rename = "embedding")]
+    Embedding {
+        /// 要求具备的向量能力列表；空列表表示不限能力。
+        #[serde(rename = "requiredCapabilities", default)]
+        required_capabilities: Vec<EmbeddingCapability>,
+    },
+}
+
+impl ModelPickerFilter {
+    /// 构造不限能力的对话模型过滤器。
+    pub fn chat() -> Self {
+        Self::Chat {
+            required_capabilities: Vec::new(),
+        }
+    }
+
+    /// 构造要求指定能力集合的对话模型过滤器。
+    /// 参数：`required_capabilities` - 候选 chat 模型必须声明的能力集合。
+    /// 返回：对话模型过滤条件。
+    pub fn chat_with(required_capabilities: Vec<ChatCapability>) -> Self {
+        Self::Chat {
+            required_capabilities,
+        }
+    }
+
+    /// 构造不限能力的向量模型过滤器。
+    pub fn embedding() -> Self {
+        Self::Embedding {
+            required_capabilities: Vec::new(),
+        }
+    }
+
+    /// 构造要求指定能力集合的向量模型过滤器。
+    /// 参数：`required_capabilities` - 候选 embedding 模型必须声明的能力集合。
+    /// 返回：向量模型过滤条件。
+    pub fn embedding_with(required_capabilities: Vec<EmbeddingCapability>) -> Self {
+        Self::Embedding {
+            required_capabilities,
+        }
+    }
 }
 
 /// UI 控件提示 — 告诉前端这个字段应该用什么控件渲染。
@@ -119,6 +181,13 @@ pub enum WidgetHint {
     /// 搜索弹窗表格 — 通过 action 搜索并添加行。
     #[serde(rename = "searchTable")]
     SearchTable,
+    /// 模型选择器 — 直接从宿主模型池按过滤条件选择 `{provider}/{model}` 模型 ID。
+    #[serde(rename = "model")]
+    Model {
+        /// 模型池过滤条件（不限 / chat + 能力 / embedding + 能力）。
+        #[serde(rename = "filter", default)]
+        filter: ModelPickerFilter,
+    },
 }
 
 /// Schema 类型节点 — 描述数据的形状和校验规则。
@@ -1444,5 +1513,26 @@ mod tests {
             value_err.contains("exceeds nesting limit"),
             "unexpected value error: {value_err}"
         );
+    }
+
+    /// `WidgetHint::Model` 序列化往返保持 `filter` 与 `requiredCapabilities` 键名与枚举前向兼容。
+    #[test]
+    fn widget_hint_model_roundtrip_preserves_filter_and_capabilities() {
+        use crate::services::model::ChatCapability;
+        let widget = WidgetHint::Model {
+            filter: ModelPickerFilter::Chat {
+                required_capabilities: vec![ChatCapability::Tools],
+            },
+        };
+        let val = serde_json::to_value(&widget).unwrap();
+        assert_eq!(
+            val,
+            serde_json::json!({
+                "kind": "model",
+                "filter": { "kind": "chat", "requiredCapabilities": ["tools"] }
+            })
+        );
+        let back: WidgetHint = serde_json::from_value(val).unwrap();
+        assert_eq!(back, widget);
     }
 }

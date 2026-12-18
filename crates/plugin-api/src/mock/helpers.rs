@@ -21,9 +21,8 @@ use crate::services::hotkey::types::{HotkeyCallback, HotkeyEventFilter};
 use crate::services::icon::icon_cache::IconCacheService;
 use crate::services::installation_monitor::types::InstallationCallback;
 use crate::services::model::{
-    ModelChatRequest, ModelChatResponse, ModelDefaults, ModelEmbeddingRequest,
-    ModelEmbeddingResponse, ModelError, ModelInfo, ModelService, ModelSimilarityRequest,
-    ModelSimilarityResponse,
+    ModelChatRequest, ModelChatResponse, ModelEmbeddingRequest, ModelEmbeddingResponse, ModelError,
+    ModelInfo, ModelService, ModelSimilarityRequest, ModelSimilarityResponse, ModelStreamChunk,
 };
 use crate::services::parameter::resolver::ParameterResolver;
 use crate::services::parameter::types::ParameterSnapshot;
@@ -249,12 +248,20 @@ impl PluginHost for MockPluginHost {
         self.model_service.list_models()
     }
 
-    fn model_defaults(&self) -> ModelDefaults {
-        self.model_service.default_models()
+    fn model_info(&self, model_id: &str) -> Option<ModelInfo> {
+        self.model_service.model_info(model_id)
     }
 
     async fn model_chat(&self, req: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
         self.model_service.chat(req).await
+    }
+
+    async fn model_stream_chat(
+        &self,
+        req: ModelChatRequest,
+        tx: tokio::sync::mpsc::Sender<ModelStreamChunk>,
+    ) -> Result<(), ModelError> {
+        self.model_service.stream_chat(req, tx).await
     }
 
     async fn model_embedding(

@@ -3,6 +3,7 @@ use hare_plugin_api::host::{OpenTarget, PluginSdkConfig};
 use hare_plugin_api::services::focus_monitor::FocusEvent;
 use hare_plugin_api::services::hotkey::types::{HotkeyEvent, HotkeyEventFilter};
 use hare_plugin_api::services::installation_monitor::types::InstallationEvent;
+use hare_plugin_api::services::model::{ModelChatRequest, ModelStreamChunk};
 use hare_plugin_api::services::parameter::types::ParameterSnapshot;
 use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::services::shell::CommandRunMode;
@@ -1008,4 +1009,55 @@ pub struct CancelRequestParams {
     /// 待取消的 JSON-RPC 请求 ID（支持整数或字符串）。
     #[serde(rename = "id")]
     pub id: RequestId,
+}
+
+// ─── host/model.info / host/model.stream_chat / host/model.stream_cancel ──
+
+/// `host/model.info` 请求参数 —— 按全局 `modelId` 查询单个已启用模型的元数据。
+///
+/// 使用范围：SDK `HostProxy::model_info` → 宿主 `host_handler`；响应为 `Option<ModelInfo>`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfoParams {
+    /// 目标模型全局唯一标识（`{provider}/{model}`）。
+    #[serde(rename = "modelId")]
+    pub model_id: String,
+}
+
+/// `host/model.stream_chat` 请求参数 —— 启动流式文本生成并将后续分片路由到指定 `streamId`。
+///
+/// 使用范围：SDK `HostProxy::model_stream_chat` → 宿主 `host_handler`；
+/// 宿主通过可靠事件通道推送 `plugin/model.stream_chunk`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelStreamChatParams {
+    /// 插件侧生成的流唯一标识，用于关联后续推送的 `ModelStreamChunkEvent` 与取消请求。
+    #[serde(rename = "streamId")]
+    pub stream_id: String,
+    /// 对话请求本体（平铺到顶层与 `host/model.chat` 保持字段一致）。
+    #[serde(flatten)]
+    pub request: ModelChatRequest,
+}
+
+/// `host/model.stream_cancel` 请求参数 —— 主动取消指定进行中的流式对话。
+///
+/// 使用范围：SDK `ModelChatStream::cancel` / `Drop` → 宿主 `host_handler`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelStreamCancelParams {
+    /// 待取消的流标识（对应 `ModelStreamChatParams::stream_id`）。
+    #[serde(rename = "streamId")]
+    pub stream_id: String,
+}
+
+// ─── plugin/model.stream_chunk ───────────────────────────────────
+
+/// `plugin/model.stream_chunk` 宿主推送事件载荷 —— 向插件送达单条流式对话分片。
+///
+/// 使用范围：宿主可靠事件通道 → SDK `events::dispatch`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelStreamChunkEvent {
+    /// 所属流标识。
+    #[serde(rename = "streamId")]
+    pub stream_id: String,
+    /// 本次推送的分片（增量文本 / 思考块 / 工具调用 / 结束 / 错误）。
+    #[serde(rename = "chunk")]
+    pub chunk: ModelStreamChunk,
 }

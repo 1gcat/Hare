@@ -13,9 +13,11 @@ use crate::services::focus_monitor::FocusCallback;
 use crate::services::hotkey::types::{HotkeyCallback, HotkeyEventFilter};
 use crate::services::installation_monitor::types::InstallationCallback;
 use crate::services::model::{
-    ModelChatRequest, ModelChatResponse, ModelDefaults, ModelEmbeddingRequest,
-    ModelEmbeddingResponse, ModelError, ModelInfo, ModelSimilarityRequest, ModelSimilarityResponse,
+    ModelChatRequest, ModelChatResponse, ModelEmbeddingRequest, ModelEmbeddingResponse, ModelError,
+    ModelInfo, ModelSimilarityRequest, ModelSimilarityResponse,
 };
+#[cfg(feature = "host-utils")]
+use crate::services::model::ModelStreamChunk;
 use crate::services::parameter::types::ParameterSnapshot;
 use crate::services::path::path_resolver::KnownPath;
 use crate::services::shell::CommandRunMode;
@@ -222,14 +224,28 @@ impl PluginHandle {
         self.host.model_list()
     }
 
-    /// 查询宿主配置的全局默认模型（chat / embedding）；未配置项为 `None`。
-    pub fn model_defaults(&self) -> ModelDefaults {
-        self.host.model_defaults()
+    /// 按 model_id 查询单个已启用模型的元数据；不存在或已停用返回 `None`。
+    /// 参数：`model_id` - 全局模型标识（`{provider}/{model}`）。
+    /// 返回：命中已启用模型返回 `Some(ModelInfo)`，否则返回 `None`。
+    pub fn model_info(&self, model_id: &str) -> Option<ModelInfo> {
+        self.host.model_info(model_id)
     }
 
     /// 按 model_id 调用文本生成。
     pub async fn model_chat(&self, req: ModelChatRequest) -> Result<ModelChatResponse, ModelError> {
         self.host.model_chat(req).await
+    }
+
+    /// 按 model_id 调用流式文本生成：增量分片经 `tx` 顺序推送，完成后关闭通道。
+    /// 参数：`req` - 对话请求；`tx` - 接收 `ModelStreamChunk` 的有界通道发送端。
+    /// 返回：成功流式结束返回 `Ok(())`，模型不可用或调用失败返回 `ModelError`。
+    #[cfg(feature = "host-utils")]
+    pub async fn model_stream_chat(
+        &self,
+        req: ModelChatRequest,
+        tx: tokio::sync::mpsc::Sender<ModelStreamChunk>,
+    ) -> Result<(), ModelError> {
+        self.host.model_stream_chat(req, tx).await
     }
 
     /// 按 model_id 调用文本向量化（task_type 必填）。

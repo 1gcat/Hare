@@ -17,8 +17,7 @@ pub use provider::ModelProvider;
 pub use service::ModelService;
 pub use types::{
     ChatCapability, EmbeddingCapability, EmbeddingTemplateArgs, ModelChatMessage, ModelChatRequest,
-    ModelChatResponse, ModelChatRole, ModelDefaults, ModelEmbeddingRequest, ModelEmbeddingResponse,
-    ModelError, ModelInfo, ModelKind, ModelSimilarity, ModelSimilarityRequest,
-    ModelSimilarityResponse, ModelStreamChunk, ModelTokenUsage, ModelTool, ModelToolCall,
-    SemanticTask,
+    ModelChatResponse, ModelChatRole, ModelEmbeddingRequest, ModelEmbeddingResponse, ModelError,
+    ModelInfo, ModelKind, ModelSimilarity, ModelSimilarityRequest, ModelSimilarityResponse,
+    ModelStreamChunk, ModelThinkingBlock, ModelTokenUsage, ModelTool, ModelToolCall, SemanticTask,
 };

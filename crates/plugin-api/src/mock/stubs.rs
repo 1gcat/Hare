@@ -139,10 +139,6 @@ impl crate::services::model::ModelService for StubModelService {
         None
     }
 
-    fn default_models(&self) -> crate::services::model::ModelDefaults {
-        crate::services::model::ModelDefaults::default()
-    }
-
     async fn chat(
         &self,
         _req: crate::services::model::ModelChatRequest,

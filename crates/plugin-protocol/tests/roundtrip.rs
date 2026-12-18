@@ -692,3 +692,63 @@ fn plugin_context_and_query_preserve_wire_keys_and_default_missing_fields() {
     assert!(!empty_query.confirm);
     assert!(!empty_query.is_paste);
 }
+
+#[test]
+fn model_stream_protocol_payloads_roundtrip() {
+    use hare_plugin_api::services::model::{
+        ModelChatMessage, ModelChatRequest, ModelChatRole, ModelStreamChunk, ModelThinkingBlock,
+    };
+    use hare_plugin_protocol::methods::{event, host};
+    use hare_plugin_protocol::{
+        ModelInfoParams, ModelStreamCancelParams, ModelStreamChatParams, ModelStreamChunkEvent,
+    };
+
+    assert_eq!(host::MODEL_INFO, "host/model.info");
+    assert_eq!(host::MODEL_STREAM_CHAT, "host/model.stream_chat");
+    assert_eq!(host::MODEL_STREAM_CANCEL, "host/model.stream_cancel");
+    assert_eq!(event::MODEL_STREAM_CHUNK, "plugin/model.stream_chunk");
+
+    let info_val = serde_json::to_value(ModelInfoParams {
+        model_id: "anthropic/claude-sonnet-5-5".into(),
+    })
+    .unwrap();
+    assert_eq!(info_val, serde_json::json!({ "modelId": "anthropic/claude-sonnet-5-5" }));
+
+    let params = ModelStreamChatParams {
+        stream_id: "s-1".into(),
+        request: ModelChatRequest {
+            model_id: "anthropic/claude-sonnet-5-5".into(),
+            messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: Some("medium".into()),
+            tools: Vec::new(),
+        },
+    };
+    let raw = serde_json::to_value(&params).unwrap();
+    assert_eq!(raw["streamId"], "s-1");
+    assert_eq!(raw["modelId"], "anthropic/claude-sonnet-5-5");
+    let decoded_params: ModelStreamChatParams = serde_json::from_value(raw).unwrap();
+    assert_eq!(decoded_params.stream_id, "s-1");
+    assert_eq!(decoded_params.request.model_id, "anthropic/claude-sonnet-5-5");
+
+    let cancel_val = serde_json::to_value(ModelStreamCancelParams {
+        stream_id: "s-1".into(),
+    })
+    .unwrap();
+    assert_eq!(cancel_val, serde_json::json!({ "streamId": "s-1" }));
+
+    let ev = ModelStreamChunkEvent {
+        stream_id: "s-1".into(),
+        chunk: ModelStreamChunk::ThinkingBlocks(vec![ModelThinkingBlock::Thinking {
+            thinking: "plan".into(),
+            signature: "sig".into(),
+        }]),
+    };
+    let ev_raw = serde_json::to_value(&ev).unwrap();
+    assert_eq!(ev_raw["streamId"], "s-1");
+    assert_eq!(ev_raw["chunk"]["type"], "thinkingBlocks");
+    let decoded_ev: ModelStreamChunkEvent = serde_json::from_value(ev_raw).unwrap();
+    assert_eq!(decoded_ev.stream_id, "s-1");
+    assert_eq!(PROTOCOL_VERSION, "3.0");
+}

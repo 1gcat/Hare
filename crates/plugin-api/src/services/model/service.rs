@@ -2,9 +2,8 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use super::types::{
-    ModelChatRequest, ModelChatResponse, ModelDefaults, ModelEmbeddingRequest,
-    ModelEmbeddingResponse, ModelError, ModelInfo, ModelSimilarityRequest, ModelSimilarityResponse,
-    ModelStreamChunk,
+    ModelChatRequest, ModelChatResponse, ModelEmbeddingRequest, ModelEmbeddingResponse, ModelError,
+    ModelInfo, ModelSimilarityRequest, ModelSimilarityResponse, ModelStreamChunk,
 };
 
 /// 宿主统一模型服务：消费者（内置组件经 PluginHandle、第三方插件经 host/model.*）
@@ -18,11 +17,6 @@ pub trait ModelService: Send + Sync {
 
     /// 按 model_id 查询模型信息。
     fn model_info(&self, model_id: &str) -> Option<ModelInfo>;
-
-    /// 查询宿主当前配置的全局默认模型（chat / embedding）。
-    fn default_models(&self) -> ModelDefaults {
-        ModelDefaults::default()
-    }
 
     /// 文本生成。
     async fn chat(&self, req: ModelChatRequest) -> Result<ModelChatResponse, ModelError>;

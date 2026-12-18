@@ -32,8 +32,8 @@ pub use icon::*;
 pub use icon_request::IconRequest;
 pub use model::{
     ChatCapability, EmbeddingCapability, EmbeddingTemplateArgs, ModelChatMessage, ModelChatRequest,
-    ModelChatResponse, ModelChatRole, ModelDefaults, ModelEmbeddingRequest, ModelEmbeddingResponse,
-    ModelError, ModelInfo, ModelKind, ModelSimilarity, ModelStreamChunk, ModelTokenUsage,
+    ModelChatResponse, ModelChatRole, ModelEmbeddingRequest, ModelEmbeddingResponse, ModelError,
+    ModelInfo, ModelKind, ModelSimilarity, ModelStreamChunk, ModelThinkingBlock, ModelTokenUsage,
     SemanticTask,
 };
 #[cfg(feature = "host-utils")]

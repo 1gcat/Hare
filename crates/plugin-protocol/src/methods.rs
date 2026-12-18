@@ -105,10 +105,14 @@ pub mod host {
     pub const GET_THEME: &str = "host/theme.get";
     /// 拉取全网模型清单（聚合所有提供方）。
     pub const MODEL_LIST: &str = "host/model.list";
-    /// 查询宿主配置的全局默认模型（chat / embedding）。
-    pub const MODEL_DEFAULTS: &str = "host/model.defaults";
+    /// 按 model_id 查询单个已启用模型的元数据（不存在或已停用返回 null）。
+    pub const MODEL_INFO: &str = "host/model.info";
     /// 按 model_id 调用文本生成。
     pub const MODEL_CHAT: &str = "host/model.chat";
+    /// 按 model_id 启动流式文本生成（增量分片经 `plugin/model.stream_chunk` 推送）。
+    pub const MODEL_STREAM_CHAT: &str = "host/model.stream_chat";
+    /// 取消进行中的流式文本生成请求。
+    pub const MODEL_STREAM_CANCEL: &str = "host/model.stream_cancel";
     /// 按 model_id 调用文本向量化。
     pub const MODEL_EMBEDDING: &str = "host/model.embedding";
     /// 按 model_id 计算查询向量与多个目标向量的相似度。
@@ -184,6 +188,8 @@ pub mod event {
     pub const INSTALLATION_EVENT: &str = "plugin/installation.event";
     /// 窗口焦点事件（参数：`{ event }`，FocusEvent 序列化形态）。
     pub const FOCUS_EVENT: &str = "plugin/focus.event";
+    /// 模型流式对话分片事件（参数：`ModelStreamChunkEvent`）。
+    pub const MODEL_STREAM_CHUNK: &str = "plugin/model.stream_chunk";
 }
 
 /// Notification-only method names (fire-and-forget, no response expected).

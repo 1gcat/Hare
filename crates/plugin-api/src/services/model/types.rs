@@ -126,18 +126,33 @@ pub struct ModelInfo {
     pub provider_name: String,
 }
 
-/// 全局默认模型配置 —— 宿主的默认 chat 与 embedding 模型 id 声明。
+/// 模型深度思考块：用于在多轮工具调用之间原样透传推理过程（如 Anthropic extended thinking）。
 ///
-/// 由 `ModelService::default_models`、`PluginHandle::model_defaults` 与 `host/model.defaults`
-/// 跨进程下发消费方；各字段为全局模型 id（`{provider}/{model}`），`None` 表示尚未配置全局默认值。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelDefaults {
-    /// 默认对话（chat）模型的全局模型 id；`None` 表示未配置。
-    #[serde(rename = "chatModel", default)]
-    pub chat_model: Option<String>,
-    /// 默认向量（embedding）模型的全局模型 id；`None` 表示未配置。
-    #[serde(rename = "embeddingModel", default)]
-    pub embedding_model: Option<String>,
+/// 前向兼容：未知思考块类型反序列化落入 `Unknown`，消费方按忽略/透传处理。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ModelThinkingBlock {
+    /// 明文思考块及其签名（Anthropic 多轮工具回传要求 `signature` 原样返回）。
+    #[serde(rename = "thinking")]
+    Thinking {
+        /// 思考正文文本。
+        #[serde(rename = "thinking", default)]
+        thinking: String,
+        /// 提供方颁发的签名，用于多轮回传校验。
+        #[serde(rename = "signature", default)]
+        signature: String,
+    },
+    /// 加密脱敏思考块（`redacted_thinking`）。
+    #[serde(rename = "redactedThinking")]
+    Redacted {
+        /// 提供方返回的不透明加密载荷，多轮回传时原样携带。
+        #[serde(rename = "data", default)]
+        data: String,
+    },
+    /// 未知思考块类型（序列化键 `unknown`；前向兼容兜底）。
+    #[serde(rename = "unknown")]
+    #[serde(other)]
+    Unknown,
 }
 
 /// 模型调用统一错误。
@@ -231,16 +246,20 @@ pub struct ModelChatMessage {
     /// 工具结果消息对应的调用 id；仅 tool 角色使用。
     #[serde(rename = "toolCallId", default)]
     pub tool_call_id: Option<String>,
+    /// 助手消息携带的深度思考块（用于多轮工具调用原样回传，如 Anthropic thinking/redacted_thinking）。
+    #[serde(rename = "thinkingBlocks", default)]
+    pub thinking_blocks: Vec<ModelThinkingBlock>,
 }
 
 impl ModelChatMessage {
-    /// 构造纯文本消息（无工具字段）。
+    /// 构造纯文本消息（无工具与思考块字段）。
     pub fn text(role: ModelChatRole, content: impl Into<String>) -> Self {
         Self {
             role,
             content: content.into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            thinking_blocks: Vec::new(),
         }
     }
 }
@@ -301,6 +320,9 @@ pub struct ModelChatResponse {
     /// 模型请求的工具调用；空表示模型直接给出了文本答复。
     #[serde(rename = "toolCalls", default)]
     pub tool_calls: Vec<ModelToolCall>,
+    /// 模型返回的深度思考块（非思考模型或不支持的提供方为空列表）。
+    #[serde(rename = "thinkingBlocks", default)]
+    pub thinking_blocks: Vec<ModelThinkingBlock>,
 }
 
 /// 单条 input 的模板填充参数——命名语义字段，字段名即模板占位符名。
@@ -419,16 +441,28 @@ pub struct ModelSimilarityResponse {
     pub similarities: Vec<f32>,
 }
 
-/// 流式输出分块（宿主内部传播，不跨插件协议）。
-#[derive(Debug, Clone)]
+/// 流式输出分块（宿主内部及跨进程 `plugin/model.stream_chunk` 共享线格式）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data")]
 pub enum ModelStreamChunk {
     /// 增量文本。
+    #[serde(rename = "delta")]
     Delta(String),
+    /// 本轮流式响应聚合完成后的深度思考块（通常在工具调用或 Done 之前发出）。
+    #[serde(rename = "thinkingBlocks")]
+    ThinkingBlocks(Vec<ModelThinkingBlock>),
     /// 本轮流式响应聚合完成后的工具调用列表（通常在 Done 之前发出一次）。
+    #[serde(rename = "toolCalls")]
     ToolCalls(Vec<ModelToolCall>),
     /// 流结束（含结束原因）。
-    Done { finish_reason: Option<String> },
+    #[serde(rename = "done")]
+    Done {
+        /// 提供方返回的结束原因；`None` 表示未提供。
+        #[serde(rename = "finishReason", default)]
+        finish_reason: Option<String>,
+    },
     /// 流中途出错。
+    #[serde(rename = "error")]
     Error(String),
 }
 
@@ -505,25 +539,32 @@ mod tests {
         assert_eq!(info.provider_name, "");
     }
 
-    /// ModelDefaults 序列化必须使用 camelCase 键且显式输出 null 值，往返反序列化保持一致。
+    /// 思考块与流式分片序列化往返，且未知思考块类型前向兼容落入 `Unknown`。
     #[test]
-    fn model_defaults_roundtrip_uses_camel_case_keys_and_serializes_nulls() {
-        let defaults = ModelDefaults {
-            chat_model: Some("deepseek/deepseek-chat".into()),
-            embedding_model: None,
+    fn thinking_blocks_and_stream_chunk_roundtrip_and_tolerate_unknown() {
+        let chunk = ModelStreamChunk::ThinkingBlocks(vec![
+            ModelThinkingBlock::Thinking {
+                thinking: "step 1".into(),
+                signature: "sig-abc".into(),
+            },
+            ModelThinkingBlock::Redacted { data: "enc".into() },
+        ]);
+        let val = serde_json::to_value(&chunk).unwrap();
+        assert_eq!(val["type"], "thinkingBlocks");
+        let back: ModelStreamChunk = serde_json::from_value(val).unwrap();
+        assert!(matches!(back, ModelStreamChunk::ThinkingBlocks(blocks) if blocks.len() == 2));
+
+        let unknown: ModelThinkingBlock =
+            serde_json::from_str(r#"{"type":"futureBlock"}"#).unwrap();
+        assert_eq!(unknown, ModelThinkingBlock::Unknown);
+
+        let done = ModelStreamChunk::Done {
+            finish_reason: Some("stop".into()),
         };
-        let val = serde_json::to_value(&defaults).unwrap();
+        let done_val = serde_json::to_value(&done).unwrap();
         assert_eq!(
-            val,
-            serde_json::json!({ "chatModel": "deepseek/deepseek-chat", "embeddingModel": null })
-        );
-        assert_eq!(
-            serde_json::from_value::<ModelDefaults>(val).unwrap(),
-            defaults
-        );
-        assert_eq!(
-            serde_json::from_str::<ModelDefaults>("{}").unwrap(),
-            ModelDefaults::default()
+            done_val,
+            serde_json::json!({"type": "done", "data": {"finishReason": "stop"}})
         );
     }
 }
