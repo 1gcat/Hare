@@ -6,10 +6,21 @@ use hare_plugin_protocol::{codes, JsonRpcError, RawValue};
 
 /// 宿主 → 插件的事件推送通道：把注册的回调经此通道以 JSON-RPC
 /// 通知（`plugin/*` 命名空间，无 id）推送给插件进程。
+#[async_trait::async_trait]
 pub trait PluginEventSink: Send + Sync {
     /// 推送一条通知（fire-and-forget，失败仅记录日志；直接携带原始 JSON，避免双重 DOM）。
     /// 参数：method - `plugin/*` 推送方法名；params - 通知原始 JSON 载荷。
     fn notify(&self, method: &str, params: Option<Box<RawValue>>);
+
+    /// 可靠异步推送一条事件（用于模型流式分片等不可丢失场景）：走独立有界背压队列与超时控制，
+    /// 绝不与有损 `notify()` 混用；消费端卡死超时或传输关闭时返回错误，供上游中止流并释放配额。
+    /// 参数：`method` - `plugin/*` 推送方法名；`params` - 通知原始 JSON 载荷。
+    /// 返回：入队成功返回 `Ok(())`，背压超时或通道已关闭返回 `Err(String)`。
+    async fn notify_reliable(
+        &self,
+        method: &str,
+        params: Option<Box<RawValue>>,
+    ) -> Result<(), String>;
 }
 
 /// Maps a host/* method name to the corresponding PluginHandle call.

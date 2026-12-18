@@ -16,8 +16,8 @@ use hare_plugin_api::services::focus_monitor::FocusEvent;
 use hare_plugin_api::services::hotkey::types::{HotkeyEvent, HotkeyEventFilter};
 use hare_plugin_api::services::installation_monitor::types::InstallationEvent;
 use hare_plugin_api::services::model::{
-    ModelChatRequest, ModelChatResponse, ModelDefaults, ModelEmbeddingRequest,
-    ModelEmbeddingResponse, ModelInfo, ModelSimilarityRequest, ModelSimilarityResponse,
+    ModelChatRequest, ModelChatResponse, ModelEmbeddingRequest, ModelEmbeddingResponse, ModelInfo,
+    ModelSimilarityRequest, ModelSimilarityResponse, ModelStreamChunk,
 };
 use hare_plugin_api::services::parameter::types::ParameterSnapshot;
 use hare_plugin_api::services::path::KnownPath;
@@ -29,7 +29,8 @@ use hare_plugin_protocol::messages::{
     AppIconPathParams, AppLaunchParams, CacheCleanupParams, CacheDeleteParams, CacheGetParams,
     CachePutParams, ClipboardSetTextParams, FocusSubscribeParams, FocusUnsubscribeParams,
     HotkeySubscribeParams, HotkeyUnsubscribeParams, IconRequestParams, InstallationSubscribeParams,
-    InstallationUnsubscribeParams, LogParams, NotifyParams, ParameterResolveParams,
+    InstallationUnsubscribeParams, LogParams, ModelInfoParams, ModelStreamCancelParams,
+    ModelStreamChatParams, NotifyParams, ParameterResolveParams,
     ParameterTemplateParams, PathLocalizedNamesParams, PathResolveLnkParams, PathResolveParams,
     ResourceDeleteParams, ResourceGetParams, ResourceListParams, ResourcePutParams,
     ResourceUploadParams, SdkConfigUpdateParams, ShellExecuteCommandParams,
@@ -169,6 +170,123 @@ impl Drop for HostPendingGuard<'_> {
     fn drop(&mut self) {
         if !self.disarmed {
             self.pending.remove(&self.id);
+        }
+    }
+}
+
+/// 模型流式对话单调递增流 ID 分配器（跨实例全局唯一，避免并发冲突）。
+static NEXT_MODEL_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 流式对话注册守卫：`host/model.stream_chat` RPC 失败或 Future 被取消时自动回滚本地通道登记。
+struct ModelStreamRegGuard {
+    stream_id: Option<String>,
+}
+
+impl ModelStreamRegGuard {
+    /// 构造绑定 `stream_id` 的注册回滚守卫。
+    fn new(stream_id: String) -> Self {
+        Self {
+            stream_id: Some(stream_id),
+        }
+    }
+
+    /// 解除回滚守卫（RPC 成功启动流后调用）。
+    fn disarm(&mut self) {
+        self.stream_id = None;
+    }
+}
+
+impl Drop for ModelStreamRegGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.stream_id.take() {
+            events::unregister_model_stream(&id);
+        }
+    }
+}
+
+/// 跨进程流式对话句柄：按序接收宿主通过 `plugin/model.stream_chunk` 推送的分片，并支持显式或 Drop 取消。
+pub struct ModelChatStream {
+    stream_id: String,
+    rx: mpsc::UnboundedReceiver<ModelStreamChunk>,
+    transport: Arc<dyn HostTransport>,
+    terminated: bool,
+}
+
+impl fmt::Debug for ModelChatStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelChatStream")
+            .field("stream_id", &self.stream_id)
+            .field("terminated", &self.terminated)
+            .finish()
+    }
+}
+
+impl ModelChatStream {
+    /// 返回本次流式对话的唯一标识（与宿主侧 `streamId` 对应）。
+    pub fn stream_id(&self) -> &str {
+        &self.stream_id
+    }
+
+    /// 异步读取下一条流式分片；收到 `Done`/`Error` 或流结束返回 `None` 后自动标记为已终结。
+    /// 返回：有新分片返回 `Some(ModelStreamChunk)`，流结束或通道关闭返回 `None`。
+    pub async fn recv(&mut self) -> Option<ModelStreamChunk> {
+        let item = self.rx.recv().await;
+        match &item {
+            None => {
+                self.terminated = true;
+                events::unregister_model_stream(&self.stream_id);
+            }
+            Some(ModelStreamChunk::Done { .. } | ModelStreamChunk::Error(_)) => {
+                self.terminated = true;
+            }
+            Some(_) => {}
+        }
+        item
+    }
+
+    /// 主动取消进行中的流式对话：清理本地接收表并向宿主发送 `host/model.stream_cancel`。
+    /// 返回：已终结或宿主受理取消返回 `Ok(())`，传输异常返回 `HostError`。
+    pub async fn cancel(&mut self) -> Result<(), HostError> {
+        if self.terminated {
+            return Ok(());
+        }
+        self.terminated = true;
+        events::unregister_model_stream(&self.stream_id);
+        self.rx.close();
+        let params = to_raw(&ModelStreamCancelParams {
+            stream_id: self.stream_id.clone(),
+        })
+        .map_err(|e| HostError::Encode(e.to_string()))?;
+        self.transport
+            .send_request(host::MODEL_STREAM_CANCEL, Some(params), Duration::from_secs(5))
+            .await?;
+        Ok(())
+    }
+}
+
+impl Drop for ModelChatStream {
+    fn drop(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        events::unregister_model_stream(&self.stream_id);
+        let Ok(params) = to_raw(&ModelStreamCancelParams {
+            stream_id: self.stream_id.clone(),
+        }) else {
+            return;
+        };
+        let transport = Arc::clone(&self.transport);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = transport
+                    .send_request(
+                        host::MODEL_STREAM_CANCEL,
+                        Some(params),
+                        Duration::from_secs(5),
+                    )
+                    .await;
+            });
         }
     }
 }
@@ -555,9 +673,14 @@ impl HostProxy {
         Self::decode_raw(raw)
     }
 
-    /// 查询宿主配置的全局默认模型（chat / embedding）；未配置项为 `None`。
-    pub async fn model_defaults(&self) -> Result<ModelDefaults, HostError> {
-        let raw = self.send_request_empty(host::MODEL_DEFAULTS).await?;
+    /// 按全局 `model_id` 查询单个已启用模型的元数据；不存在或已停用返回 `Ok(None)`。
+    /// 参数：`model_id` - 全局模型标识（`{provider}/{model}`）。
+    /// 返回：命中返回 `Ok(Some(ModelInfo))`，未命中返回 `Ok(None)`，权限/传输异常返回 `HostError`。
+    pub async fn model_info(&self, model_id: &str) -> Result<Option<ModelInfo>, HostError> {
+        let params = ModelInfoParams {
+            model_id: model_id.to_string(),
+        };
+        let raw = self.send_request(host::MODEL_INFO, Some(&params)).await?;
         Self::decode_raw(raw)
     }
 
@@ -565,6 +688,37 @@ impl HostProxy {
     pub async fn model_chat(&self, req: ModelChatRequest) -> Result<ModelChatResponse, HostError> {
         let raw = self.send_request(host::MODEL_CHAT, Some(&req)).await?;
         Self::decode_raw(raw)
+    }
+
+    /// 按 model_id 启动跨进程流式文本生成：先登记本地通道再发 RPC，确保不丢首片且失败自动回滚。
+    /// 参数：`req` - 对话请求（须显式指定 `model_id`）。
+    /// 返回：流式消费句柄 `ModelChatStream`；权限拒绝、配额满或模型不可用返回 `HostError`。
+    pub async fn model_stream_chat(
+        &self,
+        req: ModelChatRequest,
+    ) -> Result<ModelChatStream, HostError> {
+        let stream_id = format!(
+            "ms-{}",
+            NEXT_MODEL_STREAM_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        events::register_model_stream(stream_id.clone(), tx);
+        let mut guard = ModelStreamRegGuard::new(stream_id.clone());
+
+        let params = ModelStreamChatParams {
+            stream_id: stream_id.clone(),
+            request: req,
+        };
+        self.send_request(host::MODEL_STREAM_CHAT, Some(&params))
+            .await?;
+        guard.disarm();
+
+        Ok(ModelChatStream {
+            stream_id,
+            rx,
+            transport: Arc::clone(&self.transport),
+            terminated: false,
+        })
     }
 
     /// 按 model_id 调用文本向量化（task_type 必填，宿主对缺失/未知值返回错误）。
@@ -1083,7 +1237,6 @@ struct MockHostState {
     icon_bytes: Vec<u8>,
     capabilities: Vec<PlatformCapability>,
     models: Vec<ModelInfo>,
-    model_defaults: ModelDefaults,
     resolved_paths: HashMap<KnownPath, String>,
     resources: HashMap<String, Vec<u8>>,
     cache: HashMap<(String, String), Vec<u8>>,
@@ -1106,7 +1259,6 @@ impl Default for MockHostState {
             icon_bytes: Vec::new(),
             capabilities: Vec::new(),
             models: Vec::new(),
-            model_defaults: ModelDefaults::default(),
             resolved_paths: HashMap::new(),
             resources: HashMap::new(),
             cache: HashMap::new(),
@@ -1176,14 +1328,6 @@ impl MockHostProxy {
     /// 配置 `host/model.list` 返回的模型清单。
     pub fn set_models(&self, models: Vec<ModelInfo>) {
         self.state.lock().expect("mock lock poisoned").models = models;
-    }
-
-    /// 配置 `host/model.defaults` 返回的全局默认模型。
-    pub fn set_model_defaults(&self, defaults: ModelDefaults) {
-        self.state
-            .lock()
-            .expect("mock lock poisoned")
-            .model_defaults = defaults;
     }
 
     /// 配置指定 `KnownPath` 在 `host/path.resolve` 中的返回路径。
@@ -1353,7 +1497,16 @@ impl HostTransport for MockHostProxy {
             host::PATH_LOCALIZED_NAMES => mock_encode(&HashMap::<String, String>::new()),
             host::PLATFORM_CAPABILITIES => mock_encode(&guard.capabilities),
             host::MODEL_LIST => mock_encode(&guard.models),
-            host::MODEL_DEFAULTS => mock_encode(&guard.model_defaults),
+            host::MODEL_INFO => {
+                let p: ModelInfoParams =
+                    parse_raw(params.as_deref()).map_err(|e| HostError::Decode(e.to_string()))?;
+                let found = guard
+                    .models
+                    .iter()
+                    .find(|m| m.model_id == p.model_id)
+                    .cloned();
+                mock_encode(&found)
+            }
             host::WINDOW_ACTIVATE_BY_PROCESS
             | host::WINDOW_ACTIVATE_BY_PID
             | host::WINDOW_ACTIVATE_BY_TITLE
@@ -1432,10 +1585,14 @@ impl HostTransport for MockHostProxy {
             | host::INSTALLATION_SUBSCRIBE
             | host::INSTALLATION_UNSUBSCRIBE
             | host::FOCUS_SUBSCRIBE
-            | host::FOCUS_UNSUBSCRIBE => Ok(None),
-            host::MODEL_CHAT | host::MODEL_EMBEDDING | host::MODEL_SIMILARITY => Err(
-                HostError::MethodNotFound(format!("mock stub not configured for {method}")),
-            ),
+            | host::FOCUS_UNSUBSCRIBE
+            | host::MODEL_STREAM_CANCEL => Ok(None),
+            host::MODEL_CHAT
+            | host::MODEL_STREAM_CHAT
+            | host::MODEL_EMBEDDING
+            | host::MODEL_SIMILARITY => Err(HostError::MethodNotFound(format!(
+                "mock stub not configured for {method}"
+            ))),
             other => Err(HostError::MethodNotFound(other.to_string())),
         }
     }
@@ -1636,10 +1793,18 @@ mod tests {
         }]);
         mock.set_theme(Theme::Dark);
         mock.set_icon(b"WEBP_ICON_BYTES".to_vec());
-        mock.set_model_defaults(ModelDefaults {
-            chat_model: Some("openai/gpt-4o".into()),
-            embedding_model: None,
-        });
+        mock.set_models(vec![ModelInfo {
+            model_id: "openai/gpt-4o".into(),
+            name: "GPT-4o".into(),
+            kind: hare_plugin_api::services::model::ModelKind::Chat {
+                context_window: Some(128_000),
+                max_output: Some(4096),
+                supports_stream: true,
+                capabilities: Vec::new(),
+            },
+            provider: "openai".into(),
+            provider_name: "OpenAI".into(),
+        }]);
 
         let proxy = HostProxy::from_transport(Arc::new(mock.clone()));
 
@@ -1671,61 +1836,204 @@ mod tests {
             .expect("get_icon");
         assert_eq!(icon, b"WEBP_ICON_BYTES");
 
-        let defaults = proxy.model_defaults().await.expect("model_defaults");
-        assert_eq!(
-            defaults,
-            ModelDefaults {
-                chat_model: Some("openai/gpt-4o".into()),
-                embedding_model: None,
-            }
-        );
+        let info = proxy
+            .model_info("openai/gpt-4o")
+            .await
+            .expect("model_info")
+            .expect("should find seeded model");
+        assert_eq!(info.name, "GPT-4o");
+        assert!(proxy
+            .model_info("missing/model")
+            .await
+            .expect("model_info miss")
+            .is_none());
     }
 
-    /// `model_defaults()` 必须调用 `host/model.defaults` 并正确解码 `ModelDefaults`。
+    /// `model_info` 与 `model_stream_chat` 完整覆盖查询、早到首片、全分片顺序投递、
+    /// `Done` 自动清理、`cancel()`、启动失败回滚与未终结 `Drop` 尽力取消。
     #[tokio::test]
-    async fn model_defaults_calls_host_model_defaults_and_decodes_response() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn model_info_and_stream_chat_deliver_chunks_and_cleanup_on_done_or_cancel() {
+        use hare_plugin_api::services::model::{
+            ChatCapability, ModelChatMessage, ModelChatRole, ModelKind, ModelStreamChunk,
+            ModelThinkingBlock, ModelToolCall,
+        };
+        use hare_plugin_protocol::messages::{
+            ModelInfoParams, ModelStreamCancelParams, ModelStreamChatParams, ModelStreamChunkEvent,
+        };
+        use hare_plugin_protocol::methods::event;
+        use std::sync::Mutex;
 
-        struct ModelDefaultsTransport {
-            calls: AtomicUsize,
+        struct StreamTestTransport {
+            fail_next_stream: AtomicBool,
+            cancelled: Mutex<Vec<String>>,
+            cancel_notify: Arc<tokio::sync::Notify>,
+            emit_early_delta: AtomicBool,
         }
 
         #[async_trait::async_trait]
-        impl HostTransport for ModelDefaultsTransport {
+        impl HostTransport for StreamTestTransport {
             async fn send_request(
                 &self,
                 method: &str,
                 params: Option<Box<RawValue>>,
                 _timeout: Duration,
             ) -> Result<Option<Box<RawValue>>, HostError> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(method, host::MODEL_DEFAULTS);
-                assert!(params.is_none(), "host/model.defaults 不应携带请求参数");
-                let raw = to_raw(&serde_json::json!({
-                    "chatModel": "deepseek/deepseek-chat",
-                    "embeddingModel": null
-                }))
-                .unwrap();
-                Ok(Some(raw))
+                match method {
+                    host::MODEL_INFO => {
+                        let p: ModelInfoParams = parse_raw(params.as_deref()).unwrap();
+                        if p.model_id == "anthropic/claude-sonnet" {
+                            let info = ModelInfo {
+                                model_id: p.model_id,
+                                name: "Claude Sonnet".into(),
+                                kind: ModelKind::Chat {
+                                    context_window: Some(200_000),
+                                    max_output: Some(8192),
+                                    supports_stream: true,
+                                    capabilities: vec![ChatCapability::Tools],
+                                },
+                                provider: "anthropic".into(),
+                                provider_name: "Anthropic".into(),
+                            };
+                            Ok(Some(to_raw(&Some(info)).unwrap()))
+                        } else {
+                            Ok(Some(to_raw(&Option::<ModelInfo>::None).unwrap()))
+                        }
+                    }
+                    host::MODEL_STREAM_CHAT => {
+                        let p: ModelStreamChatParams = parse_raw(params.as_deref()).unwrap();
+                        if self.fail_next_stream.swap(false, Ordering::SeqCst) {
+                            return Err(HostError::QuotaExceeded("too many streams".into()));
+                        }
+                        if self.emit_early_delta.swap(false, Ordering::SeqCst) {
+                            // 模拟宿主在返回 RPC 响应前即抢先推送首片 Delta，校验先登记后发 RPC 不丢首片
+                            let ev = to_raw(&ModelStreamChunkEvent {
+                                stream_id: p.stream_id.clone(),
+                                chunk: ModelStreamChunk::Delta("early-".into()),
+                            })
+                            .unwrap();
+                            assert!(events::dispatch(event::MODEL_STREAM_CHUNK, Some(ev.as_ref())));
+                        }
+                        Ok(None)
+                    }
+                    host::MODEL_STREAM_CANCEL => {
+                        let p: ModelStreamCancelParams = parse_raw(params.as_deref()).unwrap();
+                        self.cancelled.lock().unwrap().push(p.stream_id);
+                        self.cancel_notify.notify_waiters();
+                        Ok(None)
+                    }
+                    other => Err(HostError::MethodNotFound(other.to_string())),
+                }
             }
         }
 
-        let transport = Arc::new(ModelDefaultsTransport {
-            calls: AtomicUsize::new(0),
+        let transport = Arc::new(StreamTestTransport {
+            fail_next_stream: AtomicBool::new(false),
+            cancelled: Mutex::new(Vec::new()),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
+            emit_early_delta: AtomicBool::new(true),
         });
         let proxy = HostProxy::from_transport(transport.clone());
-        let defaults = proxy
-            .model_defaults()
+
+        // 1. model_info: Some / None
+        let hit = proxy
+            .model_info("anthropic/claude-sonnet")
             .await
-            .expect("model_defaults should succeed");
-        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            defaults,
-            ModelDefaults {
-                chat_model: Some("deepseek/deepseek-chat".into()),
-                embedding_model: None,
-            }
-        );
+            .expect("model_info hit");
+        assert_eq!(hit.unwrap().name, "Claude Sonnet");
+        let miss = proxy
+            .model_info("missing/model")
+            .await
+            .expect("model_info miss");
+        assert!(miss.is_none());
+
+        let make_req = || ModelChatRequest {
+            model_id: "anthropic/claude-sonnet".into(),
+            messages: vec![ModelChatMessage::text(ModelChatRole::User, "hello")],
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            tools: Vec::new(),
+        };
+
+        // 2 & 3. 早到 Delta + ThinkingBlocks + ToolCalls + Done 自动清理
+        let mut stream = proxy
+            .model_stream_chat(make_req())
+            .await
+            .expect("stream start");
+        let sid = stream.stream_id().to_string();
+        assert!(events::has_model_stream(&sid));
+
+        for chunk in [
+            ModelStreamChunk::ThinkingBlocks(vec![ModelThinkingBlock::Thinking {
+                thinking: "plan".into(),
+                signature: "sig-1".into(),
+            }]),
+            ModelStreamChunk::ToolCalls(vec![ModelToolCall {
+                id: "call_1".into(),
+                name: "lookup".into(),
+                arguments: "{}".into(),
+            }]),
+            ModelStreamChunk::Done {
+                finish_reason: Some("tool_calls".into()),
+            },
+        ] {
+            let ev = to_raw(&ModelStreamChunkEvent {
+                stream_id: sid.clone(),
+                chunk,
+            })
+            .unwrap();
+            assert!(events::dispatch(event::MODEL_STREAM_CHUNK, Some(ev.as_ref())));
+        }
+
+        assert!(matches!(stream.recv().await, Some(ModelStreamChunk::Delta(s)) if s == "early-"));
+        assert!(matches!(
+            stream.recv().await,
+            Some(ModelStreamChunk::ThinkingBlocks(b)) if b.len() == 1
+        ));
+        assert!(matches!(
+            stream.recv().await,
+            Some(ModelStreamChunk::ToolCalls(t)) if t.len() == 1
+        ));
+        assert!(matches!(
+            stream.recv().await,
+            Some(ModelStreamChunk::Done {
+                finish_reason: Some(r)
+            }) if r == "tool_calls"
+        ));
+        assert!(stream.recv().await.is_none());
+        assert!(!events::has_model_stream(&sid), "Done 后必须清空本地注册表");
+
+        // 4. 显式 cancel()
+        let mut s_cancel = proxy
+            .model_stream_chat(make_req())
+            .await
+            .expect("cancelable stream");
+        let sid_cancel = s_cancel.stream_id().to_string();
+        assert!(events::has_model_stream(&sid_cancel));
+        s_cancel.cancel().await.expect("cancel ok");
+        assert!(!events::has_model_stream(&sid_cancel));
+        assert!(transport.cancelled.lock().unwrap().contains(&sid_cancel));
+
+        // 5. RPC 启动失败自动回滚本地注册表
+        transport.fail_next_stream.store(true, Ordering::SeqCst);
+        let before_count = events::model_stream_count();
+        let err = proxy.model_stream_chat(make_req()).await.unwrap_err();
+        assert!(matches!(err, HostError::QuotaExceeded(_)));
+        assert_eq!(events::model_stream_count(), before_count);
+
+        // 6. 未终结直接 drop 触发尽力取消
+        let s_drop = proxy
+            .model_stream_chat(make_req())
+            .await
+            .expect("droppable stream");
+        let sid_drop = s_drop.stream_id().to_string();
+        let wait_cancel = transport.cancel_notify.notified();
+        drop(s_drop);
+        assert!(!events::has_model_stream(&sid_drop));
+        tokio::time::timeout(Duration::from_secs(2), wait_cancel)
+            .await
+            .expect("未终结 drop 应尽力发送 host/model.stream_cancel");
+        assert!(transport.cancelled.lock().unwrap().contains(&sid_drop));
     }
 
     #[tokio::test]

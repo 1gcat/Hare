@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 
 #[cfg(feature = "mock")]
 pub use host_proxy::MockHostProxy;
-pub use host_proxy::{HostError, HostProxy, HostTransport};
+pub use host_proxy::{HostError, HostProxy, HostTransport, ModelChatStream};
 #[cfg(any(test, feature = "mock"))]
 pub use runtime::with_host;
 pub use runtime::{host, run, IntoShutdownHandler, PluginApp, PluginAppBuilder, RuntimeExitReason};

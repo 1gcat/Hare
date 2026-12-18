@@ -746,18 +746,28 @@ pub(crate) fn spawn_incoming_dispatchers_with_policy(
     (req_handle, notif_handle)
 }
 
+/// 可靠推送队列容量（专用于模型流式分片等不可静默丢失的事件）。
+const RELIABLE_EVENT_QUEUE_CAPACITY: usize = 256;
+/// 可靠推送单次入队等待超时（消费端卡死满队超过此时长即中止流并释放宿主并发许可）。
+const DEFAULT_RELIABLE_EVENT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// 基于 JSON-RPC 客户端的宿主事件推送实现。
 /// 仅本文件内使用：每次 spawn 为一个子进程构造，注入给 HostCallHandler。
 ///
 /// `notify` 只做非阻塞投递：宿主回调可能运行在无 tokio 运行时的线程上
-/// （如 global-hotkey 的 Win32 窗口过程）。帧的编码与写出由转发任务负责
-/// （该任务运行在 tokio 运行时内）。
+/// （如 global-hotkey 的 Win32 窗口过程）；`notify_reliable` 走独立有界背压队列，
+/// 保障模型流式分片有序不丢并在消费端停滞超时时返回错误。
 struct ClientEventSink {
-    /// 待推送通知队列（方法名 + 原始 JSON 载荷）；接收端由转发任务持有。
-    /// 容量有界：插件进程不读 stdin 时通过 try_send 丢事件，避免宿主内存无界增长。
+    /// 有损通知队列（热键/焦点/定时器等）；接收端由转发任务持有。
+    /// 容量有界：插件进程不读 stdin 时通过 try_send 丢事件，避免反压宿主回调线程。
     tx: mpsc::Sender<(String, Option<Box<RawValue>>)>,
+    /// 独立可靠推送队列（模型流式分片专用）；与有损队列物理隔离，按 FIFO 顺序写出。
+    reliable_tx: mpsc::Sender<(String, Option<Box<RawValue>>)>,
+    /// 单次可靠推送入队背压超时上限（默认 30 秒）。
+    reliable_timeout: Duration,
 }
 
+#[async_trait::async_trait]
 impl PluginEventSink for ClientEventSink {
     fn notify(&self, method: &str, params: Option<Box<RawValue>>) {
         // 队列满（插件进程读得太慢）或通道关闭（进程已退出）时丢弃：
@@ -766,27 +776,69 @@ impl PluginEventSink for ClientEventSink {
             tracing::debug!("插件事件队列已满或已关闭，丢弃事件: {}", method);
         }
     }
+
+    async fn notify_reliable(
+        &self,
+        method: &str,
+        params: Option<Box<RawValue>>,
+    ) -> Result<(), String> {
+        match tokio::time::timeout(
+            self.reliable_timeout,
+            self.reliable_tx.send((method.to_string(), params)),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(format!("plugin reliable event channel closed ({method})")),
+            Err(_) => Err(format!(
+                "plugin reliable event sink timed out after {:?} ({method})",
+                self.reliable_timeout
+            )),
+        }
+    }
 }
 
-/// 启动事件转发任务：把队列中的通知依次编码成帧写往插件进程 stdin。
+/// 启动事件转发任务：同时维护有损通知队列与独立可靠流式推送队列，依次编码成帧写往插件进程 stdin。
 /// 参数：client - 出站 JSON-RPC 客户端（宿主 → 插件方向）。
 /// 返回：注入给 HostCallHandler 的事件推送通道。
 ///
-/// 投递与写出分离：宿主回调线程无运行时上下文，`notify` 只做非阻塞投递，写出固定在带运行时的任务里。
+/// 投递与写出分离：宿主回调线程无运行时上下文，`notify` 只做非阻塞投递，写出固定在带运行时的任务里；
+/// 可靠队列由独立转发任务顺序消费，传输断开后立即退出以关闭通道并唤醒阻塞中的 `notify_reliable`。
 fn spawn_event_forwarder(client: Arc<JsonRpcClient>) -> Arc<dyn PluginEventSink> {
     let (event_tx, mut event_rx) = mpsc::channel::<(String, Option<Box<RawValue>>)>(64);
+    let lossy_client = client.clone();
     tokio::spawn(async move {
         while let Some((method, params)) = event_rx.recv().await {
             let res = match params {
-                Some(raw) => client.notify(&method, raw).await,
-                None => client.notify(&method, ()).await,
+                Some(raw) => lossy_client.notify(&method, raw).await,
+                None => lossy_client.notify(&method, ()).await,
             };
             if let Err(e) = res {
                 warn!("推送插件事件失败 ({}): {}", method, e);
             }
         }
     });
-    Arc::new(ClientEventSink { tx: event_tx })
+
+    let (reliable_tx, mut reliable_rx) =
+        mpsc::channel::<(String, Option<Box<RawValue>>)>(RELIABLE_EVENT_QUEUE_CAPACITY);
+    tokio::spawn(async move {
+        while let Some((method, params)) = reliable_rx.recv().await {
+            let res = match params {
+                Some(raw) => client.notify(&method, raw).await,
+                None => client.notify(&method, ()).await,
+            };
+            if let Err(e) = res {
+                warn!("可靠推送插件事件失败 ({}), 关闭可靠转发通道: {}", method, e);
+                break;
+            }
+        }
+    });
+
+    Arc::new(ClientEventSink {
+        tx: event_tx,
+        reliable_tx,
+        reliable_timeout: DEFAULT_RELIABLE_EVENT_TIMEOUT,
+    })
 }
 
 /// 复制子进程 Windows 内核句柄，供无 PID 复用风险的直接终止使用。
@@ -1394,5 +1446,48 @@ mod tests {
             std::fs::read_to_string(&log_path).unwrap(),
             "after-truncate"
         );
+    }
+
+    /// 可靠推送通道在消费端卡死满队时必须在超时后返回 Err，同时不得阻塞或影响有损 `notify()`。
+    #[tokio::test]
+    async fn reliable_event_sink_returns_timeout_when_consumer_stalls_without_affecting_lossy_notify(
+    ) {
+        use crate::host_dispatch::PluginEventSink;
+        use hare_plugin_protocol::to_raw;
+        use std::time::Duration;
+
+        let (lossy_tx, mut lossy_rx) = mpsc::channel(4);
+        let (reliable_tx, _stalled_reliable_rx) = mpsc::channel(1);
+        let sink = super::ClientEventSink {
+            tx: lossy_tx,
+            reliable_tx,
+            reliable_timeout: Duration::from_millis(40),
+        };
+
+        // 首条可靠事件占满容量 1 的队列
+        let p1 = to_raw(&json!({ "streamId": "s1" })).unwrap();
+        sink.notify_reliable("plugin/model.stream_chunk", Some(p1))
+            .await
+            .expect("队列有空位时首条可靠推送应成功");
+
+        // 第二条可靠事件因消费端卡死应在短超时后返回 Err，不能无限挂起
+        let p2 = to_raw(&json!({ "streamId": "s1" })).unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_millis(300),
+            sink.notify_reliable("plugin/model.stream_chunk", Some(p2)),
+        )
+        .await
+        .expect("notify_reliable 应在配置的超时内返回而非永久阻塞")
+        .expect_err("满队且无消费时应返回超时错误");
+        assert!(
+            err.contains("timed out"),
+            "错误消息应包含超时原因，实际: {err}"
+        );
+
+        // 同时有损 notify() 仍立即可投递，不受可靠队列卡死影响
+        let p3 = to_raw(&json!({ "id": 99 })).unwrap();
+        sink.notify("plugin/timer.fired", Some(p3));
+        let (method, _) = lossy_rx.recv().await.expect("有损通知通道应独立可达");
+        assert_eq!(method, "plugin/timer.fired");
     }
 }

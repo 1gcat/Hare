@@ -22,11 +22,13 @@ use std::time::{Duration, Instant};
 use hare_plugin_api::services::focus_monitor::FocusEvent;
 use hare_plugin_api::services::hotkey::types::HotkeyEvent;
 use hare_plugin_api::services::installation_monitor::types::InstallationEvent;
+use hare_plugin_api::services::model::ModelStreamChunk;
 use hare_plugin_protocol::methods::event;
 use hare_plugin_protocol::{
-    parse_raw, FocusEventParams, HotkeyEventParams, InstallationEventParams, RawValue,
-    TimerFiredParams,
+    parse_raw, FocusEventParams, HotkeyEventParams, InstallationEventParams,
+    ModelStreamChunkEvent, RawValue, TimerFiredParams,
 };
+use tokio::sync::mpsc;
 
 /// 定时器到期处理函数：入参为定时器 ID。
 pub type TimerHandler = Arc<dyn Fn(u64) + Send + Sync>;
@@ -119,6 +121,9 @@ static INSTALLATION_SUBS: LazyLock<DashMap<String, InstallationEventHandler>> =
     LazyLock::new(DashMap::new);
 /// 窗口焦点订阅表（插件内订阅 ID → 处理函数）。
 static FOCUS_SUBS: LazyLock<DashMap<String, FocusEventHandler>> = LazyLock::new(DashMap::new);
+/// 模型流式对话分片路由表（`stream_id` → 对应 `ModelChatStream` 通道发送端）。
+static MODEL_STREAMS: LazyLock<DashMap<String, mpsc::UnboundedSender<ModelStreamChunk>>> =
+    LazyLock::new(DashMap::new);
 
 /// 在途定时器注册守卫：标记当前存在未完成登记的 `set_timeout`/`set_interval` RPC。
 pub(crate) struct TimerRegGuard;
@@ -223,6 +228,33 @@ pub(crate) fn unregister_focus(id: &str) {
     FOCUS_SUBS.remove(id);
 }
 
+/// 登记模型流式对话的分片接收通道（必须在发起 `host/model.stream_chat` RPC 之前调用，防止首片早到丢失）。
+/// 参数：`stream_id` - 本次流式对话唯一标识；`tx` - 分片推送通道发送端。
+pub(crate) fn register_model_stream(
+    stream_id: String,
+    tx: mpsc::UnboundedSender<ModelStreamChunk>,
+) {
+    MODEL_STREAMS.insert(stream_id, tx);
+}
+
+/// 注销模型流式对话分片通道（流结束、主动取消、启动失败回滚或 Drop 清理时调用）。
+/// 参数：`stream_id` - 待注销的流标识。
+pub(crate) fn unregister_model_stream(stream_id: &str) {
+    MODEL_STREAMS.remove(stream_id);
+}
+
+/// 判断指定模型流是否仍登记在 `MODEL_STREAMS`（测试断言无泄漏）。
+#[cfg(test)]
+pub(crate) fn has_model_stream(stream_id: &str) -> bool {
+    MODEL_STREAMS.contains_key(stream_id)
+}
+
+/// 返回当前登记的活跃模型流数量（测试断言启动失败回滚无泄漏）。
+#[cfg(test)]
+pub(crate) fn model_stream_count() -> usize {
+    MODEL_STREAMS.len()
+}
+
 /// 调用插件注册的处理函数，隔离 panic：单个坏回调记 error 日志，不得杀死 SDK 读任务。
 /// 参数：kind - 事件族（日志用）；id - 定时器 ID / 订阅 ID（日志用）；f - 处理函数调用。
 fn guard_call(kind: &str, id: impl std::fmt::Display, f: impl FnOnce()) {
@@ -292,6 +324,26 @@ pub(crate) fn dispatch(method: &str, params: Option<&RawValue>) -> bool {
                 if let Some(handler) = handler {
                     let sub_id = p.id.clone();
                     guard_call("focus", &sub_id, move || handler(p.event));
+                }
+            }
+            true
+        }
+        // 模型流式分片：按 stream_id 投递；终结分片（Done/Error）或接收端已关闭时立即清理注册表。
+        event::MODEL_STREAM_CHUNK => {
+            if let Ok(p) = parse_raw::<ModelStreamChunkEvent>(params) {
+                let is_terminal = matches!(
+                    p.chunk,
+                    ModelStreamChunk::Done { .. } | ModelStreamChunk::Error(_)
+                );
+                let tx = if is_terminal {
+                    MODEL_STREAMS.remove(&p.stream_id).map(|(_, tx)| tx)
+                } else {
+                    MODEL_STREAMS.get(&p.stream_id).map(|e| e.value().clone())
+                };
+                if let Some(tx) = tx {
+                    if tx.send(p.chunk).is_err() && !is_terminal {
+                        MODEL_STREAMS.remove(&p.stream_id);
+                    }
                 }
             }
             true
