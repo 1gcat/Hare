@@ -44,12 +44,37 @@ impl AnthropicProvider {
         Self { config }
     }
 
-    /// 构造带超时配置的 HTTP 客户端。
+    /// 构造带超时与应用级 `User-Agent` 的 HTTP 客户端。
     fn http_client(&self) -> Result<HttpClient, ModelError> {
         HttpClient::builder()
+            .user_agent(super::MODEL_HTTP_USER_AGENT)
             .timeout(MODEL_CALL_TIMEOUT)
             .build()
             .map_err(|e| ModelError::Internal(format!("创建 Anthropic HTTP 客户端失败: {e}")))
+    }
+
+    /// 构造 `/v1/messages` 请求（附带互斥鉴权头、OpenCode 按需 `x-opencode-session` 头与 JSON 载荷）。
+    ///
+    /// 参数：`client` - HTTP 客户端；`url` - 规范化后的端点地址；`payload` - 请求体 JSON；`session_id` - 可选会话标识。
+    /// 返回：待发送的 `RequestBuilder`；密钥或会话头字符非法返回 `ModelError::InvalidRequest`。
+    fn build_messages_request(
+        &self,
+        client: &HttpClient,
+        url: String,
+        payload: &Value,
+        session_id: Option<&str>,
+    ) -> Result<RequestBuilder, ModelError> {
+        let opencode_session = super::resolve_opencode_session_header(&self.config, session_id)?;
+        let mut request = apply_anthropic_auth(
+            client.post(url).header("content-type", "application/json"),
+            &self.config.api_key,
+            self.config.anthropic_auth,
+        )
+        .map_err(ModelError::InvalidRequest)?;
+        if let Some(session_value) = opencode_session {
+            request = request.header(super::OPENCODE_SESSION_HEADER, session_value);
+        }
+        Ok(request.json(payload))
     }
 
     /// 解析规范化后的 `/v1/messages` 完整请求 URL。
@@ -900,13 +925,8 @@ impl ModelProvider for AnthropicProvider {
         let payload = build_messages_payload(&req, entry, false)?;
         let url = self.messages_url()?;
         let client = self.http_client()?;
-        let request = apply_anthropic_auth(
-            client.post(url).header("content-type", "application/json"),
-            &self.config.api_key,
-            self.config.anthropic_auth,
-        )
-        .map_err(ModelError::InvalidRequest)?
-        .json(&payload);
+        let request =
+            self.build_messages_request(&client, url, &payload, req.session_id.as_deref())?;
 
         let response = tokio::time::timeout(MODEL_CALL_TIMEOUT, request.send())
             .await
@@ -940,13 +960,8 @@ impl ModelProvider for AnthropicProvider {
         let payload = build_messages_payload(&req, entry, true)?;
         let url = self.messages_url()?;
         let client = self.http_client()?;
-        let request = apply_anthropic_auth(
-            client.post(url).header("content-type", "application/json"),
-            &self.config.api_key,
-            self.config.anthropic_auth,
-        )
-        .map_err(ModelError::InvalidRequest)?
-        .json(&payload);
+        let request =
+            self.build_messages_request(&client, url, &payload, req.session_id.as_deref())?;
 
         let response = tokio::time::timeout(MODEL_CALL_TIMEOUT, request.send())
             .await
@@ -1122,6 +1137,7 @@ mod tests {
                             description: "读取配置".into(),
                             parameters: json!({"type": "object", "properties": {"id": {"type": "string"}}}),
                         }],
+                        session_id: None,
                     })
                     .await
                     .unwrap();
@@ -1170,6 +1186,7 @@ mod tests {
                         max_tokens: Some(512),
                         reasoning_effort: Some("high".into()),
                         tools: Vec::new(),
+                        session_id: None,
                     })
                     .await
                     .unwrap();
@@ -1293,6 +1310,7 @@ mod tests {
                             max_tokens: None,
                             reasoning_effort: Some("low".into()),
                             tools: Vec::new(),
+                            session_id: None,
                         },
                         tx,
                     )
@@ -1515,6 +1533,7 @@ mod tests {
                 max_tokens: None,
                 reasoning_effort: Some(String::new()),
                 tools: Vec::new(),
+                session_id: None,
             },
             Some(&entry),
             false,
@@ -1530,11 +1549,186 @@ mod tests {
                 max_tokens: None,
                 reasoning_effort: Some("  ".into()),
                 tools: Vec::new(),
+                session_id: None,
             },
             Some(&entry),
             false,
         )
         .unwrap();
         assert_eq!(payload_fallback["thinking"]["budget_tokens"], 2048);
+    }
+
+    /// 验证 Anthropic 提供方统一发送应用级 User-Agent，并仅对 OpenCode 提供商在 chat/stream_chat 注入 x-opencode-session。
+    #[tokio::test]
+    async fn anthropic_provider_sends_user_agent_and_opencode_session_header_for_chat_and_stream() {
+        use axum::response::IntoResponse;
+
+        let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let app = Router::new().route(
+            "/v1/messages",
+            post({
+                let captured = Arc::clone(&captured);
+                move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        let ua = headers
+                            .get(axum::http::header::USER_AGENT)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let session = headers
+                            .get("x-opencode-session")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        captured.lock().unwrap().push((ua, session));
+
+                        if body.get("stream").and_then(Value::as_bool) == Some(true) {
+                            let sse = concat!(
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"流式回复\"}}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n"
+                            );
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(Body::from(sse))
+                                .unwrap();
+                        }
+
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "msg_oc",
+                                "type": "message",
+                                "role": "assistant",
+                                "stop_reason": "end_turn",
+                                "content": [{ "type": "text", "text": "ok" }],
+                                "usage": { "input_tokens": 1, "output_tokens": 1 }
+                            })),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::select! {
+            res = axum::serve(listener, app) => {
+                panic!("mock Anthropic server exited early: {res:?}");
+            }
+            _ = async {
+                let opencode = AnthropicProvider::new(ProviderConfig {
+                    id: "opencode-go".into(),
+                    name: "OpenCode · Go".into(),
+                    protocol: ProviderProtocol::Anthropic,
+                    base_url: format!("http://{addr}"),
+                    api_key: "oc_sk_anth".into(),
+                    preset_id: "opencode".into(),
+                    plan_id: "go".into(),
+                    anthropic_auth: AnthropicAuthMode::Bearer,
+                    models: vec![ModelEntryConfig::chat("glm-5.1")],
+                    ..Default::default()
+                });
+
+                opencode
+                    .chat(ModelChatRequest {
+                        model_id: "opencode-go/glm-5.1".into(),
+                        messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+                        temperature: None,
+                        max_tokens: None,
+                        reasoning_effort: None,
+                        tools: Vec::new(),
+                        session_id: Some("conv-anth-1".into()),
+                    })
+                    .await
+                    .unwrap();
+
+                let (tx, mut rx) = mpsc::channel(8);
+                opencode
+                    .stream_chat(
+                        ModelChatRequest {
+                            model_id: "opencode-go/glm-5.1".into(),
+                            messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+                            temperature: None,
+                            max_tokens: None,
+                            reasoning_effort: None,
+                            tools: Vec::new(),
+                            session_id: None,
+                        },
+                        tx,
+                    )
+                    .await
+                    .unwrap();
+                let mut text = String::new();
+                while let Some(chunk) = rx.recv().await {
+                    if let ModelStreamChunk::Delta(delta) = chunk {
+                        text.push_str(&delta);
+                    }
+                }
+                assert_eq!(text, "流式回复");
+
+                let anthropic = AnthropicProvider::new(ProviderConfig {
+                    id: "anthropic".into(),
+                    name: "Anthropic".into(),
+                    protocol: ProviderProtocol::Anthropic,
+                    base_url: format!("http://{addr}"),
+                    api_key: "sk-ant-1".into(),
+                    preset_id: "anthropic".into(),
+                    anthropic_auth: AnthropicAuthMode::XApiKey,
+                    models: vec![ModelEntryConfig::chat("claude-sonnet-5-5")],
+                    ..Default::default()
+                });
+                anthropic
+                    .chat(ModelChatRequest {
+                        model_id: "anthropic/claude-sonnet-5-5".into(),
+                        messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+                        temperature: None,
+                        max_tokens: None,
+                        reasoning_effort: None,
+                        tools: Vec::new(),
+                        session_id: Some("conv-other".into()),
+                    })
+                    .await
+                    .unwrap();
+
+                let bad_err = opencode
+                    .chat(ModelChatRequest {
+                        model_id: "opencode-go/glm-5.1".into(),
+                        messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+                        temperature: None,
+                        max_tokens: None,
+                        reasoning_effort: None,
+                        tools: Vec::new(),
+                        session_id: Some("bad\rsession".into()),
+                    })
+                    .await
+                    .unwrap_err();
+                assert!(matches!(bad_err, ModelError::InvalidRequest(_)));
+
+                let expected_ua = concat!("Hare/", env!("CARGO_PKG_VERSION"));
+                let rows = captured.lock().unwrap().clone();
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0].0.as_deref(), Some(expected_ua));
+                assert_eq!(rows[0].1.as_deref(), Some("conv-anth-1"));
+                assert_eq!(rows[1].0.as_deref(), Some(expected_ua));
+                assert!(
+                    rows[1]
+                        .1
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("ses_") && s.len() > 4),
+                    "缺失 session_id 时应自动生成 ses_ 兜底 ID，实际: {:?}",
+                    rows[1].1
+                );
+                assert_eq!(rows[2].0.as_deref(), Some(expected_ua));
+                assert_eq!(rows[2].1, None, "非 OpenCode 提供商不得发送 x-opencode-session");
+            } => {}
+        }
     }
 }

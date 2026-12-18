@@ -385,6 +385,7 @@ impl AgentService {
         } = req;
 
         spawn(async move {
+            let session_id = conv_id.clone();
             let ask_fut = async move {
                 ask_from_config_stream(
                     AskRequest {
@@ -397,6 +398,7 @@ impl AgentService {
                         triggers: &triggers,
                         plugins: &plugins,
                         history,
+                        session_id: Some(&session_id),
                     },
                     agent_tx,
                     cancel_rx,
@@ -966,5 +968,79 @@ mod tests {
             !service.is_model_configured(),
             "已绑定模型从模型池移除后 is_model_configured() 应返回 false"
         );
+    }
+
+    /// 验证 `AgentService::start_stream_turn` 将持久化会话 `conv_id` 透传为每轮流式与非流式降级请求的 `session_id`。
+    #[tokio::test]
+    async fn agent_service_propagates_conv_id_as_model_session_id_across_rounds_and_fallback() {
+        use hare_plugin_api::services::model::{ModelChatResponse, ModelToolCall};
+
+        let (dir, config, i18n, handle) = test_agent_env().await;
+        config
+            .register(Arc::new(MockHelpAgentConfig {
+                core: ComponentCore::new(
+                    HELP_AGENT_CONFIG_ID.to_string(),
+                    "Help Agent".to_string(),
+                    String::new(),
+                    ComponentType::Core,
+                    1,
+                ),
+            }))
+            .await
+            .unwrap();
+
+        let store = Arc::new(AgentHistoryStore::open(
+            dir.path().join("assistant_history.json"),
+        ));
+        let model = Arc::new(MockAgentModelService::new(
+            true,
+            vec![
+                // 第 1 轮：流式触发一次工具调用
+                MockRoundBehavior::Stream {
+                    chunks: vec![
+                        ModelStreamChunk::ToolCalls(vec![ModelToolCall {
+                            id: "call_sid".to_string(),
+                            name: "read_wiki".to_string(),
+                            arguments: r#"{"id":"Home"}"#.to_string(),
+                        }]),
+                        ModelStreamChunk::Done {
+                            finish_reason: Some("tool_calls".to_string()),
+                        },
+                    ],
+                    pause_after_first_delta: None,
+                },
+                // 第 2 轮：流式返回 NotSupported，自动降级为非流式 chat() 收尾
+                MockRoundBehavior::StreamUnsupportedThenChat(ModelChatResponse {
+                    model_id: "mock/model".to_string(),
+                    content: "已收到会话上下文。".to_string(),
+                    finish_reason: Some("stop".to_string()),
+                    usage: None,
+                    tool_calls: Vec::new(),
+                    thinking_blocks: Vec::new(),
+                }),
+            ],
+        ));
+        let service = AgentService::new(store, model.clone(), config, i18n, handle);
+        let (_, conv_id) = service.append_user_message(None, "检查会话").await.unwrap();
+
+        let mut turn = service.start_stream_turn(AgentTurnRequest {
+            conv_id: conv_id.clone(),
+            question: "检查会话".to_string(),
+            navigation: Vec::new(),
+            triggers: HashMap::new(),
+            plugins: Vec::new(),
+            history: Vec::new(),
+        });
+        while turn.recv().await.is_some() {}
+
+        let captured = model.captured_requests();
+        assert_eq!(captured.len(), 3, "应录制 2 次 stream_chat + 1 次降级 chat");
+        for (idx, req) in captured.iter().enumerate() {
+            assert_eq!(
+                req.session_id.as_deref(),
+                Some(conv_id.as_str()),
+                "第 {idx} 次模型请求应透传 conv_id 作为 session_id"
+            );
+        }
     }
 }

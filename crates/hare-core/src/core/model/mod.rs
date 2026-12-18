@@ -43,6 +43,61 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+/// 宿主对外调用远端模型服务时声明的应用级 HTTP `User-Agent`。
+pub(super) const MODEL_HTTP_USER_AGENT: &str = concat!("Hare/", env!("CARGO_PKG_VERSION"));
+/// OpenCode Console / Go 对话路由与提示词缓存亲和性请求头名。
+pub(super) const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+
+/// 判断提供商配置是否指向 OpenCode 网关（命中内置 `opencode` 预设或 `base_url` 域名为 `opencode.ai` 及其子域）。
+///
+/// 参数：`config` - 提供商实例配置。
+/// 返回：面向 OpenCode Console / Go 端点时返回 `true`，其余提供商返回 `false`。
+pub(super) fn is_opencode_provider(config: &ProviderConfig) -> bool {
+    if config.preset_id.trim().eq_ignore_ascii_case("opencode") {
+        return true;
+    }
+    url::Url::parse(config.base_url.trim())
+        .ok()
+        .and_then(|parsed| {
+            parsed.host_str().map(|host| {
+                let lowered = host.to_ascii_lowercase();
+                lowered == "opencode.ai" || lowered.ends_with(".opencode.ai")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// 解析发往 OpenCode 网关的 `x-opencode-session` 请求头值。
+///
+/// 非 OpenCode 提供商直接返回 `Ok(None)`，避免向无关网关泄漏专有头；
+/// OpenCode 提供商优先使用裁剪并校验过可见 ASCII 合法性的 `request_session_id`，
+/// 缺失或为空时自动生成单次兜底标识（`ses_<uuid>`）。
+/// 参数：`config` - 提供商实例配置；`request_session_id` - 请求携带的可选会话标识。
+/// 返回：需要注入的会话头值或 `None`；显式传入的 `session_id` 含非法请求头字符时返回 `ModelError::InvalidRequest`。
+pub(super) fn resolve_opencode_session_header(
+    config: &ProviderConfig,
+    request_session_id: Option<&str>,
+) -> Result<Option<String>, ModelError> {
+    if !is_opencode_provider(config) {
+        return Ok(None);
+    }
+    if let Some(trimmed) = request_session_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let valid = reqwest::header::HeaderValue::from_str(trimmed)
+            .ok()
+            .is_some_and(|value| value.to_str().is_ok());
+        if !valid {
+            return Err(ModelError::InvalidRequest(
+                "session_id 包含非法请求头字符（仅允许可见 ASCII）".to_string(),
+            ));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    Ok(Some(format!("ses_{}", uuid::Uuid::new_v4().simple())))
+}
+
 /// 将模型元数据格式化为消费方下拉选项的展示文本：`"{provider_display} · {name}"`。
 ///
 /// 优先使用非空白 `provider_name`（用户配置的提供商显示名），为空时回退到 `provider` 标识；
@@ -777,6 +832,7 @@ mod tests {
                 max_tokens: None,
                 reasoning_effort: None,
                 tools: Vec::new(),
+                session_id: None,
             })
             .await
             .unwrap();
@@ -819,6 +875,7 @@ mod tests {
                 max_tokens: None,
                 reasoning_effort: None,
                 tools: Vec::new(),
+                session_id: None,
             })
             .await
             .unwrap_err();
@@ -1119,6 +1176,7 @@ mod tests {
             max_tokens: None,
             reasoning_effort: None,
             tools: Vec::new(),
+            session_id: None,
         };
 
         let refresh_fut = registry.refresh_models();
@@ -1363,6 +1421,7 @@ mod tests {
                     max_tokens: None,
                     reasoning_effort: None,
                     tools: Vec::new(),
+                    session_id: None,
                 })
                 .await
                 .unwrap();
@@ -1374,6 +1433,66 @@ mod tests {
         assert!(registry.model_info("custom/p2:m2").is_some());
         assert!(registry.model_info("openai/gpt-test").is_some());
         assert!(registry.model_info("custom/p1:m1").is_none());
+    }
+
+    /// 验证 OpenCode 网关识别边界（内置预设、opencode.ai 及其子域、非 OpenCode 域名）及会话头解析/兜底/非法字符拦截。
+    #[test]
+    fn opencode_provider_detection_and_session_header_resolution() {
+        let preset_proxy = ProviderConfig {
+            preset_id: "opencode".to_string(),
+            base_url: "https://proxy.example.com/go/openai/v1".to_string(),
+            ..Default::default()
+        };
+        assert!(is_opencode_provider(&preset_proxy));
+
+        let custom_opencode_root = ProviderConfig {
+            preset_id: String::new(),
+            base_url: "https://opencode.ai/inference/go/openai/v1".to_string(),
+            ..Default::default()
+        };
+        assert!(is_opencode_provider(&custom_opencode_root));
+
+        let custom_opencode_sub = ProviderConfig {
+            preset_id: String::new(),
+            base_url: "https://API.OpenCode.AI/inference/go/anthropic".to_string(),
+            ..Default::default()
+        };
+        assert!(is_opencode_provider(&custom_opencode_sub));
+
+        let lookalike = ProviderConfig {
+            preset_id: String::new(),
+            base_url: "https://not-opencode.ai/v1".to_string(),
+            ..Default::default()
+        };
+        assert!(!is_opencode_provider(&lookalike));
+
+        let openai = ProviderConfig {
+            preset_id: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            ..Default::default()
+        };
+        assert!(!is_opencode_provider(&openai));
+        assert_eq!(
+            resolve_opencode_session_header(&openai, Some("conv-1")).unwrap(),
+            None
+        );
+
+        assert_eq!(
+            resolve_opencode_session_header(&custom_opencode_root, Some("  conv-99  "))
+                .unwrap()
+                .as_deref(),
+            Some("conv-99")
+        );
+        let fallback = resolve_opencode_session_header(&custom_opencode_root, Some("   "))
+            .unwrap()
+            .expect("OpenCode 缺失或空白 session_id 应自动生成兜底 ID");
+        assert!(fallback.starts_with("ses_") && fallback.len() > 4);
+
+        for bad in ["conv\nbad", "conv\rbad", "会话-中文"] {
+            let err = resolve_opencode_session_header(&custom_opencode_root, Some(bad))
+                .expect_err("非法请求头字符应被拦截");
+            assert!(matches!(err, ModelError::InvalidRequest(_)));
+        }
     }
 
     /// 验证内置提供方重载清理失效内置实例（含 Anthropic 协议）、并保留第三方插件提供方。

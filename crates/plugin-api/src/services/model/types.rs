@@ -286,6 +286,11 @@ pub struct ModelChatRequest {
     /// 模型须声明 `ChatCapability::Tools`，否则 provider 返回 InvalidRequest。
     #[serde(rename = "tools", default)]
     pub tools: Vec<ModelTool>,
+    /// 可选会话标识：多轮对话消费方传入稳定 ID（如 Ask AI 的会话 UUID），
+    /// 供需要会话亲和性与提示词缓存路由的提供方（如 OpenCode Console / Go）透传；
+    /// 缺失或为空时由需要该头的提供方按单次请求兜底生成。
+    #[serde(rename = "sessionId", default)]
+    pub session_id: Option<String>,
 }
 
 /// token 用量统计（可选返回）。
@@ -566,5 +571,31 @@ mod tests {
             done_val,
             serde_json::json!({"type": "done", "data": {"finishReason": "stop"}})
         );
+    }
+
+    /// 缺失 sessionId 字段的旧版对话请求可正常反序列化回落为 None；序列化时完整输出 sessionId 字段。
+    #[test]
+    fn model_chat_request_session_id_defaults_and_roundtrips() {
+        let legacy: ModelChatRequest = serde_json::from_str(
+            r#"{"modelId":"opencode-go/glm-5.1","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.session_id, None);
+        let legacy_val = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            legacy_val
+                .get("sessionId")
+                .is_some_and(serde_json::Value::is_null),
+            "None 时 sessionId 必须序列化为 null 而非跳过: {legacy_val}"
+        );
+
+        let with_session = ModelChatRequest {
+            session_id: Some("conv-42".to_string()),
+            ..legacy
+        };
+        let with_val = serde_json::to_value(&with_session).unwrap();
+        assert_eq!(with_val["sessionId"], "conv-42");
+        let decoded: ModelChatRequest = serde_json::from_value(with_val).unwrap();
+        assert_eq!(decoded.session_id.as_deref(), Some("conv-42"));
     }
 }

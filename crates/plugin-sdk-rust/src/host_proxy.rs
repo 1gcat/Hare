@@ -2000,6 +2000,7 @@ mod tests {
             max_tokens: None,
             reasoning_effort: None,
             tools: Vec::new(),
+            session_id: None,
         };
 
         // 2 & 3. 早到 Delta + ThinkingBlocks + ToolCalls + Done 自动清理

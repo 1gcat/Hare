@@ -326,6 +326,8 @@ pub struct AskRequest<'a> {
     pub plugins: &'a [AgentPluginSummary],
     /// 本次提问之前的对话（时间正序，角色仅 user/assistant）。
     pub history: Vec<ModelChatMessage>,
+    /// 可选会话标识（如历史会话 UUID）；提供时跨轮次透传给模型服务，缺失时由单次问答生成临时会话标识。
+    pub session_id: Option<&'a str>,
 }
 
 /// 读取并归一化当前 AI 助手配置（反序列化失败时记录告警并回退默认值）。
@@ -431,6 +433,7 @@ pub async fn ask_from_config_stream(
         request.handle,
     )
     .with_reasoning_effort(reasoning_effort)
+    .with_session_id(request.session_id.map(str::to_string))
     .ask_stream(
         question,
         request.navigation,
@@ -451,6 +454,8 @@ pub struct SettingsAgent {
     model_id: String,
     /// 可选思考深度覆盖（`None` 表示跟随模型默认设置）。
     reasoning_effort: Option<String>,
+    /// 可选会话标识（`None` 表示在单次 `ask_stream` 内自动生成临时会话 ID 供各工具轮复用）。
+    session_id: Option<String>,
     /// 配置管理器：说明书 schema 与设置取值的来源。
     config: Arc<ConfigManager>,
     /// 后端翻译服务：说明书文案的来源。
@@ -474,6 +479,7 @@ impl SettingsAgent {
             service,
             model_id,
             reasoning_effort: None,
+            session_id: None,
             config,
             i18n,
             handle,
@@ -488,6 +494,17 @@ impl SettingsAgent {
         self.reasoning_effort = reasoning_effort
             .map(|e| e.trim().to_string())
             .filter(|e| !e.is_empty());
+        self
+    }
+
+    /// 设置本轮问答绑定的稳定会话标识，供需要会话路由/缓存亲和性的提供方跨轮次复用。
+    ///
+    /// 参数：`session_id` - 可选会话标识（裁剪首尾空白，空串归一为 `None`）。
+    /// 返回：带会话标识配置的 `SettingsAgent`。
+    pub fn with_session_id(mut self, session_id: Option<String>) -> Self {
+        self.session_id = session_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
         self
     }
 
@@ -511,11 +528,15 @@ impl SettingsAgent {
         let (manual, tools, mut messages) =
             self.prepare_session(question, navigation, triggers, plugins, history, tx.clone());
         let specs = tool_specs(&tools);
+        let session_id = self
+            .session_id
+            .clone()
+            .unwrap_or_else(|| format!("ses_{}", uuid::Uuid::new_v4().simple()));
         let mut intermediates: Vec<String> = Vec::new();
 
         for _ in 0..MAX_ROUNDS {
             let (raw_text, tool_calls, thinking_blocks) = match self
-                .run_round_stream(&messages, &specs, &tx, &mut cancel)
+                .run_round_stream(&messages, &specs, &session_id, &tx, &mut cancel)
                 .await
             {
                 Ok(StreamRoundOutcome::Finished {
@@ -606,7 +627,7 @@ impl SettingsAgent {
 
         // 轮数用尽仍在调工具：去掉工具再问一次，强制收尾为文本答复
         match self
-            .run_round_stream(&messages, &[], &tx, &mut cancel)
+            .run_round_stream(&messages, &[], &session_id, &tx, &mut cancel)
             .await
         {
             Ok(StreamRoundOutcome::Finished { raw_text, .. }) => {
@@ -702,6 +723,7 @@ impl SettingsAgent {
         &self,
         messages: &[ModelChatMessage],
         tools: &[ModelTool],
+        session_id: &str,
         tx: &mpsc::Sender<AgentStreamEvent>,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<StreamRoundOutcome, ModelError> {
@@ -720,6 +742,7 @@ impl SettingsAgent {
                 max_tokens: None,
                 reasoning_effort: self.reasoning_effort.clone(),
                 tools: tools.to_vec(),
+                session_id: Some(session_id.to_string()),
             };
             let mut stream_fut = Some(self.service.stream_chat(req, chunk_tx));
             let mut stream_res: Option<Result<(), ModelError>> = None;
@@ -815,7 +838,7 @@ impl SettingsAgent {
                     cancel_raw_text: String::new(),
                 });
             }
-            res = self.chat(messages.to_vec(), tools.to_vec()) => res?,
+            res = self.chat(messages.to_vec(), tools.to_vec(), session_id) => res?,
         };
         if response.tool_calls.is_empty() && !response.content.trim().is_empty() {
             let mut filter = StreamReferenceFilter::new();
@@ -837,6 +860,7 @@ impl SettingsAgent {
         &self,
         messages: Vec<ModelChatMessage>,
         tools: Vec<ModelTool>,
+        session_id: &str,
     ) -> Result<ModelChatResponse, ModelError> {
         self.service
             .chat(ModelChatRequest {
@@ -846,6 +870,7 @@ impl SettingsAgent {
                 max_tokens: None,
                 reasoning_effort: self.reasoning_effort.clone(),
                 tools,
+                session_id: Some(session_id.to_string()),
             })
             .await
     }
@@ -1623,6 +1648,7 @@ pub(super) mod tests {
                 triggers: &triggers,
                 plugins: &[],
                 history: Vec::new(),
+                session_id: None,
             },
             tx,
             cancel_rx,
@@ -1644,6 +1670,7 @@ pub(super) mod tests {
                 triggers: &triggers,
                 plugins: &[],
                 history: Vec::new(),
+                session_id: None,
             },
             tx,
             cancel_rx,
@@ -2061,6 +2088,7 @@ pub(super) mod tests {
                 triggers: &triggers,
                 plugins: &[],
                 history: Vec::new(),
+                session_id: None,
             },
             tx,
             cancel_rx,
@@ -2078,6 +2106,18 @@ pub(super) mod tests {
         assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[0].reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(reqs[1].reasoning_effort.as_deref(), Some("medium"));
+        assert!(
+            reqs[0]
+                .session_id
+                .as_deref()
+                .is_some_and(|s| s.starts_with("ses_") && s.len() > 4),
+            "未显式传 session_id 时应为单次问答生成临时 ses_ 标识，实际: {:?}",
+            reqs[0].session_id
+        );
+        assert_eq!(
+            reqs[0].session_id, reqs[1].session_id,
+            "单次问答内多轮工具调用必须复用同一个会话标识"
+        );
         let assistant_tool_msg = reqs[1]
             .messages
             .iter()

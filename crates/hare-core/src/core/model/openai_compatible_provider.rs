@@ -357,15 +357,28 @@ impl OpenAiCompatibleProvider {
         Self { config }
     }
 
-    /// 按当前配置构建 OpenAI 兼容客户端，规范化地址与密钥并校验 Bearer 请求头字符合法性。
-    fn client(&self) -> Result<Client<OpenAIConfig>, ModelError> {
+    /// 按当前配置构建 OpenAI 兼容客户端：统一附带应用级 `User-Agent`，按需注入 `x-opencode-session`，
+    /// 并规范化地址与校验 Bearer 密钥合法性。
+    ///
+    /// 参数：`opencode_session` - 已解析的 OpenCode 会话头值；`None` 时不发送该请求头（非 OpenCode 提供商或 embedding 请求）。
+    /// 返回：构建完成的 `Client<OpenAIConfig>`；密钥/请求头非法返回 `InvalidRequest`，底层客户端构建失败返回 `Internal`。
+    fn client(&self, opencode_session: Option<&str>) -> Result<Client<OpenAIConfig>, ModelError> {
         let base_url = self.config.base_url.trim().trim_end_matches('/');
         let api_key = self.config.api_key.trim();
         super::discovery::validate_bearer_api_key(api_key).map_err(ModelError::InvalidRequest)?;
-        let config = OpenAIConfig::default()
+        let mut config = OpenAIConfig::default()
             .with_api_base(base_url)
             .with_api_key(api_key);
-        Ok(Client::with_config(config))
+        if let Some(session_id) = opencode_session {
+            config = config
+                .with_header(super::OPENCODE_SESSION_HEADER, session_id)
+                .map_err(|e| ModelError::InvalidRequest(e.to_string()))?;
+        }
+        let http_client = reqwest::Client::builder()
+            .user_agent(super::MODEL_HTTP_USER_AGENT)
+            .build()
+            .map_err(|e| ModelError::Internal(format!("创建 OpenAI HTTP 客户端失败: {e}")))?;
+        Ok(Client::build(http_client, config))
     }
 }
 
@@ -403,7 +416,9 @@ impl ModelProvider for OpenAiCompatibleProvider {
             .build()
             .map_err(|e| ModelError::InvalidRequest(e.to_string()))?;
 
-        let client = self.client()?;
+        let opencode_session =
+            super::resolve_opencode_session_header(&self.config, req.session_id.as_deref())?;
+        let client = self.client(opencode_session.as_deref())?;
         let resp = tokio::time::timeout(MODEL_CALL_TIMEOUT, client.chat().create(build))
             .await
             .map_err(|_| ModelError::Transport("模型调用超时".to_string()))?
@@ -464,7 +479,9 @@ impl ModelProvider for OpenAiCompatibleProvider {
         let build = args
             .build()
             .map_err(|e| ModelError::InvalidRequest(e.to_string()))?;
-        let client = self.client()?;
+        let opencode_session =
+            super::resolve_opencode_session_header(&self.config, req.session_id.as_deref())?;
+        let client = self.client(opencode_session.as_deref())?;
         let stream = tokio::time::timeout(MODEL_CALL_TIMEOUT, client.chat().create_stream(build))
             .await
             .map_err(|_| ModelError::Transport("模型调用超时".to_string()))?
@@ -503,7 +520,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
         let build = args
             .build()
             .map_err(|e| ModelError::InvalidRequest(e.to_string()))?;
-        let client = self.client()?;
+        let client = self.client(None)?;
         let resp = tokio::time::timeout(MODEL_CALL_TIMEOUT, client.embeddings().create(build))
             .await
             .map_err(|_| ModelError::Transport("模型调用超时".to_string()))?
@@ -617,6 +634,7 @@ mod tests {
             max_tokens: None,
             reasoning_effort: None,
             tools: Vec::new(),
+            session_id: None,
         };
         let mut args = CreateChatCompletionRequestArgs::default();
         args.model("deepseek-chat".to_string()).messages(Vec::new());
@@ -691,6 +709,7 @@ mod tests {
                 description: "读取设置".to_string(),
                 parameters: serde_json::json!({ "type": "object" }),
             }],
+            session_id: None,
         };
 
         let declared = entry(vec![ChatCapability::Tools]);
@@ -719,6 +738,7 @@ mod tests {
                 max_tokens: None,
                 reasoning_effort: Some("extreme".to_string()),
                 tools: Vec::new(),
+                session_id: None,
             })
             .await
             .unwrap_err();
@@ -802,6 +822,7 @@ mod tests {
                 max_tokens: None,
                 reasoning_effort: Some("low".to_string()),
                 tools: Vec::new(),
+                session_id: None,
             })
             .await
             .unwrap_err();
@@ -854,6 +875,7 @@ mod tests {
             max_tokens: None,
             reasoning_effort: None,
             tools: Vec::new(),
+            session_id: None,
         };
         let (t, m, p, _e) = effective_chat_params(&req, Some(&entry));
         assert_eq!(t, Some(0.9));
@@ -1032,7 +1054,9 @@ mod tests {
             provider.cache_namespace(),
             "deepseek:https://api.deepseek.com/v1"
         );
-        let client = provider.client().expect("合法 ASCII key 应成功构建客户端");
+        let client = provider
+            .client(None)
+            .expect("合法 ASCII key 应成功构建客户端");
         assert_eq!(client.config().api_base(), "https://api.deepseek.com/v1");
         assert_eq!(
             client.config().url("/chat/completions"),
@@ -1060,7 +1084,7 @@ mod tests {
             api_key: "sk-trimmed\n".to_string(),
             ..Default::default()
         });
-        let ok_client = trimmed_ok.client().expect("首尾换行裁剪后应合法");
+        let ok_client = trimmed_ok.client(None).expect("首尾换行裁剪后应合法");
         assert_eq!(
             ok_client
                 .config()
@@ -1083,7 +1107,7 @@ mod tests {
             });
 
             assert!(matches!(
-                provider.client(),
+                provider.client(None),
                 Err(ModelError::InvalidRequest(_))
             ));
 
@@ -1095,6 +1119,7 @@ mod tests {
                     max_tokens: None,
                     reasoning_effort: None,
                     tools: Vec::new(),
+                    session_id: None,
                 })
                 .await
                 .unwrap_err();
@@ -1110,6 +1135,7 @@ mod tests {
                         max_tokens: None,
                         reasoning_effort: None,
                         tools: Vec::new(),
+                        session_id: None,
                     },
                     tx,
                 )
@@ -1128,6 +1154,185 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(emb_err, ModelError::InvalidRequest(_)));
+        }
+    }
+
+    /// 验证 OpenAI 兼容提供方统一发送应用级 User-Agent，仅对 OpenCode 提供商在 chat/stream_chat 注入 x-opencode-session，并拒绝非法会话头字符。
+    #[tokio::test]
+    async fn openai_provider_sends_user_agent_and_opencode_session_header_for_chat_and_stream() {
+        use axum::body::Body;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use serde_json::{json, Value};
+        use std::sync::{Arc, Mutex};
+
+        let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let captured = Arc::clone(&captured);
+                move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        let ua = headers
+                            .get(axum::http::header::USER_AGENT)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let session = headers
+                            .get("x-opencode-session")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        captured.lock().unwrap().push((ua, session));
+
+                        if body.get("stream").and_then(Value::as_bool) == Some(true) {
+                            let sse = concat!(
+                                "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"glm-5.1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好\"},\"finish_reason\":null}]}\n\n",
+                                "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"glm-5.1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(Body::from(sse))
+                                .unwrap();
+                        }
+
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "chatcmpl-1",
+                                "object": "chat.completion",
+                                "created": 0,
+                                "model": "glm-5.1",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": { "role": "assistant", "content": "ok" },
+                                    "finish_reason": "stop"
+                                }]
+                            })),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::select! {
+            res = axum::serve(listener, app) => {
+                panic!("mock OpenAI server exited early: {res:?}");
+            }
+            _ = async {
+                let opencode = OpenAiCompatibleProvider::new(ProviderConfig {
+                    id: "opencode-go".to_string(),
+                    name: "OpenCode · Go".to_string(),
+                    base_url: format!("http://{addr}/v1"),
+                    api_key: "oc_sk_test".to_string(),
+                    preset_id: "opencode".to_string(),
+                    plan_id: "go".to_string(),
+                    models: vec![ModelEntryConfig::chat("glm-5.1")],
+                    ..Default::default()
+                });
+
+                // 1) OpenCode 非流式 chat：显式传入 session_id 原样裁剪透传
+                let resp = opencode
+                    .chat(ModelChatRequest {
+                        model_id: "opencode-go/glm-5.1".to_string(),
+                        messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+                        temperature: None,
+                        max_tokens: None,
+                        reasoning_effort: None,
+                        tools: Vec::new(),
+                        session_id: Some("  conv-alpha  ".to_string()),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(resp.content, "ok");
+
+                // 2) OpenCode 流式 stream_chat：缺失 session_id 时自动生成 ses_ 兜底 ID
+                let (tx, mut rx) = mpsc::channel(8);
+                opencode
+                    .stream_chat(
+                        ModelChatRequest {
+                            model_id: "opencode-go/glm-5.1".to_string(),
+                            messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+                            temperature: None,
+                            max_tokens: None,
+                            reasoning_effort: None,
+                            tools: Vec::new(),
+                            session_id: None,
+                        },
+                        tx,
+                    )
+                    .await
+                    .unwrap();
+                let mut deltas = String::new();
+                while let Some(chunk) = rx.recv().await {
+                    if let ModelStreamChunk::Delta(text) = chunk {
+                        deltas.push_str(&text);
+                    }
+                }
+                assert_eq!(deltas, "你好");
+
+                // 3) 非 OpenCode 提供商：仅发送 User-Agent，不泄漏 x-opencode-session
+                let openai = OpenAiCompatibleProvider::new(ProviderConfig {
+                    id: "openai".to_string(),
+                    name: "OpenAI".to_string(),
+                    base_url: format!("http://{addr}/v1"),
+                    api_key: "sk-test".to_string(),
+                    preset_id: "openai".to_string(),
+                    models: vec![ModelEntryConfig::chat("gpt-4o")],
+                    ..Default::default()
+                });
+                openai
+                    .chat(ModelChatRequest {
+                        model_id: "openai/gpt-4o".to_string(),
+                        messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+                        temperature: None,
+                        max_tokens: None,
+                        reasoning_effort: None,
+                        tools: Vec::new(),
+                        session_id: Some("conv-beta".to_string()),
+                    })
+                    .await
+                    .unwrap();
+
+                // 4) OpenCode 收到含非法请求头字符的 session_id 时直接返回 InvalidRequest
+                let bad_err = opencode
+                    .chat(ModelChatRequest {
+                        model_id: "opencode-go/glm-5.1".to_string(),
+                        messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+                        temperature: None,
+                        max_tokens: None,
+                        reasoning_effort: None,
+                        tools: Vec::new(),
+                        session_id: Some("bad\nsession".to_string()),
+                    })
+                    .await
+                    .unwrap_err();
+                assert!(matches!(bad_err, ModelError::InvalidRequest(_)));
+
+                let expected_ua = concat!("Hare/", env!("CARGO_PKG_VERSION"));
+                let rows = captured.lock().unwrap().clone();
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0].0.as_deref(), Some(expected_ua));
+                assert_eq!(rows[0].1.as_deref(), Some("conv-alpha"));
+                assert_eq!(rows[1].0.as_deref(), Some(expected_ua));
+                assert!(
+                    rows[1]
+                        .1
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("ses_") && s.len() > 4),
+                    "缺失 session_id 时应自动生成 ses_ 兜底 ID，实际: {:?}",
+                    rows[1].1
+                );
+                assert_eq!(rows[2].0.as_deref(), Some(expected_ua));
+                assert_eq!(rows[2].1, None, "非 OpenCode 提供商不得发送 x-opencode-session");
+            } => {}
         }
     }
 }

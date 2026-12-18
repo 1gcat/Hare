@@ -288,6 +288,7 @@ impl Configurable for P0SdkPlugin {
                         max_tokens: None,
                         reasoning_effort: None,
                         tools: Vec::new(),
+                        session_id: None,
                     })
                     .await;
                 Ok(serde_json::json!({

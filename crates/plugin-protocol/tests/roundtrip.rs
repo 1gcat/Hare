@@ -726,17 +726,20 @@ fn model_stream_protocol_payloads_roundtrip() {
             max_tokens: None,
             reasoning_effort: Some("medium".into()),
             tools: Vec::new(),
+            session_id: Some("conv-1".into()),
         },
     };
     let raw = serde_json::to_value(&params).unwrap();
     assert_eq!(raw["streamId"], "s-1");
     assert_eq!(raw["modelId"], "anthropic/claude-sonnet-5-5");
+    assert_eq!(raw["sessionId"], "conv-1");
     let decoded_params: ModelStreamChatParams = serde_json::from_value(raw).unwrap();
     assert_eq!(decoded_params.stream_id, "s-1");
     assert_eq!(
         decoded_params.request.model_id,
         "anthropic/claude-sonnet-5-5"
     );
+    assert_eq!(decoded_params.request.session_id.as_deref(), Some("conv-1"));
 
     let cancel_val = serde_json::to_value(ModelStreamCancelParams {
         stream_id: "s-1".into(),

@@ -381,6 +381,7 @@ impl TranslationProvider for HostModelProvider {
             max_tokens: None,
             reasoning_effort: None,
             tools: Vec::new(),
+            session_id: None,
         };
 
         let resp = match handle.model_chat(chat_req).await {

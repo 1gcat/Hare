@@ -312,6 +312,7 @@ async fn request_openai_model_ids(
     validate_bearer_api_key(trimmed_key).map_err(FetchModelsError::Failed)?;
     let url = format!("{normalized}/models");
     let client = HttpClient::builder()
+        .user_agent(super::MODEL_HTTP_USER_AGENT)
         .timeout(DISCOVERY_REQUEST_TIMEOUT)
         .build()
         .map_err(|e| FetchModelsError::Failed(format!("创建模型发现 HTTP 客户端失败: {e}")))?;
@@ -366,6 +367,7 @@ async fn request_anthropic_model_ids(
     let normalized = normalize_and_validate_base_url(base_url).map_err(FetchModelsError::Failed)?;
     let url = anthropic_endpoint(&normalized, "/models");
     let client = HttpClient::builder()
+        .user_agent(super::MODEL_HTTP_USER_AGENT)
         .timeout(DISCOVERY_REQUEST_TIMEOUT)
         .build()
         .map_err(|e| FetchModelsError::Failed(format!("创建模型发现 HTTP 客户端失败: {e}")))?;
@@ -729,6 +731,12 @@ mod tests {
                             .get(axum::http::header::AUTHORIZATION)
                             .and_then(|v| v.to_str().ok())
                             .map(str::to_string);
+                        assert_eq!(
+                            headers
+                                .get(axum::http::header::USER_AGENT)
+                                .and_then(|v| v.to_str().ok()),
+                            Some(crate::core::model::MODEL_HTTP_USER_AGENT)
+                        );
                         seen_auth.lock().unwrap().push(auth.clone());
                         if auth.as_deref() == Some("Bearer bad-key") {
                             return (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid"})));
@@ -991,7 +999,11 @@ mod tests {
                         .get("anthropic-version")
                         .and_then(|v| v.to_str().ok())
                         == Some("2023-06-01");
-                    if !has_bearer || has_xkey || !has_ver {
+                    let has_ua = headers
+                        .get(axum::http::header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        == Some(crate::core::model::MODEL_HTTP_USER_AGENT);
+                    if !has_bearer || has_xkey || !has_ver || !has_ua {
                         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "auth" })));
                     }
                     (

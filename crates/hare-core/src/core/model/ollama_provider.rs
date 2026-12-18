@@ -455,6 +455,7 @@ mod tests {
             max_tokens: None,
             reasoning_effort: None,
             tools: Vec::new(),
+            session_id: None,
         };
         let built = build_chat_request(&request, None).unwrap();
         assert_eq!(
@@ -567,6 +568,7 @@ mod tests {
             max_tokens: None,
             reasoning_effort: None,
             tools: Vec::new(),
+            session_id: None,
         };
         let built_unset = build_chat_request(&req_unset, Some(&entry_unset)).unwrap();
         let json_unset = serde_json::to_value(&built_unset).unwrap();
@@ -624,6 +626,7 @@ mod tests {
             max_tokens: None,
             reasoning_effort: None,
             tools: Vec::new(),
+            session_id: None,
         };
         let config = ChatModelConfig {
             context_length: 4096,
@@ -863,6 +866,7 @@ mod tests {
                         max_tokens: None,
                         reasoning_effort: None,
                         tools: Vec::new(),
+                        session_id: None,
                     })
                     .await
                     .unwrap();
