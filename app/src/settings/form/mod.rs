@@ -3486,10 +3486,10 @@ pub(super) fn is_inline_row_widget(widget: &WidgetHint, option_count: usize) -> 
         | WidgetHint::Color
         | WidgetHint::Hotkey { .. }
         | WidgetHint::Font { .. }
-        | WidgetHint::Text => true,
-        WidgetHint::Select => option_count > 0 && option_count <= 4,
-        WidgetHint::Textarea
         | WidgetHint::Model { .. }
+        | WidgetHint::Text => true,
+        WidgetHint::Select => option_count > 0,
+        WidgetHint::Textarea
         | WidgetHint::Path { .. }
         | WidgetHint::Image { .. }
         | WidgetHint::MultiSelect
@@ -3638,8 +3638,9 @@ mod tests {
         assert!(is_inline_row_widget(&WidgetHint::Text, 0));
         assert!(is_inline_row_widget(&WidgetHint::Select, 3));
         assert!(is_inline_row_widget(&WidgetHint::Select, 4));
-        assert!(!is_inline_row_widget(&WidgetHint::Select, 5));
-        assert!(!is_inline_row_widget(
+        assert!(is_inline_row_widget(&WidgetHint::Select, 5));
+        assert!(!is_inline_row_widget(&WidgetHint::Select, 0));
+        assert!(is_inline_row_widget(
             &WidgetHint::Model {
                 filter: ModelPickerFilter::chat(),
             },
@@ -4730,15 +4731,72 @@ mod tests {
             .block_test(open_task)
             .expect("open settings window");
 
-        // 1. 加载翻译组件并渲染：断言展示失效提示与「前往模型管理…」按钮，且当前回显为失效模型 ID
+        // 0. 空池且未选模型时：仅展示状态说明与「前往模型管理…」按钮，不渲染死灰禁用的 Select 下拉
+        runtime::block_on(async {
+            cm.apply_settings(
+                MODEL_CONFIG_ID,
+                serde_json::to_value(ModelConfigSettings::default()).expect("serialize empty"),
+            )
+            .await
+            .expect("apply empty models");
+            let mut tr_settings = cm.get_settings("translator").expect("translator settings");
+            tr_settings["model_id"] = json!("");
+            cm.apply_settings("translator", tr_settings)
+                .await
+                .expect("clear translator model_id");
+            state
+                .get_model_manager()
+                .reload_builtin_providers_and_refresh(&cm)
+                .await;
+        });
+
         cx.update_window(window, |_, window, cx| {
             view.update(cx, |shell, cx| {
                 shell.form.selected_component = Some("translator".to_string());
                 shell.load_component(window, cx);
             });
             window.render_frame(cx);
+            assert!(
+                window.try_find("settings-model-model_id").is_none(),
+                "模型池为空时不应渲染死灰禁用的下拉框"
+            );
+            assert!(
+                window.try_find("settings-model-hint-model_id").is_some(),
+                "模型池为空时应展示简洁空池说明"
+            );
+            assert!(
+                window.try_find("settings-model-goto-model_id").is_some(),
+                "模型池为空时应展示「前往模型管理…」操作按钮"
+            );
         })
-        .expect("render model widget");
+        .expect("assert empty pool model widget");
+
+        // 1. 恢复带有效模型池但选中已删除模型：断言展示交互下拉、失效提示与「前往模型管理…」按钮
+        runtime::block_on(async {
+            cm.apply_settings(
+                MODEL_CONFIG_ID,
+                serde_json::to_value(&initial_models).expect("serialize models"),
+            )
+            .await
+            .expect("apply models");
+            let mut tr_settings = cm.get_settings("translator").expect("translator settings");
+            tr_settings["model_id"] = json!("deepseek/removed-model");
+            cm.apply_settings("translator", tr_settings)
+                .await
+                .expect("apply translator model_id");
+            state
+                .get_model_manager()
+                .reload_builtin_providers_and_refresh(&cm)
+                .await;
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                shell.load_component(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("render unavailable model widget");
 
         cx.update_window(window, |_, window, cx| {
             assert!(

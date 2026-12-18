@@ -369,29 +369,6 @@ impl Configurable for TranslatorPlugin {
             .order(0)
             .default(TRANSLATE_MODE_LIVE)
             .build(),
-            SchemaBuilder::select(
-                "default_target",
-                t_key!("translator", "fields.default_target.label"),
-                t_key!("translator", "fields.default_target.desc"),
-            )
-            .options_with_labels(&lang_refs)
-            .group(t_key!("translator", "groups.basic"))
-            .order(1)
-            .default("zh")
-            .build(),
-            SchemaBuilder::number(
-                "request_timeout_ms",
-                t_key!("translator", "fields.request_timeout_ms.label"),
-                t_key!("translator", "fields.request_timeout_ms.desc"),
-            )
-            .note(t_key!("translator", "fields.request_timeout_ms.note"))
-            .min(1000.0)
-            .max(60000.0)
-            .step(500.0)
-            .group(t_key!("translator", "groups.engine"))
-            .order(2)
-            .default(15000.0)
-            .build(),
             SchemaBuilder::number(
                 "live_debounce_secs",
                 t_key!("translator", "fields.live_debounce_secs.label"),
@@ -400,9 +377,20 @@ impl Configurable for TranslatorPlugin {
             .min(0.1)
             .max(5.0)
             .step(0.1)
+            .visible_when("translate_mode", TRANSLATE_MODE_LIVE)
+            .group(t_key!("translator", "groups.basic"))
+            .order(1)
+            .default(0.5)
+            .build(),
+            SchemaBuilder::select(
+                "default_target",
+                t_key!("translator", "fields.default_target.label"),
+                t_key!("translator", "fields.default_target.desc"),
+            )
+            .options_with_labels(&lang_refs)
             .group(t_key!("translator", "groups.basic"))
             .order(2)
-            .default(0.5)
+            .default("zh")
             .build(),
             SchemaBuilder::model(
                 "model_id",
@@ -410,10 +398,21 @@ impl Configurable for TranslatorPlugin {
                 t_key!("translator", "fields.model_id.desc"),
                 ModelPickerFilter::chat(),
             )
-            .note(t_key!("translator", "fields.model_id.note"))
             .group(t_key!("translator", "groups.engine"))
-            .order(3)
+            .order(0)
             .default("")
+            .build(),
+            SchemaBuilder::number(
+                "request_timeout_ms",
+                t_key!("translator", "fields.request_timeout_ms.label"),
+                t_key!("translator", "fields.request_timeout_ms.desc"),
+            )
+            .min(1000.0)
+            .max(60000.0)
+            .step(500.0)
+            .group(t_key!("translator", "groups.engine"))
+            .order(1)
+            .default(15000.0)
             .build(),
         ]
     }

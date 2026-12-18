@@ -934,6 +934,7 @@ impl SettingsShell {
             && action_button.is_none()
             && is_inline_row_widget(&widget_kind, select_option_count);
 
+        let mut model_status_row: Option<AnyElement> = None;
         let control = (!button_only_effect).then(|| match widget {
             WidgetHint::Toggle => {
                 let checked = current.as_bool().unwrap_or(false);
@@ -952,7 +953,11 @@ impl SettingsShell {
                 field, path, &current, read_only, inline_row, compact, window, cx,
             ),
             WidgetHint::Model { filter } => {
-                self.render_model_picker(field, path, &filter, read_only, compact, window, cx)
+                let (control_el, status_el) = self.render_model_picker(
+                    field, path, &filter, read_only, inline_row, compact, window, cx,
+                );
+                model_status_row = status_el;
+                control_el
             }
             WidgetHint::MultiSelect => {
                 self.render_multi(field, path, &current, read_only, compact, cx)
@@ -1217,6 +1222,7 @@ impl SettingsShell {
                 .gap_1p5()
                 .when(draw_divider, |this| this.border_b_1().border_color(border))
                 .child(row)
+                .when_some(model_status_row, |this, status| this.child(status))
                 .when_some(inline_hint, |this, (text, color)| {
                     this.child(render_inline_field_hint(text, color))
                 })
@@ -1246,6 +1252,9 @@ impl SettingsShell {
         }
         if let Some(control) = control {
             body = body.child(control);
+        }
+        if let Some(status) = model_status_row {
+            body = body.child(status);
         }
         if let Some((text, color)) = inline_hint {
             body = body.child(render_inline_field_hint(text, color));
@@ -1471,7 +1480,7 @@ impl SettingsShell {
         row.into_any_element()
     }
 
-    /// 枚举选择：≤ 4 项静态水平行用 `TabBar::segmented`，动态选项或 > 4 项用 `Select` 下拉框，
+    /// 枚举选择：≤ 4 项静态水平行用 `TabBar::segmented`，动态选项或 > 4 项用 `Select` 下拉框（水平行定宽 `w_64` 对齐右轴），
     /// 其余嵌套窄场景（≤ 4 项静态）用紧凑按钮组。
     #[allow(clippy::too_many_arguments)]
     fn render_select(
@@ -1480,7 +1489,7 @@ impl SettingsShell {
         path: &[Segment],
         current: &Value,
         read_only: bool,
-        segmented: bool,
+        inline_row: bool,
         compact: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1522,7 +1531,7 @@ impl SettingsShell {
         let path = path.to_vec();
         let muted = cx.theme().muted_foreground;
 
-        if segmented && data_binding.is_none() && !options.is_empty() && options.len() <= 4 {
+        if inline_row && data_binding.is_none() && !options.is_empty() && options.len() <= 4 {
             let values: Vec<String> = options.iter().map(|(value, _)| value.clone()).collect();
             let selected_ix = values.iter().position(|value| value == &selected);
             return TabBar::new(format!("settings-select-{}", path_id(&path)))
@@ -1595,7 +1604,12 @@ impl SettingsShell {
                     .when(compact, |this| this.small())
                     .w_full()
                     .disabled(read_only || (empty_dynamic && selected.is_empty()));
-                row = row.child(div().flex_1().min_w_0().max_w(rems(24.)).child(select_el));
+                let box_el = if inline_row && !is_data_select {
+                    div().w_64().child(select_el)
+                } else {
+                    div().flex_1().min_w_0().max_w(rems(24.)).child(select_el)
+                };
+                row = row.child(box_el);
             }
 
             if let Some(binding) = data_binding {
@@ -1643,7 +1657,10 @@ impl SettingsShell {
         row.into_any_element()
     }
 
-    /// 渲染原生模型池选择器（`WidgetHint::Model`）：可搜索下拉 + 失效/空池提示与「前往模型管理…」直达按钮。
+    /// 渲染原生模型池选择器（`WidgetHint::Model`）：
+    /// - 正常态：`w_64` 可搜索下拉，与表单同列控件共享左右对齐轴线；
+    /// - 空池态：不渲染不可打开的禁用下拉，直接展示「前往模型管理…」按钮并在行下给出一行精炼说明；
+    /// - 失效态：保留可清除/可改选的下拉回显，并在行下左右两端对齐展示警示说明与「前往模型管理…」。
     #[allow(clippy::too_many_arguments)]
     fn render_model_picker(
         &mut self,
@@ -1651,10 +1668,11 @@ impl SettingsShell {
         path: &[Segment],
         filter: &ModelPickerFilter,
         read_only: bool,
+        inline_row: bool,
         compact: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, Option<AnyElement>) {
         let (select, health) = self.model_select_state(path, filter, read_only, window, cx);
         let current = self
             .value(path)
@@ -1662,75 +1680,144 @@ impl SettingsShell {
             .unwrap_or_default()
             .trim()
             .to_string();
-        let placeholder = match health {
-            ModelSelectionHealth::EmptyPool => self.tr("settings.models.picker.emptyPool"),
-            _ => self.tr("settings.models.picker.placeholder"),
-        };
         let key = path_id(path);
-        let select_el = Select::new(&select)
-            .id(format!("settings-model-{key}"))
-            .placeholder(placeholder)
-            .accessibility_label(self.tr(&field.ui.label))
-            .cleanable(!read_only)
-            .when(compact, |this| this.small())
-            .w_full()
-            .disabled(read_only || health == ModelSelectionHealth::EmptyPool);
+        let muted = cx.theme().muted_foreground;
+        let warning = cx.theme().warning;
 
-        let mut container = v_flex()
-            .w_full()
-            .gap_1p5()
-            .child(div().w_full().max_w(rems(24.)).child(select_el));
+        if health == ModelSelectionHealth::EmptyPool {
+            let goto_button = Button::new(format!("settings-model-goto-{key}"))
+                .label(self.tr("settings.models.picker.goToModels"))
+                .outline()
+                .when(compact || !inline_row, |this| this.small())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_category(Category::Models, window, cx);
+                }));
+            let empty_text = self.tr("settings.models.picker.emptyPool");
 
-        if matches!(
-            health,
-            ModelSelectionHealth::EmptyPool | ModelSelectionHealth::Unavailable
-        ) {
-            let is_unavailable = health == ModelSelectionHealth::Unavailable;
-            let tone = if is_unavailable {
-                cx.theme().warning
-            } else {
-                cx.theme().muted_foreground
-            };
-            let icon = if is_unavailable {
-                IconName::TriangleAlert
-            } else {
-                IconName::Info
-            };
-            let hint_text = if is_unavailable {
-                self.tr_args("settings.models.picker.unavailable", &[("id", &current)])
-            } else {
-                self.tr("settings.models.picker.emptyPool")
-            };
-            container = container.child(
-                h_flex()
+            if inline_row {
+                let status = h_flex()
                     .id(format!("settings-model-hint-{key}"))
                     .w_full()
-                    .max_w(rems(28.))
+                    .min_w_0()
                     .items_center()
-                    .gap_2()
-                    .child(Icon::new(icon).xsmall().flex_shrink_0().text_color(tone))
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::Info)
+                            .xsmall()
+                            .flex_shrink_0()
+                            .text_color(muted),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .text_xs()
-                            .text_color(tone)
-                            .child(hint_text),
+                            .text_color(muted)
+                            .child(empty_text),
                     )
-                    .child(
-                        Button::new(format!("settings-model-goto-{key}"))
-                            .label(self.tr("settings.models.picker.goToModels"))
-                            .outline()
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.select_category(Category::Models, window, cx);
-                            })),
-                    )
-                    .test_support(),
-            );
+                    .test_support()
+                    .into_any_element();
+                return (goto_button.into_any_element(), Some(status));
+            }
+
+            let compact_row = h_flex()
+                .id(format!("settings-model-hint-{key}"))
+                .w_full()
+                .max_w(rems(24.))
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::Info)
+                                .xsmall()
+                                .flex_shrink_0()
+                                .text_color(muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(empty_text),
+                        ),
+                )
+                .child(goto_button)
+                .test_support()
+                .into_any_element();
+            return (compact_row, None);
         }
 
-        container.into_any_element()
+        let select_el = Select::new(&select)
+            .id(format!("settings-model-{key}"))
+            .placeholder(self.tr("settings.models.picker.placeholder"))
+            .accessibility_label(self.tr(&field.ui.label))
+            .cleanable(!read_only)
+            .when(compact, |this| this.small())
+            .w_full()
+            .disabled(read_only);
+
+        let control = if inline_row {
+            div().w_64().child(select_el).into_any_element()
+        } else {
+            div()
+                .w_full()
+                .max_w(rems(24.))
+                .child(select_el)
+                .into_any_element()
+        };
+
+        let status = (health == ModelSelectionHealth::Unavailable).then(|| {
+            let hint_text = self.tr_args("settings.models.picker.unavailable", &[("id", &current)]);
+            h_flex()
+                .id(format!("settings-model-hint-{key}"))
+                .w_full()
+                .when(!inline_row, |this| this.max_w(rems(24.)))
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .pt_0p5()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .flex_shrink_0()
+                                .text_color(warning),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(warning)
+                                .child(hint_text),
+                        ),
+                )
+                .child(
+                    Button::new(format!("settings-model-goto-{key}"))
+                        .label(self.tr("settings.models.picker.goToModels"))
+                        .outline()
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.select_category(Category::Models, window, cx);
+                        })),
+                )
+                .test_support()
+                .into_any_element()
+        });
+
+        (control, status)
     }
 
     /// 多选字段使用标准 `Checkbox` 复选组呈现。

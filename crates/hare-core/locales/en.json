@@ -2104,7 +2104,7 @@
       "description": "Translate in the search bar: type fy (or tr, 翻译) then a space and the content",
       "groups": {
         "basic": "Basic",
-        "engine": "Engines"
+        "engine": "Engine"
       },
       "fields": {
         "translate_mode": {
@@ -2117,8 +2117,7 @@
         },
         "request_timeout_ms": {
           "label": "Timeout (ms)",
-          "desc": "Timeout for the whole translation request",
-          "note": "A timeout reports a translation timeout directly and does not retry with another engine"
+          "desc": "Timeout limit for a single translation request"
         },
         "live_debounce_secs": {
           "label": "Live debounce (s)",
@@ -2126,8 +2125,7 @@
         },
         "model_id": {
           "label": "Translation model",
-          "desc": "Select a chat model from the model pool for translation",
-          "note": "Add and enable a chat model in Model Management first, then select it here"
+          "desc": "Select a chat model from the model pool for translation"
         }
       },
       "options": {
