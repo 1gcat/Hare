@@ -1182,9 +1182,33 @@ impl SettingsShell {
             return;
         }
         if target_category == Category::Assistant {
+            if !self.confirm_navigation_or_run(
+                PendingNavigation::Component {
+                    component_id: component_id.to_string(),
+                    field,
+                },
+                window,
+                cx,
+            ) {
+                return;
+            }
             self.select_category(Category::Assistant, window, cx);
-            if self.category == Category::Assistant && !window.has_active_dialog(cx) {
-                self.open_assistant_settings_sheet(window, cx);
+            if self.category == Category::Assistant {
+                if !window.has_active_dialog(cx) {
+                    self.open_assistant_settings_sheet(window, cx);
+                } else {
+                    // 若本次跳转由未保存确认弹窗的 on_ok 触发，alert 对话框会在回调返回后关闭；
+                    // 延后一帧检查无活动弹窗后再展开「问 AI 设置」抽屉，避免被短暂残留的确认框吞掉。
+                    let view = cx.entity().downgrade();
+                    window.defer(cx, move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if this.category == Category::Assistant && !window.has_active_dialog(cx)
+                            {
+                                this.open_assistant_settings_sheet(window, cx);
+                            }
+                        });
+                    });
+                }
             }
             return;
         }

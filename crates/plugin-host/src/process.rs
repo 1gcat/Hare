@@ -824,12 +824,17 @@ fn spawn_event_forwarder(client: Arc<JsonRpcClient>) -> Arc<dyn PluginEventSink>
     tokio::spawn(async move {
         while let Some((method, params)) = reliable_rx.recv().await {
             let res = match params {
-                Some(raw) => client.notify(&method, raw).await,
-                None => client.notify(&method, ()).await,
+                Some(raw) => client.notify_reliable(&method, raw).await,
+                None => client.notify_reliable(&method, ()).await,
             };
             if let Err(e) = res {
-                warn!("可靠推送插件事件失败 ({}), 关闭可靠转发通道: {}", method, e);
-                break;
+                if matches!(e, hare_plugin_protocol::ProtocolError::TransportClosed)
+                    || client.is_closed()
+                {
+                    warn!("可靠推送通道已关闭 ({}), 退出可靠转发任务: {}", method, e);
+                    break;
+                }
+                warn!("可靠推送插件事件编码失败 ({}): {}", method, e);
             }
         }
     });

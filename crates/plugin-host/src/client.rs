@@ -526,6 +526,24 @@ impl JsonRpcClient {
         self.send_outbound(Message::Notification(notif)).await
     }
 
+    /// 可靠发送通知（用于模型流式分片等不可静默丢失的推送）：
+    /// 不设 5 秒强制超时，随 `outbound_tx` 自然背压直至出站可用或传输真实关闭。
+    pub async fn notify_reliable<P: Serialize>(
+        &self,
+        method: &str,
+        params: P,
+    ) -> Result<(), ProtocolError> {
+        if self.is_closed() {
+            return Err(ProtocolError::TransportClosed);
+        }
+        let notif = Notification::with_params(method, &params)?;
+        self.outbound_tx
+            .send(Message::Notification(notif))
+            .await
+            .map_err(|_| ProtocolError::TransportClosed)?;
+        Ok(())
+    }
+
     /// 向插件侧已收到的请求回发成功响应（直接携带原始 JSON，避免双重 DOM）。
     pub async fn respond_ok(
         &self,
@@ -1034,5 +1052,70 @@ mod tests {
 
         plugin_task.await.expect("plugin task succeeds");
         client.close_transport();
+    }
+
+    /// 可靠通知在出站队列短暂背压后恢复读取时不得丢帧，传输真正关闭时必须立即返回 `TransportClosed`。
+    #[tokio::test]
+    async fn notify_reliable_preserves_order_under_backpressure_and_errors_on_close() {
+        use tokio::io::BufReader;
+
+        let (host_to_plugin_w, host_to_plugin_r) = tokio::io::duplex(256);
+        let (_plugin_to_host_w, plugin_to_host_r) = tokio::io::duplex(256);
+
+        let (in_req_tx, _in_req_rx) = mpsc::channel(8);
+        let (in_notif_tx, _in_notif_rx) = mpsc::channel(8);
+
+        let client = JsonRpcClient::new(
+            BufReader::new(plugin_to_host_r),
+            host_to_plugin_w,
+            in_req_tx,
+            in_notif_tx,
+        );
+
+        let mut plugin_rx = BufReader::new(host_to_plugin_r);
+        let client_sender = Arc::clone(&client);
+        let total: usize = 280;
+        let send_task = tokio::spawn(async move {
+            for seq in 0..total {
+                client_sender
+                    .notify_reliable(
+                        "plugin/model.stream_chunk",
+                        serde_json::json!({ "seq": seq }),
+                    )
+                    .await
+                    .expect("notify_reliable should apply backpressure instead of failing");
+            }
+        });
+
+        // 故意延迟消费以制造 duplex + outbound_tx 背压
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        for expected in 0..total {
+            let frame =
+                tokio::time::timeout(Duration::from_secs(3), codec::read_frame(&mut plugin_rx))
+                    .await
+                    .expect("should read reliable frame")
+                    .expect("frame ok");
+            match serde_json::from_slice::<Message>(&frame).unwrap() {
+                Message::Notification(n) => {
+                    assert_eq!(n.method, "plugin/model.stream_chunk");
+                    let v: serde_json::Value =
+                        serde_json::from_str(n.params.unwrap().get()).unwrap();
+                    assert_eq!(v["seq"].as_u64(), Some(expected as u64));
+                }
+                other => panic!("expected Notification, got {other:?}"),
+            }
+        }
+        send_task.await.expect("send task succeeds");
+
+        // 关闭传输后 notify_reliable 必须立即返回 TransportClosed
+        client.close_transport();
+        let err = client
+            .notify_reliable(
+                "plugin/model.stream_chunk",
+                serde_json::json!({ "seq": 999 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::TransportClosed));
     }
 }

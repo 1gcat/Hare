@@ -74,7 +74,7 @@ pub enum HostError {
 | **路径（枚举基址）** | `resolve_path(KnownPath::App*)` | 无（基础能力） |
 | **Shell 操作** | `shell_open(OpenTarget)`、`shell_open_folder`、`shell_execute_command` | `shell` |
 | **管理员提权** | `shell_execute_elevation` | `elevation` |
-| **模型调用** | `model_list`、`model_defaults`、`model_chat`、`model_embedding`、`model_similarity` | `model` |
+| **模型调用** | `model_list`、`model_info`、`model_chat`、`model_stream_chat`、`model_embedding`、`model_similarity` | `model` |
 | **剪贴板与参数展开** | `set_clipboard_text`、`resolve_parameters`、`resolve_parameters_with_snapshot` | `clipboard` |
 | **窗口控制** | `activate_window_by_{process,pid,title}` | `window` |
 | **应用管理** | `enumerate_apps() -> Vec<AppInfo>`、`launch_app` | `apps` |

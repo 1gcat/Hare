@@ -529,8 +529,13 @@ impl AddProviderDialogView {
         cx: &mut Context<Self>,
     ) {
         let was_vendor = matches!(self.source, AddProviderSource::Vendor(_));
+        let source_changed = self.source != next_source;
         self.source = next_source;
         self.error_message = None;
+        if source_changed {
+            self.api_key_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
 
         match next_source {
             AddProviderSource::Vendor(vendor) => {
@@ -2643,6 +2648,24 @@ mod tests {
             assert_eq!(sub.anthropic_auth, AnthropicAuthMode::Bearer);
             assert_eq!(sub.base_url, "https://opencode.ai/inference/go/anthropic");
             assert_eq!(sub.api_key, "oc_sk_live");
+
+            // 3. 切到自定义端点后，先前为 OpenCode 输入的 API Key 必须被清空，避免跨厂商误带
+            view.update(cx, |v, cx| {
+                v.select_source(super::AddProviderSource::CustomOpenAi, window, cx);
+                v.name_input
+                    .update(cx, |s, cx| s.set_value("My Gateway", window, cx));
+                v.base_url_input.update(cx, |s, cx| {
+                    s.set_value("https://gw.example.com/v1", window, cx)
+                });
+            });
+            window.render_frame(cx);
+            let sub = view
+                .update(cx, |v, cx| v.try_validate_submission(cx))
+                .expect("custom openai should validate");
+            assert!(
+                sub.api_key.is_empty(),
+                "切换提供商来源后不得沿用上一厂商的 API Key"
+            );
         })
         .expect("verify vendor/plan/protocol switching");
     }

@@ -36,5 +36,5 @@ scope: "tool:read(crates/hare-core/src/core/model/**), tool:edit(crates/hare-cor
 ## 对外 RPC（内置与第三方插件能力完全对等）
 
 - 第三方插件经 `host/model.list`、`host/model.info`、`host/model.chat`、`host/model.stream_chat`、`host/model.stream_cancel`、`host/model.embedding`、`host/model.similarity`（`crates/plugin-protocol/src/methods.rs`）访问宿主模型池；除 `host/model.stream_cancel` 为默认开放清理能力外，其余均受 `PluginPermission::Model` 鉴权
-- `host/model.stream_chat` 经 `PluginEventSink::notify_reliable`（256 槽有界 FIFO 独立通道）向插件推送 `plugin/model.stream_chunk`（含 `Delta` / `Thinking` / `ThinkingBlocks` / `ToolCalls` / `Usage` / `Done` / `Error`）；受全局 4 路并发信号量约束，`stream_cancel`、`detach_event_sink()` 或慢消费投递失败时必须立即中止上游流并经 RAII guard 归还信号量许可
+- `host/model.stream_chat` 经 `PluginEventSink::notify_reliable`（256 槽有界 FIFO 独立通道）向插件推送 `plugin/model.stream_chunk`（含 `Delta` / `ThinkingBlocks` / `ToolCalls` / `Done` / `Error`）；受全局 4 路并发信号量约束，`stream_cancel`、`detach_event_sink()` 或慢消费投递失败时必须立即中止上游流并经 RAII guard 归还信号量许可
 - `host_handler.rs` 分发这些 RPC 到 `PluginHandle` / `ModelManager`，`ModelError` → JSON-RPC 错误码映射在 `model_error_to_rpc`

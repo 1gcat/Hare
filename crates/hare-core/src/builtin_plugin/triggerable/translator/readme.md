@@ -74,7 +74,7 @@ fy …
   → CustomPanel { panel_type: "translator", … }
 ```
 
-- **翻译模型**：设置页从宿主模型服务拉取 chat 模型清单（config action `list_models`），`model_id` 默认空串（跟随 `handle.model_defaults().chat_model` 全局默认对话模型）；仅当既未单独指定 `model_id` 也未配置全局默认对话模型时中文报错且不发请求。
+- **翻译模型**：设置页通过 `SchemaBuilder::model(..., ModelPickerFilter::chat())`（`WidgetHint::Model`）原生渲染模型池下拉选择器，`model_id` 默认空串，用户在翻译插件设置页自主挑选启用中的对话模型；未选模型或所选模型已停用/删除时中文报错且不发请求。
 - **翻译触发**：`live` 输入即译（`OnInput` 防抖）；`on_enter` 由 `Query.confirm == true`（按 `Enter` 确认）触发翻译。
 - **默认目标语**：无语言码时用设置中的 `default_target`；与源语相同时回退到另一常用语。
 - **语言能力**：`HostModelProvider::language_support()` 提供静态双语列表；解析与校验基于该列表。
@@ -139,7 +139,7 @@ cargo test -p hare-core translator
 
 当前默认启用的一个 Provider，实现上经 `PluginHandle.model_chat` 调用宿主模型服务（宿主模型管理配置的 OpenAI 兼容 / Ollama 模型），把模型输出解析进统一契约。系统提示词与脏输出容错解析（markdown 围栏、`<think>` 块、纯文本回退）在 `providers/host_model.rs` 里，**不**暴露给用户。
 
-配置键：`model_id`（宿主模型清单中的全局 id，如 `openai/gpt-4o-mini`，留空则自动跟随 `handle.model_defaults().chat_model` 全局默认对话模型）；设置页经插件 `config action: list_models` 拉取宿主模型列表（仅 chat 模型），仅当插件单独模型与全局默认对话模型均未配置时中文报错且不发请求。
+配置键：`model_id`（宿主模型池中的全局 id，如 `openai/gpt-4o-mini`）；设置页通过 `WidgetHint::Model` 声明式选择器从宿主模型池筛选对话模型，未显式选择或模型不可用时中文报错且不发请求。
 
 扩展新引擎时**不必**复制这套提示词/解析逻辑；按上一节直接填 `TranslationResult` 即可。
 

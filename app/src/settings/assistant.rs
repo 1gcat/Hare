@@ -92,14 +92,20 @@ pub(super) struct AssistantPage {
     pub(super) search_input: Entity<InputState>,
     /// 正在行内重命名的会话状态；`None` 表示未进入重命名。
     pub(super) renaming: Option<RenameConversationState>,
-    /// 顶栏与设置抽屉共享的对话模型下拉选择器状态。
+    /// 顶栏快速切换对话模型下拉选择器状态。
     pub(super) model_select: Entity<SelectState<SearchableVec<ModelPickerItem>>>,
+    /// 「问 AI 设置」抽屉专用的对话模型下拉选择器状态（与顶栏实例分离，避免同帧双挂载冲突）。
+    pub(super) sheet_model_select: Entity<SelectState<SearchableVec<ModelPickerItem>>>,
     /// 当前所选模型相对模型池的健康状态。
     pub(super) model_health: ModelSelectionHealth,
     /// 当前持久化的对话模型全局 ID（空串表示未选择）。
     pub(super) model_id: String,
     /// 当前持久化的思考深度覆盖值（`None` 表示跟随模型默认）。
     pub(super) reasoning_effort: Option<String>,
+    /// 是否有「问 AI」设置持久化任务正在执行（串行化写入，避免快连点竞态覆盖）。
+    pub(super) settings_saving: bool,
+    /// 当前写入未完成时合并暂存的最新待持久化 `(model_id, reasoning_effort)` 快照。
+    pub(super) pending_settings_save: Option<(String, Option<String>)>,
     /// 消息区垂直滚动句柄（支持底部容差智能滚底）。
     pub(super) scroll_handle: ScrollHandle,
 }
@@ -133,12 +139,19 @@ impl AssistantPage {
             &ModelPickerFilter::chat(),
             &labels,
         );
+        let sheet_items = items.clone();
         let model_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(items), None, window, cx).searchable(true)
+        });
+        let sheet_model_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(sheet_items), None, window, cx).searchable(true)
         });
         let trimmed_model_id = configured.model_id.trim().to_string();
         if !trimmed_model_id.is_empty() {
             model_select.update(cx, |select, cx| {
+                select.set_selected_value(&trimmed_model_id, window, cx);
+            });
+            sheet_model_select.update(cx, |select, cx| {
                 select.set_selected_value(&trimmed_model_id, window, cx);
             });
         }
@@ -148,9 +161,12 @@ impl AssistantPage {
             search_input,
             renaming: None,
             model_select,
+            sheet_model_select,
             model_health,
             model_id: trimmed_model_id,
             reasoning_effort: configured.reasoning_effort,
+            settings_saving: false,
+            pending_settings_save: None,
             scroll_handle,
         }
     }
@@ -654,7 +670,7 @@ impl SettingsShell {
         }
     }
 
-    /// 注册「问 AI」顶栏/抽屉共享模型选择器的变更订阅（仅在 `SettingsShell::new` 调用一次）。
+    /// 注册「问 AI」顶栏与设置抽屉两个独立模型选择器的变更订阅（仅在 `SettingsShell::new` 调用一次）。
     pub(super) fn init_assistant_subscriptions(
         &mut self,
         window: &mut Window,
@@ -673,10 +689,24 @@ impl SettingsShell {
                 this.assistant_apply_settings(next_model, effort, window, cx);
             },
         );
+        let sheet_model_sub = cx.subscribe_in(
+            &self.assistant.sheet_model_select,
+            window,
+            |this, _select, event, window, cx| {
+                let SelectEvent::Confirm(selected) = event;
+                let next_model = selected.clone().unwrap_or_default().trim().to_string();
+                if next_model == this.assistant.model_id {
+                    return;
+                }
+                let effort = this.assistant.reasoning_effort.clone();
+                this.assistant_apply_settings(next_model, effort, window, cx);
+            },
+        );
         self.subscriptions.push(model_sub);
+        self.subscriptions.push(sheet_model_sub);
     }
 
-    /// 从后端 `AgentService` 与 `ModelManager` 同步「问 AI」模型选择器与思考深度状态。
+    /// 从后端 `AgentService` 与 `ModelManager` 同步「问 AI」顶栏与抽屉模型选择器及思考深度状态。
     pub(super) fn assistant_sync_model_picker(
         &mut self,
         window: &mut Window,
@@ -688,21 +718,27 @@ impl SettingsShell {
         let trimmed_id = configured.model_id.trim().to_string();
         let (items, health) =
             build_model_picker_items(&models, &trimmed_id, &ModelPickerFilter::chat(), &labels);
+        let sheet_items = items.clone();
         self.assistant.model_id = trimmed_id.clone();
         self.assistant.reasoning_effort = configured.reasoning_effort;
         self.assistant.model_health = health;
-        self.assistant.model_select.update(cx, |select, cx| {
-            select.set_items(SearchableVec::new(items), window, cx);
-            if trimmed_id.is_empty() {
-                select.set_selected_index(None, window, cx);
-            } else {
-                select.set_selected_value(&trimmed_id, window, cx);
-            }
-        });
+        for (select_entity, picker_items) in [
+            (&self.assistant.model_select, items),
+            (&self.assistant.sheet_model_select, sheet_items),
+        ] {
+            select_entity.update(cx, |select, cx| {
+                select.set_items(SearchableVec::new(picker_items), window, cx);
+                if trimmed_id.is_empty() {
+                    select.set_selected_index(None, window, cx);
+                } else {
+                    select.set_selected_value(&trimmed_id, window, cx);
+                }
+            });
+        }
         cx.notify();
     }
 
-    /// 异步将「问 AI」对话模型与思考深度配置持久化至 `help-agent-config`，失败时回滚并弹出错误提示。
+    /// 异步串行将「问 AI」对话模型与思考深度配置持久化至 `help-agent-config`，快速连续操作自动合并为最新快照。
     pub(super) fn assistant_apply_settings(
         &mut self,
         model_id: String,
@@ -719,11 +755,41 @@ impl SettingsShell {
         self.assistant.reasoning_effort = normalized_effort.clone();
         let models = self.state.get_model_manager().list_models();
         let labels = ModelPickerLabels::from_state(&self.state);
-        let (_, health) =
+        let (items, health) =
             build_model_picker_items(&models, &trimmed_model, &ModelPickerFilter::chat(), &labels);
+        let sheet_items = items.clone();
         self.assistant.model_health = health;
+        for (select_entity, picker_items) in [
+            (&self.assistant.model_select, items),
+            (&self.assistant.sheet_model_select, sheet_items),
+        ] {
+            select_entity.update(cx, |select, cx| {
+                select.set_items(SearchableVec::new(picker_items), window, cx);
+                if trimmed_model.is_empty() {
+                    select.set_selected_index(None, window, cx);
+                } else {
+                    select.set_selected_value(&trimmed_model, window, cx);
+                }
+            });
+        }
         cx.notify();
 
+        if self.assistant.settings_saving {
+            self.assistant.pending_settings_save = Some((trimmed_model, normalized_effort));
+            return;
+        }
+        self.assistant.settings_saving = true;
+        self.dispatch_assistant_settings_save(trimmed_model, normalized_effort, window, cx);
+    }
+
+    /// 内部派发单次「问 AI」设置落盘任务；完成后若存在排队中的最新快照则继续串行写入。
+    fn dispatch_assistant_settings_save(
+        &mut self,
+        trimmed_model: String,
+        normalized_effort: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let payload = serde_json::json!({
             "model_id": trimmed_model,
             "reasoning_effort": normalized_effort.as_deref().unwrap_or(""),
@@ -740,7 +806,6 @@ impl SettingsShell {
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.assistant_sync_model_picker(window, cx);
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
@@ -765,6 +830,13 @@ impl SettingsShell {
                         );
                     }
                 }
+                if let Some((next_model, next_effort)) = this.assistant.pending_settings_save.take()
+                {
+                    this.dispatch_assistant_settings_save(next_model, next_effort, window, cx);
+                } else {
+                    this.assistant.settings_saving = false;
+                    this.assistant_sync_model_picker(window, cx);
+                }
             });
         })
         .detach();
@@ -788,10 +860,10 @@ impl SettingsShell {
             let Some(shell_entity) = shell.upgrade() else {
                 return sheet.title(title.clone());
             };
-            let (model_select, health, current_model_id, current_effort) = {
+            let (sheet_model_select, health, current_model_id, current_effort) = {
                 let guard = shell_entity.read(cx);
                 (
-                    guard.assistant.model_select.clone(),
+                    guard.assistant.sheet_model_select.clone(),
                     guard.assistant.model_health,
                     guard.assistant.model_id.clone(),
                     guard.assistant.reasoning_effort.clone(),
@@ -912,7 +984,7 @@ impl SettingsShell {
                                         .child(model_label.clone()),
                                 )
                                 .child(
-                                    Select::new(&model_select)
+                                    Select::new(&sheet_model_select)
                                         .id("assistant-sheet-model-select")
                                         .placeholder(model_placeholder)
                                         .accessibility_label(model_label)
@@ -2077,7 +2149,15 @@ impl SettingsShell {
                         )
                         .child(
                             Button::new("assistant-configure-model")
-                                .label(self.tr("settings.assistant.configure"))
+                                .label(self.tr(
+                                    if self.assistant.model_health
+                                        == ModelSelectionHealth::EmptyPool
+                                    {
+                                        "settings.models.picker.goToModels"
+                                    } else {
+                                        "settings.assistant.modelUnset"
+                                    },
+                                ))
                                 .outline()
                                 .small()
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3676,6 +3756,11 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             view.update(cx, |shell, cx| {
+                assert_ne!(
+                    shell.assistant.model_select.entity_id(),
+                    shell.assistant.sheet_model_select.entity_id(),
+                    "顶栏与设置抽屉必须使用独立的 SelectState 实例以避免同帧双挂载冲突"
+                );
                 shell.select_category(Category::Assistant, window, cx);
                 shell.assistant_sync_model_picker(window, cx);
                 shell.assistant_open_model_settings(window, cx);
@@ -3685,14 +3770,50 @@ mod tests {
                 window.has_active_sheet(cx),
                 "模型池非空时点击配置应直接展开「问 AI 设置」Sheet"
             );
+            // 通过抽屉专用 SelectState 选模，顶栏与抽屉同步更新且不串扰
+            let sheet_select = view.read(cx).assistant.sheet_model_select.clone();
+            sheet_select.update(cx, |select, cx| {
+                select.set_selected_value(&"deepseek/deepseek-chat".to_string(), window, cx);
+                cx.emit(SelectEvent::Confirm(Some(
+                    "deepseek/deepseek-chat".to_string(),
+                )));
+            });
+        })
+        .expect("open assistant settings sheet and select model");
+
+        cx.run_until_parked();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).assistant.model_id,
+                "deepseek/deepseek-chat",
+                "抽屉内选择模型应同步到 AssistantPage"
+            );
+            assert_eq!(
+                view.read(cx)
+                    .assistant
+                    .model_select
+                    .read(cx)
+                    .selected_value()
+                    .map(String::as_str),
+                Some("deepseek/deepseek-chat"),
+                "顶栏快速选择器应同步显示抽屉内选中的模型"
+            );
             window.close_sheet(cx);
             window.render_frame(cx);
         })
-        .expect("open assistant settings sheet");
+        .expect("verify sheet selection synced to top bar and close sheet");
 
-        // 3. 持久化选择模型与 reasoning_effort
+        // 3. 连续快速更新 reasoning_effort，验证串行写入最终落盘最新快照
         cx.update_window(window, |_, window, cx| {
             view.update(cx, |shell, cx| {
+                shell.assistant_apply_settings(
+                    "deepseek/deepseek-chat".to_string(),
+                    Some("low".to_string()),
+                    window,
+                    cx,
+                );
                 shell.assistant_apply_settings(
                     "deepseek/deepseek-chat".to_string(),
                     Some("high".to_string()),

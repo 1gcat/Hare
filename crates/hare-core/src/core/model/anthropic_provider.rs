@@ -126,8 +126,20 @@ fn thinking_budget_for_effort(effort: &str) -> Result<Option<u32>, ModelError> {
     }
 }
 
-/// 将单条思考块序列化为 Anthropic `content` 数组项；`Unknown` 返回 `None` 自动跳过。
+/// 判断思考块是否包含 Anthropic 服务端要求的非空验签/密文载荷。
+fn is_valid_thinking_block(block: &ModelThinkingBlock) -> bool {
+    match block {
+        ModelThinkingBlock::Thinking { signature, .. } => !signature.trim().is_empty(),
+        ModelThinkingBlock::Redacted { data } => !data.trim().is_empty(),
+        ModelThinkingBlock::Unknown => false,
+    }
+}
+
+/// 将单条思考块序列化为 Anthropic `content` 数组项；`Unknown` 或缺失验签/密文的块返回 `None` 自动跳过。
 fn serialize_thinking_block(block: &ModelThinkingBlock) -> Option<Value> {
+    if !is_valid_thinking_block(block) {
+        return None;
+    }
     match block {
         ModelThinkingBlock::Thinking {
             thinking,
@@ -143,6 +155,47 @@ fn serialize_thinking_block(block: &ModelThinkingBlock) -> Option<Value> {
         })),
         ModelThinkingBlock::Unknown => None,
     }
+}
+
+/// 将字符串或块数组形式的 `content` 规整为内容块数组，合并同角色相邻消息时跳过空文本块。
+fn content_to_blocks(content: Value) -> Vec<Value> {
+    match content {
+        Value::Array(blocks) => blocks,
+        Value::String(text) if !text.is_empty() => vec![json!({
+            "type": "text",
+            "text": text,
+        })],
+        Value::String(_) => Vec::new(),
+        other => vec![other],
+    }
+}
+
+/// 追加单条 Anthropic 消息；若与末尾消息同角色（如 `Tool` 后接 `User` 或连续两段 `User`/`Assistant`），
+/// 自动合并为同一条消息的 `content` 块数组以满足 Anthropic 角色交替约束。
+fn push_anthropic_message(out: &mut Vec<Value>, role: &str, content: Value) {
+    let same_role = out
+        .last()
+        .and_then(|msg| msg.get("role"))
+        .and_then(Value::as_str)
+        == Some(role);
+    if same_role {
+        if let Some(last) = out.last_mut() {
+            let existing = last
+                .get_mut("content")
+                .map(Value::take)
+                .unwrap_or(Value::Null);
+            let mut merged = content_to_blocks(existing);
+            merged.extend(content_to_blocks(content));
+            if let Some(obj) = last.as_object_mut() {
+                obj.insert("content".to_string(), Value::Array(merged));
+            }
+            return;
+        }
+    }
+    out.push(json!({
+        "role": role,
+        "content": content,
+    }));
 }
 
 /// 解析工具调用参数文本为 JSON 对象；非对象或非法 JSON 时回退空对象 `{}` 以满足 Anthropic schema。
@@ -167,10 +220,7 @@ fn convert_messages(messages: &[ModelChatMessage]) -> (Option<String>, Vec<Value
     let flush_tool_results = |pending: &mut Vec<Value>, out: &mut Vec<Value>| {
         if !pending.is_empty() {
             let blocks = std::mem::take(pending);
-            out.push(json!({
-                "role": "user",
-                "content": blocks,
-            }));
+            push_anthropic_message(out, "user", Value::Array(blocks));
         }
     };
 
@@ -191,10 +241,7 @@ fn convert_messages(messages: &[ModelChatMessage]) -> (Option<String>, Vec<Value
             }
             ModelChatRole::User => {
                 flush_tool_results(&mut pending_tool_results, &mut out);
-                out.push(json!({
-                    "role": "user",
-                    "content": msg.content,
-                }));
+                push_anthropic_message(&mut out, "user", Value::String(msg.content.clone()));
             }
             ModelChatRole::Assistant => {
                 flush_tool_results(&mut pending_tool_results, &mut out);
@@ -205,10 +252,11 @@ fn convert_messages(messages: &[ModelChatMessage]) -> (Option<String>, Vec<Value
                     .collect();
 
                 if thinking_values.is_empty() && msg.tool_calls.is_empty() {
-                    out.push(json!({
-                        "role": "assistant",
-                        "content": msg.content,
-                    }));
+                    push_anthropic_message(
+                        &mut out,
+                        "assistant",
+                        Value::String(msg.content.clone()),
+                    );
                 } else {
                     let mut blocks =
                         Vec::with_capacity(thinking_values.len() + msg.tool_calls.len() + 1);
@@ -227,10 +275,7 @@ fn convert_messages(messages: &[ModelChatMessage]) -> (Option<String>, Vec<Value
                             "input": parse_tool_input_object(&call.arguments),
                         }));
                     }
-                    out.push(json!({
-                        "role": "assistant",
-                        "content": blocks,
-                    }));
+                    push_anthropic_message(&mut out, "assistant", Value::Array(blocks));
                 }
             }
         }
@@ -288,6 +333,8 @@ fn build_messages_payload(
     let effective_effort = req
         .reasoning_effort
         .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .or_else(|| chat_cfg.map(|c| c.reasoning_effort.as_str()))
         .unwrap_or("none");
     let mut thinking_budget = thinking_budget_for_effort(effective_effort)?;
@@ -300,15 +347,12 @@ fn build_messages_payload(
                 ));
             }
         }
-        // 若历史助手消息含 tool_use 但缺少有效 thinking_blocks（如跨模型续聊），
+        // 若历史助手消息含 tool_use 但缺少有效 thinking_blocks（如跨模型续聊或签名缺失），
         // Anthropic 服务端会返回 HTTP 400；此处自动跳过 thinking 保证对话可继续。
         let has_unthought_tool_turn = req.messages.iter().any(|msg| {
             msg.role == ModelChatRole::Assistant
                 && !msg.tool_calls.is_empty()
-                && !msg
-                    .thinking_blocks
-                    .iter()
-                    .any(|b| !matches!(b, ModelThinkingBlock::Unknown))
+                && !msg.thinking_blocks.iter().any(is_valid_thinking_block)
         });
         if has_unthought_tool_turn {
             tracing::debug!(
@@ -605,6 +649,12 @@ where
                             );
                         }
                         Some("tool_use") => {
+                            let initial_arguments = cb
+                                .get("input")
+                                .and_then(Value::as_object)
+                                .filter(|obj| !obj.is_empty())
+                                .and_then(|obj| serde_json::to_string(obj).ok())
+                                .unwrap_or_default();
                             blocks.insert(
                                 index,
                                 SseBlockState::ToolUse {
@@ -618,7 +668,7 @@ where
                                         .and_then(Value::as_str)
                                         .unwrap_or_default()
                                         .to_string(),
-                                    arguments: String::new(),
+                                    arguments: initial_arguments,
                                 },
                             );
                         }
@@ -794,17 +844,33 @@ where
     }
 
     if !emitted_done {
-        if !raw_buf.is_empty() {
-            if let Ok((Some(delta), _)) = process_event(&raw_buf, &mut blocks, &mut finish_reason) {
-                if tx.send(ModelStreamChunk::Delta(delta)).await.is_err() {
-                    return Err(ModelError::Transport("下游流接收端已关闭".to_string()));
+        let mut saw_stop = false;
+        if !raw_buf.iter().all(|b| b.is_ascii_whitespace()) {
+            match process_event(&raw_buf, &mut blocks, &mut finish_reason) {
+                Ok((maybe_delta, is_stop)) => {
+                    if let Some(delta) = maybe_delta {
+                        if tx.send(ModelStreamChunk::Delta(delta)).await.is_err() {
+                            return Err(ModelError::Transport("下游流接收端已关闭".to_string()));
+                        }
+                    }
+                    saw_stop = is_stop;
+                }
+                Err(err) => {
+                    let _ = tx.send(ModelStreamChunk::Error(err.to_string())).await;
+                    return Err(err);
                 }
             }
         }
-        for terminal_chunk in emit_terminal(blocks, finish_reason) {
-            if tx.send(terminal_chunk).await.is_err() {
-                return Err(ModelError::Transport("下游流接收端已关闭".to_string()));
+        if saw_stop || finish_reason.is_some() {
+            for terminal_chunk in emit_terminal(blocks, finish_reason) {
+                if tx.send(terminal_chunk).await.is_err() {
+                    return Err(ModelError::Transport("下游流接收端已关闭".to_string()));
+                }
             }
+        } else {
+            let msg = "Anthropic SSE 流在收到结束事件前异常截断".to_string();
+            let _ = tx.send(ModelStreamChunk::Error(msg.clone())).await;
+            return Err(ModelError::Transport(msg));
         }
     }
 
@@ -1297,5 +1363,178 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ModelError::NotSupported));
+    }
+
+    /// 截断流与 EOF 未封口错误事件不得被吞掉或伪造 Done；未封口 `message_stop` 与预填 `tool_use.input` 应正常解析。
+    #[tokio::test]
+    async fn anthropic_sse_handles_eof_truncation_trailing_error_and_prefilled_tool_input() {
+        // 1) 中途截断（无 message_delta/message_stop）必须返回 Transport Err 并推送 Error 分片
+        let truncated = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"半截\"}}\n\n"
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        let err = forward_anthropic_sse(
+            futures_util::stream::iter(vec![Ok::<_, std::io::Error>(
+                truncated.as_bytes().to_vec(),
+            )]),
+            &tx,
+        )
+        .await
+        .unwrap_err();
+        drop(tx);
+        assert!(matches!(err, ModelError::Transport(_)));
+        let mut chunks = Vec::new();
+        while let Some(c) = rx.recv().await {
+            chunks.push(c);
+        }
+        assert!(matches!(&chunks[0], ModelStreamChunk::Delta(t) if t == "半截"));
+        assert!(matches!(&chunks[1], ModelStreamChunk::Error(_)));
+        assert!(
+            !chunks
+                .iter()
+                .any(|c| matches!(c, ModelStreamChunk::Done { .. })),
+            "截断流不得伪造 Done"
+        );
+
+        // 2) EOF 处未带尾部空行的 error 事件必须透出错误而非吞掉
+        let trailing_err =
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}";
+        let (tx, mut rx) = mpsc::channel(8);
+        let err = forward_anthropic_sse(
+            futures_util::stream::iter(vec![Ok::<_, std::io::Error>(
+                trailing_err.as_bytes().to_vec(),
+            )]),
+            &tx,
+        )
+        .await
+        .unwrap_err();
+        drop(tx);
+        assert!(err.to_string().contains("overloaded"));
+        assert!(matches!(rx.recv().await, Some(ModelStreamChunk::Error(_))));
+
+        // 3) 兼容代理在 content_block_start 预填非空 input 且 EOF 以无尾空行 message_stop 收尾
+        let prefilled = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_p\",\"name\":\"ping\",\"input\":{\"host\":\"127.0.0.1\"}}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}"
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        forward_anthropic_sse(
+            futures_util::stream::iter(vec![Ok::<_, std::io::Error>(
+                prefilled.as_bytes().to_vec(),
+            )]),
+            &tx,
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        let mut chunks = Vec::new();
+        while let Some(c) = rx.recv().await {
+            chunks.push(c);
+        }
+        assert_eq!(chunks.len(), 2);
+        match &chunks[0] {
+            ModelStreamChunk::ToolCalls(calls) => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].arguments, r#"{"host":"127.0.0.1"}"#);
+            }
+            other => panic!("expected ToolCalls, got {other:?}"),
+        }
+        assert!(matches!(
+            &chunks[1],
+            ModelStreamChunk::Done {
+                finish_reason: Some(r)
+            } if r == "tool_use"
+        ));
+    }
+
+    /// 连续同角色消息（含 `Tool -> User` 与 `User -> User`）应合并为单条数组消息；空 signature 思考块自动跳过且空串 `reasoning_effort` 回退模型配置。
+    #[test]
+    fn anthropic_convert_messages_coalesces_adjacent_roles_and_validates_thinking_signature() {
+        let messages = vec![
+            ModelChatMessage::text(ModelChatRole::User, "第一句"),
+            ModelChatMessage::text(ModelChatRole::User, "第二句"),
+            ModelChatMessage {
+                role: ModelChatRole::Assistant,
+                content: String::new(),
+                tool_calls: vec![ModelToolCall {
+                    id: "tu_1".into(),
+                    name: "lookup".into(),
+                    arguments: "{}".into(),
+                }],
+                tool_call_id: None,
+                thinking_blocks: vec![ModelThinkingBlock::Thinking {
+                    thinking: "无签名思考".into(),
+                    signature: "   ".into(),
+                }],
+            },
+            ModelChatMessage {
+                role: ModelChatRole::Tool,
+                content: "tool-out".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("tu_1".into()),
+                thinking_blocks: Vec::new(),
+            },
+            ModelChatMessage::text(ModelChatRole::User, "请继续"),
+        ];
+
+        let (_, converted) = convert_messages(&messages);
+        assert_eq!(converted.len(), 3, "角色必须严格 user/assistant/user 交替");
+        assert_eq!(converted[0]["role"], "user");
+        assert_eq!(converted[0]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(converted[1]["role"], "assistant");
+        // 空 signature 的 thinking 块被过滤，只保留 tool_use
+        let assist_blocks = converted[1]["content"].as_array().unwrap();
+        assert_eq!(assist_blocks.len(), 1);
+        assert_eq!(assist_blocks[0]["type"], "tool_use");
+        // Tool 与紧随其后的 User 合并为同一条 user 消息
+        assert_eq!(converted[2]["role"], "user");
+        let tail_blocks = converted[2]["content"].as_array().unwrap();
+        assert_eq!(tail_blocks.len(), 2);
+        assert_eq!(tail_blocks[0]["type"], "tool_result");
+        assert_eq!(tail_blocks[1]["type"], "text");
+        assert_eq!(tail_blocks[1]["text"], "请继续");
+
+        // 历史 tool_use 仅带空 signature 时，build_messages_payload 必须跳过 thinking；
+        // 同时请求层 Some("") 的 reasoning_effort 应回退模型配置的 "low"。
+        let mut entry = ModelEntryConfig::chat("claude-sonnet-5-5");
+        if let ModelEntryConfig::Chat { config, .. } = &mut entry {
+            config.reasoning_effort = "low".into();
+        }
+        let payload_with_unthought = build_messages_payload(
+            &ModelChatRequest {
+                model_id: "anthropic/claude-sonnet-5-5".into(),
+                messages,
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: Some(String::new()),
+                tools: Vec::new(),
+            },
+            Some(&entry),
+            false,
+        )
+        .unwrap();
+        assert!(payload_with_unthought.get("thinking").is_none());
+
+        let payload_fallback = build_messages_payload(
+            &ModelChatRequest {
+                model_id: "anthropic/claude-sonnet-5-5".into(),
+                messages: vec![ModelChatMessage::text(ModelChatRole::User, "hi")],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: Some("  ".into()),
+                tools: Vec::new(),
+            },
+            Some(&entry),
+            false,
+        )
+        .unwrap();
+        assert_eq!(payload_fallback["thinking"]["budget_tokens"], 2048);
     }
 }

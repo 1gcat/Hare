@@ -74,7 +74,7 @@ pub enum HostError {
 | **App Paths** | `resolve_path(KnownPath::App*)` | None (basic) |
 | **Shell Operations** | `shell_open(OpenTarget)`, `shell_open_folder`, `shell_execute_command` | `shell` |
 | **Admin Elevation** | `shell_execute_elevation` | `elevation` |
-| **Host AI Models** | `model_list`, `model_defaults`, `model_chat`, `model_embedding`, `model_similarity` | `model` |
+| **Host AI Models** | `model_list`, `model_info`, `model_chat`, `model_stream_chat`, `model_embedding`, `model_similarity` | `model` |
 | **Clipboard & Param Expansion** | `set_clipboard_text`, `resolve_parameters`, `resolve_parameters_with_snapshot` | `clipboard` |
 | **Window Control** | `activate_window_by_{process,pid,title}` | `window` |
 | **Applications** | `enumerate_apps() -> Vec<AppInfo>`, `launch_app` | `apps` |

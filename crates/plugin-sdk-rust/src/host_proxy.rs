@@ -177,22 +177,33 @@ impl Drop for HostPendingGuard<'_> {
 /// 模型流式对话单调递增流 ID 分配器（跨实例全局唯一，避免并发冲突）。
 static NEXT_MODEL_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
-/// 流式对话注册守卫：`host/model.stream_chat` RPC 失败或 Future 被取消时自动回滚本地通道登记。
+/// 流式对话注册守卫：`host/model.stream_chat` RPC 失败时自动回滚本地通道登记，
+/// 若 Future 在请求途中被取消则顺带向宿主异步发送 `host/model.stream_cancel` 释放并发许可。
 struct ModelStreamRegGuard {
     stream_id: Option<String>,
+    transport: Arc<dyn HostTransport>,
+    notify_remote_cancel: bool,
 }
 
 impl ModelStreamRegGuard {
-    /// 构造绑定 `stream_id` 的注册回滚守卫。
-    fn new(stream_id: String) -> Self {
+    /// 构造绑定 `stream_id` 与传输句柄的注册回滚守卫。
+    fn new(stream_id: String, transport: Arc<dyn HostTransport>) -> Self {
         Self {
             stream_id: Some(stream_id),
+            transport,
+            notify_remote_cancel: true,
         }
     }
 
-    /// 解除回滚守卫（RPC 成功启动流后调用）。
+    /// 解除回滚守卫（RPC 成功启动流并移交给 `ModelChatStream` 后调用）。
     fn disarm(&mut self) {
         self.stream_id = None;
+        self.notify_remote_cancel = false;
+    }
+
+    /// 标记 RPC 已明确失败返回：仅在 Drop 时注销本地表，不发送多余的远端取消请求。
+    fn mark_rpc_failed(&mut self) {
+        self.notify_remote_cancel = false;
     }
 }
 
@@ -200,6 +211,22 @@ impl Drop for ModelStreamRegGuard {
     fn drop(&mut self) {
         if let Some(id) = self.stream_id.take() {
             events::unregister_model_stream(&id);
+            if self.notify_remote_cancel {
+                if let Ok(params) = to_raw(&ModelStreamCancelParams { stream_id: id }) {
+                    let transport = Arc::clone(&self.transport);
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = transport
+                                .send_request(
+                                    host::MODEL_STREAM_CANCEL,
+                                    Some(params),
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -707,14 +734,19 @@ impl HostProxy {
         );
         let (tx, rx) = mpsc::unbounded_channel();
         events::register_model_stream(stream_id.clone(), tx);
-        let mut guard = ModelStreamRegGuard::new(stream_id.clone());
+        let mut guard = ModelStreamRegGuard::new(stream_id.clone(), Arc::clone(&self.transport));
 
         let params = ModelStreamChatParams {
             stream_id: stream_id.clone(),
             request: req,
         };
-        self.send_request(host::MODEL_STREAM_CHAT, Some(&params))
-            .await?;
+        if let Err(err) = self
+            .send_request(host::MODEL_STREAM_CHAT, Some(&params))
+            .await
+        {
+            guard.mark_rpc_failed();
+            return Err(err);
+        }
         guard.disarm();
 
         Ok(ModelChatStream {
@@ -1869,6 +1901,8 @@ mod tests {
 
         struct StreamTestTransport {
             fail_next_stream: AtomicBool,
+            stall_next_stream: AtomicBool,
+            stalled_started: Arc<tokio::sync::Notify>,
             cancelled: Mutex<Vec<String>>,
             cancel_notify: Arc<tokio::sync::Notify>,
             emit_early_delta: AtomicBool,
@@ -1908,6 +1942,10 @@ mod tests {
                         if self.fail_next_stream.swap(false, Ordering::SeqCst) {
                             return Err(HostError::QuotaExceeded("too many streams".into()));
                         }
+                        if self.stall_next_stream.swap(false, Ordering::SeqCst) {
+                            self.stalled_started.notify_waiters();
+                            std::future::pending::<()>().await;
+                        }
                         if self.emit_early_delta.swap(false, Ordering::SeqCst) {
                             // 模拟宿主在返回 RPC 响应前即抢先推送首片 Delta，校验先登记后发 RPC 不丢首片
                             let ev = to_raw(&ModelStreamChunkEvent {
@@ -1935,6 +1973,8 @@ mod tests {
 
         let transport = Arc::new(StreamTestTransport {
             fail_next_stream: AtomicBool::new(false),
+            stall_next_stream: AtomicBool::new(false),
+            stalled_started: Arc::new(tokio::sync::Notify::new()),
             cancelled: Mutex::new(Vec::new()),
             cancel_notify: Arc::new(tokio::sync::Notify::new()),
             emit_early_delta: AtomicBool::new(true),
@@ -2024,12 +2064,17 @@ mod tests {
         assert!(!events::has_model_stream(&sid_cancel));
         assert!(transport.cancelled.lock().unwrap().contains(&sid_cancel));
 
-        // 5. RPC 启动失败自动回滚本地注册表
+        // 5. RPC 启动失败自动回滚本地注册表且不发多余 stream_cancel
+        let cancels_before_fail = transport.cancelled.lock().unwrap().len();
         transport.fail_next_stream.store(true, Ordering::SeqCst);
         let before_count = events::model_stream_count();
         let err = proxy.model_stream_chat(make_req()).await.unwrap_err();
         assert!(matches!(err, HostError::QuotaExceeded(_)));
         assert_eq!(events::model_stream_count(), before_count);
+        assert_eq!(
+            transport.cancelled.lock().unwrap().len(),
+            cancels_before_fail
+        );
 
         // 6. 未终结直接 drop 触发尽力取消
         let s_drop = proxy
@@ -2044,6 +2089,27 @@ mod tests {
             .await
             .expect("未终结 drop 应尽力发送 host/model.stream_cancel");
         assert!(transport.cancelled.lock().unwrap().contains(&sid_drop));
+
+        // 7. model_stream_chat Future 在等待 RPC 返回途中被取消时，应注销本地表并尽力发送 stream_cancel
+        let cancels_before_abort = transport.cancelled.lock().unwrap().len();
+        let count_before_abort = events::model_stream_count();
+        transport.stall_next_stream.store(true, Ordering::SeqCst);
+        let wait_started = transport.stalled_started.notified();
+        let wait_abort_cancel = transport.cancel_notify.notified();
+        let mut inflight = Box::pin(proxy.model_stream_chat(make_req()));
+        tokio::select! {
+            _ = &mut inflight => panic!("stalled stream should not resolve"),
+            _ = wait_started => {}
+        }
+        drop(inflight);
+        assert_eq!(events::model_stream_count(), count_before_abort);
+        tokio::time::timeout(Duration::from_secs(2), wait_abort_cancel)
+            .await
+            .expect("Future 中途取消应尽力发送 host/model.stream_cancel");
+        assert_eq!(
+            transport.cancelled.lock().unwrap().len(),
+            cancels_before_abort + 1
+        );
     }
 
     #[tokio::test]
