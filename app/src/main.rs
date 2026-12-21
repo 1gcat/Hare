@@ -18,7 +18,7 @@ mod tray;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::base::Root;
 use gpui_kit::component::TitleBar;
@@ -29,7 +29,7 @@ use gpui_kit::{
 };
 use hare_core::core::host::Host as _;
 use hare_core::kernel::{self, KernelOptions, KernelPaths};
-use hare_core::logging::{init_logging, log_application_start};
+use hare_core::logging::{init_logging, LoggingGuard};
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
 #[cfg(target_os = "linux")]
@@ -55,34 +55,17 @@ use crate::shell::PluginUiHost;
 const APP_ID: &str = "com.hare.app";
 
 fn main() {
+    // 持有日志后台线程守卫至事件循环退出，避免闭包返回时提前关闭非阻塞日志线程。
+    let log_guard_slot: Arc<Mutex<Option<LoggingGuard>>> = Arc::new(Mutex::new(None));
+    let log_guard_for_run = log_guard_slot.clone();
+
     // Wayland 隐藏会 remove_window；Explicit 避免双窗都销毁后自动退出。
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::Explicit)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             settings::register_keybindings(cx);
-
-            #[cfg(windows)]
-            let path_resolver = Arc::new(WindowsPathResolver::new());
-            #[cfg(target_os = "linux")]
-            let path_resolver = Arc::new(LinuxPathResolver::new());
-            let log_dir = path_resolver
-                .resolve_path(KnownPath::AppLogDir)
-                .expect("无法解析日志目录");
-            #[cfg(windows)]
-            let system_info = WindowsSystemInfoProvider::new();
-            #[cfg(target_os = "linux")]
-            let system_info = LinuxSystemInfoProvider::new();
-            let os_version = system_info.os_version();
-            let _log_guard = init_logging(&log_dir, None, os_version.as_deref());
-            log_application_start();
-
-            #[cfg(windows)]
-            {
-                let _com_guard = unsafe { ComGuard::init() };
-                std::mem::forget(_com_guard);
-            }
 
             let state = Arc::new(AppState::new());
             let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -111,6 +94,29 @@ fn main() {
             );
             if status == SingleInstanceStatus::Secondary {
                 std::process::exit(0);
+            }
+
+            #[cfg(windows)]
+            let path_resolver = Arc::new(WindowsPathResolver::new());
+            #[cfg(target_os = "linux")]
+            let path_resolver = Arc::new(LinuxPathResolver::new());
+            let log_dir = path_resolver
+                .resolve_path(KnownPath::AppLogDir)
+                .expect("无法解析日志目录");
+            #[cfg(windows)]
+            let system_info = WindowsSystemInfoProvider::new();
+            #[cfg(target_os = "linux")]
+            let system_info = LinuxSystemInfoProvider::new();
+            let os_version = system_info.os_version();
+            let log_guard = init_logging(&log_dir, None, os_version.as_deref());
+            if let Ok(mut slot) = log_guard_for_run.lock() {
+                *slot = Some(log_guard);
+            }
+
+            #[cfg(windows)]
+            {
+                let _com_guard = unsafe { ComGuard::init() };
+                std::mem::forget(_com_guard);
             }
 
             if let Ok(exe) = std::env::current_exe() {

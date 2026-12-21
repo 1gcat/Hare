@@ -665,7 +665,7 @@ impl SearchView {
             tr(&self.state, "search.paramHint")
         };
         div()
-            .id("params-scroll")
+            .id(format!("params-scroll-{}", params.candidate_id))
             .flex()
             .flex_col()
             .flex_1()
@@ -857,7 +857,11 @@ impl SearchView {
             })
             .child(
                 div()
-                    .id("panel-body")
+                    .id(format!(
+                        "panel-body:{}:{}",
+                        panel.plugin_id.as_deref().unwrap_or(""),
+                        panel.panel_type
+                    ))
                     .flex_1()
                     .min_h_0()
                     .px(px(16.0))

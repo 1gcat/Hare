@@ -954,6 +954,8 @@ pub(crate) async fn force_kill_process(pid: u32) {
 
 /// 插件 stderr 单日志文件轮转上限（10 MiB）。
 const MAX_LOG_SIZE: u64 = 10 * 1024 * 1024;
+/// 插件 stderr 缓冲区空闲合并刷盘延迟（200ms 无新输出时刷盘，兼顾批量吞吐与实时可见性）。
+const STDERR_FLUSH_IDLE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// 插件 stderr 持久化原字节日志写入器。
 ///
@@ -971,6 +973,8 @@ struct StderrLogWriter {
     writer: Option<tokio::io::BufWriter<tokio::fs::File>>,
     /// 当前日志文件累计字节数。
     written_bytes: u64,
+    /// 缓冲区中是否存在尚未显式刷盘的字节。
+    dirty: bool,
 }
 
 impl StderrLogWriter {
@@ -983,7 +987,13 @@ impl StderrLogWriter {
             max_bytes: max_bytes.max(1),
             writer: None,
             written_bytes: 0,
+            dirty: false,
         }
+    }
+
+    /// 返回当前缓冲中是否存在待刷盘字节。
+    fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     /// 以追加模式打开目标日志文件并初始化累计字节数。
@@ -1039,11 +1049,12 @@ impl StderrLogWriter {
         };
 
         self.written_bytes = 0;
+        self.dirty = false;
         self.writer = Some(tokio::io::BufWriter::new(file));
         Ok(())
     }
 
-    /// 写入一块原始 stderr 字节并刷新，累计达到上限时执行轮转。
+    /// 写入一块原始 stderr 字节到缓冲（由调用方在空闲/轮转/EOF 时合并刷盘），累计达到上限时执行轮转。
     async fn write_chunk(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         use tokio::io::AsyncWriteExt;
 
@@ -1059,8 +1070,8 @@ impl StderrLogWriter {
 
         if let Some(ref mut writer) = self.writer {
             writer.write_all(bytes).await?;
-            writer.flush().await?;
             self.written_bytes = self.written_bytes.saturating_add(bytes.len() as u64);
+            self.dirty = true;
         }
 
         if self.written_bytes >= self.max_bytes {
@@ -1069,17 +1080,20 @@ impl StderrLogWriter {
         Ok(())
     }
 
-    /// 在 stderr 流结束前刷新缓冲中的残留字节。
+    /// 刷新缓冲中的残留字节并清除脏标记。
     async fn flush(&mut self) {
         use tokio::io::AsyncWriteExt;
         if let Some(ref mut writer) = self.writer {
             let _ = writer.flush().await;
         }
+        self.dirty = false;
     }
 }
 
 /// 持续从插件 stderr 读取原始字节并写入持久化日志（读到 EOF 或读错时退出）。
 ///
+/// 突发连续输出时由 `BufWriter` 批量合批写入，无新输出超过 `STDERR_FLUSH_IDLE_TIMEOUT`
+/// 或流结束时统一刷盘，避免每小块触发一次 `spawn_blocking` flush。
 /// 参数：`reader` - 子进程 stderr 异步读取端；`log_path` - 目标日志路径；
 ///       `max_bytes` - 轮转字节上限；`plugin_id` - 插件 ID（仅用于调试日志）。
 async fn pump_stderr_to_log<R: tokio::io::AsyncRead + Unpin>(
@@ -1091,7 +1105,23 @@ async fn pump_stderr_to_log<R: tokio::io::AsyncRead + Unpin>(
     let mut writer = StderrLogWriter::new(log_path, max_bytes);
     let mut buf = [0u8; 4096];
     loop {
-        match tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+        let read_res = if writer.is_dirty() {
+            match tokio::time::timeout(
+                STDERR_FLUSH_IDLE_TIMEOUT,
+                tokio::io::AsyncReadExt::read(&mut reader, &mut buf),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    writer.flush().await;
+                    continue;
+                }
+            }
+        } else {
+            tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await
+        };
+        match read_res {
             Ok(0) => break,
             Ok(n) => {
                 if let Err(e) = writer.write_chunk(&buf[..n]).await {
@@ -1420,6 +1450,40 @@ mod tests {
         writer.write_chunk(b"fresh-line\n").await.unwrap();
         writer.flush().await;
         assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "fresh-line\n");
+    }
+
+    /// 验证 `pump_stderr_to_log` 在管道未关闭时经空闲合并窗口自动刷盘，确保实时日志可见。
+    #[tokio::test]
+    async fn pump_stderr_flushes_buffered_output_after_idle_window_without_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("com.example.idle-flush.log");
+        let (mut tx, rx) = duplex(256);
+        let log_clone = log_path.clone();
+        let pump = tokio::spawn(async move {
+            super::pump_stderr_to_log(rx, log_clone, 4096, "com.example.idle-flush").await;
+        });
+
+        tx.write_all(b"line-1\n").await.unwrap();
+        tx.write_all(b"line-2\n").await.unwrap();
+        tx.flush().await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if std::fs::read_to_string(&log_path).ok().as_deref() == Some("line-1\nline-2\n") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "空闲刷盘窗口后日志应已落盘，当前内容={:?}",
+                std::fs::read_to_string(&log_path).ok()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        drop(tx);
+        pump.await.unwrap();
     }
 
     /// Windows 锁冲突降级测试：当其他句柄未允许 DELETE 共享导致 rename 失败时，降级原地截断并继续写入。

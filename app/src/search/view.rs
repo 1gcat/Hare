@@ -782,6 +782,11 @@ impl SearchView {
             && !(self.query.is_empty() && !self.home_enabled && self.results.is_empty())
     }
 
+    /// 重置候选列表滚动状态，同步清零滚动偏移与可能越界滞留的待滚动子项请求。
+    pub(super) fn reset_results_scroll(&mut self) {
+        self.scroll = ScrollHandle::new();
+    }
+
     /// 按内容计算窗口高度并下发尺寸。
     /// Linux Client CSD 阴影边需外扩，否则矮窗内容区会被压扁。
     pub(super) fn resize(&mut self, window: &mut Window) {

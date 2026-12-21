@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 use super::super::inspector::RoutedQueryRecord;
 use super::super::intent_arbiter::{arbitrate_results, ArbitratedEntry, SearchConfidence};
@@ -205,7 +205,7 @@ impl SessionDispatcher {
         if gate.is_current() {
             return false;
         }
-        info!(
+        debug!(
             query_revision = gate.revision(),
             latest_query_revision = self.query_revision.load(Ordering::Relaxed),
             site = "route",
@@ -532,7 +532,7 @@ impl SessionDispatcher {
     /// 返回 `Err(PluginError)` 表示插件匹配成功但处理失败（不落入默认搜索）。
     /// 本函数不产生会话副作用：投影写入由 `apply_session_projection`（仅 UI 入口调用）
     /// 承担，CLI/面板入口在结构上不具备改写会话的能力。
-    #[tracing::instrument(skip(self, query), fields(trace_id = %trace_id, query_revision, owner))]
+    #[tracing::instrument(level = "debug", skip(self, query), fields(trace_id = %trace_id, query_revision, owner))]
     async fn evaluate_query(
         &self,
         trace_id: &str,
@@ -544,14 +544,16 @@ impl SessionDispatcher {
         if let Some(gate) = gate {
             tracing::Span::current().record("query_revision", gate.revision());
         }
-        let (query_len, query_preview) = Self::log_query_preview(&query.raw_query);
-        info!(
-            query_revision = gate.map(|g| g.revision()).unwrap_or(0),
-            raw_query_len = query_len,
-            raw_query_preview = %query_preview,
-            confirm = query.confirm,
-            "查询开始"
-        );
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let (query_len, query_preview) = Self::log_query_preview(&query.raw_query);
+            debug!(
+                query_revision = gate.map(|g| g.revision()).unwrap_or(0),
+                raw_query_len = query_len,
+                raw_query_preview = %query_preview,
+                confirm = query.confirm,
+                "查询开始"
+            );
+        }
 
         let mut ctx = PluginContext::new(trace_id);
         // query_id = 查询追踪标识。
@@ -633,7 +635,7 @@ impl SessionDispatcher {
                         });
                     }
                     self.apply_action_hotkey_overrides(Some(&plugin_id), &mut response);
-                    info!(
+                    debug!(
                         query_revision = gate.map(|g| g.revision()).unwrap_or(0),
                         target = %plugin_id,
                         "路由命中插件"

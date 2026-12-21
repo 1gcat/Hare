@@ -327,7 +327,7 @@ impl SearchView {
         }
         self.selected = (self.selected + 1) % self.results.len();
         self.selected_action = 0;
-        self.scroll.scroll_to_item(self.selected);
+        self.scroll_selected_into_view();
         cx.notify();
     }
 
@@ -338,8 +338,21 @@ impl SearchView {
         }
         self.selected = (self.selected + self.results.len() - 1) % self.results.len();
         self.selected_action = 0;
-        self.scroll.scroll_to_item(self.selected);
+        self.scroll_selected_into_view();
         cx.notify();
+    }
+
+    /// 将当前选中候选滚动至可见区域；首项与末项对齐容器真顶/真底以完整保留 6px 上下内边距。
+    fn scroll_selected_into_view(&mut self) {
+        if self.selected == 0 {
+            self.reset_results_scroll();
+        } else if self.selected + 1 == self.results.len() {
+            // 先覆盖并消费可能滞留的 active_item，再对齐容器底部保留底部内边距。
+            self.scroll.scroll_to_item(self.selected);
+            self.scroll.scroll_to_bottom();
+        } else {
+            self.scroll.scroll_to_item(self.selected);
+        }
     }
 
     /// 循环切换选中项的动作。
@@ -1409,6 +1422,7 @@ mod tests {
         use crate::host::GpuiHost;
         use crate::search::model::{Mode, QueryOutcome, SearchItem};
         use crate::search::view::SearchView;
+        use crate::theme::apply_global_theme;
 
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let dir = std::env::temp_dir().join(format!(
@@ -1467,7 +1481,7 @@ mod tests {
         cx.update(move |cx| {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
-            crate::theme::apply_global_theme(&state_init, &host_init, cx);
+            apply_global_theme(&state_init, &host_init, cx);
         });
 
         let open_task = cx.update(|cx| {
@@ -1628,6 +1642,282 @@ mod tests {
                 "填写参数后红色无效标记应自动清除"
             );
         });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn results_scroll_resets_to_true_top_across_queries_reset_and_wraparound(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{
+            point, px, size, AppContext as _, Bounds, Point, WindowBounds, WindowOptions,
+        };
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::storage::storage_service::StorageService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::host::GpuiHost;
+        use crate::search::model::{Mode, QueryOutcome, SearchItem};
+        use crate::search::view::SearchView;
+        use crate::theme::apply_global_theme;
+
+        fn make_items(prefix: &str, count: usize) -> Vec<SearchItem> {
+            (0..count)
+                .map(|i| SearchItem {
+                    id: (i + 1) as u64,
+                    title: format!("{prefix}-{i}"),
+                    subtitle: format!("subtitle-{i}"),
+                    icon: None,
+                    actions: Vec::new(),
+                    target_type: "Command".into(),
+                    user_arg_count: 0,
+                    source_badge: None,
+                    plugin_trigger: None,
+                })
+                .collect()
+        }
+
+        fn make_outcome(results: Vec<SearchItem>) -> QueryOutcome {
+            QueryOutcome {
+                generation: 1,
+                candidate_generation: 1,
+                mode: Mode::Search,
+                results,
+                inline: None,
+                panel: None,
+                pending_icons: Vec::new(),
+                owner_plugin_id: None,
+                list_interaction: None,
+                list_input_match: None,
+                refresh_on_hotkey_change: false,
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-search-scroll-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService) as Arc<dyn StorageService>)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build HostApi"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+
+        cx.executor().allow_parking();
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(680.), px(420.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| SearchView::new(state.clone(), host.clone(), None, window, cx))
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open search window");
+
+        cx.update_window(window, |_, window, cx| {
+            // 1. 加载 20 条可滚动结果，向下滚至中下部，再应用新的 20 条结果：必须回到真顶 y == 0。
+            view.update(cx, |search, cx| {
+                search.query = "a".into();
+                let seq = search.query_seq;
+                search.apply_query_result(seq, Ok(make_outcome(make_items("a", 20))), window, cx);
+            });
+            window.render_frame(cx);
+
+            view.update(cx, |search, cx| {
+                assert!(
+                    search.scroll.max_offset().y > px(0.),
+                    "20 条候选结果必须产生可滚动溢出"
+                );
+                search.scroll.set_offset(point(px(0.), px(-240.)));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |search, _| {
+                assert!(
+                    search.scroll.offset().y < px(-100.),
+                    "预期列表已向下滚动，实际 offset.y = {:?}",
+                    search.scroll.offset().y
+                );
+            });
+
+            view.update(cx, |search, cx| {
+                search.query = "ab".into();
+                let seq = search.query_seq;
+                search.apply_query_result(seq, Ok(make_outcome(make_items("ab", 20))), window, cx);
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |search, _| {
+                assert_eq!(search.selected, 0);
+                assert_eq!(
+                    search.scroll.offset().y,
+                    px(0.),
+                    "切换为新溢出结果集后候选列表必须置顶"
+                );
+            });
+
+            // 2. 向下滚动后 reset_local（卸载 results-scroll）再加载新溢出结果集：不得沿用旧偏移。
+            view.update(cx, |search, cx| {
+                search.scroll.set_offset(point(px(0.), px(-240.)));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            view.update(cx, |search, cx| {
+                search.reset_local(window, cx);
+            });
+            window.render_frame(cx);
+            view.update(cx, |search, cx| {
+                search.query = "reopen".into();
+                let seq = search.query_seq;
+                search.apply_query_result(
+                    seq,
+                    Ok(make_outcome(make_items("reopen", 20))),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |search, _| {
+                assert_eq!(
+                    search.scroll.offset().y,
+                    px(0.),
+                    "reset_local 后重新加载溢出结果集必须置顶"
+                );
+            });
+
+            // 3. 键盘选到末项（滚动到底部）后按 Down 循环回到首项 0：必须回到真顶 y == 0（无 -6px 偏差）。
+            view.update(cx, |search, cx| {
+                search.select_prev(cx);
+                assert_eq!(search.selected, 19);
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |search, _| {
+                let max_y = search.scroll.max_offset().y;
+                assert_eq!(
+                    search.scroll.offset().y,
+                    -max_y,
+                    "选中末项应完整滚动到底部（含底部内边距）"
+                );
+            });
+            view.update(cx, |search, cx| {
+                search.select_next(cx);
+                assert_eq!(search.selected, 0);
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |search, _| {
+                assert_eq!(
+                    search.scroll.offset().y,
+                    px(0.),
+                    "循环回到首项后必须回到真顶 0px，不得残留 -6px 内边距偏差"
+                );
+            });
+
+            // 4. 挂起一个大索引 scroll_to_item(15)，随后切换短列表再切换长列表：不得滞后跳转到第 15 项。
+            view.update(cx, |search, cx| {
+                search.scroll.scroll_to_item(15);
+                let seq = search.query_seq;
+                search.apply_query_result(
+                    seq,
+                    Ok(make_outcome(make_items("short", 3))),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            view.update(cx, |search, cx| {
+                let seq = search.query_seq;
+                search.apply_query_result(
+                    seq,
+                    Ok(make_outcome(make_items("long", 20))),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |search, _| {
+                assert_eq!(
+                    search.scroll.offset().y,
+                    px(0.),
+                    "旧列表的越界 active_item 不得滞留并污染新长列表"
+                );
+            });
+        })
+        .expect("exercise search results scroll reset");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

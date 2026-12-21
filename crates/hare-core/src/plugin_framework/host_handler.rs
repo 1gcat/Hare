@@ -6,6 +6,7 @@ use crate::core::host::Host;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Weak};
@@ -56,6 +57,12 @@ const MAX_SUBSCRIPTIONS_PER_FAMILY: usize = 16;
 const NOTIFY_BURST_CAPACITY: u32 = 3;
 /// 桌面通知令牌补充周期（每 5 秒补充 1 条）。
 const NOTIFY_REFILL_INTERVAL: Duration = Duration::from_secs(5);
+/// 插件 `host/log` 令牌桶突发容量（短时间内最多连续写入 30 条）。
+const LOG_BURST_CAPACITY: u32 = 30;
+/// 插件 `host/log` 令牌补充周期（每 200ms 补充 1 条，持续速率 5 条/秒）。
+const LOG_REFILL_INTERVAL: Duration = Duration::from_millis(200);
+/// 插件 `host/log` 单条消息写入宿主主日志的最大字节数（4 KiB，超出按 UTF-8 边界截断）。
+const MAX_PLUGIN_LOG_MESSAGE_BYTES: usize = 4 * 1024;
 /// 单插件并发 `host/model.*` 调用许可上限。
 const MAX_CONCURRENT_MODEL_CALLS: usize = 4;
 
@@ -195,41 +202,50 @@ impl Drop for TimerReservationGuard<'_> {
     }
 }
 
-/// 桌面通知速率限制令牌桶（仅限本文件 `host_handler.rs` 内使用）。
+/// 通用固定速率令牌桶（仅限本文件 `host_handler.rs` 内使用）。
 ///
-/// 限制单插件桌面通知突发 ≤ 3 条、持续 ≤ 1 条 / 5 秒；
-/// 通过短同步 `Mutex` 提供内部可变性，仅在 `host/notify` 入口判定时短暂加锁，绝不跨 `.await` 持有。
-struct NotifyBucket {
-    /// 当前可用令牌数（范围 `0..=NOTIFY_BURST_CAPACITY`）。
+/// 复用于 `host/notify`（突发 3 条、持续 1 条 / 5 秒）与 `host/log`（突发 30 条、持续 5 条 / 秒）；
+/// 由外层短同步 `Mutex` 提供内部可变性，绝不跨 `.await` 持有。
+struct TokenBucket {
+    /// 令牌桶突发上限（至少 1）。
+    capacity: u32,
+    /// 补充 1 个令牌的时间周期（非零）。
+    refill_interval: Duration,
+    /// 当前可用令牌数（范围 `0..=capacity`）。
     tokens: u32,
-    /// 上次令牌更新基准时刻；从满桶首次扣减时重置为当前时刻以精确按 5 秒周期补充。
+    /// 上次令牌更新基准时刻；从满桶首次扣减时重置为当前时刻以精确按周期补充。
     last_refill: Instant,
 }
 
-impl NotifyBucket {
-    /// 创建满桶状态（初始允许突发 3 条）。
-    fn new() -> Self {
+impl TokenBucket {
+    /// 在指定基准时刻创建满桶状态。
+    fn with_start(capacity: u32, refill_interval: Duration, now: Instant) -> Self {
+        let capacity = capacity.max(1);
         Self {
-            tokens: NOTIFY_BURST_CAPACITY,
-            last_refill: Instant::now(),
+            capacity,
+            refill_interval: refill_interval.max(Duration::from_nanos(1)),
+            tokens: capacity,
+            last_refill: now,
         }
     }
 
-    /// 尝试消耗 1 个通知令牌；按 `now` 计算补充后无可用令牌时返回 `false`。
+    /// 以当前时刻创建满桶状态。
+    fn new(capacity: u32, refill_interval: Duration) -> Self {
+        Self::with_start(capacity, refill_interval, Instant::now())
+    }
+
+    /// 尝试消耗 1 个令牌；按 `now` 计算补充后无可用令牌时返回 `false`。
     fn try_acquire(&mut self, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.last_refill);
-        let interval_ns = NOTIFY_REFILL_INTERVAL.as_nanos();
+        let interval_ns = self.refill_interval.as_nanos();
         let gained_u128 = elapsed.as_nanos() / interval_ns;
         if gained_u128 > 0 {
-            let capped = gained_u128.min(NOTIFY_BURST_CAPACITY as u128) as u32;
-            self.tokens = self
-                .tokens
-                .saturating_add(capped)
-                .min(NOTIFY_BURST_CAPACITY);
-            if self.tokens == NOTIFY_BURST_CAPACITY {
+            let capped = gained_u128.min(self.capacity as u128) as u32;
+            self.tokens = self.tokens.saturating_add(capped).min(self.capacity);
+            if self.tokens == self.capacity {
                 self.last_refill = now;
             } else if let Ok(gained_u32) = u32::try_from(gained_u128) {
-                self.last_refill += NOTIFY_REFILL_INTERVAL.saturating_mul(gained_u32);
+                self.last_refill += self.refill_interval.saturating_mul(gained_u32);
             } else {
                 self.last_refill = now;
             }
@@ -237,13 +253,68 @@ impl NotifyBucket {
         if self.tokens == 0 {
             return false;
         }
-        if self.tokens == NOTIFY_BURST_CAPACITY {
-            // 从满桶首次扣减时重置计时起点，保证此后每 5 秒精确补充 1 条。
+        if self.tokens == self.capacity {
+            // 从满桶首次扣减时重置计时起点，保证此后严格按周期补充。
             self.last_refill = now;
         }
         self.tokens -= 1;
         true
     }
+}
+
+/// 插件 `host/log` 速率限制与超频抑制计数器（仅限本文件 `host_handler.rs` 内使用）。
+///
+/// 防止异常第三方插件通过 `host/log` 无限刷爆宿主主日志；被抑制期间累计丢弃条数，
+/// 恢复放行时一次性返回并清零，由调用方追加汇总告警。
+struct LogRateLimiter {
+    /// 底层速率令牌桶。
+    bucket: TokenBucket,
+    /// 自上次成功放行以来因超频被静默抑制的日志条数。
+    suppressed: u64,
+}
+
+impl LogRateLimiter {
+    /// 创建默认配置（突发 30 条、持续 5 条/秒）的日志限流器。
+    fn new() -> Self {
+        Self::with_start(LOG_BURST_CAPACITY, LOG_REFILL_INTERVAL, Instant::now())
+    }
+
+    /// 在指定基准时刻创建日志限流器（供 `new` 与单元测试使用）。
+    fn with_start(capacity: u32, refill_interval: Duration, now: Instant) -> Self {
+        Self {
+            bucket: TokenBucket::with_start(capacity, refill_interval, now),
+            suppressed: 0,
+        }
+    }
+
+    /// 尝试放行一条日志；允许时返回 `Some(期间累计抑制条数)` 并清零计数，超频时累加抑制计数并返回 `None`。
+    fn acquire(&mut self, now: Instant) -> Option<u64> {
+        if self.bucket.try_acquire(now) {
+            Some(std::mem::take(&mut self.suppressed))
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
+
+/// 按 UTF-8 安全字符边界截断过长的插件日志文本；未超限时零拷贝返回借用切片。
+///
+/// 参数：`message` - 插件上报的原始日志消息；`max_bytes` - 允许保留的最大原文字节数。
+/// 返回：未超限时返回 `Cow::Borrowed(message)`，超限时返回截断并附带原长度标记的 `Cow::Owned`。
+fn truncate_plugin_log_message(message: &str, max_bytes: usize) -> Cow<'_, str> {
+    if message.len() <= max_bytes {
+        return Cow::Borrowed(message);
+    }
+    let mut end = max_bytes.min(message.len());
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(format!(
+        "{}…[已截断，原长 {} 字节]",
+        &message[..end],
+        message.len()
+    ))
 }
 
 /// 跨进程模型流清理守卫（仅限本文件 `host_handler.rs` 内使用）。
@@ -331,7 +402,9 @@ pub(crate) struct PluginHostCallHandler {
     /// 事件推送通道、代际号、订阅登记表与定时器配额的联合状态锁（使用 `Arc` 以便一次性定时器回调弱引用清理，绝不跨 `.await` 持有）。
     sink_state: Arc<Mutex<SinkState>>,
     /// 桌面通知令牌桶（使用 `Mutex` 串行化令牌扣减与补充，绝不跨 `.await` 持有）。
-    notify_bucket: Mutex<NotifyBucket>,
+    notify_bucket: Mutex<TokenBucket>,
+    /// 插件 `host/log` 限流与抑制状态锁（仅在日志入口短暂加锁，绝不跨 `.await` 持有）。
+    log_limiter: Mutex<LogRateLimiter>,
     /// 单插件并发 `host/model.*` 调用信号量（容量 4，使用 `try_acquire_owned` 即时限流）。
     model_semaphore: Arc<tokio::sync::Semaphore>,
 }
@@ -366,7 +439,11 @@ impl PluginHostCallHandler {
             granted_permissions,
             snapshot_provider,
             sink_state: Arc::new(Mutex::new(SinkState::default())),
-            notify_bucket: Mutex::new(NotifyBucket::new()),
+            notify_bucket: Mutex::new(TokenBucket::new(
+                NOTIFY_BURST_CAPACITY,
+                NOTIFY_REFILL_INTERVAL,
+            )),
+            log_limiter: Mutex::new(LogRateLimiter::new()),
             model_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MODEL_CALLS)),
         }
     }
@@ -565,11 +642,22 @@ impl HostCallHandler for PluginHostCallHandler {
             host::LOG => {
                 let p: LogParams = parse_raw(params_ref)
                     .map_err(|e| JsonRpcError::new(codes::INVALID_PARAMS, e.to_string()))?;
+                let Some(suppressed) = self.log_limiter.lock().acquire(Instant::now()) else {
+                    return Ok(None);
+                };
+                if suppressed > 0 {
+                    tracing::warn!(
+                        "[plugin {}] 已抑制 {} 条超频日志",
+                        self.plugin_id,
+                        suppressed
+                    );
+                }
+                let message = truncate_plugin_log_message(&p.message, MAX_PLUGIN_LOG_MESSAGE_BYTES);
                 match p.level.as_str() {
-                    "error" => tracing::error!("[plugin {}] {}", self.plugin_id, p.message),
-                    "warn" => tracing::warn!("[plugin {}] {}", self.plugin_id, p.message),
-                    "debug" => tracing::debug!("[plugin {}] {}", self.plugin_id, p.message),
-                    _ => tracing::info!("[plugin {}] {}", self.plugin_id, p.message),
+                    "error" => tracing::error!("[plugin {}] {}", self.plugin_id, message),
+                    "warn" => tracing::warn!("[plugin {}] {}", self.plugin_id, message),
+                    "debug" => tracing::debug!("[plugin {}] {}", self.plugin_id, message),
+                    _ => tracing::info!("[plugin {}] {}", self.plugin_id, message),
                 }
                 Ok(None)
             }
@@ -2651,10 +2739,7 @@ mod tests {
     #[test]
     fn notify_bucket_refills_one_per_five_seconds_and_caps_at_burst_three() {
         let t0 = Instant::now();
-        let mut bucket = NotifyBucket {
-            tokens: NOTIFY_BURST_CAPACITY,
-            last_refill: t0,
-        };
+        let mut bucket = TokenBucket::with_start(NOTIFY_BURST_CAPACITY, NOTIFY_REFILL_INTERVAL, t0);
 
         assert!(bucket.try_acquire(t0));
         assert!(bucket.try_acquire(t0 + Duration::from_millis(10)));
@@ -2671,6 +2756,35 @@ mod tests {
         assert!(bucket.try_acquire(t_idle));
         assert!(bucket.try_acquire(t_idle));
         assert!(!bucket.try_acquire(t_idle));
+    }
+
+    #[test]
+    fn log_rate_limiter_suppresses_burst_overflow_and_truncates_utf8_safely() {
+        let t0 = Instant::now();
+        let mut limiter = LogRateLimiter::with_start(LOG_BURST_CAPACITY, LOG_REFILL_INTERVAL, t0);
+
+        // 突发 30 条全部放行，无抑制计数。
+        for _ in 0..LOG_BURST_CAPACITY {
+            assert_eq!(limiter.acquire(t0), Some(0));
+        }
+        // 超出突发上限后连续 5 条被抑制。
+        for _ in 0..5 {
+            assert_eq!(limiter.acquire(t0 + Duration::from_millis(50)), None);
+        }
+        // 满 200ms 补充 1 枚令牌后放行并一次性上报累计抑制 5 条，随后计数清零。
+        assert_eq!(limiter.acquire(t0 + Duration::from_millis(200)), Some(5));
+        assert_eq!(limiter.acquire(t0 + Duration::from_millis(400)), Some(0));
+
+        // 未超限零拷贝返回借用切片。
+        let short = truncate_plugin_log_message("短日志", 16);
+        assert!(matches!(short, Cow::Borrowed("短日志")));
+
+        // 多字节中文在非字符边界截断时安全回退到合法 UTF-8 边界。
+        let long = "汉".repeat(2000); // 6000 字节 > 4 KiB
+        let truncated = truncate_plugin_log_message(&long, MAX_PLUGIN_LOG_MESSAGE_BYTES);
+        assert!(matches!(truncated, Cow::Owned(_)));
+        assert!(truncated.contains("[已截断，原长 6000 字节]"));
+        assert!(truncated.starts_with(&"汉".repeat(MAX_PLUGIN_LOG_MESSAGE_BYTES / 3)));
     }
 
     #[tokio::test]

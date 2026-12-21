@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::mem;
 use std::path::Path;
 use std::time::Duration;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use url::Url;
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::Graphics::Gdi::{
@@ -251,7 +251,7 @@ impl WindowsIconExtractor {
                 use rand::{rng, RngExt};
                 let delay_ms = rng().random_range(50..=250);
                 tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                info!(
+                debug!(
                     "Retrying largest icon extraction for ICO file: {} (attempt {}/{})",
                     file_path,
                     attempt + 1,
@@ -330,7 +330,7 @@ impl WindowsIconExtractor {
                 use rand::{rng, RngExt};
                 let delay_ms = rng().random_range(50..=250);
                 tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                info!(
+                debug!(
                     "Retrying icon extraction for: {} (attempt {}/{})",
                     file_path,
                     attempt + 1,
@@ -454,7 +454,7 @@ impl WindowsIconExtractor {
                 use rand::{rng, RngExt};
                 let delay_ms = rng().random_range(50..=250);
                 tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                info!(
+                debug!(
                     "Retrying icon extraction by index for: {} (attempt {}/{})",
                     file_path,
                     attempt + 1,
@@ -739,7 +739,7 @@ impl WindowsIconExtractor {
                 Ok(data) => match ImageUtils::convert_image_to_png(data).await {
                     Ok(png_data) => {
                         if index > 0 {
-                            info!(
+                            debug!(
                                 "Successfully fetched favicon from fallback URL: {}",
                                 candidate_url
                             );
@@ -864,7 +864,7 @@ impl WindowsIconExtractor {
                         other => other,
                     })
             {
-                info!(
+                debug!(
                     "Selected best icon: {} (size: {}x{})",
                     best_candidate.url, best_candidate.size, best_candidate.size
                 );
@@ -873,12 +873,12 @@ impl WindowsIconExtractor {
                 let default_url = base_url
                     .join("/favicon.ico")
                     .expect("/favicon.ico should always be joinable");
-                info!("No icon found in HTML, falling back to: {}", default_url);
+                debug!("No icon found in HTML, falling back to: {}", default_url);
                 default_url.to_string()
             }
         };
 
-        info!("Downloading favicon from: {}", icon_url);
+        debug!("Downloading favicon from: {}", icon_url);
 
         if icon_url.starts_with("data:") {
             if let Some(comma_pos) = icon_url.find(',') {

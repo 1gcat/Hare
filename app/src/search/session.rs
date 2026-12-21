@@ -201,6 +201,7 @@ impl SearchView {
             self.results.clear();
             self.selected = 0;
             self.selected_action = 0;
+            self.reset_results_scroll();
         }
         self.resize(window);
         cx.notify();
@@ -276,6 +277,7 @@ impl SearchView {
                 self.exclude = None;
                 self.selected = 0;
                 self.selected_action = 0;
+                self.reset_results_scroll();
                 self.sync_plugin_view(window, cx);
                 if self.mode == Mode::InlineParam {
                     self.query.clear();
@@ -407,6 +409,7 @@ impl SearchView {
                             self.results.clear();
                             self.selected = 0;
                             self.selected_action = 0;
+                            self.reset_results_scroll();
                             self.params = None;
                             self.exclude = None;
                             self.query = initial_input.clone();
@@ -841,6 +844,7 @@ impl SearchView {
         self.results.clear();
         self.selected = 0;
         self.selected_action = 0;
+        self.reset_results_scroll();
         self.release_panel_script_view();
         self.mode = Mode::Search;
         self.inline = None;
@@ -920,6 +924,7 @@ impl SearchView {
                     self.set_input_text("", window, cx);
                     self.selected = 0;
                     self.selected_action = 0;
+                    self.reset_results_scroll();
                     self.sync_plugin_view(window, cx);
                     if self.mode == Mode::PluginPanel {
                         self.focus_input(window, cx);

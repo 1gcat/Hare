@@ -791,6 +791,7 @@ windows_service::define_windows_service!(ffi_service_main, service_main);
 
 /// 由 `windows_service` 宏生成的分发器在专用线程中调用的主回调函数。
 fn service_main(_args: Vec<OsString>) {
+    let _log_guard = init_service_tracing();
     if let Err(e) = run_service() {
         tracing::error!(error = %e, "HareFileSearch service exited with error");
     }
@@ -798,7 +799,6 @@ fn service_main(_args: Vec<OsString>) {
 
 /// 运行期服务主状态机：`StartPending` 心跳 → `Running` → `StopPending` 心跳 → `Stopped`。
 fn run_service() -> Result<()> {
-    init_service_tracing();
     tracing::info!("HareFileSearch service starting");
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -986,50 +986,181 @@ fn stopped_report(exit_code: ServiceExitCode) -> ServiceStatus {
     }
 }
 
-/// 为服务模式初始化尽力而为的日志文件输出（`%SystemRoot%\Logs\Hare\hare-fs-daemon.log`）。
+/// 服务日志单文件体积上限（10 MiB）。
+const SERVICE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// 服务日志保留的历史轮转分片数（`.log.1` / `.log.2`，含当前文件总计 ≤ 30 MiB）。
+const SERVICE_LOG_MAX_ARCHIVES: usize = 2;
+/// 服务日志写缓冲大小（16 KiB）。
+const SERVICE_LOG_BUF_CAPACITY: usize = 16 * 1024;
+/// 非阻塞日志后台队列上限（行数），避免突发积压占用过多内存。
+const SERVICE_LOG_BUFFERED_LINES: usize = 4_096;
+
+/// 为服务模式初始化带缓冲与体积轮转的非阻塞日志文件输出（`%SystemRoot%\Logs\Hare\hare-fs-daemon.log`）。
 ///
-/// 日志不写往普通用户可预先创建联接目录的公共文件夹，防止 `LocalSystem` 写文件被重定向劫持。
-fn init_service_tracing() {
-    let Ok(system_root) = std::env::var("SystemRoot") else {
-        return;
-    };
+/// 日志不写往普通用户可预先创建联接目录的公共文件夹，防止 `LocalSystem` 写文件被重定向劫持；
+/// 返回的 `WorkerGuard` 必须由 `service_main` 持有至服务退出，确保关停日志完整刷盘。
+fn init_service_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let system_root = std::env::var("SystemRoot").ok()?;
     let dir = Path::new(&system_root).join("Logs").join("Hare");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("hare-fs-daemon.log"))
-    else {
-        return;
-    };
-    let file = Arc::new(file);
+    std::fs::create_dir_all(&dir).ok()?;
+    let writer = RotatingFileWriter::open(
+        dir.join("hare-fs-daemon.log"),
+        SERVICE_LOG_MAX_BYTES,
+        SERVICE_LOG_MAX_ARCHIVES,
+    )
+    .ok()?;
+    let (non_blocking, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(SERVICE_LOG_BUFFERED_LINES)
+        .lossy(true)
+        .thread_name("hare-fs-log")
+        .finish(writer);
     let _ = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .with_writer(move || FileWriter(file.clone()))
+        .with_writer(non_blocking)
         .try_init();
+    Some(guard)
 }
 
-/// 将 `Arc<File>` 适配为 `tracing_subscriber` 所需的 `MakeWriter` 写入目标。
-///
-/// 仅限 [`init_service_tracing`] 内部使用。
-struct FileWriter(
-    /// 共享追加打开的日志文件句柄。
-    Arc<std::fs::File>,
-);
+/// 生成第 `index` 号轮转归档路径（例如 `hare-fs-daemon.log` + `1` → `hare-fs-daemon.log.1`）。
+fn archive_log_path(base: &Path, index: usize) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(format!(".{index}"));
+    PathBuf::from(name)
+}
 
-impl Write for FileWriter {
+/// 带写缓冲与按体积滚动轮转的日志文件写入器。
+///
+/// 仅限 [`init_service_tracing`] 及本文件单元测试使用；
+/// 由 `tracing_appender::non_blocking` 后台线程独占写入，避免在业务线程执行同步文件 I/O。
+struct RotatingFileWriter {
+    /// 当前活动日志文件路径。
+    path: PathBuf,
+    /// 单个日志文件体积上限（字节，至少为 1）。
+    max_bytes: u64,
+    /// 历史轮转归档最大保留份数（0 表示不保留历史分片，直接原地截断）。
+    max_archives: usize,
+    /// 缓冲写入句柄；轮转重命名期间暂置为 `None` 以释放 Windows 文件句柄。
+    writer: Option<std::io::BufWriter<std::fs::File>>,
+    /// 当前活动文件已写入累计字节数。
+    written_bytes: u64,
+}
+
+impl RotatingFileWriter {
+    /// 以追加模式打开日志文件并初始化累计字节数。
+    ///
+    /// 参数：`path` - 活动日志文件路径；`max_bytes` - 单文件上限；`max_archives` - 保留历史分片数。
+    /// 返回：已就绪的轮转写入器；创建或打开文件失败时返回 `io::Error`。
+    fn open(path: PathBuf, max_bytes: u64, max_archives: usize) -> std::io::Result<Self> {
+        let mut instance = Self {
+            path,
+            max_bytes: max_bytes.max(1),
+            max_archives,
+            writer: None,
+            written_bytes: 0,
+        };
+        instance.open_append()?;
+        Ok(instance)
+    }
+
+    /// 以追加模式打开活动日志文件并包裹 `BufWriter`。
+    fn open_append(&mut self) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        self.written_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        self.writer = Some(std::io::BufWriter::with_capacity(
+            SERVICE_LOG_BUF_CAPACITY,
+            file,
+        ));
+        Ok(())
+    }
+
+    /// 关闭当前句柄并滚动归档（`.log.{N-1}` → `.log.{N}`，`.log` → `.log.1`）；
+    /// Windows 文件锁导致重命名失败或 `max_archives == 0` 时降级原地截断。
+    fn rotate(&mut self) -> std::io::Result<()> {
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.flush();
+            drop(writer);
+        }
+
+        let file = if self.max_archives > 0 {
+            let oldest = archive_log_path(&self.path, self.max_archives);
+            let _ = std::fs::remove_file(&oldest);
+            for index in (1..self.max_archives).rev() {
+                let src = archive_log_path(&self.path, index);
+                if src.exists() {
+                    let dst = archive_log_path(&self.path, index + 1);
+                    let _ = std::fs::remove_file(&dst);
+                    let _ = std::fs::rename(&src, &dst);
+                }
+            }
+            let first = archive_log_path(&self.path, 1);
+            let _ = std::fs::remove_file(&first);
+            match std::fs::rename(&self.path, &first) {
+                Ok(()) => std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?,
+                Err(_) => std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&self.path)?,
+            }
+        } else {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.path)?
+        };
+
+        self.written_bytes = 0;
+        self.writer = Some(std::io::BufWriter::with_capacity(
+            SERVICE_LOG_BUF_CAPACITY,
+            file,
+        ));
+        Ok(())
+    }
+}
+
+impl Write for RotatingFileWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        Write::write(&mut &*self.0, buf)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.writer.is_none() {
+            self.open_append()?;
+        }
+        if self.written_bytes > 0
+            && self.written_bytes.saturating_add(buf.len() as u64) > self.max_bytes
+        {
+            self.rotate()?;
+        }
+        let written = match self.writer.as_mut() {
+            Some(writer) => writer.write(buf)?,
+            None => return Ok(0),
+        };
+        self.written_bytes = self.written_bytes.saturating_add(written as u64);
+        if self.written_bytes >= self.max_bytes {
+            self.rotate()?;
+        }
+        Ok(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        Write::flush(&mut &*self.0)
+        if let Some(writer) = self.writer.as_mut() {
+            writer.flush()?;
+        }
+        Ok(())
     }
 }
 
@@ -1338,5 +1469,50 @@ mod tests {
         assert!(!exe.exists());
         assert!(retired.exists());
         assert_eq!(deferred_paths, vec![retired]);
+    }
+
+    #[test]
+    fn rotating_file_writer_caps_archives_and_falls_back_on_lock() {
+        use super::{RotatingFileWriter, archive_log_path};
+        use std::io::Write;
+
+        let scratch = Scratch::new("rotating-log");
+        let log_path = scratch.0.join("hare-fs-daemon.log");
+
+        // 1. 超过上限时滚动归档，仅保留最多 2 份历史分片（.1 / .2），最旧分片自动淘汰。
+        let mut writer = RotatingFileWriter::open(log_path.clone(), 16, 2).expect("open log");
+        writer.write_all(b"chunk-01-123456\n").unwrap(); // 16 bytes -> 触发第 1 次轮转至 .1
+        writer.write_all(b"chunk-02-123456\n").unwrap(); // 16 bytes -> .1 移至 .2，本块移至 .1
+        writer.write_all(b"chunk-03-123456\n").unwrap(); // 16 bytes -> 淘汰旧 .2，保留 chunk-02(.2) 与 chunk-03(.1)
+        writer.write_all(b"live-tail\n").unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "live-tail\n");
+        assert_eq!(
+            std::fs::read_to_string(archive_log_path(&log_path, 1)).unwrap(),
+            "chunk-03-123456\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(archive_log_path(&log_path, 2)).unwrap(),
+            "chunk-02-123456\n"
+        );
+        assert!(!archive_log_path(&log_path, 3).exists());
+
+        // 2. Windows 锁冲突（未共享 FILE_SHARE_DELETE）导致重命名失败时降级原地截断，不丢后续写入。
+        let locked_path = scratch.0.join("locked.log");
+        std::fs::write(&locked_path, b"seed").unwrap();
+        let _lock_holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&locked_path)
+            .unwrap();
+        let mut locked_writer =
+            RotatingFileWriter::open(locked_path.clone(), 12, 2).expect("open locked");
+        locked_writer.write_all(b"0123456789ab").unwrap(); // 触发轮转，rename 失败后原地截断
+        locked_writer.write_all(b"fresh").unwrap();
+        locked_writer.flush().unwrap();
+
+        assert!(!archive_log_path(&locked_path, 1).exists());
+        assert_eq!(std::fs::read_to_string(&locked_path).unwrap(), "fresh");
     }
 }
