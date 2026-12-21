@@ -2,7 +2,7 @@
 ; xtask 通过 /DAppVersion、/DTargetTriple、/DArchLabel、/DRepoRoot 注入构建参数。
 
 #ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #define AppVersion "0.1.2"
 #endif
 #ifndef TargetTriple
   #define TargetTriple "x86_64-pc-windows-msvc"
