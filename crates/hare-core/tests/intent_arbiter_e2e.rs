@@ -341,7 +341,8 @@ async fn three_engines_protect_multi_word_app_search() {
                 ),
             }
 
-            // 专项校验 github.com：GitHub 书签居第 1 位，url-detect (Ambiguous) 紧随其后居第 2 位
+            // 专项校验 github.com：GitHub 书签居第 1 位，url-detect (Ambiguous) 紧随其后居第 2 位，
+            // translator (Fallback) 位于第 3 位（AfterRelevant）
             if *raw_query == "github.com" {
                 assert!(
                     matches!(
@@ -350,7 +351,285 @@ async fn three_engines_protect_multi_word_app_search() {
                     ),
                     "[{engine_name}] github.com 第 2 位应为 url-detect (AfterStrong)"
                 );
+                assert!(
+                    matches!(
+                        result.entries.get(2),
+                        Some(ArbitratedEntry::Dynamic(d)) if d.plugin_id == "translator"
+                    ),
+                    "[{engine_name}] github.com 第 3 位应为 translator (AfterRelevant)"
+                );
             }
         }
+    }
+}
+
+/// 三大内置引擎（Standard / Launchy / Skim）端到端回归：验证 `Fallback`（translator）在强/弱命中场景
+/// 排在头部连续相关静态候选之后、弱子串与无关凑数项之前，并遵守 `Strong<=4` / `Weak<=2` 首屏深度上限。
+#[tokio::test]
+async fn three_engines_place_fallback_after_leading_relevant_hits() {
+    let mut pipeline = CandidatePipeline::new();
+    pipeline.add_source(Arc::new(CorpusSource {
+        items: vec![
+            make_static_candidate(
+                "Hare",
+                ExecutionTarget::Path("C:\\Apps\\Hare\\hare.exe".into()),
+                &[],
+                0.0,
+            ),
+            make_static_candidate(
+                "Hare Docs",
+                ExecutionTarget::Path("C:\\Apps\\Hare\\docs.exe".into()),
+                &[],
+                0.0,
+            ),
+            make_static_candidate(
+                "ShareX",
+                ExecutionTarget::Path("C:\\Apps\\ShareX\\ShareX.exe".into()),
+                &[],
+                0.0,
+            ),
+            make_static_candidate(
+                "Harness",
+                ExecutionTarget::Path("C:\\Apps\\Harness\\harness.exe".into()),
+                &[],
+                0.0,
+            ),
+            make_static_candidate(
+                "Visual Studio Code",
+                ExecutionTarget::Path("C:\\Program Files\\Microsoft VS Code\\Code.exe".into()),
+                &[],
+                0.0,
+            ),
+            make_static_candidate(
+                "Google Chrome",
+                ExecutionTarget::Path("C:\\Program Files\\Google\\Chrome\\chrome.exe".into()),
+                &["chrome"],
+                0.0,
+            ),
+            make_static_candidate(
+                "Firefox",
+                ExecutionTarget::Path("C:\\Program Files\\Mozilla Firefox\\firefox.exe".into()),
+                &[],
+                0.0,
+            ),
+            make_static_candidate(
+                "Notepad",
+                ExecutionTarget::Path("C:\\Windows\\notepad.exe".into()),
+                &[],
+                0.0,
+            ),
+            make_static_candidate(
+                "GitHub",
+                ExecutionTarget::Url("https://github.com".into()),
+                &["github.com"],
+                0.0,
+            ),
+            make_static_candidate(
+                "Windows Terminal",
+                ExecutionTarget::Path("C:\\Windows\\wt.exe".into()),
+                &[],
+                0.0,
+            ),
+            make_static_candidate(
+                "Windows Security",
+                ExecutionTarget::Path("C:\\Windows\\sec.exe".into()),
+                &[],
+                0.0,
+            ),
+            make_static_candidate(
+                "Windows PowerShell",
+                ExecutionTarget::Path("C:\\Windows\\powershell.exe".into()),
+                &[],
+                0.0,
+            ),
+            make_static_candidate(
+                "Windows Tools",
+                ExecutionTarget::Path("C:\\Windows\\tools.exe".into()),
+                &[],
+                0.0,
+            ),
+            make_static_candidate(
+                "Windows Backup",
+                ExecutionTarget::Path("C:\\Windows\\backup.exe".into()),
+                &[],
+                0.0,
+            ),
+            make_static_candidate(
+                "Windows Media Player",
+                ExecutionTarget::Path("C:\\Windows\\wmplayer.exe".into()),
+                &[],
+                0.0,
+            ),
+        ],
+    }));
+
+    let optimizers: Vec<Arc<dyn KeywordOptimizer>> = vec![
+        Arc::new(VersionNumberRemover::new()),
+        Arc::new(SpaceNormalizer::new()),
+        Arc::new(PinyinConverter::new()),
+        Arc::new(UpperCaseLetterExtractor::new()),
+        Arc::new(FirstLetterExtractor::new()),
+        Arc::new(SpaceRemover::new()),
+        Arc::new(SymbolRemover::new()),
+    ];
+    for optimizer in optimizers {
+        pipeline.add_keyword_optimizer(optimizer);
+    }
+    let cached = pipeline.collect().await;
+    let index = cached.to_index();
+    let feedback = TriggerFeedbackStore::new();
+
+    let engines: [(&str, Arc<dyn SearchEngine>); 3] = [
+        ("standard", Arc::new(StandardSearchModel::new())),
+        ("launchy", Arc::new(LaunchySearchModel::new())),
+        ("skim", Arc::new(SkimSearchModel::new())),
+    ];
+
+    let entry_label = |entry: &ArbitratedEntry| -> String {
+        match entry {
+            ArbitratedEntry::Static(s) => cached
+                .get_candidate(s.candidate_id)
+                .map(|c| c.name.clone())
+                .unwrap_or_default(),
+            ArbitratedEntry::Dynamic(d) => format!("D:{}", d.plugin_id),
+        }
+    };
+
+    for (engine_name, engine) in &engines {
+        let search_pipeline = SearchPipeline::new(Arc::clone(engine), Vec::new(), 10);
+
+        // 1. "Hare"：Hare 稳居首位，头部非 Miss 范围内的强匹配（Hare Docs）不落到 translator 之后，
+        // 模糊/无关项（Harness / Google Chrome）均排在 translator 之后
+        let hare_scored = search_pipeline.search(&index, "hare").await;
+        let hare_res = arbitrate_results(
+            "Hare",
+            false,
+            hare_scored,
+            &cached,
+            simulated_dynamic_triggers("Hare"),
+            &feedback,
+            10,
+        );
+        let hare_labels: Vec<String> = hare_res.entries.iter().map(entry_label).collect();
+        assert_eq!(
+            hare_res.confidence,
+            SearchConfidence::Strong,
+            "[{engine_name}] Hare 应为 Strong"
+        );
+        assert_eq!(
+            hare_labels[0], "Hare",
+            "[{engine_name}] Hare 应稳居首位: {hare_labels:?}"
+        );
+        let translator_pos = hare_labels
+            .iter()
+            .position(|l| l == "D:translator")
+            .unwrap_or_else(|| panic!("[{engine_name}] 应包含 translator 候选项: {hare_labels:?}"));
+        let hare_docs_pos = hare_labels
+            .iter()
+            .position(|l| l == "Hare Docs")
+            .unwrap_or_else(|| panic!("[{engine_name}] 应包含 Hare Docs: {hare_labels:?}"));
+        assert!(
+            hare_docs_pos < translator_pos && translator_pos <= 4,
+            "[{engine_name}] Hare Docs 应排在 translator 之前且 translator 留在首屏: {hare_labels:?}"
+        );
+        for noise_name in ["Harness", "Google Chrome"] {
+            if let Some(pos) = hare_labels.iter().position(|l| l == noise_name) {
+                assert!(
+                    pos > translator_pos,
+                    "[{engine_name}] 非强匹配/凑数项 {noise_name} 应排在 translator 之后: {hare_labels:?}"
+                );
+            }
+        }
+        // 当引擎本身将 Hare Docs 排在 ShareX 之前（如 Launchy / Skim）时，弱子串 ShareX 也排在 translator 之后
+        if let Some(sharex_pos) = hare_labels.iter().position(|l| l == "ShareX") {
+            if hare_docs_pos < sharex_pos {
+                assert!(
+                    sharex_pos > translator_pos,
+                    "[{engine_name}] 尾部弱子串 ShareX 应排在 translator 之后: {hare_labels:?}"
+                );
+            }
+        }
+
+        // 2. "studio code"（非粘贴）：Visual Studio Code（Weak）居第 1 位，translator 紧随居第 2 位（不沉底）
+        let weak_scored = search_pipeline.search(&index, "studio code").await;
+        let weak_res = arbitrate_results(
+            "studio code",
+            false,
+            weak_scored,
+            &cached,
+            simulated_dynamic_triggers("studio code"),
+            &feedback,
+            10,
+        );
+        let weak_labels: Vec<String> = weak_res.entries.iter().map(entry_label).collect();
+        assert_eq!(weak_res.confidence, SearchConfidence::Weak);
+        assert_eq!(
+            weak_labels[0], "Visual Studio Code",
+            "[{engine_name}] studio code 首位应为 Visual Studio Code: {weak_labels:?}"
+        );
+        assert_eq!(
+            weak_labels[1], "D:translator",
+            "[{engine_name}] Weak 下 translator 应紧随 Visual Studio Code 居第 2 位: {weak_labels:?}"
+        );
+
+        // 3. "github.com"：GitHub(Strong) -> url-detect(Ambiguous) -> translator(Fallback)
+        let gh_scored = search_pipeline.search(&index, "github.com").await;
+        let gh_res = arbitrate_results(
+            "github.com",
+            false,
+            gh_scored,
+            &cached,
+            simulated_dynamic_triggers("github.com"),
+            &feedback,
+            10,
+        );
+        let gh_labels: Vec<String> = gh_res.entries.iter().map(entry_label).collect();
+        assert_eq!(gh_res.confidence, SearchConfidence::Strong);
+        assert_eq!(
+            &gh_labels[0..3],
+            &["GitHub", "D:url-detect", "D:translator"],
+            "[{engine_name}] github.com 顺序应为 GitHub -> url-detect -> translator: {gh_labels:?}"
+        );
+
+        // 4. "windows"（6 条 Strong 前缀）：最多前置 4 条，translator 落在第 5 位（首屏可见）
+        let win_scored = search_pipeline.search(&index, "windows").await;
+        let win_res = arbitrate_results(
+            "windows",
+            false,
+            win_scored,
+            &cached,
+            simulated_dynamic_triggers("windows"),
+            &feedback,
+            10,
+        );
+        let win_labels: Vec<String> = win_res.entries.iter().map(entry_label).collect();
+        assert_eq!(win_res.confidence, SearchConfidence::Strong);
+        assert!(
+            win_labels[0..4].iter().all(|l| l.starts_with("Windows ")),
+            "[{engine_name}] 前 4 位应均为 Windows 强匹配应用: {win_labels:?}"
+        );
+        assert_eq!(
+            win_labels[4], "D:translator",
+            "[{engine_name}] 强匹配超 4 条时 translator 应固定落在第 5 位（首屏可见）: {win_labels:?}"
+        );
+
+        // 5. "visual studio code"（长粘贴 is_paste=true）：Strong 首位不被抢占，translator 排第 2 位
+        let vsc_scored = search_pipeline.search(&index, "visual studio code").await;
+        let vsc_res = arbitrate_results(
+            "visual studio code",
+            true,
+            vsc_scored,
+            &cached,
+            simulated_dynamic_triggers("visual studio code"),
+            &feedback,
+            10,
+        );
+        let vsc_labels: Vec<String> = vsc_res.entries.iter().map(entry_label).collect();
+        assert_eq!(vsc_res.confidence, SearchConfidence::Strong);
+        assert_eq!(
+            &vsc_labels[0..2],
+            &["Visual Studio Code", "D:translator"],
+            "[{engine_name}] Strong 长粘贴不抢首位，translator 排第 2 位: {vsc_labels:?}"
+        );
     }
 }

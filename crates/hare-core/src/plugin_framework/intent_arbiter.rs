@@ -2,9 +2,9 @@
 //!
 //! 职责：
 //! 1. 在屏蔽已命中动态规则的 `Panel` 插件静态候选后，基于关键词结构、查询亲和与引擎基础分
-//!    对默认搜索结果判定客观置信度（`Strong` / `Weak` / `Miss`），不依赖特定引擎分数量纲；
+//!    对默认搜索结果逐条判定客观相关性（`Strong` / `Weak` / `Miss`），不依赖特定引擎分数量纲；
 //! 2. 结合 `(MatchTier, SearchConfidence, is_paste, TriggerFeedbackStore)` 二维矩阵分配槽位
-//!    （`Top` / `AfterStrong` / `Bottom` / `Hidden`），应用确定性排序与槽位名额上限后输出最终列表。
+//!    （`Top` / `AfterStrong` / `AfterRelevant`），并按前导相关锚点与可视深度上限组装最终列表。
 
 use crate::plugin_framework::trigger_feedback::{QueryOverrideKind, TriggerFeedbackStore};
 use crate::plugin_framework::trigger_matcher::ResolvedTriggerCandidate;
@@ -35,8 +35,14 @@ const ENGINE_BASE_EPSILON: f64 = 1e-9;
 /// `Strong` / `Weak` 场景下 `Top` 槽位最多容纳的动态触发项数量。
 const STRONG_WEAK_TOP_CAP: usize = 2;
 
-/// `Strong` / `Weak` 场景下 `Bottom` 槽位最多容纳的动态触发项数量。
-const STRONG_WEAK_BOTTOM_CAP: usize = 2;
+/// `Strong` / `Weak` 场景下 `AfterRelevant` 槽位最多容纳的动态触发项数量。
+const STRONG_WEAK_AFTER_RELEVANT_CAP: usize = 2;
+
+/// `Strong` 场景下排在 `AfterRelevant` 之前的头部连续强匹配静态候选上限（保证首屏可见）。
+const MAX_STRONG_BEFORE_FALLBACK: usize = 4;
+
+/// `Weak` 场景下排在 `AfterRelevant` 之前的头部连续弱相关静态候选上限（避免被偶然子串淹没）。
+const MAX_WEAK_BEFORE_FALLBACK: usize = 2;
 
 /// `Miss` 场景下 `Top` 槽位最多容纳的动态触发项数量。
 const MISS_TOP_CAP: usize = 4;
@@ -100,12 +106,55 @@ pub struct ArbitratedList {
 enum TriggerSlot {
     /// 插入默认搜索列表最前面。
     Top,
-    /// 插入第 1 条普通候选之后、第 2 条普通候选之前。
+    /// 插入第 1 条普通候选之后、其余前导相关静态候选之前。
     AfterStrong,
-    /// 置于默认搜索列表尾部。
-    Bottom,
-    /// 彻底隐藏，不展示给用户。
-    Hidden,
+    /// 插入头部连续相关静态候选之后、弱相关或低分凑数项之前。
+    AfterRelevant,
+}
+
+/// 单次查询预计算的归一化查询上下文，避免对多条静态候选重复分词与去空白分配。
+///
+/// 仅限本文件 (`intent_arbiter.rs`) 内使用，由 `classify_search_confidence` 与 `arbitrate_results` 共享。
+struct NormalizedQueryInfo {
+    /// 去首尾空白、转小写并折叠连续空格后的归一化查询串。
+    q: String,
+    /// 去除全部空白字符后的紧凑查询串，用于跨空格前缀匹配。
+    q_compact: String,
+    /// 归一化查询串的 Unicode 字符数。
+    q_char_len: usize,
+    /// 按空白拆分的词元及各自字符数，用于弱匹配词元覆盖率判定。
+    tokens: Vec<(String, usize)>,
+    /// 全部非空白词元的字符总数。
+    total_non_ws: usize,
+}
+
+impl NormalizedQueryInfo {
+    /// 从原始查询文本构建归一化查询上下文。
+    ///
+    /// 参数：`raw_query` - 用户原始输入。
+    /// 返回：供单条候选相关性判定复用的 `NormalizedQueryInfo`。
+    fn new(raw_query: &str) -> Self {
+        let q = normalize_keyword(raw_query);
+        let q_compact = strip_whitespace(&q);
+        let q_char_len = q.chars().count();
+        let tokens: Vec<(String, usize)> = q
+            .split_whitespace()
+            .map(|tok| (tok.to_string(), tok.chars().count()))
+            .collect();
+        let total_non_ws = tokens.iter().map(|(_, len)| *len).sum();
+        Self {
+            q,
+            q_compact,
+            q_char_len,
+            tokens,
+            total_non_ws,
+        }
+    }
+
+    /// 判断归一化后的查询是否为空。
+    fn is_empty(&self) -> bool {
+        self.q.is_empty()
+    }
 }
 
 /// 携带排序所需即时亲和分的待排动态候选项包装。
@@ -190,18 +239,82 @@ fn strip_whitespace(input: &str) -> String {
     input.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// 按 spec §5.2 对默认搜索结果判定引擎无关的客观置信度（`Strong` / `Weak` / `Miss`）。
+/// 判定单条静态候选相对于本次查询的引擎无关客观相关性等级（`Strong` / `Weak` / `Miss`）。
+///
+/// 参数：`query` - 预计算的归一化查询上下文；`scored` - 搜索引擎与增强器打分结果；`candidate` - 候选元数据。
+/// 返回：单条候选的客观匹配质量等级，同时作为 `classify_search_confidence` 与锚点扫描的单一权威。
+fn classify_candidate_relevance(
+    query: &NormalizedQueryInfo,
+    scored: &ScoredCandidate,
+    candidate: &SearchCandidate,
+) -> SearchConfidence {
+    if query.is_empty() {
+        return SearchConfidence::Miss;
+    }
+
+    let keywords_norm: Vec<String> = candidate
+        .keywords
+        .iter()
+        .map(|kw| normalize_keyword(kw))
+        .filter(|kw| !kw.is_empty())
+        .collect();
+
+    // 1. Strong：精确匹配 / 单字符保护 / >=2 字符前缀匹配 / 强历史亲和（且存在有效引擎匹配）
+    if keywords_norm.iter().any(|kw| kw == &query.q) {
+        return SearchConfidence::Strong;
+    }
+
+    if query.q_char_len == 1 {
+        if keywords_norm.iter().any(|kw| kw.starts_with(&query.q)) {
+            return SearchConfidence::Strong;
+        }
+    } else if keywords_norm
+        .iter()
+        .any(|kw| kw.starts_with(&query.q) || strip_whitespace(kw).starts_with(&query.q_compact))
+    {
+        return SearchConfidence::Strong;
+    }
+
+    if has_positive_query_affinity(scored) && has_valid_engine_match(scored) {
+        return SearchConfidence::Strong;
+    }
+
+    // 2. Weak：引擎实际产出了匹配，且满足子串包含或 >= 50% 词元字符覆盖率
+    if !has_valid_engine_match(scored) {
+        return SearchConfidence::Miss;
+    }
+
+    if keywords_norm.iter().any(|kw| kw.contains(&query.q)) {
+        return SearchConfidence::Weak;
+    }
+
+    let matched_chars: usize = query
+        .tokens
+        .iter()
+        .filter(|(tok, _)| keywords_norm.iter().any(|kw| kw.contains(tok.as_str())))
+        .map(|(_, len)| *len)
+        .sum();
+    if query.total_non_ws > 0 && matched_chars * 2 >= query.total_non_ws {
+        return SearchConfidence::Weak;
+    }
+
+    // 3. Miss
+    SearchConfidence::Miss
+}
+
+/// 按客观关键词结构对默认搜索首位候选判定引擎无关置信度（`Strong` / `Weak` / `Miss`）。
 ///
 /// 去重语义：仅剔除 `target` 为 `ExecutionTarget::Plugin(id)` 且 `id` 在 `matched_dynamic_plugin_ids`
 /// 中的静态候选；未命中动态规则的其他 `Panel` 插件静态候选照常参与 `top1` 选拔与置信度判定。
+#[cfg(test)]
 pub(crate) fn classify_search_confidence(
     raw_query: &str,
     scored: &[ScoredCandidate],
     cached: &CachedCandidateData,
     matched_dynamic_plugin_ids: &HashSet<&str>,
 ) -> SearchConfidence {
-    let q = normalize_keyword(raw_query);
-    if q.is_empty() {
+    let query = NormalizedQueryInfo::new(raw_query);
+    if query.is_empty() {
         return SearchConfidence::Miss;
     }
 
@@ -215,62 +328,53 @@ pub(crate) fn classify_search_confidence(
         return SearchConfidence::Miss;
     };
 
-    let keywords_norm: Vec<String> = top1_candidate
-        .keywords
-        .iter()
-        .map(|kw| normalize_keyword(kw))
-        .filter(|kw| !kw.is_empty())
-        .collect();
-
-    // 1. Strong：精确匹配 / 单字符保护 / >=2 字符前缀匹配 / 强历史亲和（且存在有效引擎匹配）
-    if keywords_norm.iter().any(|kw| kw == &q) {
-        return SearchConfidence::Strong;
-    }
-
-    let q_char_len = q.chars().count();
-    if q_char_len == 1 {
-        if keywords_norm.iter().any(|kw| kw.starts_with(&q)) {
-            return SearchConfidence::Strong;
-        }
-    } else {
-        let q_compact = strip_whitespace(&q);
-        if keywords_norm
-            .iter()
-            .any(|kw| kw.starts_with(&q) || strip_whitespace(kw).starts_with(&q_compact))
-        {
-            return SearchConfidence::Strong;
-        }
-    }
-
-    if has_positive_query_affinity(top1_scored) && has_valid_engine_match(top1_scored) {
-        return SearchConfidence::Strong;
-    }
-
-    // 2. Weak：引擎实际产出了匹配，且满足子串包含或 >= 50% 词元字符覆盖率
-    if !has_valid_engine_match(top1_scored) {
-        return SearchConfidence::Miss;
-    }
-
-    if keywords_norm.iter().any(|kw| kw.contains(&q)) {
-        return SearchConfidence::Weak;
-    }
-
-    let tokens: Vec<&str> = q.split_whitespace().collect();
-    let total_non_ws: usize = tokens.iter().map(|tok| tok.chars().count()).sum();
-    let matched_chars: usize = tokens
-        .iter()
-        .filter(|tok| keywords_norm.iter().any(|kw| kw.contains(**tok)))
-        .map(|tok| tok.chars().count())
-        .sum();
-    if total_non_ws > 0 && matched_chars * 2 >= total_non_ws {
-        return SearchConfidence::Weak;
-    }
-
-    // 3. Miss
-    SearchConfidence::Miss
+    classify_candidate_relevance(&query, top1_scored, top1_candidate)
 }
 
-/// 根据 spec §5.4 二维裁决表计算单条动态触发项应放置的槽位。
+/// 计算 `Strong` / `Weak` 场景下应排在 `AfterRelevant` 之前的前导相关静态候选数量（动态锚点）。
+///
+/// 不重排 `static_candidates` 自身顺序，沿头部在首个 `Miss` 与首屏深度上限内扫描：
+/// - `Strong`：在头部前 `MAX_STRONG_BEFORE_FALLBACK`（4）条非 `Miss` 候选中，锚定到最后一条 `Strong` 之后
+///   （既不被尾部偶然 `Weak` 子串拖远，也能兼容 `StandardSearchModel` 短子串分数略高于长前缀项时的交错排位）；
+/// - `Weak`：在头部前 `MAX_WEAK_BEFORE_FALLBACK`（2）条候选中，锚定到连续非 `Miss` 之后。
+///
+/// 参数：`query` - 归一化查询上下文；`confidence` - 整轮搜索置信等级；`static_candidates` - 去重后的有序静态候选；`cached` - 候选缓存。
+/// 返回：应置于 `AfterRelevant` 之前的静态候选条数（非空时至少为 1）。
+fn compute_relevant_anchor(
+    query: &NormalizedQueryInfo,
+    confidence: SearchConfidence,
+    static_candidates: &[ScoredCandidate],
+    cached: &CachedCandidateData,
+) -> usize {
+    if static_candidates.is_empty() {
+        return 0;
+    }
+    let max_before_fallback = match confidence {
+        SearchConfidence::Strong => MAX_STRONG_BEFORE_FALLBACK,
+        SearchConfidence::Weak => MAX_WEAK_BEFORE_FALLBACK,
+        SearchConfidence::Miss => return 0,
+    };
+    let mut anchor = 1usize;
+    for (idx, scored) in static_candidates
+        .iter()
+        .take(max_before_fallback)
+        .enumerate()
+    {
+        let Some(candidate) = cached.get_candidate(scored.candidate_id) else {
+            break;
+        };
+        let relevance = classify_candidate_relevance(query, scored, candidate);
+        if relevance == SearchConfidence::Miss {
+            break;
+        }
+        if confidence == SearchConfidence::Weak || relevance == SearchConfidence::Strong {
+            anchor = idx + 1;
+        }
+    }
+    anchor.clamp(1, static_candidates.len())
+}
+
+/// 根据 `(tier, confidence, is_paste, override_kind)` 二维裁决矩阵计算单条动态触发项的展示槽位。
 fn assign_slot(
     tier: MatchTier,
     confidence: SearchConfidence,
@@ -297,12 +401,15 @@ fn assign_slot(
         }
         (MatchTier::Ambiguous, SearchConfidence::Weak | SearchConfidence::Miss) => TriggerSlot::Top,
 
-        (MatchTier::Fallback, SearchConfidence::Strong) => TriggerSlot::Hidden,
+        (MatchTier::Fallback, SearchConfidence::Strong) => TriggerSlot::AfterRelevant,
         (MatchTier::Fallback, SearchConfidence::Weak) => {
-            if is_paste && raw_char_len >= PASTE_PROMOTION_MIN_CHARS {
+            if is_paste
+                && raw_char_len >= PASTE_PROMOTION_MIN_CHARS
+                && override_kind != Some(QueryOverrideKind::Skipped)
+            {
                 TriggerSlot::Top
             } else {
-                TriggerSlot::Bottom
+                TriggerSlot::AfterRelevant
             }
         }
         (MatchTier::Fallback, SearchConfidence::Miss) => TriggerSlot::Top,
@@ -327,7 +434,8 @@ fn compare_ranked_trigger(a: &RankedTrigger, b: &RankedTrigger) -> std::cmp::Ord
 ///
 /// 约束：
 /// - 仅剔除命中动态规则的 `Panel` 插件静态项（`ExecutionTarget::Plugin`）；
-/// - `Strong` / `Weak` 保留普通高分可见性：`Top`（<=2）→ 首位普通候选 → `AfterStrong` → 其余普通候选 → `Bottom`（<=2）；
+/// - `Strong` / `Weak` 按 6 段组装且受 `top_k` 约束：`Top`（<=2）→ 首位普通候选 → `AfterStrong` →
+///   其余头部连续相关静态候选（`Strong` 最多前置 4 条、`Weak` 最多前置 2 条）→ `AfterRelevant`（<=2）→ 其余静态候选；
 /// - `Miss` 且至少命中 1 条动态触发项时，`Top` 最多保留 4 条并过滤引擎零分无匹配静态候选；无动态命中则保持原有列表不变。
 pub fn arbitrate_results(
     raw_query: &str,
@@ -352,12 +460,15 @@ pub fn arbitrate_results(
         })
         .collect();
 
-    let confidence = classify_search_confidence(
-        raw_query,
-        &static_candidates,
-        cached,
-        &matched_dynamic_plugin_ids,
-    );
+    let query_info = NormalizedQueryInfo::new(raw_query);
+    let confidence = static_candidates
+        .first()
+        .and_then(|top1| {
+            cached
+                .get_candidate(top1.candidate_id)
+                .map(|cand| classify_candidate_relevance(&query_info, top1, cand))
+        })
+        .unwrap_or(SearchConfidence::Miss);
 
     if dynamic_triggers.is_empty() {
         static_candidates.truncate(top_k);
@@ -371,15 +482,14 @@ pub fn arbitrate_results(
         };
     }
 
-    let normalized_query = normalize_keyword(raw_query);
     let raw_char_len = raw_query.chars().count();
 
     let mut top = Vec::new();
     let mut after_strong = Vec::new();
-    let mut bottom = Vec::new();
+    let mut after_relevant = Vec::new();
 
     for trigger in dynamic_triggers {
-        let override_kind = feedback.query_override(&normalized_query, &trigger.plugin_id);
+        let override_kind = feedback.query_override(&query_info.q, &trigger.plugin_id);
         let slot = assign_slot(
             trigger.effective_tier,
             confidence,
@@ -387,9 +497,6 @@ pub fn arbitrate_results(
             raw_char_len,
             override_kind,
         );
-        if slot == TriggerSlot::Hidden {
-            continue;
-        }
         let affinity = feedback.affinity_score(&trigger.plugin_id, &trigger.rule_id);
         let ranked = RankedTrigger {
             candidate: trigger,
@@ -398,14 +505,13 @@ pub fn arbitrate_results(
         match slot {
             TriggerSlot::Top => top.push(ranked),
             TriggerSlot::AfterStrong => after_strong.push(ranked),
-            TriggerSlot::Bottom => bottom.push(ranked),
-            TriggerSlot::Hidden => unreachable!("Hidden 槽位已在上方过滤"),
+            TriggerSlot::AfterRelevant => after_relevant.push(ranked),
         }
     }
 
     top.sort_by(compare_ranked_trigger);
     after_strong.sort_by(compare_ranked_trigger);
-    bottom.sort_by(compare_ranked_trigger);
+    after_relevant.sort_by(compare_ranked_trigger);
 
     let mut entries = Vec::new();
     if top_k > 0 {
@@ -425,27 +531,33 @@ pub fn arbitrate_results(
             if top.len() > STRONG_WEAK_TOP_CAP {
                 for overflow in top.drain(STRONG_WEAK_TOP_CAP..) {
                     if overflow.candidate.effective_tier == MatchTier::Fallback {
-                        bottom.push(overflow);
+                        after_relevant.push(overflow);
                     } else {
                         after_strong.push(overflow);
                     }
                 }
                 after_strong.sort_by(compare_ranked_trigger);
-                bottom.sort_by(compare_ranked_trigger);
+                after_relevant.sort_by(compare_ranked_trigger);
             }
-            bottom.truncate(STRONG_WEAK_BOTTOM_CAP);
+            after_relevant.truncate(STRONG_WEAK_AFTER_RELEVANT_CAP);
 
+            let anchor =
+                compute_relevant_anchor(&query_info, confidence, &static_candidates, cached);
+
+            // 预算分配：优先保底 Top、首位静态项与 AfterStrong，再预留 AfterRelevant，随后填充头部相关与尾部静态项。
             let top_take = top.len().min(top_k);
             let mut remaining = top_k.saturating_sub(top_take);
             let first_static_take = usize::from(!static_candidates.is_empty() && remaining > 0);
             remaining = remaining.saturating_sub(first_static_take);
-            let after_take = after_strong.len().min(remaining);
-            remaining = remaining.saturating_sub(after_take);
-            let bottom_take = bottom.len().min(remaining);
-            remaining = remaining.saturating_sub(bottom_take);
-            let rest_static_take = static_candidates
+            let after_strong_take = after_strong.len().min(remaining);
+            remaining = remaining.saturating_sub(after_strong_take);
+            let after_relevant_take = after_relevant.len().min(remaining);
+            remaining = remaining.saturating_sub(after_relevant_take);
+            let mid_static_take = anchor.saturating_sub(first_static_take).min(remaining);
+            remaining = remaining.saturating_sub(mid_static_take);
+            let tail_static_take = static_candidates
                 .len()
-                .saturating_sub(first_static_take)
+                .saturating_sub(first_static_take + mid_static_take)
                 .min(remaining);
 
             let mut static_iter = static_candidates.into_iter();
@@ -457,14 +569,17 @@ pub fn arbitrate_results(
                     entries.push(ArbitratedEntry::Static(first_static));
                 }
             }
-            for item in after_strong.into_iter().take(after_take) {
+            for item in after_strong.into_iter().take(after_strong_take) {
                 entries.push(ArbitratedEntry::Dynamic(item.candidate));
             }
-            for item in static_iter.take(rest_static_take) {
+            for item in static_iter.by_ref().take(mid_static_take) {
                 entries.push(ArbitratedEntry::Static(item));
             }
-            for item in bottom.into_iter().take(bottom_take) {
+            for item in after_relevant.into_iter().take(after_relevant_take) {
                 entries.push(ArbitratedEntry::Dynamic(item.candidate));
+            }
+            for item in static_iter.take(tail_static_take) {
+                entries.push(ArbitratedEntry::Static(item));
             }
         }
     }
@@ -600,7 +715,7 @@ mod tests {
         // ── 1. Strong 场景（精确命中 "vsc"） ──
         let strong_scores = vec![make_matched_score(1, 50.0), make_matched_score(2, 10.0)];
 
-        // (Strict, Strong) -> Top; (Ambiguous, Strong) -> AfterStrong; (Fallback, Strong) -> Hidden
+        // (Strict, Strong) -> Top; (Ambiguous, Strong) -> AfterStrong; (Fallback, Strong) -> AfterRelevant
         let strong_res = arbitrate_results(
             "vsc",
             false,
@@ -634,11 +749,11 @@ mod tests {
         let tags: Vec<String> = strong_res.entries.iter().map(entry_tag).collect();
         assert_eq!(
             tags,
-            vec!["D:p.strict", "S:1", "D:p.ambig", "S:2"],
-            "Strong 下 Strict 进 Top，Ambiguous 紧随 S:1 后进 AfterStrong，Fallback 彻底隐藏"
+            vec!["D:p.strict", "S:1", "D:p.ambig", "D:p.fallback", "S:2"],
+            "Strong 下 Strict 进 Top，Ambiguous 进 AfterStrong，Fallback 紧随头部强匹配后进 AfterRelevant 且位于无关项 S:2 前"
         );
 
-        // (Fallback, Strong) 即使在 is_paste && len >= 8 时也绝不打破隐藏规则
+        // (Fallback, Strong) 即使在 is_paste && len >= 8 时也绝不抢占首位，仅排在强匹配之后
         let strong_paste = arbitrate_results(
             "visual studio code",
             true,
@@ -659,8 +774,8 @@ mod tests {
         let tags: Vec<String> = strong_paste.entries.iter().map(entry_tag).collect();
         assert_eq!(
             tags,
-            vec!["S:1", "S:2"],
-            "Strong 下即使粘贴长文本也必须隐藏 Fallback"
+            vec!["S:1", "D:p.fallback", "S:2"],
+            "Strong 下即使粘贴长文本也不得抢占首位，Fallback 应排在强匹配 S:1 后、无关项 S:2 前"
         );
 
         // Skipped 降位（Strict -> AfterStrong）与 Preferred 提权（Ambiguous -> Top）
@@ -753,7 +868,7 @@ mod tests {
         // ── 2. Weak 场景（子串 "studio code"） ──
         let weak_scores = vec![make_matched_score(1, 30.0), make_matched_score(2, 5.0)];
 
-        // 非粘贴：(Strict, Weak)->Top, (Ambiguous, Weak)->Top, (Fallback, Weak)->Bottom
+        // 非粘贴：(Strict, Weak)->Top, (Ambiguous, Weak)->Top, (Fallback, Weak)->AfterRelevant
         let weak_res = arbitrate_results(
             "studio code",
             false,
@@ -784,11 +899,11 @@ mod tests {
         let tags: Vec<String> = weak_res.entries.iter().map(entry_tag).collect();
         assert_eq!(
             tags,
-            vec!["D:p.strict", "D:p.ambig", "S:1", "S:2", "D:p.fallback"],
-            "Weak 非粘贴下 Strict/Ambiguous 进 Top，Fallback 进 Bottom"
+            vec!["D:p.strict", "D:p.ambig", "S:1", "D:p.fallback", "S:2"],
+            "Weak 非粘贴下 Strict/Ambiguous 进 Top，Fallback 排在相关静态项 S:1 后、无关项 S:2 前"
         );
 
-        // 粘贴短串（len < 8）：Fallback 仍在 Bottom
+        // 粘贴短串（len < 8）：Fallback 仍在 AfterRelevant（S:1 后、S:2 前）
         let weak_short_paste = arbitrate_results(
             "dio cod",
             true,
@@ -807,7 +922,7 @@ mod tests {
         assert_eq!(weak_short_paste.confidence, SearchConfidence::Weak);
         assert_eq!(weak_short_paste.top_dynamic_plugin_id, None);
         let tags: Vec<String> = weak_short_paste.entries.iter().map(entry_tag).collect();
-        assert_eq!(tags, vec!["S:1", "S:2", "D:p.fallback"]);
+        assert_eq!(tags, vec!["S:1", "D:p.fallback", "S:2"]);
 
         // 粘贴长串（is_paste && len >= 8）：Fallback 在 Weak 提权至 Top
         let weak_long_paste = arbitrate_results(
@@ -833,7 +948,7 @@ mod tests {
         let tags: Vec<String> = weak_long_paste.entries.iter().map(entry_tag).collect();
         assert_eq!(tags, vec!["D:p.fallback", "S:1", "S:2"]);
 
-        // Strong/Weak 名额上限：Top <= 2（溢出顺延至 AfterStrong/Bottom）、Bottom <= 2
+        // Strong/Weak 名额上限：Top <= 2（溢出顺延至 AfterStrong/AfterRelevant）、AfterRelevant <= 2
         let capped_weak = arbitrate_results(
             "studio code",
             false,
@@ -853,8 +968,10 @@ mod tests {
         let tags: Vec<String> = capped_weak.entries.iter().map(entry_tag).collect();
         assert_eq!(
             tags,
-            vec!["D:p.s1", "D:p.s2", "S:1", "D:p.a3", "S:2", "D:p.f1", "D:p.f2",],
-            "Top 最多 2 条，第 3 条 Ambiguous 顺延至 AfterStrong；Bottom 最多 2 条"
+            vec![
+                "D:p.s1", "D:p.s2", "S:1", "D:p.a3", "D:p.f1", "D:p.f2", "S:2"
+            ],
+            "Top 最多 2 条，第 3 条 Ambiguous 顺延至 AfterStrong；AfterRelevant 最多 2 条且位于无关项 S:2 前"
         );
 
         // ── 3. Miss 场景 ──
@@ -938,7 +1055,8 @@ mod tests {
 
         let feedback = TriggerFeedbackStore::new();
 
-        // 1. 用户搜 "clipboard"：未命中动态规则的 Panel 插件 com.ex.clipboard 必须计入 Strong，translator (Fallback) 隐藏
+        // 1. 用户搜 "clipboard"：未命中动态规则的 Panel 插件 com.ex.clipboard 必须计入 Strong 且稳居首位，
+        // translator (Fallback) 排在其后的 AfterRelevant 位置，不抢占首位也不被隐藏
         let scored_clipboard = vec![make_matched_score(1, 100.0), make_no_match_score(3, 0.0)];
         let matched_set: HashSet<&str> = ["com.ex.translator"].into_iter().collect();
         assert_eq!(
@@ -963,16 +1081,11 @@ mod tests {
         );
         assert_eq!(result.confidence, SearchConfidence::Strong);
         assert_eq!(result.top_dynamic_plugin_id, None);
-        assert_eq!(result.entries.len(), 2);
-        match &result.entries[0] {
-            ArbitratedEntry::Static(s) => assert_eq!(s.candidate_id, 1, "clipboard 应稳居首位"),
-            ArbitratedEntry::Dynamic(d) => panic!("translator 不得抢占首位: {}", d.plugin_id),
-        }
-        assert!(
-            !result.entries.iter().any(
-                |e| matches!(e, ArbitratedEntry::Dynamic(d) if d.plugin_id == "com.ex.translator")
-            ),
-            "Strong 下 Fallback 必须彻底隐藏"
+        let tags: Vec<String> = result.entries.iter().map(entry_tag).collect();
+        assert_eq!(
+            tags,
+            vec!["S:1", "D:com.ex.translator", "S:3"],
+            "clipboard 应稳居首位，translator 应紧随强匹配后且位于无匹配静态项前"
         );
 
         // 2. 若 Panel 插件自身命中了动态规则，其静态 ExecutionTarget::Plugin 候选必须被去重且不得污染 Strong 判定
@@ -1018,6 +1131,440 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ArbitratedEntry::Static(s) if s.candidate_id == 2)),
             "已命中动态规则的 Panel 静态项必须被剔除，禁止与自身动态项重复出现"
+        );
+    }
+
+    /// 强命中混合场景：`Fallback` 排在头部连续强匹配（精确+前缀）之后、弱子串与模糊/无关凑数项之前。
+    #[test]
+    fn fallback_anchors_after_leading_strong_before_weak_and_noise() {
+        let mut cache = CachedCandidateData::new();
+        cache.add_candidate(make_static_candidate(
+            "Hare",
+            ExecutionTarget::Path("C:\\hare.exe".into()),
+            &["hare"],
+            0.0,
+        ));
+        cache.add_candidate(make_static_candidate(
+            "Hare Docs",
+            ExecutionTarget::Path("C:\\haredocs.exe".into()),
+            &["hare docs"],
+            0.0,
+        ));
+        cache.add_candidate(make_static_candidate(
+            "ShareX",
+            ExecutionTarget::Path("C:\\sharex.exe".into()),
+            &["sharex"],
+            0.0,
+        ));
+        cache.add_candidate(make_static_candidate(
+            "Harness",
+            ExecutionTarget::Path("C:\\harness.exe".into()),
+            &["harness"],
+            0.0,
+        ));
+        cache.add_candidate(make_static_candidate(
+            "Google Chrome",
+            ExecutionTarget::Path("C:\\chrome.exe".into()),
+            &["google chrome", "chrome"],
+            0.0,
+        ));
+
+        let scored = vec![
+            make_matched_score(1, 68.0),
+            make_matched_score(2, 48.0),
+            make_matched_score(3, 35.0),
+            make_matched_score(4, 22.0),
+            make_matched_score(5, 3.5),
+        ];
+        let feedback = TriggerFeedbackStore::new();
+        let res = arbitrate_results(
+            "Hare",
+            false,
+            scored,
+            &cache,
+            vec![make_dynamic(
+                "translator",
+                "translate",
+                MatchTier::Fallback,
+                90,
+                PluginMode::Inline,
+            )],
+            &feedback,
+            10,
+        );
+
+        assert_eq!(res.confidence, SearchConfidence::Strong);
+        assert_eq!(res.top_dynamic_plugin_id, None);
+        let tags: Vec<String> = res.entries.iter().map(entry_tag).collect();
+        assert_eq!(
+            tags,
+            vec!["S:1", "S:2", "D:translator", "S:3", "S:4", "S:5"],
+            "Fallback 应排在 Hare/Hare Docs 强匹配组之后、弱子串 ShareX 与模糊/凑数项 Harness/Chrome 之前"
+        );
+
+        // 当短 Weak 项（ShareX）因引擎长度比得分略高于长 Strong 前缀项（Hare Docs）形成 [Strong, Weak, Strong, Miss] 时，
+        // 锚点跨越夹在中间的 Weak 将 Hare Docs 纳入前置，但不被尾部独立 Weak 或 Miss 拖远。
+        let interleaved_scores = vec![
+            make_matched_score(1, 68.0), // Hare (Strong)
+            make_matched_score(3, 49.0), // ShareX (Weak)
+            make_matched_score(2, 44.0), // Hare Docs (Strong)
+            make_matched_score(4, 22.0), // Harness (Miss)
+            make_matched_score(5, 3.5),  // Chrome (Miss)
+        ];
+        let interleaved = arbitrate_results(
+            "Hare",
+            false,
+            interleaved_scores,
+            &cache,
+            vec![make_dynamic(
+                "translator",
+                "translate",
+                MatchTier::Fallback,
+                90,
+                PluginMode::Inline,
+            )],
+            &feedback,
+            10,
+        );
+        let interleaved_tags: Vec<String> = interleaved.entries.iter().map(entry_tag).collect();
+        assert_eq!(
+            interleaved_tags,
+            vec!["S:1", "S:3", "S:2", "D:translator", "S:4", "S:5"],
+            "头部前 4 条非 Miss 中存在交错 Strong 时应将其纳入前置，仍排在 Harness/Chrome 之前"
+        );
+    }
+
+    /// 可视深度上限：`Strong` 最多前置 4 条静态候选、`Weak` 最多前置 2 条静态候选，保证 Fallback 留在默认首屏。
+    #[test]
+    fn fallback_respects_strong_and_weak_depth_caps() {
+        // 1. 6 条 Strong 前缀候选：最多前置 4 条
+        let mut strong_cache = CachedCandidateData::new();
+        let mut strong_scores = Vec::new();
+        for idx in 1..=6u64 {
+            strong_cache.add_candidate(make_static_candidate(
+                &format!("Windows Tool {idx}"),
+                ExecutionTarget::Path(format!("C:\\win{idx}.exe")),
+                &[&format!("windows tool {idx}")],
+                0.0,
+            ));
+            strong_scores.push(make_matched_score(idx, 60.0 - idx as f64));
+        }
+
+        let feedback = TriggerFeedbackStore::new();
+        let strong_res = arbitrate_results(
+            "windows",
+            false,
+            strong_scores,
+            &strong_cache,
+            vec![make_dynamic(
+                "translator",
+                "translate",
+                MatchTier::Fallback,
+                90,
+                PluginMode::Inline,
+            )],
+            &feedback,
+            10,
+        );
+        assert_eq!(strong_res.confidence, SearchConfidence::Strong);
+        let tags: Vec<String> = strong_res.entries.iter().map(entry_tag).collect();
+        assert_eq!(
+            tags,
+            vec!["S:1", "S:2", "S:3", "S:4", "D:translator", "S:5", "S:6"],
+            "Strong 超过 4 条时应截断锚点于第 4 条之后"
+        );
+
+        // 2. 4 条 Weak 子串候选：最多前置 2 条
+        let mut weak_cache = CachedCandidateData::new();
+        let mut weak_scores = Vec::new();
+        for idx in 1..=4u64 {
+            weak_cache.add_candidate(make_static_candidate(
+                &format!("App Manager {idx}"),
+                ExecutionTarget::Path(format!("C:\\mgr{idx}.exe")),
+                &[&format!("app manager {idx}")],
+                0.0,
+            ));
+            weak_scores.push(make_matched_score(idx, 30.0 - idx as f64));
+        }
+
+        let weak_res = arbitrate_results(
+            "man",
+            false,
+            weak_scores,
+            &weak_cache,
+            vec![make_dynamic(
+                "translator",
+                "translate",
+                MatchTier::Fallback,
+                90,
+                PluginMode::Inline,
+            )],
+            &feedback,
+            10,
+        );
+        assert_eq!(weak_res.confidence, SearchConfidence::Weak);
+        let tags: Vec<String> = weak_res.entries.iter().map(entry_tag).collect();
+        assert_eq!(
+            tags,
+            vec!["S:1", "S:2", "D:translator", "S:3", "S:4"],
+            "Weak 超过 2 条时应截断锚点于第 2 条之后"
+        );
+    }
+
+    /// Weak 场景长粘贴置顶的 `Fallback` 一旦被用户跳过（`Skipped`），下次同查询长粘贴应降回 `AfterRelevant`。
+    #[test]
+    fn fallback_weak_long_paste_respects_skipped_override() {
+        let mut cache = CachedCandidateData::new();
+        cache.add_candidate(make_static_candidate(
+            "Visual Studio Code",
+            ExecutionTarget::Path("C:\\vscode.exe".into()),
+            &["visual studio code", "vsc"],
+            0.0,
+        ));
+        cache.add_candidate(make_static_candidate(
+            "Google Chrome",
+            ExecutionTarget::Path("C:\\chrome.exe".into()),
+            &["google chrome", "chrome"],
+            0.0,
+        ));
+        let scores = vec![make_matched_score(1, 30.0), make_matched_score(2, 5.0)];
+        let feedback = TriggerFeedbackStore::new();
+
+        // 首次长粘贴：提权至 Top
+        let promoted = arbitrate_results(
+            "studio code",
+            true,
+            scores.clone(),
+            &cache,
+            vec![make_dynamic(
+                "p.fallback",
+                "r3",
+                MatchTier::Fallback,
+                10,
+                PluginMode::Inline,
+            )],
+            &feedback,
+            10,
+        );
+        assert_eq!(
+            promoted.top_dynamic_plugin_id.as_deref(),
+            Some("p.fallback")
+        );
+
+        // 记录跳过负反馈后，同查询再次长粘贴不再抢占首位，而是落在 AfterRelevant
+        feedback.record_skip("studio code", "p.fallback");
+        let demoted = arbitrate_results(
+            "studio code",
+            true,
+            scores,
+            &cache,
+            vec![make_dynamic(
+                "p.fallback",
+                "r3",
+                MatchTier::Fallback,
+                10,
+                PluginMode::Inline,
+            )],
+            &feedback,
+            10,
+        );
+        assert_eq!(demoted.confidence, SearchConfidence::Weak);
+        assert_eq!(demoted.top_dynamic_plugin_id, None);
+        let tags: Vec<String> = demoted.entries.iter().map(entry_tag).collect();
+        assert_eq!(
+            tags,
+            vec!["S:1", "D:p.fallback", "S:2"],
+            "Skipped 负反馈应将 Weak 长粘贴的 Fallback 降至 AfterRelevant"
+        );
+    }
+
+    /// 紧凑 `top_k` 预算与多 `Fallback` 插件上限：保底 `S:1`，`AfterRelevant` 最多 2 条且按亲和/优先级排序。
+    #[test]
+    fn fallback_respects_tight_top_k_budget_and_cap() {
+        let mut cache = CachedCandidateData::new();
+        let mut scores = Vec::new();
+        for idx in 1..=5u64 {
+            cache.add_candidate(make_static_candidate(
+                &format!("Hare {idx}"),
+                ExecutionTarget::Path(format!("C:\\hare{idx}.exe")),
+                &[&format!("hare {idx}")],
+                0.0,
+            ));
+            scores.push(make_matched_score(idx, 50.0 - idx as f64));
+        }
+
+        let feedback = TriggerFeedbackStore::new();
+        // 给优先级数值更大的 p.f3 记录更高亲和分，验证组内按 (affinity DESC, priority ASC) 排序且截断为 2 条
+        feedback.record_confirm("p.f3", "r", "hare", false);
+        let make_fallbacks = || {
+            vec![
+                make_dynamic("p.f1", "r", MatchTier::Fallback, 10, PluginMode::Inline),
+                make_dynamic("p.f2", "r", MatchTier::Fallback, 20, PluginMode::Inline),
+                make_dynamic("p.f3", "r", MatchTier::Fallback, 30, PluginMode::Inline),
+            ]
+        };
+
+        // top_k = 1：首位静态候选绝不被 Fallback 挤掉
+        let k1 = arbitrate_results(
+            "hare",
+            false,
+            scores.clone(),
+            &cache,
+            make_fallbacks(),
+            &feedback,
+            1,
+        );
+        assert_eq!(
+            k1.entries.iter().map(entry_tag).collect::<Vec<_>>(),
+            vec!["S:1"]
+        );
+
+        // top_k = 2：保底 S:1，剩余 1 位给亲和最高的 Fallback
+        let k2 = arbitrate_results(
+            "hare",
+            false,
+            scores.clone(),
+            &cache,
+            make_fallbacks(),
+            &feedback,
+            2,
+        );
+        assert_eq!(
+            k2.entries.iter().map(entry_tag).collect::<Vec<_>>(),
+            vec!["S:1", "D:p.f3"]
+        );
+
+        // top_k = 5（anchor = 4，AfterRelevant 上限 2）：保留 3 条强匹配 + 2 条 Fallback
+        let k5 = arbitrate_results(
+            "hare",
+            false,
+            scores.clone(),
+            &cache,
+            make_fallbacks(),
+            &feedback,
+            5,
+        );
+        assert_eq!(
+            k5.entries.iter().map(entry_tag).collect::<Vec<_>>(),
+            vec!["S:1", "S:2", "S:3", "D:p.f3", "D:p.f1"]
+        );
+
+        // 同时存在 Ambiguous（AfterStrong）与 Fallback（AfterRelevant）且 anchor = 4：
+        // 验证紧凑 top_k 下 AfterStrong 优先于 AfterRelevant，及完整 6 段顺序（含 mid_static 非空）
+        let make_ambig_and_fallbacks = || {
+            let mut items = make_fallbacks();
+            items.push(make_dynamic(
+                "p.ambig",
+                "r",
+                MatchTier::Ambiguous,
+                10,
+                PluginMode::Inline,
+            ));
+            items
+        };
+
+        let k2_ambig = arbitrate_results(
+            "hare",
+            false,
+            scores.clone(),
+            &cache,
+            make_ambig_and_fallbacks(),
+            &feedback,
+            2,
+        );
+        assert_eq!(
+            k2_ambig.entries.iter().map(entry_tag).collect::<Vec<_>>(),
+            vec!["S:1", "D:p.ambig"],
+            "top_k = 2 时 AfterStrong 必须优先于 AfterRelevant"
+        );
+
+        let k3_ambig = arbitrate_results(
+            "hare",
+            false,
+            scores.clone(),
+            &cache,
+            make_ambig_and_fallbacks(),
+            &feedback,
+            3,
+        );
+        assert_eq!(
+            k3_ambig.entries.iter().map(entry_tag).collect::<Vec<_>>(),
+            vec!["S:1", "D:p.ambig", "D:p.f3"],
+            "top_k = 3 时顺序应为 S:1 -> AfterStrong -> 首位 AfterRelevant"
+        );
+
+        let k10_ambig = arbitrate_results(
+            "hare",
+            false,
+            scores,
+            &cache,
+            make_ambig_and_fallbacks(),
+            &feedback,
+            10,
+        );
+        assert_eq!(
+            k10_ambig.entries.iter().map(entry_tag).collect::<Vec<_>>(),
+            vec![
+                "S:1",
+                "D:p.ambig",
+                "S:2",
+                "S:3",
+                "S:4",
+                "D:p.f3",
+                "D:p.f1",
+                "S:5"
+            ],
+            "anchor = 4 且 AfterStrong/AfterRelevant 同时非空时应按 6 段顺序精确排位"
+        );
+    }
+
+    /// Weak 场景长粘贴使多条 `Fallback` 进入 `Top` 并超出 `STRONG_WEAK_TOP_CAP = 2` 时，
+    /// 溢出的 `Fallback` 应顺延至 `AfterRelevant` 并按确定性顺序重排、截断至上限 2。
+    #[test]
+    fn weak_long_paste_fallback_top_overflow_spills_into_after_relevant() {
+        let mut cache = CachedCandidateData::new();
+        cache.add_candidate(make_static_candidate(
+            "Visual Studio Code",
+            ExecutionTarget::Path("C:\\vscode.exe".into()),
+            &["visual studio code", "vsc"],
+            0.0,
+        ));
+        cache.add_candidate(make_static_candidate(
+            "Google Chrome",
+            ExecutionTarget::Path("C:\\chrome.exe".into()),
+            &["google chrome", "chrome"],
+            0.0,
+        ));
+        let scores = vec![make_matched_score(1, 30.0), make_matched_score(2, 5.0)];
+        let feedback = TriggerFeedbackStore::new();
+        // p.f_skip 曾被跳过而直接落入 AfterRelevant，但带有更高亲和分；
+        // p.f1/p.f2/p.f3 经长粘贴进入 Top，与 p.s1 竞争 Top(<=2) 后溢出至 AfterRelevant，重排后应截断保留前 2 条。
+        feedback.record_skip("studio code", "p.f_skip");
+        feedback.record_confirm("p.f_skip", "r", "other", false);
+
+        let res = arbitrate_results(
+            "studio code",
+            true,
+            scores,
+            &cache,
+            vec![
+                make_dynamic("p.s1", "r", MatchTier::Strict, 10, PluginMode::Inline),
+                make_dynamic("p.f1", "r", MatchTier::Fallback, 10, PluginMode::Inline),
+                make_dynamic("p.f2", "r", MatchTier::Fallback, 20, PluginMode::Inline),
+                make_dynamic("p.f3", "r", MatchTier::Fallback, 30, PluginMode::Inline),
+                make_dynamic("p.f_skip", "r", MatchTier::Fallback, 40, PluginMode::Inline),
+            ],
+            &feedback,
+            10,
+        );
+
+        assert_eq!(res.confidence, SearchConfidence::Weak);
+        assert_eq!(res.top_dynamic_plugin_id.as_deref(), Some("p.s1"));
+        let tags: Vec<String> = res.entries.iter().map(entry_tag).collect();
+        assert_eq!(
+            tags,
+            vec!["D:p.s1", "D:p.f1", "S:1", "D:p.f_skip", "D:p.f2", "S:2"],
+            "Top 满 2 条（p.s1 + p.f1）后溢出的 p.f2/p.f3 应进入 AfterRelevant，与 p.f_skip 合并重排并截断为 2 条"
         );
     }
 }

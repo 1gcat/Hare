@@ -384,7 +384,8 @@ async fn builtin_flagship_plugins_first_candidate_end_to_end() {
     );
     dispatcher.reset_session(true);
 
-    // 5. 多词应用名 "visual studio code" → Strong 命中 Visual Studio Code，不展示 translator
+    // 5. 多词应用名 "visual studio code" → Strong 命中 Visual Studio Code 稳居首位，
+    // translator (Fallback) 排在强匹配后第 2 位（不抢占首位也不再彻底隐藏）
     let r_vsc = dispatcher
         .route_query_ui(
             "fg-5",
@@ -403,11 +404,13 @@ async fn builtin_flagship_plugins_first_candidate_end_to_end() {
         QueryResponse::List { results: items } => {
             assert!(items[0].plugin_trigger.is_none());
             assert_eq!(items[0].title, "Visual Studio Code");
-            assert!(
-                items.iter().all(|item| {
-                    item.plugin_trigger.as_ref().map(|t| t.plugin_id.as_str()) != Some("translator")
-                }),
-                "Strong 命中应用时不应展示 translator 兜底"
+            assert_eq!(
+                items
+                    .get(1)
+                    .and_then(|item| item.plugin_trigger.as_ref())
+                    .map(|t| (t.plugin_id.as_str(), t.rule_id.as_str())),
+                Some(("translator", "translate")),
+                "Strong 命中应用时应用稳居首位，translator 兜底应紧随强匹配后居第 2 位"
             );
         }
         other => panic!("visual studio code 应返回 List，实际: {other:?}"),
@@ -460,7 +463,7 @@ async fn builtin_flagship_plugins_first_candidate_end_to_end() {
     }
     dispatcher.reset_session(true);
 
-    // 8. 裸域名 "github.com" → GitHub 书签 Strong 居第 1 位，url-detect (Ambiguous) 紧随居第 2 位
+    // 8. 裸域名 "github.com" → GitHub 书签 Strong 居第 1 位，url-detect (Ambiguous) 居第 2 位，translator (Fallback) 居第 3 位
     let r_bare = dispatcher
         .route_query_ui(
             "fg-8",
@@ -486,6 +489,14 @@ async fn builtin_flagship_plugins_first_candidate_end_to_end() {
                     .map(|t| (t.plugin_id.as_str(), t.rule_id.as_str())),
                 Some(("url-detect", "url")),
                 "github.com 裸域名经 tier_override 降为 Ambiguous 后应紧随 GitHub 书签居第 2 位"
+            );
+            assert_eq!(
+                items
+                    .get(2)
+                    .and_then(|item| item.plugin_trigger.as_ref())
+                    .map(|t| (t.plugin_id.as_str(), t.rule_id.as_str())),
+                Some(("translator", "translate")),
+                "github.com 下 translator 兜底应位于 url-detect 之后居第 3 位"
             );
         }
         other => panic!("github.com 应返回 List，实际: {other:?}"),
