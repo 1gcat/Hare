@@ -217,17 +217,13 @@ fn main() {
             })
             .detach();
 
-            // 启动时先建隐藏搜索窗，再用 RawWindowHandle 校准后端，待其绑定后再建设置窗。
+            // 启动时仅建隐藏搜索窗并用 RawWindowHandle 校准后端；
+            // 设置窗按需在首次 show_settings_window 时惰性创建，避免冷启动在 X11 上闪出黑窗。
             // Wayland：attach 后立刻 remove_window（隐藏=销毁）；X11：unmap。
             // 不读 WAYLAND_DISPLAY：与显隐策略一律以原生句柄为准。
             cx.spawn(async move |cx| {
-                let search_task = cx.update(|cx| {
-                    open_search_window(cx, state.clone(), host.clone(), plugin_ui.clone())
-                });
+                let search_task = cx.update(|cx| open_search_window(cx, state, host, plugin_ui));
                 search_task.await;
-                let settings_task =
-                    cx.update(|cx| open_settings_window(cx, state, host, plugin_ui));
-                settings_task.await;
             })
             .detach();
         });
@@ -442,9 +438,8 @@ fn open_settings_window(
     host: Arc<GpuiHost>,
     plugin_ui: Option<Rc<RefCell<PluginUiHost>>>,
 ) -> Task<()> {
-    let i18n = state.get_i18n_manager();
-    let settings_title = i18n.t(&i18n.current_language(), "settings.title");
-    host.set_settings_window_title(&format!("Hare · {settings_title}"));
+    let window_title = kernel::setting_window_title(&state);
+    host.set_settings_window_title(&window_title);
     let logical_width = 1150.0;
     let logical_height = 650.0;
     let want_visible = host.is_settings_window_visible_flag();
@@ -475,12 +470,17 @@ fn open_settings_window(
     let (outer_w, outer_h) =
         platform::csd_outer_size_hint(waylandish, logical_width, logical_height);
     let (min_w, min_h) = platform::csd_outer_size_hint(waylandish, 920.0, 580.0);
+    // 建窗时即写入 titlebar.title 与 app_id，确保 X11/Wayland 首帧即带正确 WM_NAME 而非 "Unnamed Window"。
+    let mut titlebar = TitleBar::title_bar_options();
+    titlebar.title = Some(window_title.into());
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin,
             size: size(px(outer_w), px(outer_h)),
         })),
         window_min_size: Some(size(px(min_w), px(min_h))),
+        titlebar: Some(titlebar),
+        app_id: Some(APP_ID.into()),
         focus: want_visible,
         show: want_visible,
         kind: WindowKind::Normal,
@@ -537,10 +537,11 @@ fn open_settings_window(
                     .unwrap_or(0);
                 (hwnd, false)
             };
-            tracing::info!(hwnd, wayland, want_visible, "打开设置窗完成");
+            let still_want_visible = host.is_settings_window_visible_flag();
+            tracing::info!(hwnd, wayland, still_want_visible, "打开设置窗完成");
             host.attach_settings(hwnd, wayland);
             if wayland {
-                if want_visible {
+                if still_want_visible {
                     let _ = handle.update(cx, |_, window, _| {
                         window.activate_window();
                     });
@@ -551,7 +552,7 @@ fn open_settings_window(
                         window.remove_window();
                     });
                 }
-            } else if want_visible {
+            } else if still_want_visible {
                 platform::show_window(hwnd);
             } else {
                 platform::hide_window(hwnd);

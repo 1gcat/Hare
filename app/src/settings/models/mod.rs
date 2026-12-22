@@ -697,6 +697,42 @@ impl SettingsShell {
         self.models_on_external_config_changed(window, cx);
     }
 
+    /// 语言切换或事件重同步后，刷新模型管理页全部持久化输入框的占位提示文本。
+    ///
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn models_sync_language_placeholders(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let provider_ph = tr(&self.state, "settings.models.providers.filterPlaceholder");
+        self.models.provider_filter_input.update(cx, |state, cx| {
+            state.set_placeholder(provider_ph, window, cx)
+        });
+
+        let model_search_ph = tr(&self.state, "settings.models.list.searchPlaceholder");
+        self.models.model_filter_input.update(cx, |state, cx| {
+            state.set_placeholder(model_search_ph.clone(), window, cx)
+        });
+        self.models.all_models_filter_input.update(cx, |state, cx| {
+            state.set_placeholder(model_search_ph, window, cx)
+        });
+
+        let selected_provider = self
+            .models
+            .selection
+            .provider_id()
+            .and_then(|id| self.models.config.providers.iter().find(|p| p.id == id));
+        let (base_ph, api_ph) = connection_input_placeholders(&self.state, selected_provider);
+        self.models
+            .base_url_input
+            .update(cx, |state, cx| state.set_placeholder(base_ph, window, cx));
+        self.models
+            .api_key_input
+            .update(cx, |state, cx| state.set_placeholder(api_ph, window, cx));
+    }
+
     /// 响应外部 `HostEvent::ConfigChanged { component_id: MODEL_CONFIG_ID }` 或事件积压重同步。
     pub(super) fn models_on_external_config_changed(
         &mut self,

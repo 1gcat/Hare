@@ -413,12 +413,15 @@ fn sync_backend_language(state: &Arc<AppState>, config_manager: &ConfigManager) 
     }
 }
 
-/// 当前界面语言下的设置窗口标题。
+/// 当前界面语言下的设置窗口完整标题（统一带 `"Hare · "` 品牌前缀）。
 /// 参数：state - 应用状态（内含 I18nManager）。
-/// 返回：`settings.title` 的当前语言译文；语言包缺失时回落为 key 原文。
-pub(crate) fn setting_window_title(state: &Arc<AppState>) -> String {
+/// 返回：形如 `"Hare · 设置"` / `"Hare · Settings"` 的完整标题；语言包缺失时回落为 key 原文。
+pub fn setting_window_title(state: &Arc<AppState>) -> String {
     let i18n = state.get_i18n_manager();
-    i18n.t(&i18n.current_language(), "settings.title")
+    format!(
+        "Hare · {}",
+        i18n.t(&i18n.current_language(), "settings.title")
+    )
 }
 
 /// 把当前界面语言的标题写入设置窗口；窗口尚未创建时跳过。
@@ -534,13 +537,11 @@ pub(crate) async fn init_plugin_system(
                         component_type,
                     } = &event
                     {
-                        host_for_events
-                            .emit_config_changed(component_id, &format!("{:?}", component_type));
-                        // 外观配置变更时同步主题模式到 HostApi（插件 get_theme 查询）
+                        // 先完成后端状态（主题/语言/托盘）同步，再广播 ConfigChanged，
+                        // 确保前端视图收到事件并立即读取 I18nManager / 主题时拿到的是最新值。
                         if component_id == APPEARANCE_CONFIG_ID {
                             sync_backend_theme(&host_api_for_events, &cm_for_events);
                         }
-                        // 语言/托盘设置即时同步；CLI 服务开关即时启停
                         if component_id == GENERAL_CONFIG_ID {
                             sync_backend_language(&state_for_events, &cm_for_events);
                             sync_tray_visibility(&state_for_events);
@@ -556,6 +557,8 @@ pub(crate) async fn init_plugin_system(
                                 }
                             });
                         }
+                        host_for_events
+                            .emit_config_changed(component_id, &format!("{:?}", component_type));
                         // 会话投影随配置变更重新推送（如面板内调整防抖延迟）
                         event_router.reemit_current_session();
                     }
@@ -982,4 +985,26 @@ fn spawn_app_command_consumer(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setting_window_title_includes_brand_prefix_across_languages() {
+        let state = Arc::new(AppState::new());
+        let locales_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("locales");
+        let i18n = I18nManager::load(locales_dir);
+        state.set_i18n_manager(i18n.clone());
+
+        i18n.set_language("zh-Hans");
+        assert_eq!(setting_window_title(&state), "Hare · 设置");
+
+        i18n.set_language("zh-Hant");
+        assert_eq!(setting_window_title(&state), "Hare · 設定");
+
+        i18n.set_language("en");
+        assert_eq!(setting_window_title(&state), "Hare · Settings");
+    }
 }

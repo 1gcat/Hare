@@ -27,7 +27,7 @@ pub enum HostCommand {
     Exit,
     /// Wayland：重建并显示搜索主窗口（xdg_toplevel 无 unset_minimized，只能销毁后新建）。
     OpenMainWindow,
-    /// Wayland：重建并显示设置窗口。
+    /// 按需惰性创建设置窗口（首次打开或 Wayland 关闭后重建）。
     OpenSettingsWindow,
 }
 
@@ -556,15 +556,19 @@ impl Host for GpuiHost {
     }
 
     fn show_settings_window(&self) {
+        // 打开设置窗时主动收起仍可见的浮动搜索窗，避免 X11 override-redirect 弹窗滞留在设置窗上方遮挡交互。
+        if self.visible.load(Ordering::Acquire) {
+            self.hide_main_window();
+        }
         self.settings_visible.store(true, Ordering::Release);
+        if !self.settings_alive.load(Ordering::Acquire) {
+            tracing::info!("show_settings_window: 按需创建设置窗");
+            let _ = self.commands.send(HostCommand::OpenSettingsWindow);
+            return;
+        }
         if self.wayland_settings.load(Ordering::Acquire) {
-            if self.settings_alive.load(Ordering::Acquire) {
-                tracing::info!("show_settings_window: Wayland 窗口仍存活，请求 activate");
-                self.publish(HostEvent::ApplySettingsWindowVisibility(true));
-            } else {
-                tracing::info!("show_settings_window: Wayland 重建设置窗");
-                let _ = self.commands.send(HostCommand::OpenSettingsWindow);
-            }
+            tracing::info!("show_settings_window: Wayland 窗口仍存活，请求 activate");
+            self.publish(HostEvent::ApplySettingsWindowVisibility(true));
             return;
         }
         let hwnd = self.settings_hwnd.clone();
@@ -1069,5 +1073,32 @@ mod tests {
         assert!(host.should_ignore_deactivate());
         host.disarm_deactivate_guard();
         assert!(!host.should_ignore_deactivate());
+    }
+
+    #[test]
+    fn show_settings_window_lazily_requests_open_and_hides_visible_search_window() {
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher).to_send();
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+
+        host.show_main_window();
+        assert!(host.visible.load(Ordering::Acquire));
+        assert!(!host.is_settings_window_alive());
+
+        host.show_settings_window();
+
+        assert!(
+            !host.visible.load(Ordering::Acquire),
+            "打开设置窗时必须同步隐藏仍可见的搜索主窗，避免覆盖遮挡设置窗"
+        );
+        assert!(host.is_settings_window_visible_flag());
+        assert!(
+            matches!(
+                command_rx.try_recv(),
+                Ok(super::HostCommand::OpenSettingsWindow)
+            ),
+            "设置窗尚未创建时应发送 OpenSettingsWindow 命令按需建窗"
+        );
     }
 }

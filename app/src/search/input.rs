@@ -22,6 +22,14 @@ enum KeyboardActionOutcome {
 }
 
 impl SearchView {
+    /// 隐藏搜索主窗（按拖拽策略持久化坐标）并打开设置窗口。
+    /// 返回：无。
+    pub(super) fn open_settings(&mut self) {
+        self.hide_main_window_and_persist_position();
+        self.cancel_drag_state();
+        self.host.show_settings_window();
+    }
+
     /// 键盘入口：搜索/参数/面板/排除面板共用。
     /// 参数：event - 键盘按下事件；window/cx - GPUI 窗口与视图上下文。
     /// 返回：无。
@@ -35,9 +43,7 @@ impl SearchView {
         let mods = event.keystroke.modifiers;
 
         if is_open_settings_shortcut(&event.keystroke) {
-            self.hide_main_window_and_persist_position();
-            self.cancel_drag_state();
-            self.host.show_settings_window();
+            self.open_settings();
             cx.stop_propagation();
             return;
         }

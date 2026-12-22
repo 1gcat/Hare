@@ -29,7 +29,9 @@ use hare_core::core::config::appearance_settings::{
     APPEARANCE_CONFIG_ID, DEFAULT_THEME, THEME_OPTIONS,
 };
 use hare_core::core::config::models::ComponentInfo;
-use hare_core::core::config::{ConfigManager, SMART_TRIGGER_CONFIG_ID, WINDOW_BEHAVIOR_CONFIG_ID};
+use hare_core::core::config::{
+    ConfigManager, GENERAL_CONFIG_ID, SMART_TRIGGER_CONFIG_ID, WINDOW_BEHAVIOR_CONFIG_ID,
+};
 use hare_core::core::host::Host as _;
 use hare_core::core::model::MODEL_CONFIG_ID;
 use hare_core::runtime;
@@ -1503,6 +1505,10 @@ impl SettingsShell {
                 if component_id == APPEARANCE_CONFIG_ID {
                     theme::apply_global_theme(&self.state, &self.host, cx);
                 }
+                if component_id == GENERAL_CONFIG_ID {
+                    self.sync_language_placeholders(window, cx);
+                    cx.notify();
+                }
                 if matches!(
                     component_id.as_str(),
                     MODEL_CONFIG_ID | HELP_AGENT_CONFIG_ID
@@ -1698,6 +1704,7 @@ impl SettingsShell {
         }
         self.form.data_options.clear();
         self.form.data_options_attempted.clear();
+        self.sync_language_placeholders(window, cx);
         self.refresh_form_model_pickers(window, cx);
         self.models_on_external_config_changed(window, cx);
         self.assistant_sync_model_picker(window, cx);
@@ -1708,9 +1715,32 @@ impl SettingsShell {
         cx.notify();
     }
 
+    /// 语言切换或事件重同步后，刷新设置窗口全部持久化输入框的占位提示文本。
+    ///
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    fn sync_language_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let filter_ph = self.tr("settings.filterPlaceholder");
+        self.filter_input
+            .update(cx, |state, cx| state.set_placeholder(filter_ph, window, cx));
+
+        let assistant_ph = self.tr("settings.assistant.placeholder");
+        self.assistant.input.update(cx, |state, cx| {
+            state.set_placeholder(assistant_ph, window, cx)
+        });
+
+        let assistant_search_ph = self.tr("settings.assistant.searchPlaceholder");
+        self.assistant.search_input.update(cx, |state, cx| {
+            state.set_placeholder(assistant_search_ph, window, cx)
+        });
+
+        self.models_sync_language_placeholders(window, cx);
+        self.form.sync_language_placeholders(window, cx);
+    }
+
     /// 一体化客户端标题栏（纯粹窗口 Chrome：仅承载标题与原生窗口控制区）。
     fn render_titlebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let title = format!("Hare · {}", self.tr("settings.title"));
+        let title = hare_core::kernel::setting_window_title(&self.state);
         TitleBar::new()
             .bg(cx.theme().title_bar)
             .border_b_1()
@@ -1828,6 +1858,7 @@ impl SettingsShell {
             .px_2p5()
             .gap_2()
             .items_center()
+            .cursor_pointer()
             .rounded(cx.theme().radius)
             .text_sm()
             .when(selected, |this| {

@@ -24,7 +24,7 @@ hare config set <组件ID> '<JSON>' # 以浅合并方式更新指定配置组件
 以下命令完全在本地离线执行，用于插件开发、CI 门禁校验与打包分发：
 
 ```text
-hare plugins new <名称或路径> [--kind inline|panel|datasource]  # 生成 3.0 协议最小插件脚手架
+hare plugins new <名称或路径> [--kind inline|panel|datasource] [--sdk-path <Hare仓库或crates目录>]  # 生成 3.0 协议最小插件脚手架
 hare plugins validate <目录或.zip>                                # 校验 manifest、[permissions]、i18n、[ui] 与压缩包安全规范
 hare plugins pack <目录> [-o <输出.zip>] [--build] [--debug]     # 校验并打包标准 .zip（自动跳过 target/ 与 .git/）
 ```

@@ -13,7 +13,6 @@ use gpui_kit::{
 };
 
 use hare_core::core::config::exclusion_settings::ExclusionKind;
-use hare_core::core::host::Host as _;
 use hare_core::state::app_state::AppState;
 
 use crate::platform;
@@ -1146,7 +1145,7 @@ impl SearchView {
                     .text_color(palette.text_secondary)
                     .hover(move |style| style.text_color(palette.text_primary))
                     .on_click(cx.listener(|this, _, _, _| {
-                        this.host.show_settings_window();
+                        this.open_settings();
                     }))
                     .child(tr(&self.state, "footer.settings"))
                     .child(

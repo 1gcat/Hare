@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use hare_core::core::config::appearance_settings::{AppearanceSettings, APPEARANCE_CONFIG_ID};
 use hare_core::core::config::{
-    ConfigManager, HotkeySettings, WindowBehaviorSettings, HOTKEY_CONFIG_ID,
+    ConfigManager, HotkeySettings, WindowBehaviorSettings, GENERAL_CONFIG_ID, HOTKEY_CONFIG_ID,
     WINDOW_BEHAVIOR_CONFIG_ID,
 };
 use hare_core::core::host::Host as _;
@@ -574,6 +574,15 @@ impl SearchView {
                 }
                 if component_id == APPEARANCE_CONFIG_ID {
                     self.sync_appearance(window, cx);
+                }
+                if component_id == GENERAL_CONFIG_ID {
+                    let config = self.state.get_config_manager();
+                    let appearance = theme::load_appearance_settings(&config);
+                    let placeholder = search_placeholder(&self.state, &appearance);
+                    self.input.update(cx, |state, cx| {
+                        state.set_placeholder(placeholder, window, cx)
+                    });
+                    cx.notify();
                 }
                 if component_type == "ExclusionRule" && self.mode == Mode::Search {
                     self.submit_query(self.query.clone(), false, false, window, cx);

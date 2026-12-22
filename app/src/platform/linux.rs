@@ -213,7 +213,8 @@ pub fn show_window(hwnd: isize) {
         tracing::warn!(hwnd, "show_window: 无效 hwnd");
         return;
     };
-    let ok = with_conn(|conn, _| {
+    let ok = with_conn(|conn, screen_num| {
+        let root = conn.setup().roots[screen_num].root;
         // Map 与后续操作分开 flush：configure/focus 失败时也不能丢掉 MapWindow。
         conn.map_window(window).ok()?;
         let _ = conn.flush();
@@ -221,6 +222,19 @@ pub fn show_window(hwnd: isize) {
             window,
             &xproto::ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
         );
+        // 普通 WM 托管窗口（如设置窗）需经 _NET_ACTIVE_WINDOW 请求窗口管理器置前并授予输入焦点。
+        if let Ok(cookie) = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW") {
+            if let Ok(reply) = cookie.reply() {
+                let data = xproto::ClientMessageData::from([1u32, x11rb::CURRENT_TIME, 0, 0, 0]);
+                let event = xproto::ClientMessageEvent::new(32, window, reply.atom, data);
+                let _ = conn.send_event(
+                    false,
+                    root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    event,
+                );
+            }
+        }
         // override-redirect 的 PopUp 不会吃 _NET_ACTIVE_WINDOW；必须 SetInputFocus，
         // 否则 Map 后马上失焦，SearchView::on_deactivated 会再次 Unmap。
         let _ = conn.set_input_focus(

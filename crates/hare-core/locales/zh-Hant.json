@@ -527,7 +527,7 @@
     "plugins": "插件",
     "appearance": "外觀",
     "aboutPage": {
-      "tagline": "極致精準、輕量純粹的 Windows 應用程式啟動器",
+      "tagline": "輕快、原生、本地優先 — 基於 Rust 與 GPUI 打造的鍵盤啟動器與即時檢索工具。",
       "stackLabel": "技術棧",
       "stackValue": "Rust + GPUI",
       "licenseLabel": "開源協議",

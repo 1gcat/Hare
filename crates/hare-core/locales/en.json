@@ -527,7 +527,7 @@
     "plugins": "Plugins",
     "appearance": "Appearance",
     "aboutPage": {
-      "tagline": "Extremely fast, lightweight and pure Windows application launcher",
+      "tagline": "Fast, native, local-first — a keyboard-driven desktop launcher and instant search tool crafted in Rust with GPUI.",
       "stackLabel": "Tech Stack",
       "stackValue": "Rust + GPUI",
       "licenseLabel": "License",

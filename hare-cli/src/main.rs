@@ -14,7 +14,7 @@ use output::*;
 use plugin_dev::{PackOptions, ScaffoldKind};
 
 #[derive(Parser)]
-#[command(name = "hare", about = "Hare CLI 工具")]
+#[command(name = "hare", version, about = "Hare CLI 工具")]
 struct Cli {
     /// 以 JSON 格式输出（默认输出人可读格式）
     #[arg(short = 'j', long = "json")]
@@ -83,6 +83,9 @@ enum PluginCmd {
         /// 插件形态模板：inline | panel | datasource
         #[arg(long, value_enum, default_value_t = ScaffoldKind::Inline)]
         kind: ScaffoldKind,
+        /// 本地 Hare 仓库根目录或 crates 目录路径（写入 path 依赖以便离线编译）
+        #[arg(long = "sdk-path")]
+        sdk_path: Option<PathBuf>,
     },
 }
 
@@ -235,8 +238,20 @@ fn try_execute_offline_with_base(
                 )?;
                 Ok(Some(serde_json::to_value(report)?))
             }
-            PluginCmd::New { name, kind } => {
-                let report = plugin_dev::scaffold_new(name, *kind, base_dir)?;
+            PluginCmd::New {
+                name,
+                kind,
+                sdk_path,
+            } => {
+                let resolved_sdk_path = sdk_path.as_ref().map(|p| {
+                    if p.is_absolute() {
+                        p.clone()
+                    } else {
+                        base_dir.join(p)
+                    }
+                });
+                let report =
+                    plugin_dev::scaffold_new(name, *kind, base_dir, resolved_sdk_path.as_deref())?;
                 Ok(Some(serde_json::to_value(report)?))
             }
             PluginCmd::List | PluginCmd::Info { .. } | PluginCmd::Logs { .. } => Ok(None),
@@ -413,6 +428,35 @@ mod tests {
             Cli::try_parse_from(["hare", "plugins", "pack", "demo-panel", "--debug"]).is_err(),
             "--debug without --build must be rejected by clap"
         );
+    }
+
+    #[test]
+    fn cli_supports_version_flags_and_sdk_path_option() {
+        for flag in ["--version", "-V"] {
+            let err = match Cli::try_parse_from(["hare", flag]) {
+                Ok(_) => panic!("{flag} should trigger DisplayVersion"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+            let output = err.to_string();
+            assert!(
+                output.contains(env!("CARGO_PKG_VERSION")),
+                "version output must contain crate version: {output}"
+            );
+        }
+
+        let cli_new =
+            Cli::try_parse_from(["hare", "plugins", "new", "demo", "--sdk-path", "../Hare"])
+                .expect("parse plugins new --sdk-path");
+        assert!(matches!(
+            cli_new.command,
+            Some(Commands::Plugins {
+                sub: PluginCmd::New {
+                    sdk_path: Some(_),
+                    ..
+                }
+            })
+        ));
     }
 
     #[test]

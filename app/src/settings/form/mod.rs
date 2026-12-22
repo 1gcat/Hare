@@ -693,6 +693,27 @@ impl ComponentForm {
         self.detail_search_inputs.insert(key, input);
     }
 
+    /// 语言切换后刷新表单内已创建的搜索与预览过滤输入框占位符。
+    ///
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn sync_language_placeholders(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<SettingsShell>,
+    ) {
+        let search_ph = tr(&self.state, "search.placeholder");
+        for input in self.search_inputs.values() {
+            let ph = search_ph.clone();
+            input.update(cx, |state, cx| state.set_placeholder(ph, window, cx));
+        }
+        let detail_ph = tr(&self.state, "settings.detailSearchPlaceholder");
+        for input in self.detail_search_inputs.values() {
+            let ph = detail_ph.clone();
+            input.update(cx, |state, cx| state.set_placeholder(ph, window, cx));
+        }
+    }
+
     /// 发起异步保存并在指定即时冲刷目标时等待落盘成功后通知外壳关闭或退出子页。
     ///
     /// 参数：`flush` - 若由关窗/退出子页冲刷触发，携带 `(目标, 发起时防抖修订号)`；

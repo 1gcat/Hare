@@ -1002,16 +1002,7 @@ async fn query_backend(
                 };
                 let mut mapped = SearchItem::from_list_item(item, icon);
                 mapped.id = view_id;
-                mapped.source_badge = mapped.source_badge.map(|badge| tr(&state, &badge));
-                if mapped.plugin_trigger.is_some() {
-                    mapped.title = tr(&state, &mapped.title);
-                    if !mapped.subtitle.is_empty() {
-                        mapped.subtitle = tr(&state, &mapped.subtitle);
-                    }
-                }
-                for action in &mut mapped.actions {
-                    action.label = tr(&state, &action.label);
-                }
+                localize_search_item(&state, &mut mapped);
                 items.push(mapped);
             }
             Ok(QueryOutcome {
@@ -1096,6 +1087,30 @@ async fn query_backend(
             list_input_match: None,
             refresh_on_hotkey_change: false,
         }),
+    }
+}
+
+/// 翻译列表结果行的标题、副标题、来源徽章与动作标签。
+///
+/// 规则：
+/// - `source_badge` 与所有 `actions[*].label` 始终走 i18n 翻译；
+/// - `plugin_trigger.is_some()`（第一候选项智能触发）的 `title`/`subtitle` 走全量翻译；
+/// - 其余条目若 `title`/`subtitle` 为 `plugin.` 命名空间键（如关键词进入第三方插件列表会话时
+///   由 `ctx.t_key(...)` 生成的键），同样翻译为当前语言文案，同时避免误译普通文件名或应用名。
+///
+/// 参数：`state` - 应用状态；`item` - 待就地翻译的搜索条目。
+/// 返回：无。
+fn localize_search_item(state: &AppState, item: &mut SearchItem) {
+    item.source_badge = item.source_badge.take().map(|badge| tr(state, &badge));
+    let translate_any = item.plugin_trigger.is_some();
+    if translate_any || item.title.starts_with("plugin.") {
+        item.title = tr(state, &item.title);
+    }
+    if !item.subtitle.is_empty() && (translate_any || item.subtitle.starts_with("plugin.")) {
+        item.subtitle = tr(state, &item.subtitle);
+    }
+    for action in &mut item.actions {
+        action.label = tr(state, &action.label);
     }
 }
 
@@ -1877,5 +1892,81 @@ mod tests {
             assert_eq!(notes[0].0, "Hare");
             assert!(notes[0].1.starts_with("执行失败: "));
         });
+    }
+
+    #[test]
+    fn localize_search_item_translates_plugin_list_keys_without_touching_plain_items() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let plugin_dir = std::env::temp_dir().join(format!(
+            "hare-search-session-i18n-{}-{nanos}",
+            std::process::id()
+        ));
+        let i18n_dir = plugin_dir.join("i18n");
+        std::fs::create_dir_all(&i18n_dir).expect("create i18n temp dir");
+        std::fs::write(
+            i18n_dir.join("en.json"),
+            serde_json::json!({
+                "greeting": "Hello from E2e Demo",
+                "subtitle": "Press Enter to run",
+                "action": { "ping": "Ping" }
+            })
+            .to_string(),
+        )
+        .expect("write en.json");
+
+        let state = AppState::new();
+        let locales_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/hare-core/locales");
+        let i18n = hare_core::core::i18n::I18nManager::load(locales_dir);
+        state.set_i18n_manager(i18n.clone());
+        i18n.set_language("en");
+        i18n.register_plugin_catalog("com.example.e2e-demo", &plugin_dir);
+
+        // 关键词进入插件会话时 plugin_trigger 为 None，但 title/subtitle 带 plugin.<id>. 前缀必须翻译。
+        let mut plugin_item = SearchItem {
+            id: 0,
+            title: "plugin.com.example.e2e-demo.greeting".to_string(),
+            subtitle: "plugin.com.example.e2e-demo.subtitle".to_string(),
+            icon: None,
+            actions: vec![ActionInfo {
+                id: "ping".to_string(),
+                label: "plugin.com.example.e2e-demo.action.ping".to_string(),
+                is_default: true,
+                shortcut_key: String::new(),
+                enters_session: false,
+                keep_window_open: false,
+            }],
+            target_type: "Plugin".to_string(),
+            user_arg_count: 0,
+            source_badge: None,
+            plugin_trigger: None,
+        };
+        localize_search_item(&state, &mut plugin_item);
+        assert_eq!(plugin_item.title, "Hello from E2e Demo");
+        assert_eq!(plugin_item.subtitle, "Press Enter to run");
+        assert_eq!(plugin_item.actions[0].label, "Ping");
+
+        // 普通候选条目（例如文件名恰好等于内置 i18n key）不得被误译。
+        let mut plain_item = SearchItem {
+            id: 1,
+            title: "settings.title".to_string(),
+            subtitle: "footer.settings".to_string(),
+            icon: None,
+            actions: Vec::new(),
+            target_type: "File".to_string(),
+            user_arg_count: 0,
+            source_badge: None,
+            plugin_trigger: None,
+        };
+        localize_search_item(&state, &mut plain_item);
+        assert_eq!(plain_item.title, "settings.title");
+        assert_eq!(plain_item.subtitle, "footer.settings");
+
+        let _ = std::fs::remove_dir_all(&plugin_dir);
     }
 }

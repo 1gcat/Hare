@@ -425,11 +425,20 @@ fn resolve_cargo_built_binary(
     )
 }
 
+/// 默认插件 SDK Git 仓库地址（`hare-plugin-api` / `hare-plugin-sdk-rust` 未发布 crates.io 时的默认来源）。
+const DEFAULT_SDK_GIT_REPO: &str = "https://github.com/1gcat/Hare";
+
 /// 生成符合 3.0 协议与 `PluginApp::builder()` 规范的离线插件脚手架工程。
 ///
-/// 参数：`name` - 插件名或目标路径；`kind` - 模板类型；`base_dir` - 相对路径基准目录。
-/// 返回：生成结果 `ScaffoldReport`；名称非法或目标已存在时返回错误。
-pub fn scaffold_new(name: &str, kind: ScaffoldKind, base_dir: &Path) -> Result<ScaffoldReport> {
+/// 参数：`name` - 插件名或目标路径；`kind` - 模板类型；`base_dir` - 相对路径基准目录；
+///       `sdk_path` - 可选本地 Hare 仓库根目录或 `crates/` 目录，传入时生成 `path` 依赖以便离线构建。
+/// 返回：生成结果 `ScaffoldReport`；名称非法、目标已存在或 `sdk_path` 无效时返回错误。
+pub fn scaffold_new(
+    name: &str,
+    kind: ScaffoldKind,
+    base_dir: &Path,
+    sdk_path: Option<&Path>,
+) -> Result<ScaffoldReport> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         anyhow::bail!("插件名称不能为空");
@@ -457,9 +466,10 @@ pub fn scaffold_new(name: &str, kind: ScaffoldKind, base_dir: &Path) -> Result<S
     let plugin_id = format!("com.example.{slug}");
     protocol_validate_plugin_id(&plugin_id).map_err(anyhow::Error::msg)?;
 
+    let sdk_dirs = sdk_path.map(resolve_sdk_crate_dirs).transpose()?;
     let display_name = humanize_slug(&slug);
     let manifest_toml = render_scaffold_manifest(&plugin_id, &slug, &display_name, kind);
-    let cargo_toml = render_scaffold_cargo(&slug);
+    let cargo_toml = render_scaffold_cargo(&slug, sdk_dirs.as_ref())?;
     let main_rs = render_scaffold_main(&plugin_id, &display_name, kind);
     let zh_hans_json = serde_json::to_string_pretty(&serde_json::json!({
         "title": display_name,
@@ -1133,9 +1143,63 @@ fn humanize_slug(slug: &str) -> String {
         .join(" ")
 }
 
+/// 解析 `--sdk-path` 指向的本地 `plugin-api` 与 `plugin-sdk-rust` crate 目录。
+///
+/// 参数：`sdk_path` - Hare 仓库根目录（含 `crates/plugin-api`）或 `crates/` 目录（直接含 `plugin-api`）。
+/// 返回：`(plugin_api_dir, plugin_sdk_rust_dir)`；目录结构不匹配时返回可读错误。
+fn resolve_sdk_crate_dirs(sdk_path: &Path) -> Result<(PathBuf, PathBuf)> {
+    let from_repo_root = (
+        sdk_path.join("crates").join("plugin-api"),
+        sdk_path.join("crates").join("plugin-sdk-rust"),
+    );
+    if from_repo_root.0.join("Cargo.toml").is_file()
+        && from_repo_root.1.join("Cargo.toml").is_file()
+    {
+        return Ok(from_repo_root);
+    }
+
+    let from_crates_dir = (
+        sdk_path.join("plugin-api"),
+        sdk_path.join("plugin-sdk-rust"),
+    );
+    if from_crates_dir.0.join("Cargo.toml").is_file()
+        && from_crates_dir.1.join("Cargo.toml").is_file()
+    {
+        return Ok(from_crates_dir);
+    }
+
+    anyhow::bail!(
+        "--sdk-path 无效 ({})：未找到 plugin-api 与 plugin-sdk-rust，请指向 Hare 仓库根目录或其 crates/ 目录",
+        sdk_path.display()
+    )
+}
+
+/// 将本地路径格式化为安全的 TOML 基础字符串字面量（统一使用 `/` 分隔符）。
+///
+/// 参数：`path` - 本地文件系统路径。
+/// 返回：带双引号的 TOML 字符串字面量。
+fn toml_path_literal(path: &Path) -> Result<String> {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    serde_json::to_string(&normalized).context("序列化 SDK 本地路径失败")
+}
+
 /// 生成脚手架 `Cargo.toml`。
-fn render_scaffold_cargo(slug: &str) -> String {
-    format!(
+///
+/// 参数：`slug` - 插件 crate 名称；`sdk_dirs` - 可选本地 `(plugin-api, plugin-sdk-rust)` 目录对，
+///       为 `None` 时默认引用 Hare GitHub 仓库的 git 依赖。
+/// 返回：完整的 `Cargo.toml` 文本。
+fn render_scaffold_cargo(slug: &str, sdk_dirs: Option<&(PathBuf, PathBuf)>) -> Result<String> {
+    let sdk_deps = match sdk_dirs {
+        Some((api_dir, sdk_dir)) => format!(
+            "hare-plugin-api = {{ path = {} }}\nhare-plugin-sdk-rust = {{ path = {} }}",
+            toml_path_literal(api_dir)?,
+            toml_path_literal(sdk_dir)?,
+        ),
+        None => format!(
+            "hare-plugin-api = {{ git = \"{DEFAULT_SDK_GIT_REPO}\" }}\nhare-plugin-sdk-rust = {{ git = \"{DEFAULT_SDK_GIT_REPO}\" }}"
+        ),
+    };
+    Ok(format!(
         r#"[package]
 name = "{slug}"
 version = "0.1.0"
@@ -1144,11 +1208,10 @@ license = "Apache-2.0"
 
 [dependencies]
 async-trait = "0.1"
-hare-plugin-api = "0.1"
-hare-plugin-sdk-rust = "0.1"
+{sdk_deps}
 serde_json = "1"
 "#
-    )
+    ))
 }
 
 /// 生成脚手架 `manifest.toml`（声明 3.0 协议版本与安全默认权限）。
@@ -1509,13 +1572,19 @@ mod tests {
             ("my-panel", ScaffoldKind::Panel),
             ("my-source", ScaffoldKind::Datasource),
         ] {
-            let scaffold = scaffold_new(name, kind, temp.path())
+            let scaffold = scaffold_new(name, kind, temp.path(), None)
                 .unwrap_or_else(|e| panic!("scaffold {name} failed: {e}"));
             let plugin_dir = PathBuf::from(&scaffold.target_dir);
             assert!(plugin_dir.join("manifest.toml").is_file());
             assert!(plugin_dir.join("src").join("main.rs").is_file());
             assert!(plugin_dir.join("i18n").join("zh-Hans.json").is_file());
             assert!(plugin_dir.join("i18n").join("en.json").is_file());
+            let cargo_toml =
+                std::fs::read_to_string(plugin_dir.join("Cargo.toml")).expect("read Cargo.toml");
+            assert!(
+                cargo_toml.contains(&format!("git = \"{DEFAULT_SDK_GIT_REPO}\"")),
+                "default scaffold Cargo.toml must reference Hare git repo: {cargo_toml}"
+            );
             let main_rs = std::fs::read_to_string(plugin_dir.join("src").join("main.rs"))
                 .expect("read main.rs");
             assert!(main_rs.contains("hare_plugin_sdk_rust::init();"));
@@ -1692,7 +1761,7 @@ allow = ["root_access"]
     fn pack_package_rejects_non_zip_output_without_touching_existing_file() {
         let temp = tempfile::tempdir().expect("create tempdir");
         let scaffold =
-            scaffold_new("safe-pack", ScaffoldKind::Inline, temp.path()).expect("scaffold");
+            scaffold_new("safe-pack", ScaffoldKind::Inline, temp.path(), None).expect("scaffold");
         let plugin_dir = PathBuf::from(&scaffold.target_dir);
 
         let existing_txt = temp.path().join("important.txt");
@@ -1722,7 +1791,7 @@ allow = ["root_access"]
     fn validate_package_accepts_protocol_version_3_1_and_rejects_2_0_and_4_0() {
         let temp = tempfile::tempdir().expect("create tempdir");
         let scaffold =
-            scaffold_new("pv-test", ScaffoldKind::Inline, temp.path()).expect("scaffold");
+            scaffold_new("pv-test", ScaffoldKind::Inline, temp.path(), None).expect("scaffold");
         let plugin_dir = PathBuf::from(&scaffold.target_dir);
         let manifest_path = plugin_dir.join("manifest.toml");
         let base_manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
@@ -1752,7 +1821,7 @@ allow = ["root_access"]
     fn build_pack_helpers_exclude_cargo_sources_and_resolve_binary() {
         let temp = tempfile::tempdir().expect("create tempdir");
         let scaffold =
-            scaffold_new("clean-pack", ScaffoldKind::Panel, temp.path()).expect("scaffold");
+            scaffold_new("clean-pack", ScaffoldKind::Panel, temp.path(), None).expect("scaffold");
         let plugin_dir = PathBuf::from(&scaffold.target_dir);
         std::fs::write(plugin_dir.join("Cargo.lock"), b"# lock").expect("write lock");
         std::fs::create_dir_all(plugin_dir.join("tests")).expect("create tests dir");
@@ -1813,6 +1882,81 @@ allow = ["root_access"]
         assert!(
             err.to_string().contains("Cargo.toml"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn scaffold_new_supports_local_sdk_path_and_rejects_invalid_dir() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let fake_repo = temp.path().join("fake-hare");
+        let api_dir = fake_repo.join("crates").join("plugin-api");
+        let sdk_dir = fake_repo.join("crates").join("plugin-sdk-rust");
+        std::fs::create_dir_all(&api_dir).expect("create api dir");
+        std::fs::create_dir_all(&sdk_dir).expect("create sdk dir");
+        std::fs::write(
+            api_dir.join("Cargo.toml"),
+            "[package]\nname = \"hare-plugin-api\"\n",
+        )
+        .expect("write api Cargo.toml");
+        std::fs::write(
+            sdk_dir.join("Cargo.toml"),
+            "[package]\nname = \"hare-plugin-sdk-rust\"\n",
+        )
+        .expect("write sdk Cargo.toml");
+
+        // 传入仓库根目录
+        let from_root = scaffold_new(
+            "local-a",
+            ScaffoldKind::Inline,
+            temp.path(),
+            Some(&fake_repo),
+        )
+        .expect("scaffold with repo root sdk-path");
+        let cargo_a =
+            std::fs::read_to_string(PathBuf::from(&from_root.target_dir).join("Cargo.toml"))
+                .expect("read Cargo.toml");
+        assert!(
+            cargo_a.contains("hare-plugin-api = { path = ")
+                && cargo_a.contains("/crates/plugin-api\"")
+                && cargo_a.contains("hare-plugin-sdk-rust = { path = ")
+                && cargo_a.contains("/crates/plugin-sdk-rust\""),
+            "unexpected Cargo.toml from repo root: {cargo_a}"
+        );
+
+        // 传入 crates/ 目录
+        let crates_dir = fake_repo.join("crates");
+        let from_crates = scaffold_new(
+            "local-b",
+            ScaffoldKind::Inline,
+            temp.path(),
+            Some(&crates_dir),
+        )
+        .expect("scaffold with crates dir sdk-path");
+        let cargo_b =
+            std::fs::read_to_string(PathBuf::from(&from_crates.target_dir).join("Cargo.toml"))
+                .expect("read Cargo.toml");
+        assert!(
+            cargo_b.contains("hare-plugin-api = { path = ")
+                && cargo_b.contains("hare-plugin-sdk-rust = { path = "),
+            "unexpected Cargo.toml from crates dir: {cargo_b}"
+        );
+
+        // 无效路径必须报错且不留下半成品目录
+        let bad_sdk = temp.path().join("not-a-repo");
+        std::fs::create_dir_all(&bad_sdk).expect("create bad dir");
+        assert!(
+            scaffold_new(
+                "local-bad",
+                ScaffoldKind::Inline,
+                temp.path(),
+                Some(&bad_sdk)
+            )
+            .is_err(),
+            "invalid --sdk-path must fail"
+        );
+        assert!(
+            !temp.path().join("local-bad").exists(),
+            "failed scaffold should not create target directory"
         );
     }
 }
