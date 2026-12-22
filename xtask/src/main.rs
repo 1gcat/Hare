@@ -89,6 +89,22 @@ fn collect_build_targets(arch: &Architecture) -> Vec<BuildTarget> {
         .collect()
 }
 
+/// 生成 Windows 安装包产物文件名。
+///
+/// 参数：`version` 为应用语义版本号；`arch` 为目标架构。
+/// 返回：符合统一发布命名规范的安装包文件名。
+fn windows_installer_filename(version: &str, arch: TargetArch) -> String {
+    format!("Hare-{version}-windows-{}-setup.exe", arch.label())
+}
+
+/// 生成 Windows 便携版产物文件名。
+///
+/// 参数：`version` 为应用语义版本号；`arch` 为目标架构。
+/// 返回：符合统一发布命名规范的便携版压缩包文件名。
+fn windows_portable_filename(version: &str, arch: TargetArch) -> String {
+    format!("Hare-{version}-windows-{}-portable.zip", arch.label())
+}
+
 fn print_build_plan(kind: BuildKind, targets: &[BuildTarget], version: &str) -> Result<()> {
     if targets.is_empty() {
         println!("⚠️ 当前命令未匹配到任何 {} 构建目标。", kind.description());
@@ -106,11 +122,11 @@ fn print_build_plan(kind: BuildKind, targets: &[BuildTarget], version: &str) -> 
 
         match kind {
             BuildKind::Installer => {
-                let setup_name = format!("Hare-{}-{}-setup.exe", version, target.arch.label());
+                let setup_name = windows_installer_filename(version, target.arch);
                 println!("      • {}", setup_name);
             }
             BuildKind::Portable => {
-                let zip_name = format!("Hare-portable-{}-{}.zip", version, target.arch.label());
+                let zip_name = windows_portable_filename(version, target.arch);
                 println!("      • {}", zip_name);
             }
         }
@@ -369,7 +385,7 @@ async fn pack_single_installer(target: BuildTarget, version: &str) -> Result<()>
     .await
     .context("Inno Setup 打包失败")?;
 
-    let setup_name = format!("Hare-{}-{}-setup.exe", version, target.arch.label());
+    let setup_name = windows_installer_filename(version, target.arch);
     anyhow::ensure!(
         Path::new(&setup_name).is_file(),
         "Inno Setup 未生成安装包 {setup_name}"
@@ -501,7 +517,7 @@ fn find_iscc() -> Result<String> {
 /// 打包便携版本。
 async fn package_portable_variant(target: BuildTarget, version: &str) -> Result<()> {
     let target_dir = Path::new("target");
-    let zip_name = format!("Hare-portable-{}-{}.zip", version, target.arch.label());
+    let zip_name = windows_portable_filename(version, target.arch);
 
     let exe_path = find_release_exe(target_dir, target.arch, APP_EXE_NAME)?;
     let daemon_path = find_release_exe(target_dir, target.arch, DAEMON_EXE_NAME)?;
@@ -706,8 +722,8 @@ fn clean_build_artifacts() -> Result<()> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let is_artifact = (name.starts_with("Hare-") && name.ends_with(".exe"))
-            || (name.starts_with("Hare-portable-") && name.ends_with(".zip"));
+        let is_artifact = name.starts_with("Hare-")
+            && (name.ends_with(".exe") || name.ends_with(".zip") || name.ends_with(".tar.gz"));
         if is_artifact {
             fs::remove_file(entry.path()).context(format!("删除 {name} 失败"))?;
             println!("🧹 已清理 {name}");
@@ -837,7 +853,7 @@ mod tests {
         fs::write(temp_root.join("icons/icon.ico"), b"ico").expect("write icon");
         fs::write(temp_root.join("locales/en.json"), b"{}").expect("write locale");
 
-        let zip_path = temp_root.join("Hare-portable-0.1.0-x64.zip");
+        let zip_path = temp_root.join("Hare-0.1.0-windows-x64-portable.zip");
         create_portable_zip_at(
             &app_exe,
             &daemon_exe,
@@ -914,5 +930,25 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn release_artifact_filenames_follow_unified_convention() {
+        assert_eq!(
+            windows_installer_filename("0.1.2", TargetArch::X86_64),
+            "Hare-0.1.2-windows-x64-setup.exe"
+        );
+        assert_eq!(
+            windows_installer_filename("0.1.2", TargetArch::AArch64),
+            "Hare-0.1.2-windows-arm64-setup.exe"
+        );
+        assert_eq!(
+            windows_portable_filename("0.1.2", TargetArch::X86_64),
+            "Hare-0.1.2-windows-x64-portable.zip"
+        );
+        assert_eq!(
+            windows_portable_filename("0.1.2", TargetArch::AArch64),
+            "Hare-0.1.2-windows-arm64-portable.zip"
+        );
     }
 }

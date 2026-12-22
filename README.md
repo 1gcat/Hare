@@ -36,7 +36,7 @@ Fast, native, local-first — a keyboard-driven desktop launcher and instant sea
 ## Platform Support
 
 - ✅ **Windows** (`x64` / `arm64`) — **Supported** (Windows 10 / 11; full feature set including optional NTFS MFT/USN file indexing service)
-- 🚧 **Linux** (`x64`) — **Initial support** (X11 / Wayland; unprivileged local directory file search)
+- 🚧 **Linux** (`x64` / `arm64`) — **Initial support** (X11 / Wayland; unprivileged local directory file search)
 - ⏳ **macOS** — **Not yet supported**
 
 ---
@@ -47,10 +47,10 @@ Download the package for your platform from [GitHub Releases](https://github.com
 
 | Platform | Artifact | Description |
 | --- | --- | --- |
-| Windows (`x64` / `arm64`) | `Hare-<version>-<arch>-setup.exe` | Inno Setup installer with shortcuts, `hare://` deep link, optional NTFS file search service, and `hare` CLI (`bin\hare.exe`, optionally added to system `PATH`) |
-| Windows (`x64` / `arm64`) | `Hare-portable-<version>-<arch>.zip` | Portable archive containing `Hare_<arch>.exe`, `hare-fs-daemon.exe`, and portable `hare.exe` |
-| Linux (`x64`) | `Hare-<version>-linux-x64.tar.gz` | Standard build with `hare-gpui`, `hare` CLI, icons, and locales |
-| Linux (`x64`) | `Hare-portable-<version>-linux-x64.tar.gz` | Portable build storing data alongside the binaries |
+| Windows (`x64` / `arm64`) | `Hare-<version>-windows-<arch>-setup.exe` | Inno Setup installer with shortcuts, `hare://` deep link, optional NTFS file search service, and `hare` CLI (`bin\hare.exe`, optionally added to system `PATH`) |
+| Windows (`x64` / `arm64`) | `Hare-<version>-windows-<arch>-portable.zip` | Portable archive containing `Hare_<arch>.exe`, `hare-fs-daemon.exe`, and portable `hare.exe` |
+| Linux (`x64` / `arm64`) | `Hare-<version>-linux-<arch>.tar.gz` | Standard build with `hare-gpui`, `hare` CLI, icons, and locales |
+| Linux (`x64` / `arm64`) | `Hare-<version>-linux-<arch>-portable.tar.gz` | Portable build storing data alongside the binaries |
 
 - **Data Directory**: Standard builds store data in `~/.hare/` (`%USERPROFILE%\.hare\` on Windows); portable builds store data next to the executable.
 

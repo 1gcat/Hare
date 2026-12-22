@@ -36,7 +36,7 @@
 ## 平台支持
 
 - ✅ **Windows**（`x64` / `arm64`）— **已适配**（Windows 10 / 11；完整功能，支持可选 NTFS MFT/USN 文件索引服务）
-- 🚧 **Linux**（`x64`）— **初步适配**（X11 / Wayland；支持无特权本地目录文件搜索）
+- 🚧 **Linux**（`x64` / `arm64`）— **初步适配**（X11 / Wayland；支持无特权本地目录文件搜索）
 - ⏳ **macOS** — **暂未适配**
 
 ---
@@ -47,10 +47,10 @@
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| Windows (`x64` / `arm64`) | `Hare-<版本>-<架构>-setup.exe` | Inno Setup 安装包，含快捷方式、`hare://` 深链接注册、可选 NTFS 文件搜索服务及 `hare` CLI（`bin\hare.exe`，可选自动加入系统 `PATH`） |
-| Windows (`x64` / `arm64`) | `Hare-portable-<版本>-<架构>.zip` | 便携包，内含 `Hare_<架构>.exe`、`hare-fs-daemon.exe` 与便携版 `hare.exe` |
-| Linux (`x64`) | `Hare-<版本>-linux-x64.tar.gz` | 标准版压缩包，含 `hare-gpui`、`hare` CLI、图标与语言包 |
-| Linux (`x64`) | `Hare-portable-<版本>-linux-x64.tar.gz` | 便携版压缩包，数据保存在程序同目录 |
+| Windows (`x64` / `arm64`) | `Hare-<版本>-windows-<架构>-setup.exe` | Inno Setup 安装包，含快捷方式、`hare://` 深链接注册、可选 NTFS 文件搜索服务及 `hare` CLI（`bin\hare.exe`，可选自动加入系统 `PATH`） |
+| Windows (`x64` / `arm64`) | `Hare-<版本>-windows-<架构>-portable.zip` | 便携包，内含 `Hare_<架构>.exe`、`hare-fs-daemon.exe` 与便携版 `hare.exe` |
+| Linux (`x64` / `arm64`) | `Hare-<版本>-linux-<架构>.tar.gz` | 标准版压缩包，含 `hare-gpui`、`hare` CLI、图标与语言包 |
+| Linux (`x64` / `arm64`) | `Hare-<版本>-linux-<架构>-portable.tar.gz` | 便携版压缩包，数据保存在程序同目录 |
 
 - **数据目录**：标准版写入 `~/.hare/`（Windows 为 `%USERPROFILE%\.hare\`），便携版写入可执行文件所在目录。
 

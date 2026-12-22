@@ -180,13 +180,13 @@ jobs:
               "",
               "## 产物说明",
               "",
-              "### Windows",
-              "- **安装版 (`Hare-*-setup.exe`)**：通过 Inno Setup 安装，内置主程序、`hare` CLI（`bin\\hare.exe`，可选自动加入系统 `PATH`）、快捷方式、深链接注册与可选 NTFS 文件搜索服务。",
-              "- **便携版 (`Hare-portable-*.zip`)**：解压即用，数据保存在 exe 同目录，内置主程序、`hare-fs-daemon.exe` 与便携版 `hare.exe`。",
+              "### Windows (x64 / arm64)",
+              "- **安装版 (`Hare-*-windows-*-setup.exe`)**：通过 Inno Setup 安装，内置主程序、`hare` CLI（`bin\\hare.exe`，可选自动加入系统 `PATH`）、快捷方式、深链接注册与可选 NTFS 文件搜索服务。",
+              "- **便携版 (`Hare-*-windows-*-portable.zip`)**：解压即用，数据保存在 exe 同目录，内置主程序、`hare-fs-daemon.exe` 与便携版 `hare.exe`。",
               "",
-              "### Linux (x64)",
-              "- **标准版 (`Hare-*-linux-x64.tar.gz`)**：数据保存在 `~/.hare`，内含 `hare-gpui`、`hare` CLI、图标与语言包。",
-              "- **便携版 (`Hare-portable-*-linux-x64.tar.gz`)**：解压即用，数据保存在程序同目录，内含便携版 `hare-gpui` 与 `hare` CLI。",
+              "### Linux (x64 / arm64)",
+              "- **标准版 (`Hare-*-linux-<arch>.tar.gz`)**：数据保存在 `~/.hare`，内含 `hare-gpui`、`hare` CLI、图标与语言包。",
+              "- **便携版 (`Hare-*-linux-<arch>-portable.tar.gz`)**：解压即用，数据保存在程序同目录，内含便携版 `hare-gpui` 与 `hare` CLI。",
           ]
           Path("release_notes.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
@@ -280,8 +280,8 @@ jobs:
           $version = $env:VERSION
           $arch = $env:ARCH
           $expected = @(
-            "Hare-$version-$arch-setup.exe",
-            "Hare-portable-$version-$arch.zip"
+            "Hare-$version-windows-$arch-setup.exe",
+            "Hare-$version-windows-$arch-portable.zip"
           )
           foreach ($name in $expected) {
             if (-not (Test-Path -LiteralPath $name -PathType Leaf)) {
@@ -304,9 +304,19 @@ jobs:
           retention-days: 7
 
   build-linux:
-    name: Build Linux (x64)
+    name: Build Linux (${{ matrix.arch }})
     needs: prepare
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+            run_checks: true
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            run_checks: false
     # Private ubuntu-latest only guarantees ~14GB free. A full-debug
     # cargo test --workspace here measured ~17GB target/; line-tables-only
     # cuts that to ~11GB, and freeing unused SDKs adds headroom for apt +
@@ -369,10 +379,11 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-linux-x64-line-tables-v1
+          key: release-linux-${{ matrix.arch }}-line-tables-v1
           workspaces: . -> target
 
       - name: Pre-release quality gate (Linux)
+        if: matrix.run_checks
         run: |
           cargo clippy --workspace --all-targets --all-features -- -D warnings
           xvfb-run -a cargo test --workspace --all-features
@@ -381,6 +392,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
 
@@ -399,21 +411,21 @@ jobs:
             rm -rf "$stage_dir"
           }
 
-          echo "🔨 构建 Linux x64 标准版 (hare-gpui + hare)..."
+          echo "🔨 构建 Linux ${ARCH} 标准版 (hare-gpui + hare)..."
           cargo build -p hare-gpui -p hare-cli --release
-          pack_linux_tarball "Hare-${VERSION}-linux-x64"
+          pack_linux_tarball "Hare-${VERSION}-linux-${ARCH}"
 
-          echo "🔨 构建 Linux x64 便携版 (hare-gpui + hare --features portable)..."
+          echo "🔨 构建 Linux ${ARCH} 便携版 (hare-gpui + hare --features portable)..."
           cargo build -p hare-gpui -p hare-cli --release --features portable
-          pack_linux_tarball "Hare-portable-${VERSION}-linux-x64"
+          pack_linux_tarball "Hare-${VERSION}-linux-${ARCH}-portable"
 
           rm -rf dist_stage
-          ls -lh "Hare-${VERSION}-linux-x64.tar.gz" "Hare-portable-${VERSION}-linux-x64.tar.gz"
+          ls -lh "Hare-${VERSION}-linux-${ARCH}.tar.gz" "Hare-${VERSION}-linux-${ARCH}-portable.tar.gz"
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: release-linux-x64
+          name: release-linux-${{ matrix.arch }}
           path: |
             *.tar.gz
           if-no-files-found: error
