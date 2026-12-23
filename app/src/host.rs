@@ -827,6 +827,7 @@ mod tests {
 
     use gpui_kit::{ForegroundExecutor, PlatformDispatcher, Priority, RunnableVariant};
     use hare_core::core::host::Host as _;
+    use hare_core::core::i18n::I18nManager;
     use tokio::sync::mpsc;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -1201,7 +1202,7 @@ mod tests {
         )
         .unwrap();
 
-        let i18n = hare_core::core::i18n::I18nManager::load(dir.clone());
+        let i18n = I18nManager::load(dir.clone());
         i18n.set_language("zh-Hans");
         host.set_i18n(i18n.clone());
 

@@ -176,7 +176,7 @@ pub(crate) fn evaluate_manifest_with_url_policy(
 
     let current = parse_semver(current_version)?;
     let latest = parse_semver(&manifest.version)?;
-    if manifest.prerelease || latest <= current {
+    if manifest.prerelease || !latest.pre.is_empty() || latest <= current {
         return Ok(ManifestCheckOutcome::UpToDate);
     }
 
@@ -400,6 +400,23 @@ mod tests {
             .expect("比较不应报错");
             assert_eq!(outcome, ManifestCheckOutcome::UpToDate);
         }
+    }
+
+    #[test]
+    fn evaluate_manifest_ignores_semver_prerelease_even_when_flag_false() {
+        let manifest = sample_manifest("0.2.0-beta.1", false);
+        let outcome = evaluate_manifest(
+            &manifest,
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+        )
+        .expect("预发布语义版本比较不应报错");
+        assert_eq!(
+            outcome,
+            ManifestCheckOutcome::UpToDate,
+            "即使 prerelease 标志为 false，semver 预发布版本号也必须按非稳定版忽略"
+        );
     }
 
     #[test]

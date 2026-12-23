@@ -428,7 +428,8 @@ impl ShellExecutor for WindowsShellExecutor {
                         reason: format!("等待安装程序状态失败: {err}"),
                     })?;
                     return match status.code() {
-                        Some(2) | Some(5) => Ok(InstallerLaunchResult::Cancelled),
+                        // Inno Setup 取消退出码（2 = 安装前取消，5 = 安装中取消）以及 Win32 ERROR_CANCELLED (1223)。
+                        Some(2) | Some(5) | Some(1223) => Ok(InstallerLaunchResult::Cancelled),
                         other => Err(HostApiError::ShellOperationFailed {
                             target: path.to_string(),
                             reason: format!("安装程序异常退出（退出码: {other:?}）"),
@@ -533,7 +534,7 @@ mod tests {
     async fn launch_installer_returns_cancelled_on_inno_cancel_exit_codes() {
         let dir = tempfile::tempdir().expect("创建临时目录失败");
         let executor = WindowsShellExecutor::new();
-        for exit_code in [2_i32, 5_i32] {
+        for exit_code in [2_i32, 5_i32, 1223_i32] {
             let signal = dir.path().join(format!("cancel-{exit_code}.sig"));
             let outcome = executor
                 .launch_installer(
