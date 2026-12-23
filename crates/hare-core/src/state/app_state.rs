@@ -18,6 +18,7 @@ use crate::plugin_framework::{
     build_exclusion_settings_with_candidate, PluginRegistry, SessionDispatcher,
 };
 use crate::sdk::HostApi;
+use crate::updater::UpdateManager;
 use crate::utils::waiting_hashmap::AsyncWaitingHashMap;
 use hare_plugin_api::config::ConfigError;
 use hare_plugin_api::host::PluginHandle;
@@ -45,6 +46,8 @@ pub struct AppState {
     model_manager: Arc<ModelManager>,
     /// 问 AI 多会话历史持久化存储
     agent_history: RwLock<Option<Arc<AgentHistoryStore>>>,
+    /// 版本检查与自动更新状态机（单一权威）
+    updater: RwLock<Arc<UpdateManager>>,
 }
 impl Default for AppState {
     fn default() -> Self {
@@ -71,6 +74,7 @@ impl AppState {
             i18n_manager: RwLock::new(None),
             model_manager: Arc::new(ModelManager::new()),
             agent_history: RwLock::new(None),
+            updater: RwLock::new(Arc::new(UpdateManager::new())),
         }
     }
 
@@ -276,6 +280,23 @@ impl AppState {
     /// 直接从 ConfigManager 读取 `GeneralSettings.is_show_tray_icon`，无需维护独立状态。
     pub fn is_show_tray_icon(&self) -> bool {
         self.load_general_settings().is_show_tray_icon
+    }
+
+    /// 启动时是否自动检查新版本（直接读取 `GeneralSettings.check_update_on_startup`）。
+    pub fn is_check_update_on_startup(&self) -> bool {
+        self.load_general_settings().check_update_on_startup
+    }
+
+    /// 获取版本更新管理器（状态机唯一权威）。
+    pub fn updater(&self) -> Arc<UpdateManager> {
+        self.updater.read().clone()
+    }
+
+    /// 替换版本更新管理器（供测试或自定义镜像配置注入）。
+    /// 参数：`updater` - 新的更新管理器实例。
+    /// 返回：无。
+    pub fn set_updater(&self, updater: Arc<UpdateManager>) {
+        *self.updater.write() = updater;
     }
 
     pub fn get_plugin_manager(&self) -> Arc<PluginManager> {

@@ -37,6 +37,7 @@ use crate::plugin_framework::plugin_wake_executor::PluginWakeExecutor;
 use crate::runtime;
 use crate::sdk::HostApi;
 use crate::state::app_state::AppState;
+use crate::updater::{handle_check_for_updates_command, CheckTrigger};
 use crate::utils::trace_id::generate_trace_id;
 use crate::window::{
     prepare_window_position, save_window_position_if_drag, save_window_position_value_if_drag,
@@ -96,6 +97,23 @@ pub async fn do_cleanup_before_exit(state: Arc<AppState>) {
     }
     crate::logging::log_application_shutdown();
     info!("退出前清理工作完成");
+}
+
+/// 启动延迟后执行一次后台版本更新检查。
+///
+/// 延迟 5 秒后再读取 `general-config.check_update_on_startup`，避免与冷启动候选项预热抢占资源，
+/// 同时尊重用户在启动初期关闭检查更新的配置改动。
+fn spawn_startup_update_check_task(state: Arc<AppState>) {
+    runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        if !state.is_check_update_on_startup() {
+            info!("通用设置已关闭启动检查更新，跳过启动版本检测");
+            return;
+        }
+        state
+            .updater()
+            .check_for_updates(&state, CheckTrigger::Startup);
+    });
 }
 
 /// 启动定时自动刷新任务。
@@ -363,6 +381,8 @@ pub async fn init(
     if options.start_background_tasks {
         spawn_auto_refresh_task(state.clone());
         info!("定时自动刷新任务已启动");
+        spawn_startup_update_check_task(state.clone());
+        info!("启动版本更新检查任务已挂载");
     }
 
     info!(
@@ -919,6 +939,9 @@ fn spawn_app_command_consumer(
                 }
                 app_command::AppCommand::ShowSettings => {
                     state.get_host().show_settings_window();
+                }
+                app_command::AppCommand::CheckForUpdates => {
+                    handle_check_for_updates_command(&state);
                 }
                 app_command::AppCommand::RefreshCandidates => {
                     let session_dispatcher = state.get_session_dispatcher();

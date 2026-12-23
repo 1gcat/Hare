@@ -24,6 +24,8 @@ pub trait Host: Send + Sync {
     fn monitor_info(&self) -> Vec<MonitorInfo>;
     /// 显示并聚焦设置窗口。
     fn show_settings_window(&self);
+    /// 显示并聚焦设置窗口的「关于」页（若设置窗尚未创建则首次即落到关于页）。
+    fn show_settings_about(&self);
     /// 隐藏设置窗口。
     fn hide_settings_window(&self);
     /// 更新设置窗口标题。
@@ -49,6 +51,8 @@ pub trait Host: Send + Sync {
     fn emit_plugin_uninstalled(&self, plugin_id: &str);
     /// 推送插件运行态或启用态变化（崩溃、重启、启停、加载失败）。
     fn emit_plugin_state_changed(&self, plugin_id: &str, state: PluginRuntimeState, enabled: bool);
+    /// 通知前端版本更新状态发生变化（视图收到后从 `AppState::updater()` 直读最新快照）。
+    fn emit_update_state_changed(&self);
 
     /// 设置托盘图标可见性。
     fn tray_set_visible(&self, visible: bool);
@@ -56,6 +60,8 @@ pub trait Host: Send + Sync {
     fn tray_update_language(&self);
     /// 同步游戏模式菜单勾选状态。
     fn tray_set_game_mode(&self, checked: bool);
+    /// 更新托盘菜单的新版本提示（`Some(version)` 显示发现新版本，`None` 恢复为检查更新）。
+    fn tray_set_update_available(&self, version: Option<&str>);
 }
 
 /// 无窗口宿主：CLI、集成测试与内核初始化阶段使用。
@@ -89,6 +95,8 @@ impl Host for NoopHost {
 
     fn show_settings_window(&self) {}
 
+    fn show_settings_about(&self) {}
+
     fn hide_settings_window(&self) {}
 
     fn set_settings_window_title(&self, _title: &str) {}
@@ -111,10 +119,12 @@ impl Host for NoopHost {
         _enabled: bool,
     ) {
     }
+    fn emit_update_state_changed(&self) {}
 
     fn tray_set_visible(&self, _visible: bool) {}
     fn tray_update_language(&self) {}
     fn tray_set_game_mode(&self, _checked: bool) {}
+    fn tray_set_update_available(&self, _version: Option<&str>) {}
 }
 
 /// 当前宿主实现（默认无窗口）。

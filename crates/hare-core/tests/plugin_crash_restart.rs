@@ -1907,6 +1907,9 @@ impl Host for RecordingStateHost {
     fn show_settings_window(&self) {
         self.inner.show_settings_window();
     }
+    fn show_settings_about(&self) {
+        self.inner.show_settings_about();
+    }
     fn hide_settings_window(&self) {
         self.inner.hide_settings_window();
     }
@@ -1956,6 +1959,9 @@ impl Host for RecordingStateHost {
             .lock()
             .push((plugin_id.to_string(), state, enabled));
     }
+    fn emit_update_state_changed(&self) {
+        self.inner.emit_update_state_changed();
+    }
     fn tray_set_visible(&self, visible: bool) {
         self.inner.tray_set_visible(visible);
     }
@@ -1964,6 +1970,9 @@ impl Host for RecordingStateHost {
     }
     fn tray_set_game_mode(&self, checked: bool) {
         self.inner.tray_set_game_mode(checked);
+    }
+    fn tray_set_update_available(&self, version: Option<&str>) {
+        self.inner.tray_set_update_available(version);
     }
 }
 

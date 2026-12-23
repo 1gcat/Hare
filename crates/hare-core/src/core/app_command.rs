@@ -35,6 +35,8 @@ pub enum AppCommand {
     ToggleSearchBar,
     /// 打开设置窗口
     ShowSettings,
+    /// 打开设置「关于」页并按需检查版本更新
+    CheckForUpdates,
     /// 刷新所有候选项缓存
     RefreshCandidates,
     /// 重新注册全局快捷键

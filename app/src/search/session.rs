@@ -1668,6 +1668,7 @@ mod tests {
                 Vec::new()
             }
             fn show_settings_window(&self) {}
+            fn show_settings_about(&self) {}
             fn hide_settings_window(&self) {}
             fn set_settings_window_title(&self, _title: &str) {}
             fn notify(&self, title: &str, body: &str) {
@@ -1692,9 +1693,11 @@ mod tests {
                 _enabled: bool,
             ) {
             }
+            fn emit_update_state_changed(&self) {}
             fn tray_set_visible(&self, _visible: bool) {}
             fn tray_update_language(&self) {}
             fn tray_set_game_mode(&self, _checked: bool) {}
+            fn tray_set_update_available(&self, _version: Option<&str>) {}
         }
 
         /// 仅限本测试函数内使用的记录型动作执行器桩：捕获被执行的动作 ID。

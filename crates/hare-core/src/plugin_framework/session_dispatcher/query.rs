@@ -1094,6 +1094,7 @@ mod tests {
             Vec::new()
         }
         fn show_settings_window(&self) {}
+        fn show_settings_about(&self) {}
         fn hide_settings_window(&self) {}
         fn set_settings_window_title(&self, _title: &str) {}
         fn notify(&self, _title: &str, _body: &str) {}
@@ -1114,9 +1115,11 @@ mod tests {
             _enabled: bool,
         ) {
         }
+        fn emit_update_state_changed(&self) {}
         fn tray_set_visible(&self, _visible: bool) {}
         fn tray_update_language(&self) {}
         fn tray_set_game_mode(&self, _checked: bool) {}
+        fn tray_set_update_available(&self, _version: Option<&str>) {}
     }
 
     #[tokio::test]

@@ -581,6 +581,10 @@ impl Host for GpuiHost {
         });
     }
 
+    fn show_settings_about(&self) {
+        self.show_settings_window();
+    }
+
     fn hide_settings_window(&self) {
         self.settings_visible.store(false, Ordering::Release);
         if self.wayland_settings.load(Ordering::Acquire) {
@@ -709,6 +713,8 @@ impl Host for GpuiHost {
         });
     }
 
+    fn emit_update_state_changed(&self) {}
+
     /// 设置托盘图标可见性；若设为可见且托盘尚未创建，则在单把托盘锁内幂等按需创建。
     /// 参数：visible - 目标可见性。
     /// 返回：无；创建失败时仅记录警告日志。
@@ -756,6 +762,8 @@ impl Host for GpuiHost {
             tray.set_game(checked);
         }
     }
+
+    fn tray_set_update_available(&self, _version: Option<&str>) {}
 }
 
 /// 读取当前 Unix 毫秒时间戳。

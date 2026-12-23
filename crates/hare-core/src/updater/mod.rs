@@ -3,6 +3,23 @@
 pub mod download;
 pub mod manifest;
 
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hare_plugin_api::services::shell::InstallerLaunchResult;
+use parking_lot::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use crate::state::app_state::AppState;
+
+use self::download::{default_update_dir, download_verified_installer, DownloadError};
+use self::manifest::{
+    evaluate_manifest_with_url_policy, fetch_latest_manifest, ManifestCheckOutcome,
+    DEFAULT_MANIFEST_URL,
+};
+
 /// 当前程序的发行形态（编译期单一权威，不持久化）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallKind {
@@ -99,4 +116,961 @@ pub struct ReleaseInfo {
     pub notes: String,
     /// 仅在 `WindowsInstaller` 且匹配到合法安装包资产时为 `Some`。
     pub installer_asset: Option<InstallerAsset>,
+}
+
+/// 更新流程失败所处的阶段，用于关于页展示准确标题与重试动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateFailureStage {
+    /// 拉取或解析更新清单失败。
+    Check,
+    /// 下载或校验安装包失败。
+    Download,
+    /// 启动安装程序或交接失败。
+    Install,
+}
+
+/// 版本更新状态机（由 `UpdateManager` 独占维护，单一权威）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateState {
+    /// 尚未检查过或启动静默失败后回退。
+    #[default]
+    Idle,
+    /// 正在请求更新清单。
+    Checking,
+    /// 已确认当前版本为最新稳定版。
+    UpToDate {
+        /// 最近一次确认时间（Unix 毫秒时间戳）。
+        checked_at_ms: u64,
+    },
+    /// 发现更高稳定版本。
+    Available(ReleaseInfo),
+    /// 正在流式下载 Windows 安装包。
+    Downloading {
+        /// 目标发布信息。
+        release: ReleaseInfo,
+        /// 已下载字节数。
+        downloaded_bytes: u64,
+        /// 总字节数（可选）。
+        total_bytes: Option<u64>,
+    },
+    /// 安装包已就绪，正在等待系统 UAC 确认并交接给安装程序。
+    Installing {
+        /// 目标发布信息。
+        release: ReleaseInfo,
+    },
+    /// 检查、下载或启动安装失败（下载/安装阶段保留 `release` 以便直接重试或手动下载）。
+    Failed {
+        /// 失败阶段。
+        stage: UpdateFailureStage,
+        /// 可读错误原因。
+        message: String,
+        /// 已知的新版本信息（检查阶段通常为 `None`）。
+        release: Option<ReleaseInfo>,
+    },
+}
+
+/// 检查更新的触发来源（决定失败与发现新版时的通知策略）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckTrigger {
+    /// 应用启动后自动后台检查：发现新版发系统通知；失败静默回退 `Idle`。
+    Startup,
+    /// 用户主动触发：不发系统通知；失败进入 `Failed` 展示原因与重试。
+    Manual,
+}
+
+/// 版本检查与安装升级状态机管理器（由 `AppState` 持有）。
+pub struct UpdateManager {
+    /// 当前运行版本（默认 `env!("CARGO_PKG_VERSION")`）。
+    current_version: String,
+    /// 当前发行形态（编译期派生）。
+    install_kind: InstallKind,
+    /// 当前发布架构标签（`x64` / `arm64` / `None`）。
+    arch_label: Option<&'static str>,
+    /// 候选静态清单端点列表（按序尝试，为未来镜像预留扩展位）。
+    manifest_urls: Vec<String>,
+    /// 安装包下载与握手临时目录。
+    update_dir: PathBuf,
+    /// 仅测试环境允许本地回环 `http://127.0.0.1` 清单与下载地址，生产恒为 `false`。
+    allow_loopback_http: bool,
+    /// 复用 HTTP 客户端。
+    client: reqwest::Client,
+    /// 当前更新状态（短持锁读写，严禁跨 `.await` 持锁）。
+    state: RwLock<UpdateState>,
+    /// 当前在途下载任务的取消令牌。
+    download_cancel: Mutex<Option<CancellationToken>>,
+}
+
+impl Default for UpdateManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UpdateManager {
+    /// 创建生产环境更新管理器（指向 GitHub Releases 静态 `latest.json`）。
+    pub fn new() -> Self {
+        Self {
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            install_kind: InstallKind::current(),
+            arch_label: current_arch_label(),
+            manifest_urls: vec![DEFAULT_MANIFEST_URL.to_string()],
+            update_dir: default_update_dir(),
+            allow_loopback_http: false,
+            client: reqwest::Client::new(),
+            state: RwLock::new(UpdateState::Idle),
+            download_cancel: Mutex::new(None),
+        }
+    }
+
+    /// 以指定发行形态与初始状态构造更新管理器（供跨 crate UI 测试构造确定态）。
+    /// 参数：`install_kind` - 模拟的发行形态；`initial_state` - 初始状态快照。
+    /// 返回：带指定初始状态的 `UpdateManager`。
+    pub fn with_initial_state(install_kind: InstallKind, initial_state: UpdateState) -> Self {
+        Self {
+            install_kind,
+            state: RwLock::new(initial_state),
+            ..Self::new()
+        }
+    }
+
+    /// 测试专用构造函数：注入版本、发行形态、本地清单地址与临时目录。
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        current_version: &str,
+        install_kind: InstallKind,
+        arch_label: Option<&'static str>,
+        manifest_urls: Vec<String>,
+        update_dir: PathBuf,
+    ) -> Self {
+        Self {
+            current_version: current_version.to_string(),
+            install_kind,
+            arch_label,
+            manifest_urls,
+            update_dir,
+            allow_loopback_http: true,
+            client: reqwest::Client::new(),
+            state: RwLock::new(UpdateState::Idle),
+            download_cancel: Mutex::new(None),
+        }
+    }
+
+    /// 读取当前更新状态快照。
+    pub fn snapshot(&self) -> UpdateState {
+        self.state.read().clone()
+    }
+
+    /// 返回当前发行形态。
+    pub fn install_kind(&self) -> InstallKind {
+        self.install_kind
+    }
+
+    /// 是否存在已检测到且尚未完成的新版本（供侧栏提示圆点与托盘状态判断）。
+    pub fn has_available_update(&self) -> bool {
+        matches!(
+            *self.state.read(),
+            UpdateState::Available(_)
+                | UpdateState::Downloading { .. }
+                | UpdateState::Installing { .. }
+                | UpdateState::Failed {
+                    release: Some(_),
+                    ..
+                }
+        )
+    }
+
+    /// 发起一次异步版本更新检查（防重入：在 `Checking`/`Downloading`/`Installing` 态静默忽略）。
+    /// 参数：`state` - 应用状态（用于推送事件、更新托盘与按需发系统通知）；`trigger` - 启动检查或手动检查。
+    /// 返回：无；实际检查在进程级 tokio runtime 异步执行。
+    pub fn check_for_updates(self: &Arc<Self>, state: &Arc<AppState>, trigger: CheckTrigger) {
+        {
+            let mut guard = self.state.write();
+            if matches!(
+                *guard,
+                UpdateState::Checking
+                    | UpdateState::Downloading { .. }
+                    | UpdateState::Installing { .. }
+            ) {
+                return;
+            }
+            *guard = UpdateState::Checking;
+        }
+        let host = state.get_host();
+        host.emit_update_state_changed();
+
+        let manager = self.clone();
+        let app_state = state.clone();
+        crate::runtime::spawn(async move {
+            let fetch_result = fetch_latest_manifest(
+                &manager.client,
+                &manager.manifest_urls,
+                &manager.current_version,
+            )
+            .await
+            .and_then(|manifest| {
+                evaluate_manifest_with_url_policy(
+                    &manifest,
+                    &manager.current_version,
+                    manager.install_kind,
+                    manager.arch_label,
+                    manager.allow_loopback_http,
+                )
+            });
+
+            let host = app_state.get_host();
+            match fetch_result {
+                Ok(ManifestCheckOutcome::UpToDate) => {
+                    *manager.state.write() = UpdateState::UpToDate {
+                        checked_at_ms: unix_now_ms(),
+                    };
+                    host.tray_set_update_available(None);
+                    host.emit_update_state_changed();
+                    info!(current = %manager.current_version, "检查更新完成：当前已是最新版本");
+                }
+                Ok(ManifestCheckOutcome::Available(release)) => {
+                    let version = release.version.clone();
+                    *manager.state.write() = UpdateState::Available(release);
+                    host.tray_set_update_available(Some(&version));
+                    host.emit_update_state_changed();
+                    info!(
+                        current = %manager.current_version,
+                        latest = %version,
+                        kind = ?manager.install_kind,
+                        "检查更新发现新版本"
+                    );
+                    if trigger == CheckTrigger::Startup {
+                        let i18n = app_state.get_i18n_manager();
+                        let lang = i18n.current_language();
+                        let title = i18n
+                            .t(&lang, "updater.notifyTitle")
+                            .replace("{version}", &version);
+                        let body = i18n
+                            .t(&lang, "updater.notifyBody")
+                            .replace("{version}", &version);
+                        host.notify(&title, &body);
+                    }
+                }
+                Err(error) => {
+                    warn!(trigger = ?trigger, error = %error, "检查更新失败");
+                    match trigger {
+                        CheckTrigger::Startup => {
+                            *manager.state.write() = UpdateState::Idle;
+                        }
+                        CheckTrigger::Manual => {
+                            *manager.state.write() = UpdateState::Failed {
+                                stage: UpdateFailureStage::Check,
+                                message: error,
+                                release: None,
+                            };
+                        }
+                    }
+                    host.emit_update_state_changed();
+                }
+            }
+        });
+    }
+
+    /// 触发 Windows 安装版的自动下载、SHA-256 校验、安装程序启动与优雅退出流程。
+    ///
+    /// 仅当发行形态为 `WindowsInstaller`、当前状态持有有效 `InstallerAsset` 且不在途时生效。
+    /// 参数：`state` - 应用状态。
+    /// 返回：无；在进程级 tokio runtime 异步执行并通过 `Host` 推送进度。
+    pub fn download_and_install(self: &Arc<Self>, state: &Arc<AppState>) {
+        if !self.install_kind.supports_auto_install() {
+            return;
+        }
+        let (release, asset) = {
+            let mut guard = self.state.write();
+            let candidate = match &*guard {
+                UpdateState::Available(release) => Some(release.clone()),
+                UpdateState::Failed {
+                    release: Some(release),
+                    ..
+                } => Some(release.clone()),
+                _ => None,
+            };
+            let Some(release) = candidate else {
+                return;
+            };
+            let Some(asset) = release.installer_asset.clone() else {
+                return;
+            };
+            *guard = UpdateState::Downloading {
+                release: release.clone(),
+                downloaded_bytes: 0,
+                total_bytes: Some(asset.size),
+            };
+            (release, asset)
+        };
+
+        let cancel = CancellationToken::new();
+        *self.download_cancel.lock() = Some(cancel.clone());
+        state.get_host().emit_update_state_changed();
+
+        let manager = self.clone();
+        let app_state = state.clone();
+        crate::runtime::spawn(async move {
+            let host = app_state.get_host();
+            let progress_manager = manager.clone();
+            let progress_release = release.clone();
+            let progress_host = host.clone();
+
+            let download_result = download_verified_installer(
+                &manager.client,
+                &asset,
+                &manager.update_dir,
+                cancel,
+                move |progress| {
+                    *progress_manager.state.write() = UpdateState::Downloading {
+                        release: progress_release.clone(),
+                        downloaded_bytes: progress.downloaded_bytes,
+                        total_bytes: progress.total_bytes,
+                    };
+                    progress_host.emit_update_state_changed();
+                },
+            )
+            .await;
+
+            // 下载结束即释放取消令牌句柄。
+            *manager.download_cancel.lock() = None;
+
+            let installer_path = match download_result {
+                Ok(path) => path,
+                Err(DownloadError::Cancelled) => {
+                    info!(version = %release.version, "用户取消了更新包下载");
+                    *manager.state.write() = UpdateState::Available(release);
+                    host.emit_update_state_changed();
+                    return;
+                }
+                Err(err) => {
+                    warn!(version = %release.version, error = %err, "下载更新包失败");
+                    *manager.state.write() = UpdateState::Failed {
+                        stage: UpdateFailureStage::Download,
+                        message: err.to_string(),
+                        release: Some(release),
+                    };
+                    host.emit_update_state_changed();
+                    return;
+                }
+            };
+
+            *manager.state.write() = UpdateState::Installing {
+                release: release.clone(),
+            };
+            host.emit_update_state_changed();
+
+            let pid = std::process::id();
+            let ready_signal_path = manager
+                .update_dir
+                .join(format!("ready-{pid}-{}.sig", uuid::Uuid::new_v4()));
+            let args = vec![
+                "/SILENT".to_string(),
+                "/CLOSEAPPLICATIONS".to_string(),
+                "/NORESTART".to_string(),
+                "/RELAUNCH".to_string(),
+                format!("/HARE_READY_FILE={}", ready_signal_path.display()),
+                format!("/HARE_PID={pid}"),
+            ];
+            let installer_path_str = installer_path.to_string_lossy().into_owned();
+            let host_api = app_state.get_host_api();
+            match host_api
+                .launch_installer(&installer_path_str, &args, &ready_signal_path)
+                .await
+            {
+                Ok(InstallerLaunchResult::ReadyForHostExit) => {
+                    info!(
+                        version = %release.version,
+                        installer = %installer_path_str,
+                        "安装程序已通过权限确认并进入准备阶段，触发主程序优雅退出"
+                    );
+                    host.exit();
+                }
+                Ok(InstallerLaunchResult::Cancelled) => {
+                    info!(version = %release.version, "用户取消了安装权限确认，恢复为有可用更新状态");
+                    *manager.state.write() = UpdateState::Available(release);
+                    host.emit_update_state_changed();
+                }
+                Err(err) => {
+                    warn!(version = %release.version, error = %err, "启动更新安装程序失败");
+                    *manager.state.write() = UpdateState::Failed {
+                        stage: UpdateFailureStage::Install,
+                        message: err.to_string(),
+                        release: Some(release),
+                    };
+                    host.emit_update_state_changed();
+                }
+            }
+        });
+    }
+
+    /// 取消当前正在进行的安装包下载任务（若无在途下载则静默忽略）。
+    pub fn cancel_download(&self) {
+        if let Some(token) = self.download_cancel.lock().as_ref() {
+            token.cancel();
+        }
+    }
+}
+
+/// 统一处理「检查更新」应用级命令（托盘菜单与内置搜索命令共用）。
+///
+/// 先打开设置窗口并定位至「关于」页；若当前已有可用更新或在途下载/安装/检查，
+/// 则直接保留原状态展示，不打断也不重复发起网络请求；其余态立即发起手动检查。
+/// 参数：`state` - 应用状态。
+/// 返回：无。
+pub fn handle_check_for_updates_command(state: &Arc<AppState>) {
+    state.get_host().show_settings_about();
+    let updater = state.updater();
+    let should_trigger = matches!(
+        updater.snapshot(),
+        UpdateState::Idle | UpdateState::UpToDate { .. } | UpdateState::Failed { .. }
+    );
+    if should_trigger {
+        updater.check_for_updates(state, CheckTrigger::Manual);
+    }
+}
+
+/// 读取当前 Unix 毫秒时间戳。
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::host::Host;
+    use crate::core::i18n::I18nManager;
+    use crate::core::session_state::SessionStateEvent;
+    use crate::sdk::HostApi;
+    use crate::state::app_state::AppState;
+    use axum::{body::Body, http::StatusCode, routing::get, Router};
+    use hare_plugin_api::mock::helpers::mock_platform_services;
+    use hare_plugin_api::mock::{
+        StubModelService, StubParameterResolver, StubShellExecutor, StubStorageService,
+        StubThemeProvider,
+    };
+    use hare_plugin_api::services::resource::AppResourceService;
+    use hare_plugin_api::services::shell::InstallerLaunchResult;
+    use hare_plugin_api::services::storage::storage_service::StorageService;
+    use hare_plugin_api::services::timer::TokioTimerManager;
+    use hare_plugin_api::services::window::MonitorInfo;
+    use hare_plugin_api::{CandidateId, PluginRuntimeState};
+    use parking_lot::Mutex;
+    use sha2::{Digest as _, Sha256};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    #[derive(Default)]
+    struct UpdaterTestHost {
+        notifications: Mutex<Vec<(String, String)>>,
+        tray_updates: Mutex<Vec<Option<String>>>,
+        state_events: AtomicUsize,
+        about_opens: AtomicUsize,
+        exits: AtomicUsize,
+    }
+
+    impl Host for UpdaterTestHost {
+        fn hide_main_window(&self) {}
+        fn show_main_window(&self) {}
+        fn is_main_window_visible(&self) -> bool {
+            false
+        }
+        fn set_main_window_position(&self, _x: i32, _y: i32) {}
+        fn main_window_position(&self) -> Option<(i32, i32)> {
+            None
+        }
+        fn monitor_info(&self) -> Vec<MonitorInfo> {
+            Vec::new()
+        }
+        fn show_settings_window(&self) {}
+        fn show_settings_about(&self) {
+            self.about_opens.fetch_add(1, Ordering::SeqCst);
+        }
+        fn hide_settings_window(&self) {}
+        fn set_settings_window_title(&self, _title: &str) {}
+        fn notify(&self, title: &str, body: &str) {
+            self.notifications
+                .lock()
+                .push((title.to_string(), body.to_string()));
+        }
+        fn exit(&self) {
+            self.exits.fetch_add(1, Ordering::SeqCst);
+        }
+        fn emit_session_state(&self, _event: SessionStateEvent) {}
+        fn emit_candidates_ready(&self) {}
+        fn emit_config_changed(&self, _c: &str, _t: &str) {}
+        fn emit_inspector_state_updated(&self) {}
+        fn emit_icon_updated(&self, _g: u64, _id: CandidateId, _icon: &str) {}
+        fn emit_plugin_installed(&self, _p: &str, _n: &str, _v: &str) {}
+        fn emit_plugin_uninstalled(&self, _p: &str) {}
+        fn emit_plugin_state_changed(&self, _p: &str, _s: PluginRuntimeState, _e: bool) {}
+        fn emit_update_state_changed(&self) {
+            self.state_events.fetch_add(1, Ordering::SeqCst);
+        }
+        fn tray_set_visible(&self, _v: bool) {}
+        fn tray_update_language(&self) {}
+        fn tray_set_game_mode(&self, _c: bool) {}
+        fn tray_set_update_available(&self, version: Option<&str>) {
+            self.tray_updates.lock().push(version.map(str::to_string));
+        }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn build_test_state(
+        updater: Arc<UpdateManager>,
+        shell: Arc<StubShellExecutor>,
+    ) -> (Arc<AppState>, Arc<UpdaterTestHost>) {
+        let mut platform = mock_platform_services();
+        platform.shell_executor = shell;
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let storage: Arc<dyn StorageService> = Arc::new(StubStorageService);
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(storage)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build mock HostApi"),
+        );
+        let host = Arc::new(UpdaterTestHost::default());
+        let state = Arc::new(AppState::new());
+        state.set_host(host.clone());
+        state.set_host_api(host_api);
+        let locales_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("locales");
+        let i18n = I18nManager::load(locales_dir);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
+        state.set_updater(updater);
+        (state, host)
+    }
+
+    async fn wait_until<F>(mut predicate: F)
+    where
+        F: FnMut() -> bool,
+    {
+        for _ in 0..100 {
+            if predicate() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("等待状态转换超时");
+    }
+
+    fn make_manifest_json(version: &str, download_url: String, payload: &[u8]) -> String {
+        let mut assets = HashMap::new();
+        assets.insert(
+            "windows-x64-installer".to_string(),
+            manifest::ManifestAsset {
+                name: format!("Hare-{version}-windows-x64-setup.exe"),
+                url: download_url,
+                size: payload.len() as u64,
+                sha256: sha256_hex(payload),
+            },
+        );
+        let m = manifest::UpdateManifest {
+            schema_version: 1,
+            version: version.to_string(),
+            tag_name: format!("v{version}"),
+            prerelease: false,
+            published_at: Some("2026-12-23T08:00:00Z".to_string()),
+            release_url: format!("https://github.com/1gcat/Hare/releases/tag/v{version}"),
+            notes: "## 更新记录\n- 修复问题".to_string(),
+            assets,
+        };
+        serde_json::to_string(&m).unwrap()
+    }
+
+    #[tokio::test]
+    async fn startup_check_finds_update_notifies_once_and_updates_tray() {
+        let payload = b"setup-bytes".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest_body =
+            make_manifest_json("0.2.0", format!("http://{addr}/setup.exe"), &payload);
+        let app = Router::new().route(
+            "/latest.json",
+            get(move || {
+                let body = manifest_body.clone();
+                async move { body }
+            }),
+        );
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            vec![format!("http://{addr}/latest.json")],
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        let (state, host) = build_test_state(updater.clone(), shell);
+
+        updater.check_for_updates(&state, CheckTrigger::Startup);
+        wait_until(|| matches!(updater.snapshot(), UpdateState::Available(_))).await;
+
+        assert_eq!(host.notifications.lock().len(), 1);
+        assert_eq!(
+            host.tray_updates.lock().as_slice(),
+            &[Some("0.2.0".to_string())]
+        );
+        assert!(host.state_events.load(Ordering::SeqCst) >= 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_check_error_resets_silently_to_idle_without_notification() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/latest.json",
+            get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            vec![format!("http://{addr}/latest.json")],
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        let (state, host) = build_test_state(updater.clone(), shell);
+
+        updater.check_for_updates(&state, CheckTrigger::Startup);
+        wait_until(|| {
+            matches!(updater.snapshot(), UpdateState::Idle)
+                && host.state_events.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        assert!(host.notifications.lock().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn manual_check_error_enters_failed_and_does_not_notify() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/latest.json", get(|| async { StatusCode::NOT_FOUND }));
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            vec![format!("http://{addr}/latest.json")],
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        let (state, host) = build_test_state(updater.clone(), shell);
+
+        updater.check_for_updates(&state, CheckTrigger::Manual);
+        wait_until(|| {
+            matches!(
+                updater.snapshot(),
+                UpdateState::Failed {
+                    stage: UpdateFailureStage::Check,
+                    release: None,
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(host.notifications.lock().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_and_install_uac_cancelled_returns_to_available_without_exit() {
+        let payload = b"installer-payload-uac-cancel".to_vec();
+        let payload_clone = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest_body =
+            make_manifest_json("0.2.0", format!("http://{addr}/setup.exe"), &payload);
+        let app = Router::new()
+            .route(
+                "/latest.json",
+                get(move || {
+                    let body = manifest_body.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/setup.exe",
+                get(move || {
+                    let data = payload_clone.clone();
+                    async move { data }
+                }),
+            );
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            vec![format!("http://{addr}/latest.json")],
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        shell.set_installer_launch_outcome(Ok(InstallerLaunchResult::Cancelled));
+        let (state, host) = build_test_state(updater.clone(), shell.clone());
+
+        updater.check_for_updates(&state, CheckTrigger::Manual);
+        wait_until(|| matches!(updater.snapshot(), UpdateState::Available(_))).await;
+
+        updater.download_and_install(&state);
+        wait_until(|| {
+            !shell.installer_launches.lock().is_empty()
+                && matches!(updater.snapshot(), UpdateState::Available(_))
+        })
+        .await;
+        assert_eq!(host.exits.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_and_install_ready_triggers_graceful_host_exit_with_expected_args() {
+        let payload = b"installer-payload-ready".to_vec();
+        let payload_clone = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest_body =
+            make_manifest_json("0.2.0", format!("http://{addr}/setup.exe"), &payload);
+        let app = Router::new()
+            .route(
+                "/latest.json",
+                get(move || {
+                    let body = manifest_body.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/setup.exe",
+                get(move || {
+                    let data = payload_clone.clone();
+                    async move { data }
+                }),
+            );
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            vec![format!("http://{addr}/latest.json")],
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        shell.set_installer_launch_outcome(Ok(InstallerLaunchResult::ReadyForHostExit));
+        let (state, host) = build_test_state(updater.clone(), shell.clone());
+
+        updater.check_for_updates(&state, CheckTrigger::Manual);
+        wait_until(|| matches!(updater.snapshot(), UpdateState::Available(_))).await;
+
+        updater.download_and_install(&state);
+        wait_until(|| host.exits.load(Ordering::SeqCst) == 1).await;
+
+        let launches = shell.installer_launches.lock();
+        assert_eq!(launches.len(), 1);
+        let (exe_path, args, _sig) = &launches[0];
+        assert!(exe_path.ends_with("Hare-0.2.0-windows-x64-setup.exe"));
+        assert!(args.iter().any(|a| a == "/SILENT"));
+        assert!(args.iter().any(|a| a == "/CLOSEAPPLICATIONS"));
+        assert!(args.iter().any(|a| a == "/NORESTART"));
+        assert!(args.iter().any(|a| a == "/RELAUNCH"));
+        assert!(args.iter().any(|a| a.starts_with("/HARE_READY_FILE=")));
+        assert!(args.iter().any(|a| a.starts_with("/HARE_PID=")));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reentrant_check_and_download_ignored_while_in_flight() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"slow".to_vec();
+        let manifest_body =
+            make_manifest_json("0.2.0", format!("http://{addr}/setup.exe"), &payload);
+        let app = Router::new().route(
+            "/latest.json",
+            get(move || {
+                let hits = hits_clone.clone();
+                let body = manifest_body.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    body
+                }
+            }),
+        );
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            vec![format!("http://{addr}/latest.json")],
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        let (state, _) = build_test_state(updater.clone(), shell);
+
+        updater.check_for_updates(&state, CheckTrigger::Manual);
+        updater.check_for_updates(&state, CheckTrigger::Manual);
+        updater.download_and_install(&state);
+        wait_until(|| matches!(updater.snapshot(), UpdateState::Available(_))).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "检查在途期间应忽略重复检查请求"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_download_restores_available_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let total = 20 * 1024;
+        let payload_dummy = vec![b'a'; total];
+        let manifest_body =
+            make_manifest_json("0.2.0", format!("http://{addr}/setup.exe"), &payload_dummy);
+        let app = Router::new()
+            .route(
+                "/latest.json",
+                get(move || {
+                    let body = manifest_body.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/setup.exe",
+                get(|| async {
+                    let stream = futures_util::stream::unfold(0_usize, |step| async move {
+                        if step >= 20 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        Some((Ok::<_, std::io::Error>(vec![b'a'; 1024]), step + 1))
+                    });
+                    Body::from_stream(stream)
+                }),
+            );
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            vec![format!("http://{addr}/latest.json")],
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        let (state, _) = build_test_state(updater.clone(), shell);
+
+        updater.check_for_updates(&state, CheckTrigger::Manual);
+        wait_until(|| matches!(updater.snapshot(), UpdateState::Available(_))).await;
+
+        updater.download_and_install(&state);
+        wait_until(|| matches!(updater.snapshot(), UpdateState::Downloading { .. })).await;
+        updater.cancel_download();
+        wait_until(|| matches!(updater.snapshot(), UpdateState::Available(_))).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn check_for_updates_command_preserves_available_state_and_opens_about() {
+        let payload = b"setup-bytes".to_vec();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest_body =
+            make_manifest_json("0.2.0", format!("http://{addr}/setup.exe"), &payload);
+        let app = Router::new().route(
+            "/latest.json",
+            get(move || {
+                let hits = hits_clone.clone();
+                let body = manifest_body.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    body
+                }
+            }),
+        );
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            vec![format!("http://{addr}/latest.json")],
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        let (state, host) = build_test_state(updater.clone(), shell);
+
+        updater.check_for_updates(&state, CheckTrigger::Startup);
+        wait_until(|| matches!(updater.snapshot(), UpdateState::Available(_))).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 模拟托盘/命令触发 CheckForUpdates：已有 Available 时只开关于页，不重查冲回 Checking。
+        handle_check_for_updates_command(&state);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(host.about_opens.load(Ordering::SeqCst), 1);
+        assert!(matches!(updater.snapshot(), UpdateState::Available(_)));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
 }

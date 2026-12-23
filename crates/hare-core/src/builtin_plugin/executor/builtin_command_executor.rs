@@ -88,6 +88,7 @@ impl ActionExecutor for BuiltinCommandExecutor {
             ACTION_EXECUTE => {
                 let app_cmd = match command {
                     "ShowSettings" => app_command::AppCommand::ShowSettings,
+                    "CheckUpdate" => app_command::AppCommand::CheckForUpdates,
                     "RefreshDatabase" => app_command::AppCommand::RefreshCandidates,
                     "ReregisterHotkeys" => app_command::AppCommand::ReregisterHotkeys,
                     "ToggleGameMode" => app_command::AppCommand::ToggleGameMode,

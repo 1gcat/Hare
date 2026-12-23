@@ -20,12 +20,17 @@ struct BuiltinCommandDef {
     trigger_keywords: &'static [&'static str],
 }
 
-/// 5 条内置命令的静态定义。
+/// 6 条内置命令的静态定义。
 const BUILTIN_COMMANDS: &[BuiltinCommandDef] = &[
     BuiltinCommandDef {
         name: "打开设置",
         command: "ShowSettings",
         trigger_keywords: &["设置", "settings"],
+    },
+    BuiltinCommandDef {
+        name: "检查更新",
+        command: "CheckUpdate",
+        trigger_keywords: &["更新", "检查更新", "update"],
     },
     BuiltinCommandDef {
         name: "刷新数据库",
@@ -191,6 +196,7 @@ mod tests {
 
         for (query, expected_name) in [
             ("settings", "打开设置"),
+            ("update", "检查更新"),
             ("refresh", "刷新数据库"),
             ("reshortcut", "重新注册快捷键"),
             ("gamemode", "切换游戏模式"),

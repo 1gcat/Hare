@@ -2361,6 +2361,7 @@ mod tests {
                 self.inner.monitor_info()
             }
             fn show_settings_window(&self) {}
+            fn show_settings_about(&self) {}
             fn hide_settings_window(&self) {}
             fn set_settings_window_title(&self, _title: &str) {}
             fn notify(&self, title: &str, body: &str) {
@@ -2383,9 +2384,11 @@ mod tests {
                 _e: bool,
             ) {
             }
+            fn emit_update_state_changed(&self) {}
             fn tray_set_visible(&self, _v: bool) {}
             fn tray_update_language(&self) {}
             fn tray_set_game_mode(&self, _c: bool) {}
+            fn tray_set_update_available(&self, _v: Option<&str>) {}
         }
 
         let tmp = tempfile::tempdir().unwrap();
