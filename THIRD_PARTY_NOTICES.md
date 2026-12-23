@@ -87,4 +87,4 @@ SOFTWARE.
 
 ---
 
-For full license texts of individual crates, please refer to the upstream repositories listed above or the repository `LICENSE.txt` (GPL-3.0-only for Hare).
+For full license texts of individual crates, please refer to the upstream repositories listed above, the repository-wide `LICENSE` (`MITNC-1.0`), and `LICENSE.txt` (`GPL-3.0-only` for Hare's core application).

@@ -2,7 +2,7 @@
 ; xtask 通过 /DAppVersion、/DTargetTriple、/DArchLabel、/DRepoRoot 注入构建参数。
 
 #ifndef AppVersion
-  #define AppVersion "0.1.2"
+  #define AppVersion "0.1.3"
 #endif
 #ifndef TargetTriple
   #define TargetTriple "x86_64-pc-windows-msvc"
@@ -25,7 +25,7 @@ AppUpdatesURL=https://github.com/1gcat/Hare/releases
 DefaultDirName={autopf}\Hare
 DefaultGroupName=Hare
 DisableProgramGroupPage=yes
-LicenseFile={#RepoRoot}\LICENSE.txt
+LicenseFile={#RepoRoot}\LICENSE
 SetupIconFile={#RepoRoot}\app\icons\icon.ico
 OutputDir={#RepoRoot}
 OutputBaseFilename=Hare-{#AppVersion}-windows-{#ArchLabel}-setup
@@ -56,6 +56,7 @@ Source: "{#RepoRoot}\target\{#TargetTriple}\release\hare-fs-daemon.exe"; DestDir
 Source: "{#RepoRoot}\target\{#TargetTriple}\release\hare.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#RepoRoot}\app\icons\*"; DestDir: "{app}\icons"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#RepoRoot}\crates\hare-core\locales\*"; DestDir: "{app}\locales"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\PRIVACY.md"; DestDir: "{app}"; Flags: ignoreversion

@@ -39,8 +39,8 @@ cargo run --manifest-path xtask/Cargo.toml -- clean
 
 ## 产物
 
-- `Hare-{version}-windows-{arch}-setup.exe`：Inno Setup 安装包，内置 `Hare.exe`（由 `hare-gpui.exe` 重命名）、`hare-fs-daemon.exe`（特权 NTFS 索引守护进程）、`bin/hare.exe`（标准版 CLI，安装时可选自动将 `{app}\bin` 加入系统 `PATH`）、`LICENSE.txt`、`THIRD_PARTY_NOTICES.md`、`PRIVACY.md`、`icons/`、`locales/`。
-- `Hare-{version}-windows-{arch}-portable.zip`：解压即用，内含 `Hare_{arch}.exe`、`hare-fs-daemon.exe`、便携版 `hare.exe`、`LICENSE.txt`、`THIRD_PARTY_NOTICES.md`、`PRIVACY.md`、`icons/`、`locales/`。
+- `Hare-{version}-windows-{arch}-setup.exe`：Inno Setup 安装包，内置 `Hare.exe`（由 `hare-gpui.exe` 重命名）、`hare-fs-daemon.exe`（特权 NTFS 索引守护进程）、`bin/hare.exe`（标准版 CLI，安装时可选自动将 `{app}\bin` 加入系统 `PATH`）、`LICENSE`、`LICENSE.txt`、`THIRD_PARTY_NOTICES.md`、`PRIVACY.md`、`icons/`、`locales/`。
+- `Hare-{version}-windows-{arch}-portable.zip`：解压即用，内含 `Hare_{arch}.exe`、`hare-fs-daemon.exe`、便携版 `hare.exe`、`LICENSE`、`LICENSE.txt`、`THIRD_PARTY_NOTICES.md`、`PRIVACY.md`、`icons/`、`locales/`。
 
 安装包与便携包均由 `hare-gpui`、`hare-fs-daemon` 与 `hare-cli` 构建产物组装；便携模式通过为 `hare-gpui` 和 `hare-cli` 启用 Cargo `portable` feature 把数据目录解析到 exe 所在目录。
 

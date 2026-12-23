@@ -406,7 +406,7 @@ jobs:
             chmod +x "$stage_dir/hare-gpui" "$stage_dir/hare"
             cp -r app/icons "$stage_dir/icons"
             cp -r crates/hare-core/locales "$stage_dir/locales"
-            cp LICENSE.txt THIRD_PARTY_NOTICES.md PRIVACY.md "$stage_dir/"
+            cp LICENSE LICENSE.txt THIRD_PARTY_NOTICES.md PRIVACY.md "$stage_dir/"
             tar -czf "${pkg_name}.tar.gz" -C dist_stage "${pkg_name}"
             rm -rf "$stage_dir"
           }

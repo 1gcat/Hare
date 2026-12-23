@@ -370,7 +370,12 @@ async fn pack_single_installer(target: BuildTarget, version: &str) -> Result<()>
     find_release_exe(target_dir, target.arch, APP_EXE_NAME)?;
     find_release_exe(target_dir, target.arch, DAEMON_EXE_NAME)?;
     find_release_exe(target_dir, target.arch, CLI_EXE_NAME)?;
-    for doc_file in [LICENSE_FILE, THIRD_PARTY_NOTICES_FILE, PRIVACY_FILE] {
+    for doc_file in [
+        MITNC_LICENSE_FILE,
+        LICENSE_FILE,
+        THIRD_PARTY_NOTICES_FILE,
+        PRIVACY_FILE,
+    ] {
         anyhow::ensure!(Path::new(doc_file).is_file(), "缺少打包必需文件 {doc_file}");
     }
 
@@ -485,7 +490,9 @@ const APP_EXE_NAME: &str = "hare-gpui.exe";
 const DAEMON_EXE_NAME: &str = "hare-fs-daemon.exe";
 /// CLI 可执行文件名（与 hare-cli/Cargo.toml 的 bin 名一致）。
 const CLI_EXE_NAME: &str = "hare.exe";
-/// 开源许可证文件名（跟随安装包与便携包共同分发）。
+/// 整仓基础许可证文件名（MITNC-1.0，跟随安装包与便携包共同分发）。
+const MITNC_LICENSE_FILE: &str = "LICENSE";
+/// 核心主程序开源许可证文件名（GPL-3.0-only，跟随安装包与便携包共同分发）。
 const LICENSE_FILE: &str = "LICENSE.txt";
 /// 第三方许可声明文件名（跟随安装包与便携包共同分发）。
 const THIRD_PARTY_NOTICES_FILE: &str = "THIRD_PARTY_NOTICES.md";
@@ -527,18 +534,19 @@ async fn package_portable_variant(target: BuildTarget, version: &str) -> Result<
         target.arch.display(),
         zip_name
     );
-    create_portable_zip_at(
-        &exe_path,
-        &daemon_path,
-        &cli_path,
-        Path::new(LICENSE_FILE),
-        Path::new(THIRD_PARTY_NOTICES_FILE),
-        Path::new(PRIVACY_FILE),
-        Path::new("app/icons"),
-        Path::new("crates/hare-core/locales"),
-        Path::new(&zip_name),
-        target.arch,
-    )?;
+    create_portable_zip_at(&PortableZipInputs {
+        exe_path: &exe_path,
+        daemon_path: &daemon_path,
+        cli_path: &cli_path,
+        mitnc_license_path: Path::new(MITNC_LICENSE_FILE),
+        license_path: Path::new(LICENSE_FILE),
+        notices_path: Path::new(THIRD_PARTY_NOTICES_FILE),
+        privacy_path: Path::new(PRIVACY_FILE),
+        icon_dir: Path::new("app/icons"),
+        locale_dir: Path::new("crates/hare-core/locales"),
+        zip_path: Path::new(&zip_name),
+        arch: target.arch,
+    })?;
     println!("✅ 便携版打包完成: {}", zip_name);
 
     Ok(())
@@ -609,73 +617,89 @@ fn add_file_to_zip(
     Ok(())
 }
 
+/// 便携版 ZIP 打包输入路径集合。
+struct PortableZipInputs<'a> {
+    exe_path: &'a Path,
+    daemon_path: &'a Path,
+    cli_path: &'a Path,
+    mitnc_license_path: &'a Path,
+    license_path: &'a Path,
+    notices_path: &'a Path,
+    privacy_path: &'a Path,
+    icon_dir: &'a Path,
+    locale_dir: &'a Path,
+    zip_path: &'a Path,
+    arch: TargetArch,
+}
+
 /// 创建便携版 ZIP 包，写入主程序、索引守护进程、便携 CLI、许可与隐私文档以及图标/语言资源目录。
 ///
-/// 参数：`exe_path` 为主程序二进制；`daemon_path` 为 `hare-fs-daemon.exe`；`cli_path` 为便携版 `hare.exe`；
-/// `license_path` 为 `LICENSE.txt`；`notices_path` 为 `THIRD_PARTY_NOTICES.md`；`privacy_path` 为 `PRIVACY.md`；
-/// `icon_dir` 与 `locale_dir` 为必需运行时资源目录；`zip_path` 为输出 ZIP 路径；`arch` 为目标架构。
+/// 参数：`inputs` 指定各类二进制、许可/隐私文档、运行时资源目录及输出 ZIP 路径。
 /// 返回：归档写入并刷盘成功返回 `Ok(())`；缺少必需文档/资源目录或 I/O 失败时返回错误。
-// 测试入口显式接收各类源路径与输出路径，避免依赖当前工作目录。
-#[allow(clippy::too_many_arguments)]
-fn create_portable_zip_at(
-    exe_path: &Path,
-    daemon_path: &Path,
-    cli_path: &Path,
-    license_path: &Path,
-    notices_path: &Path,
-    privacy_path: &Path,
-    icon_dir: &Path,
-    locale_dir: &Path,
-    zip_path: &Path,
-    arch: TargetArch,
-) -> Result<()> {
+fn create_portable_zip_at(inputs: &PortableZipInputs<'_>) -> Result<()> {
     anyhow::ensure!(
-        license_path.is_file(),
+        inputs.mitnc_license_path.is_file(),
+        "缺少整仓许可证文件 {}",
+        inputs.mitnc_license_path.display()
+    );
+    anyhow::ensure!(
+        inputs.license_path.is_file(),
         "缺少开源许可证文件 {}",
-        license_path.display()
+        inputs.license_path.display()
     );
     anyhow::ensure!(
-        notices_path.is_file(),
+        inputs.notices_path.is_file(),
         "缺少第三方许可声明文件 {}",
-        notices_path.display()
+        inputs.notices_path.display()
     );
     anyhow::ensure!(
-        privacy_path.is_file(),
+        inputs.privacy_path.is_file(),
         "缺少隐私政策文件 {}",
-        privacy_path.display()
+        inputs.privacy_path.display()
     );
     anyhow::ensure!(
-        icon_dir.is_dir(),
+        inputs.icon_dir.is_dir(),
         "缺少运行时图标目录 {}",
-        icon_dir.display()
+        inputs.icon_dir.display()
     );
     anyhow::ensure!(
-        locale_dir.is_dir(),
+        inputs.locale_dir.is_dir(),
         "缺少运行时语言包目录 {}",
-        locale_dir.display()
+        inputs.locale_dir.display()
     );
 
-    let file = fs::File::create(zip_path)?;
+    let file = fs::File::create(inputs.zip_path)?;
     let mut zip = ZipWriter::new(file);
     let options = FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
     // 便携包主程序统一命名为 Hare_{arch}.exe，便于区分架构。
-    let exe_name = format!("Hare_{}.exe", arch.label());
-    add_file_to_zip(&mut zip, exe_path, &exe_name, &options)?;
+    let exe_name = format!("Hare_{}.exe", inputs.arch.label());
+    add_file_to_zip(&mut zip, inputs.exe_path, &exe_name, &options)?;
 
     // 守护进程必须保持原名与主程序同目录存放，供 service_ops 同级定位。
-    add_file_to_zip(&mut zip, daemon_path, DAEMON_EXE_NAME, &options)?;
+    add_file_to_zip(&mut zip, inputs.daemon_path, DAEMON_EXE_NAME, &options)?;
 
     // 便携版 CLI 与主程序同目录存放，自动读取同目录下的 cli-token.json。
-    add_file_to_zip(&mut zip, cli_path, CLI_EXE_NAME, &options)?;
+    add_file_to_zip(&mut zip, inputs.cli_path, CLI_EXE_NAME, &options)?;
 
-    // 随二进制发行包附带 GPL-3.0 许可证、第三方依赖版权声明与隐私政策（与安装包、Linux tar.gz 一致）。
-    add_file_to_zip(&mut zip, license_path, LICENSE_FILE, &options)?;
-    add_file_to_zip(&mut zip, notices_path, THIRD_PARTY_NOTICES_FILE, &options)?;
-    add_file_to_zip(&mut zip, privacy_path, PRIVACY_FILE, &options)?;
+    // 随二进制发行包附带 MITNC-1.0 / GPL-3.0 许可证、第三方依赖版权声明与隐私政策（与安装包、Linux tar.gz 一致）。
+    add_file_to_zip(
+        &mut zip,
+        inputs.mitnc_license_path,
+        MITNC_LICENSE_FILE,
+        &options,
+    )?;
+    add_file_to_zip(&mut zip, inputs.license_path, LICENSE_FILE, &options)?;
+    add_file_to_zip(
+        &mut zip,
+        inputs.notices_path,
+        THIRD_PARTY_NOTICES_FILE,
+        &options,
+    )?;
+    add_file_to_zip(&mut zip, inputs.privacy_path, PRIVACY_FILE, &options)?;
 
-    add_directory_to_zip(&mut zip, icon_dir, "icons", &options)?;
-    add_directory_to_zip(&mut zip, locale_dir, "locales", &options)?;
+    add_directory_to_zip(&mut zip, inputs.icon_dir, "icons", &options)?;
+    add_directory_to_zip(&mut zip, inputs.locale_dir, "locales", &options)?;
 
     zip.finish()?;
     Ok(())
@@ -841,31 +865,36 @@ mod tests {
         let app_exe = temp_root.join(APP_EXE_NAME);
         let daemon_exe = temp_root.join(DAEMON_EXE_NAME);
         let cli_exe = temp_root.join(CLI_EXE_NAME);
+        let mitnc_license = temp_root.join(MITNC_LICENSE_FILE);
         let license = temp_root.join(LICENSE_FILE);
         let notices = temp_root.join(THIRD_PARTY_NOTICES_FILE);
         let privacy = temp_root.join(PRIVACY_FILE);
+        let icons_dir = temp_root.join("icons");
+        let locales_dir = temp_root.join("locales");
         fs::write(&app_exe, b"app").expect("write app exe");
         fs::write(&daemon_exe, b"daemon").expect("write daemon exe");
         fs::write(&cli_exe, b"cli").expect("write cli exe");
+        fs::write(&mitnc_license, b"MITNC-1.0").expect("write mitnc license");
         fs::write(&license, b"GPL-3.0").expect("write license");
         fs::write(&notices, b"MIT notice").expect("write notices");
         fs::write(&privacy, b"privacy").expect("write privacy");
-        fs::write(temp_root.join("icons/icon.ico"), b"ico").expect("write icon");
-        fs::write(temp_root.join("locales/en.json"), b"{}").expect("write locale");
+        fs::write(icons_dir.join("icon.ico"), b"ico").expect("write icon");
+        fs::write(locales_dir.join("en.json"), b"{}").expect("write locale");
 
         let zip_path = temp_root.join("Hare-0.1.0-windows-x64-portable.zip");
-        create_portable_zip_at(
-            &app_exe,
-            &daemon_exe,
-            &cli_exe,
-            &license,
-            &notices,
-            &privacy,
-            &temp_root.join("icons"),
-            &temp_root.join("locales"),
-            &zip_path,
-            TargetArch::X86_64,
-        )
+        create_portable_zip_at(&PortableZipInputs {
+            exe_path: &app_exe,
+            daemon_path: &daemon_exe,
+            cli_path: &cli_exe,
+            mitnc_license_path: &mitnc_license,
+            license_path: &license,
+            notices_path: &notices,
+            privacy_path: &privacy,
+            icon_dir: &icons_dir,
+            locale_dir: &locales_dir,
+            zip_path: &zip_path,
+            arch: TargetArch::X86_64,
+        })
         .expect("create portable zip");
 
         let file = fs::File::open(&zip_path).expect("open created zip");
@@ -887,6 +916,7 @@ mod tests {
             "{names:?}"
         );
         assert!(names.contains(&"hare.exe".to_string()), "{names:?}");
+        assert!(names.contains(&"LICENSE".to_string()), "{names:?}");
         assert!(names.contains(&"LICENSE.txt".to_string()), "{names:?}");
         assert!(
             names.contains(&"THIRD_PARTY_NOTICES.md".to_string()),
@@ -899,33 +929,51 @@ mod tests {
         // 缺少必需文档或资源目录时应立即失败，不能静默生成缺件便携包。
         let missing = temp_root.join("missing");
         assert!(
-            create_portable_zip_at(
-                &app_exe,
-                &daemon_exe,
-                &cli_exe,
-                &missing,
-                &notices,
-                &privacy,
-                &temp_root.join("icons"),
-                &temp_root.join("locales"),
-                &zip_path,
-                TargetArch::X86_64,
-            )
+            create_portable_zip_at(&PortableZipInputs {
+                exe_path: &app_exe,
+                daemon_path: &daemon_exe,
+                cli_path: &cli_exe,
+                mitnc_license_path: &missing,
+                license_path: &license,
+                notices_path: &notices,
+                privacy_path: &privacy,
+                icon_dir: &icons_dir,
+                locale_dir: &locales_dir,
+                zip_path: &zip_path,
+                arch: TargetArch::X86_64,
+            })
             .is_err()
         );
         assert!(
-            create_portable_zip_at(
-                &app_exe,
-                &daemon_exe,
-                &cli_exe,
-                &license,
-                &notices,
-                &privacy,
-                &missing,
-                &temp_root.join("locales"),
-                &zip_path,
-                TargetArch::X86_64,
-            )
+            create_portable_zip_at(&PortableZipInputs {
+                exe_path: &app_exe,
+                daemon_path: &daemon_exe,
+                cli_path: &cli_exe,
+                mitnc_license_path: &mitnc_license,
+                license_path: &missing,
+                notices_path: &notices,
+                privacy_path: &privacy,
+                icon_dir: &icons_dir,
+                locale_dir: &locales_dir,
+                zip_path: &zip_path,
+                arch: TargetArch::X86_64,
+            })
+            .is_err()
+        );
+        assert!(
+            create_portable_zip_at(&PortableZipInputs {
+                exe_path: &app_exe,
+                daemon_path: &daemon_exe,
+                cli_path: &cli_exe,
+                mitnc_license_path: &mitnc_license,
+                license_path: &license,
+                notices_path: &notices,
+                privacy_path: &privacy,
+                icon_dir: &missing,
+                locale_dir: &locales_dir,
+                zip_path: &zip_path,
+                arch: TargetArch::X86_64,
+            })
             .is_err()
         );
 
