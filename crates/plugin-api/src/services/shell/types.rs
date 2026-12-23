@@ -20,3 +20,12 @@ pub enum CommandRunMode {
         keep_open: bool,
     },
 }
+
+/// 宿主启动外部安装程序并等待权限确认交接的结果（仅宿主内部调用，不向插件暴露）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallerLaunchResult {
+    /// 安装程序已通过权限确认并写入握手文件，宿主应立即优雅退出。
+    ReadyForHostExit,
+    /// 用户取消了系统权限确认或安装前取消（例如 Windows UAC 点击「否」），宿主应保持运行。
+    Cancelled,
+}

@@ -6,4 +6,4 @@ mod types;
 pub use lnk_resolver::LnkResolver;
 pub use resource_loader::ResourceLoader;
 pub use shell_executor::ShellExecutor;
-pub use types::CommandRunMode;
+pub use types::{CommandRunMode, InstallerLaunchResult};

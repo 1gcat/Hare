@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -26,7 +26,7 @@ use crate::services::parameter::types::{ParameterError, ParameterSnapshot};
 use crate::services::path::{KnownPath, PathResolver};
 use crate::services::shell::lnk_resolver::LnkResolver;
 use crate::services::shell::resource_loader::ResourceLoader;
-use crate::services::shell::{CommandRunMode, ShellExecutor};
+use crate::services::shell::{CommandRunMode, InstallerLaunchResult, ShellExecutor};
 use crate::services::storage::storage_error::StorageError;
 use crate::services::storage::storage_service::StorageService;
 use crate::services::system::SystemInfoProvider;
@@ -99,9 +99,31 @@ impl IconExtractor for StubIconExtractor {
 
 // ===== Shell 执行器 =====
 
-#[derive(Default)]
 pub struct StubShellExecutor {
     pub opens: Mutex<Vec<OpenTarget>>,
+    /// 已记录的安装程序启动请求 `(path, args, ready_signal_path)`。
+    pub installer_launches: Mutex<Vec<(String, Vec<String>, PathBuf)>>,
+    /// 测试可预设的 `launch_installer` 返回值（默认为 `Ok(ReadyForHostExit)`）。
+    installer_launch_outcome: Mutex<Result<InstallerLaunchResult, String>>,
+}
+
+impl Default for StubShellExecutor {
+    fn default() -> Self {
+        Self {
+            opens: Mutex::new(Vec::new()),
+            installer_launches: Mutex::new(Vec::new()),
+            installer_launch_outcome: Mutex::new(Ok(InstallerLaunchResult::ReadyForHostExit)),
+        }
+    }
+}
+
+impl StubShellExecutor {
+    /// 设置测试桩 `launch_installer` 的预期返回结果。
+    /// 参数：`outcome` - `Ok(ReadyForHostExit | Cancelled)` 或 `Err(错误原因)`。
+    /// 返回：无。
+    pub fn set_installer_launch_outcome(&self, outcome: Result<InstallerLaunchResult, String>) {
+        *self.installer_launch_outcome.lock() = outcome;
+    }
 }
 
 #[async_trait]
@@ -122,6 +144,25 @@ impl ShellExecutor for StubShellExecutor {
         _mode: CommandRunMode,
     ) -> Result<(), HostApiError> {
         Ok(())
+    }
+    async fn launch_installer(
+        &self,
+        path: &str,
+        args: &[String],
+        ready_signal_path: &Path,
+    ) -> Result<InstallerLaunchResult, HostApiError> {
+        self.installer_launches.lock().push((
+            path.to_string(),
+            args.to_vec(),
+            ready_signal_path.to_path_buf(),
+        ));
+        match self.installer_launch_outcome.lock().clone() {
+            Ok(result) => Ok(result),
+            Err(reason) => Err(HostApiError::ShellOperationFailed {
+                target: path.to_string(),
+                reason,
+            }),
+        }
     }
 }
 

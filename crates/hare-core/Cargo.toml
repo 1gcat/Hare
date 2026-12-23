@@ -43,7 +43,9 @@ async-trait.workspace = true
 futures-util.workspace = true
 ollama-rs.workspace = true
 reqwest.workspace = true
+semver.workspace = true
 tokio = { workspace = true, features = ["full"] }
+tokio-util.workspace = true
 url.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

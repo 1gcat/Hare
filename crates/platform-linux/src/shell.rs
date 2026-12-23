@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use hare_plugin_api::host::{HostApiError, OpenTarget};
-use hare_plugin_api::services::shell::{CommandRunMode, ShellExecutor};
+use hare_plugin_api::services::shell::{CommandRunMode, InstallerLaunchResult, ShellExecutor};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -267,6 +267,19 @@ impl ShellExecutor for LinuxShellExecutor {
                     })
             }
         }
+    }
+
+    /// Linux 端发行包为压缩归档，不支持安装器自动拉起安装。
+    async fn launch_installer(
+        &self,
+        path: &str,
+        _args: &[String],
+        _ready_signal_path: &Path,
+    ) -> Result<InstallerLaunchResult, HostApiError> {
+        Err(HostApiError::ShellOperationFailed {
+            target: path.to_string(),
+            reason: "当前平台不支持安装包自动安装".to_string(),
+        })
     }
 }
 

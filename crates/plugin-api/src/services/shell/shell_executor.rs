@@ -1,7 +1,8 @@
-use super::types::CommandRunMode;
+use super::types::{CommandRunMode, InstallerLaunchResult};
 use crate::host::error::HostApiError;
 use crate::host::open_target::OpenTarget;
 use async_trait::async_trait;
+use std::path::Path;
 
 /// Shell 执行器 trait，定义平台原语。
 /// 平台实现者实现各原语方法，PluginHandle 通过注入的 ShellExecutor 委托调用。
@@ -30,4 +31,16 @@ pub trait ShellExecutor: Send + Sync {
         command: &str,
         mode: CommandRunMode,
     ) -> Result<(), HostApiError>;
+
+    /// 以非提权方式启动外部安装程序，并等待其完成权限确认交接或提前取消退出。
+    ///
+    /// 宿主专用，不向第三方插件暴露。
+    /// 参数：`path` - 安装程序路径；`args` - 命令行参数列表；`ready_signal_path` - 握手文件路径。
+    /// 返回：安装程序写入握手文件返回 `ReadyForHostExit`；用户取消提权返回 `Cancelled`；启动或异常退出返回 `HostApiError`。
+    async fn launch_installer(
+        &self,
+        path: &str,
+        args: &[String],
+        ready_signal_path: &Path,
+    ) -> Result<InstallerLaunchResult, HostApiError>;
 }

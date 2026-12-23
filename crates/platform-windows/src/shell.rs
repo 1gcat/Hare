@@ -1,9 +1,10 @@
 use crate::utils::get_u16_vec;
 use async_trait::async_trait;
 use hare_plugin_api::host::{HostApiError, OpenTarget};
-use hare_plugin_api::services::shell::{CommandRunMode, ShellExecutor};
+use hare_plugin_api::services::shell::{CommandRunMode, InstallerLaunchResult, ShellExecutor};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tracing::{debug, warn};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
@@ -374,6 +375,75 @@ impl ShellExecutor for WindowsShellExecutor {
             reason: format!("命令执行任务异常终止: {e}"),
         })?
     }
+
+    /// 以非提权方式启动外部安装程序，并等待其写入握手文件或提前取消退出。
+    ///
+    /// 宿主专用，不向第三方插件暴露。保留非提权 `SetupLdr` 父进程以确保 Inno Setup 的
+    /// `runasoriginaluser` 能以普通用户权限重启更新后的主程序。
+    /// 参数：`path` - 安装程序路径；`args` - 命令行参数列表；`ready_signal_path` - 握手文件路径。
+    /// 返回：写入握手文件返回 `ReadyForHostExit`；用户取消提权（退出码 2/5）返回 `Cancelled`；其他错误返回 `HostApiError`。
+    async fn launch_installer(
+        &self,
+        path: &str,
+        args: &[String],
+        ready_signal_path: &Path,
+    ) -> Result<InstallerLaunchResult, HostApiError> {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        if let Err(err) = std::fs::remove_file(ready_signal_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    path = %ready_signal_path.display(),
+                    error = %err,
+                    "清理残留安装握手文件失败"
+                );
+            }
+        }
+
+        let mut cmd = tokio::process::Command::new(path);
+        cmd.args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(false);
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| HostApiError::ShellOperationFailed {
+                target: path.to_string(),
+                reason: format!("启动安装程序失败: {err}"),
+            })?;
+
+        let mut ticker = tokio::time::interval(Duration::from_millis(100));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // 跳过首次立即可用的 tick，避免启动瞬间空转一次。
+        ticker.tick().await;
+
+        loop {
+            tokio::select! {
+                wait_result = child.wait() => {
+                    if ready_signal_path.exists() {
+                        let _ = std::fs::remove_file(ready_signal_path);
+                        return Ok(InstallerLaunchResult::ReadyForHostExit);
+                    }
+                    let status = wait_result.map_err(|err| HostApiError::ShellOperationFailed {
+                        target: path.to_string(),
+                        reason: format!("等待安装程序状态失败: {err}"),
+                    })?;
+                    return match status.code() {
+                        Some(2) | Some(5) => Ok(InstallerLaunchResult::Cancelled),
+                        other => Err(HostApiError::ShellOperationFailed {
+                            target: path.to_string(),
+                            reason: format!("安装程序异常退出（退出码: {other:?}）"),
+                        }),
+                    };
+                }
+                _ = ticker.tick() => {
+                    if ready_signal_path.exists() {
+                        let _ = std::fs::remove_file(ready_signal_path);
+                        return Ok(InstallerLaunchResult::ReadyForHostExit);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -420,6 +490,80 @@ mod tests {
             .shell_open_folder(&missing.to_string_lossy())
             .await
             .expect_err("不存在的路径应返回错误");
+        assert!(matches!(err, HostApiError::ShellOperationFailed { .. }));
+    }
+
+    #[tokio::test]
+    async fn launch_installer_returns_ready_when_signal_file_created_and_cleans_stale_signal() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let signal = dir.path().join("ready.sig");
+        // 预先写入残留握手文件，验证 launch_installer 不会误判立即可退。
+        std::fs::write(&signal, b"stale").expect("写入残留信号文件失败");
+        let script = dir.path().join("fake-installer.cmd");
+        let alive_marker = dir.path().join("still-running.txt");
+        let body = format!(
+            "@echo off\r\nping -n 2 127.0.0.1 >nul\r\necho ready>\"{}\"\r\nping -n 2 127.0.0.1 >nul\r\necho done>\"{}\"\r\n",
+            signal.display(),
+            alive_marker.display()
+        );
+        std::fs::write(&script, body).expect("写入测试脚本失败");
+
+        let executor = WindowsShellExecutor::new();
+        let start = std::time::Instant::now();
+        let outcome = executor
+            .launch_installer(
+                "cmd.exe",
+                &["/C".to_string(), script.to_string_lossy().into_owned()],
+                &signal,
+            )
+            .await
+            .expect("收到握手文件后应返回 ReadyForHostExit");
+        assert_eq!(outcome, InstallerLaunchResult::ReadyForHostExit);
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(200),
+            "应清掉残留握手文件并等待子进程重新写入，实际耗时 {:?}",
+            start.elapsed()
+        );
+        // 确认子进程未被提前 kill_on_drop 杀掉。
+        tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+        assert!(alive_marker.exists(), "交接返回后安装子进程应继续完成运行");
+    }
+
+    #[tokio::test]
+    async fn launch_installer_returns_cancelled_on_inno_cancel_exit_codes() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let executor = WindowsShellExecutor::new();
+        for exit_code in [2_i32, 5_i32] {
+            let signal = dir.path().join(format!("cancel-{exit_code}.sig"));
+            let outcome = executor
+                .launch_installer(
+                    "cmd.exe",
+                    &["/C".to_string(), format!("exit /b {exit_code}")],
+                    &signal,
+                )
+                .await
+                .expect("取消退出码应返回 Cancelled");
+            assert_eq!(
+                outcome,
+                InstallerLaunchResult::Cancelled,
+                "退出码 {exit_code} 应映射为 Cancelled"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_installer_returns_err_on_unexpected_exit_code() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let signal = dir.path().join("err.sig");
+        let executor = WindowsShellExecutor::new();
+        let err = executor
+            .launch_installer(
+                "cmd.exe",
+                &["/C".to_string(), "exit /b 1".to_string()],
+                &signal,
+            )
+            .await
+            .expect_err("异常退出码 1 应返回错误");
         assert!(matches!(err, HostApiError::ShellOperationFailed { .. }));
     }
 }

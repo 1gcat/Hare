@@ -15,7 +15,7 @@ use hare_plugin_api::services::parameter::resolver::ParameterResolver;
 use hare_plugin_api::services::parameter::types::ParameterSnapshot;
 use hare_plugin_api::services::path::path_resolver::KnownPath;
 use hare_plugin_api::services::resource::AppResourceService;
-use hare_plugin_api::services::shell::CommandRunMode;
+use hare_plugin_api::services::shell::{CommandRunMode, InstallerLaunchResult};
 use hare_plugin_api::services::storage::storage_service::StorageService;
 use hare_plugin_api::services::theme::Theme;
 use hare_plugin_api::services::timer::{TimerCallback, TimerId, TimerManager, TimerMode};
@@ -339,6 +339,21 @@ impl HostApi {
     /// 返回：写入成功返回 `Ok(())`；底层平台剪贴板操作失败时返回 `HostApiError`。
     pub fn write_clipboard_text(&self, text: &str) -> Result<(), HostApiError> {
         self.platform.clipboard_manager.set_text(text)
+    }
+
+    /// 以非提权方式启动外部安装程序并等待权限确认交接（宿主更新引擎专用，不向插件暴露）。
+    /// 参数：`path` - 安装程序路径；`args` - 命令行参数列表；`ready_signal_path` - 握手文件路径。
+    /// 返回：安装程序进入准备阶段返回 `ReadyForHostExit`；用户取消返回 `Cancelled`；启动或异常退出返回错误。
+    pub async fn launch_installer(
+        &self,
+        path: &str,
+        args: &[String],
+        ready_signal_path: &Path,
+    ) -> Result<InstallerLaunchResult, HostApiError> {
+        self.platform
+            .shell_executor
+            .launch_installer(path, args, ready_signal_path)
+            .await
     }
 
     // ===== 应用资源服务 =====
