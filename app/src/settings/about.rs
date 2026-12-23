@@ -1,16 +1,21 @@
-//! 关于页：版本信息、外部链接跳转与日志归档导出。
+//! 关于页：版本信息、软件更新检查/升级、外部链接跳转与日志归档导出。
 
 use std::path::Path;
 
 use futures::channel::oneshot;
-use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::button::Button;
+use gpui_kit::base::{Disableable as _, StyledExt as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::link::Link;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, WindowExt as _};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{div, rems, AnyElement, App, Context, IntoElement, ParentElement, Styled, Window};
 use hare_core::logging::export_log_archive;
 use hare_core::runtime;
+use hare_core::updater::{CheckTrigger, InstallKind, UpdateFailureStage, UpdateState};
 use hare_plugin_api::host::OpenTarget;
 
 use super::shell::{
@@ -95,6 +100,35 @@ impl SettingsShell {
     /// 当前应用版本号。
     pub(super) fn version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
+    }
+
+    /// 触发一次手动版本检查（交由后端 `UpdateManager` 异步执行）。
+    fn check_updates(&self) {
+        self.state
+            .updater()
+            .check_for_updates(&self.state, CheckTrigger::Manual);
+    }
+
+    /// 触发 Windows 安装版的自动下载、校验、安装与重启流程。
+    fn start_update_install(&self) {
+        self.state.updater().download_and_install(&self.state);
+    }
+
+    /// 取消当前正在进行的安装包下载。
+    fn cancel_update_download(&self) {
+        self.state.updater().cancel_download();
+    }
+
+    /// 当前运行形态对应的本地化标签。
+    fn edition_label(&self) -> String {
+        let key = match self.state.updater().install_kind() {
+            InstallKind::WindowsInstaller => "settings.aboutPage.editionInstaller",
+            InstallKind::WindowsPortable | InstallKind::LinuxPortable => {
+                "settings.aboutPage.editionPortable"
+            }
+            InstallKind::LinuxStandard => "settings.aboutPage.editionStandard",
+        };
+        self.tr(key)
     }
 
     /// 选择保存路径并导出当前日志归档。
@@ -214,6 +248,12 @@ impl SettingsShell {
                                     .text_xs()
                                     .text_color(muted)
                                     .child(format!("v{}", self.version())),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(self.edition_label()),
                             ),
                     )
                     .child(
@@ -223,8 +263,13 @@ impl SettingsShell {
                             .child(self.tr("settings.aboutPage.tagline")),
                     ),
             )
-            // 操作行容器：供日志导出及未来版本检查等行级能力挂载。
-            .child(v_flex().w_full().child(self.render_log_row(cx)))
+            // 操作行容器：软件更新与日志导出共享统一水平细线结构。
+            .child(
+                v_flex()
+                    .w_full()
+                    .child(self.render_update_row(cx))
+                    .child(self.render_log_row(cx)),
+            )
             .child(
                 h_flex()
                     .flex_wrap()
@@ -255,6 +300,314 @@ impl SettingsShell {
                     .child(self.tr("settings.aboutPage.copyright")),
             )
             .into_any_element()
+    }
+
+    /// 关于页软件更新水平细线行（覆盖全部状态与安装版/便携版/Linux 差异化操作）。
+    fn render_update_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let mono = cx.theme().mono_font_family.clone();
+        let updater = self.state.updater();
+        let install_kind = updater.install_kind();
+        let snapshot = updater.snapshot();
+
+        match snapshot {
+            UpdateState::Idle | UpdateState::Checking | UpdateState::UpToDate { .. } => {
+                let is_checking = matches!(snapshot, UpdateState::Checking);
+                let hint = match snapshot {
+                    UpdateState::Checking => self.tr("settings.aboutPage.updateChecking"),
+                    UpdateState::UpToDate { .. } => self
+                        .tr("settings.aboutPage.updateUpToDate")
+                        .replace("{version}", self.version()),
+                    _ => self.tr("settings.aboutPage.updateIdleHint"),
+                };
+                h_flex()
+                    .py_3()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .child(self.tr("settings.aboutPage.updateTitle")),
+                            )
+                            .child(div().text_xs().text_color(muted).child(hint)),
+                    )
+                    .child(
+                        Button::new("about-check-update")
+                            .label(self.tr("settings.aboutPage.updateCheck"))
+                            .outline()
+                            .loading(is_checking)
+                            .disabled(is_checking)
+                            .on_click(cx.listener(|this, _, _, _| this.check_updates())),
+                    )
+                    .into_any_element()
+            }
+            UpdateState::Available(release) => {
+                let can_auto_install =
+                    install_kind.supports_auto_install() && release.installer_asset.is_some();
+                let guidance = if can_auto_install {
+                    self.tr("settings.aboutPage.updateInstallerHint")
+                } else if install_kind.is_portable() {
+                    self.tr("settings.aboutPage.updatePortableHint")
+                } else if install_kind == InstallKind::WindowsInstaller {
+                    self.tr("settings.aboutPage.updateInstallerAssetMissingHint")
+                } else {
+                    self.tr("settings.aboutPage.updateLinuxHint")
+                };
+                let release_url_for_btn = release.release_url.clone();
+                let release_url_for_link = release.release_url.clone();
+                let notes = release.notes.clone();
+
+                let primary_action = if can_auto_install {
+                    Button::new("about-update-install")
+                        .label(self.tr("settings.aboutPage.updateDownloadAndInstall"))
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, _| this.start_update_install()))
+                } else {
+                    Button::new("about-update-open-download")
+                        .label(self.tr("settings.aboutPage.updateOpenDownload"))
+                        .primary()
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.open_url(&release_url_for_btn);
+                        }))
+                };
+
+                v_flex()
+                    .py_3()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_start()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div().text_sm().font_medium().child(
+                                                    self.tr("settings.aboutPage.updateTitle"),
+                                                ),
+                                            )
+                                            .child(
+                                                Tag::secondary()
+                                                    .small()
+                                                    .child(format!("v{}", release.version)),
+                                            ),
+                                    )
+                                    .child(div().text_xs().text_color(muted).child(guidance)),
+                            )
+                            .child(primary_action),
+                    )
+                    .when(!notes.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .max_h(rems(10.))
+                                .p_3()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(border)
+                                .bg(cx.theme().secondary)
+                                .overflow_y_scrollbar()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(notes),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                Link::new("about-update-release-link")
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.open_url(&release_url_for_link);
+                                    }))
+                                    .child(self.tr("settings.aboutPage.updateViewReleaseNotes")),
+                            )
+                            .child(
+                                Button::new("about-update-recheck")
+                                    .label(self.tr("settings.aboutPage.updateRecheck"))
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, _| this.check_updates())),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UpdateState::Downloading {
+                release,
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                let title = self
+                    .tr("settings.aboutPage.updateDownloadingTitle")
+                    .replace("{version}", &release.version);
+                let (progress_text, progress_bar) = match total_bytes {
+                    Some(total) if total > 0 => {
+                        let pct =
+                            ((downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                        let label = format!(
+                            "{} / {} ({:.0}%)",
+                            format_byte_size(downloaded_bytes),
+                            format_byte_size(total),
+                            pct
+                        );
+                        let bar = Progress::new("about-update-progress")
+                            .value(pct as f32)
+                            .small();
+                        (label, bar)
+                    }
+                    _ => {
+                        let label = self
+                            .tr("settings.aboutPage.updateDownloadedOnly")
+                            .replace("{downloaded}", &format_byte_size(downloaded_bytes));
+                        let bar = Progress::new("about-update-progress").loading(true).small();
+                        (label, bar)
+                    }
+                };
+
+                h_flex()
+                    .py_3()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .gap_2()
+                                    .items_baseline()
+                                    .child(div().text_sm().font_medium().child(title))
+                                    .child(
+                                        div()
+                                            .font_family(mono)
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(progress_text),
+                                    ),
+                            )
+                            .child(progress_bar),
+                    )
+                    .child(
+                        Button::new("about-update-cancel")
+                            .label(self.tr("common.cancel"))
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, _| this.cancel_update_download())),
+                    )
+                    .into_any_element()
+            }
+            UpdateState::Installing { release } => {
+                let title = self
+                    .tr("settings.aboutPage.updateInstallingTitle")
+                    .replace("{version}", &release.version);
+                h_flex()
+                    .py_3()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_sm().font_medium().child(title))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(self.tr("settings.aboutPage.updateInstallingHint")),
+                            ),
+                    )
+                    .child(
+                        Button::new("about-update-installing")
+                            .label(self.tr("settings.aboutPage.updateInstallingButton"))
+                            .primary()
+                            .loading(true)
+                            .disabled(true),
+                    )
+                    .into_any_element()
+            }
+            UpdateState::Failed {
+                stage,
+                message,
+                release,
+            } => {
+                let title_key = match stage {
+                    UpdateFailureStage::Check => "settings.aboutPage.updateCheckFailedTitle",
+                    UpdateFailureStage::Download => "settings.aboutPage.updateDownloadFailedTitle",
+                    UpdateFailureStage::Install => "settings.aboutPage.updateInstallFailedTitle",
+                };
+                let retry_can_install = stage != UpdateFailureStage::Check
+                    && install_kind.supports_auto_install()
+                    && release
+                        .as_ref()
+                        .and_then(|r| r.installer_asset.as_ref())
+                        .is_some();
+                let manual_url = release.as_ref().map(|r| r.release_url.clone());
+
+                h_flex()
+                    .py_3()
+                    .gap_3()
+                    .items_start()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_sm().font_medium().child(self.tr(title_key)))
+                            .child(div().text_xs().text_color(danger).child(message))
+                            .when_some(manual_url, |this, url| {
+                                this.child(
+                                    Link::new("about-update-failed-manual")
+                                        .text_xs()
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.open_url(&url);
+                                        }))
+                                        .child(self.tr("settings.aboutPage.updateManualDownload")),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new("about-update-retry")
+                            .label(self.tr("settings.aboutPage.updateRetry"))
+                            .outline()
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                if retry_can_install {
+                                    this.start_update_install();
+                                } else {
+                                    this.check_updates();
+                                }
+                            })),
+                    )
+                    .into_any_element()
+            }
+        }
     }
 
     /// 关于页日志导出水平细线行。
@@ -291,5 +644,265 @@ impl SettingsShell {
                     .on_click(cx.listener(|this, _, window, cx| this.export_logs(window, cx))),
             )
             .into_any_element()
+    }
+}
+
+/// 将字节数格式化为易读的单位字符串（B / KB / MB / GB）。
+/// 参数：`bytes` - 字节总数。
+/// 返回：用于下载进度展示的紧凑人类可读文本。
+fn format_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.2} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use gpui_kit::{px, size, AppContext as _, Bounds, Point, WindowBounds, WindowOptions};
+    use hare_core::core::agent::AgentHistoryStore;
+    use hare_core::core::config::ConfigManager;
+    use hare_core::core::host::Host as _;
+    use hare_core::core::i18n::I18nManager;
+    use hare_core::plugin_framework::plugin_manager::PluginManager;
+    use hare_core::sdk::HostApi;
+    use hare_core::state::app_state::AppState;
+    use hare_core::updater::{
+        InstallKind, InstallerAsset, ReleaseInfo, UpdateFailureStage, UpdateManager, UpdateState,
+    };
+    use hare_plugin_api::host::PluginHandle;
+    use hare_plugin_api::mock::helpers::mock_platform_services;
+    use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
+    use hare_plugin_api::services::resource::AppResourceService;
+    use hare_plugin_api::services::timer::TokioTimerManager;
+
+    use crate::host::GpuiHost;
+    use crate::settings::shell::{Category, Page, SettingsShell};
+
+    fn make_test_state(
+        cx: &mut gpui_kit::TestAppContext,
+        updater: Arc<UpdateManager>,
+    ) -> (Arc<AppState>, Arc<GpuiHost>, PathBuf) {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-about-settings-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+        state.set_updater(updater);
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+        (state, host, dir)
+    }
+
+    #[gpui_kit::test]
+    async fn settings_shell_cold_opens_to_about_when_pending_settings_about_is_set(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let updater = Arc::new(UpdateManager::with_initial_state(
+            InstallKind::WindowsInstaller,
+            UpdateState::Idle,
+        ));
+        let (state, host, dir) = make_test_state(cx, updater);
+        host.show_settings_about();
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(960.), px(640.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| SettingsShell::new(state, host, None, window, cx)),
+            )
+        });
+        let (_window, view) = open_task.await.expect("open settings window");
+        cx.update(|cx| {
+            let shell = view.read(cx);
+            assert_eq!(shell.category(), Category::About);
+            assert_eq!(shell.page(), Page::About);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn about_page_renders_update_states_for_installer_portable_downloading_and_failed(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+
+        let installer_release = ReleaseInfo {
+            version: "0.2.0".to_string(),
+            tag_name: "v0.2.0".to_string(),
+            release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.0".to_string(),
+            published_at: Some("2026-12-23T08:00:00Z".to_string()),
+            notes: "## 更新记录\n- 自动检查更新".to_string(),
+            installer_asset: Some(InstallerAsset {
+                name: "Hare-0.2.0-windows-x64-setup.exe".to_string(),
+                download_url: "https://github.com/1gcat/Hare/releases/download/v0.2.0/Hare-0.2.0-windows-x64-setup.exe".to_string(),
+                size: 20 * 1024 * 1024,
+                sha256: "a".repeat(64),
+            }),
+        };
+        let portable_release = ReleaseInfo {
+            installer_asset: None,
+            ..installer_release.clone()
+        };
+
+        let cases = [
+            (InstallKind::WindowsInstaller, UpdateState::Idle),
+            (InstallKind::WindowsInstaller, UpdateState::Checking),
+            (
+                InstallKind::WindowsInstaller,
+                UpdateState::UpToDate { checked_at_ms: 1 },
+            ),
+            (
+                InstallKind::WindowsInstaller,
+                UpdateState::Available(installer_release.clone()),
+            ),
+            (
+                InstallKind::WindowsInstaller,
+                UpdateState::Available(portable_release.clone()),
+            ),
+            (
+                InstallKind::WindowsPortable,
+                UpdateState::Available(portable_release.clone()),
+            ),
+            (
+                InstallKind::LinuxStandard,
+                UpdateState::Available(portable_release.clone()),
+            ),
+            (
+                InstallKind::WindowsInstaller,
+                UpdateState::Downloading {
+                    release: installer_release.clone(),
+                    downloaded_bytes: 10 * 1024 * 1024,
+                    total_bytes: Some(20 * 1024 * 1024),
+                },
+            ),
+            (
+                InstallKind::WindowsInstaller,
+                UpdateState::Installing {
+                    release: installer_release.clone(),
+                },
+            ),
+            (
+                InstallKind::WindowsInstaller,
+                UpdateState::Failed {
+                    stage: UpdateFailureStage::Download,
+                    message: "network timeout".to_string(),
+                    release: Some(installer_release),
+                },
+            ),
+        ];
+
+        for (kind, update_state) in cases {
+            let updater = Arc::new(UpdateManager::with_initial_state(kind, update_state));
+            let (state, host, dir) = make_test_state(cx, updater);
+            host.show_settings_about();
+
+            let state_for_init = state.clone();
+            let host_for_init = host.clone();
+            cx.update(move |cx| {
+                gpui_kit::init(cx);
+                crate::settings::register_keybindings(cx);
+                crate::theme::apply_global_theme(&state_for_init, &host_for_init, cx);
+            });
+
+            let open_task = cx.update(|cx| {
+                let bounds = Bounds {
+                    origin: Point::default(),
+                    size: size(px(960.), px(640.)),
+                };
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        cx.new(|cx| SettingsShell::new(state, host, None, window, cx))
+                    },
+                )
+            });
+            let (window, view) = open_task.await.expect("open settings window");
+            cx.update(|cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    view.update(cx, |shell, cx| {
+                        let _ = shell.render_update_row(cx);
+                        let _ = shell.render_about(cx);
+                        let _ = window;
+                    });
+                });
+            });
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

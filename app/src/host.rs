@@ -90,6 +90,10 @@ pub enum HostEvent {
     },
     /// 检查器状态变化。
     InspectorStateUpdated,
+    /// 版本更新状态变化（视图直读 `AppState::updater().snapshot()`）。
+    UpdateStateChanged,
+    /// 请求设置窗口跳转到「关于」页。
+    NavigateSettingsAbout,
     /// Windows 系统深浅色主题变化。
     SystemThemeChanged,
     /// Wayland 下请求销毁搜索窗（false）或在仍存活时激活（true）。
@@ -138,6 +142,10 @@ pub struct GpuiHost {
     game_mode: AtomicBool,
     /// 后端翻译服务；用于托盘菜单文案。
     i18n: Mutex<Option<Arc<I18nManager>>>,
+    /// 下次创建或激活设置窗时是否应直接落到「关于」页。
+    pending_settings_about: AtomicBool,
+    /// 托盘当前记忆的新版本版本号（语言切换时据此重译托盘菜单项）。
+    update_available_version: Mutex<Option<String>>,
 }
 
 impl GpuiHost {
@@ -168,6 +176,8 @@ impl GpuiHost {
             tray_icon: Mutex::new(String::new()),
             game_mode: AtomicBool::new(false),
             i18n: Mutex::new(None),
+            pending_settings_about: AtomicBool::new(false),
+            update_available_version: Mutex::new(None),
         }
     }
 
@@ -190,6 +200,12 @@ impl GpuiHost {
     /// 设置窗口 GPUI 实体是否仍存活。
     pub fn is_settings_window_alive(&self) -> bool {
         self.settings_alive.load(Ordering::Acquire)
+    }
+
+    /// 取出并复位「打开设置窗后直达关于页」的一次性待处理标志。
+    /// 返回：需要跳转关于页返回 `true`，否则返回 `false`。
+    pub fn take_pending_settings_about(&self) -> bool {
+        self.pending_settings_about.swap(false, Ordering::AcqRel)
     }
 
     /// 标记搜索主窗口已销毁（Wayland remove_window 前调用）。
@@ -355,8 +371,20 @@ impl GpuiHost {
     /// 当前语言对应的托盘文案。
     /// 返回：完整菜单文案；翻译服务尚未安装时回退为 i18n key。
     fn tray_labels(&self) -> TrayLabels {
+        let update_version = self
+            .update_available_version
+            .lock()
+            .expect("host update version lock poisoned")
+            .clone();
+        let check_update = match update_version {
+            Some(version) => self
+                .tray_text("tray.updateAvailable")
+                .replace("{version}", &version),
+            None => self.tray_text("tray.checkUpdate"),
+        };
         TrayLabels {
             show_settings: self.tray_text("tray.showSettings"),
+            check_update,
             refresh: self.tray_text("tray.refreshDatabase"),
             reregister: self.tray_text("tray.reregisterHotkeys"),
             game_mode: self.tray_text("tray.gameMode"),
@@ -582,7 +610,12 @@ impl Host for GpuiHost {
     }
 
     fn show_settings_about(&self) {
+        self.pending_settings_about.store(true, Ordering::Release);
+        let already_alive = self.settings_alive.load(Ordering::Acquire);
         self.show_settings_window();
+        if already_alive {
+            self.publish(HostEvent::NavigateSettingsAbout);
+        }
     }
 
     fn hide_settings_window(&self) {
@@ -713,7 +746,9 @@ impl Host for GpuiHost {
         });
     }
 
-    fn emit_update_state_changed(&self) {}
+    fn emit_update_state_changed(&self) {
+        self.publish(HostEvent::UpdateStateChanged);
+    }
 
     /// 设置托盘图标可见性；若设为可见且托盘尚未创建，则在单把托盘锁内幂等按需创建。
     /// 参数：visible - 目标可见性。
@@ -763,7 +798,13 @@ impl Host for GpuiHost {
         }
     }
 
-    fn tray_set_update_available(&self, _version: Option<&str>) {}
+    fn tray_set_update_available(&self, version: Option<&str>) {
+        *self
+            .update_available_version
+            .lock()
+            .expect("host update version lock poisoned") = version.map(str::to_string);
+        self.refresh_tray_labels();
+    }
 }
 
 /// 读取当前 Unix 毫秒时间戳。
@@ -1108,5 +1149,72 @@ mod tests {
             ),
             "设置窗尚未创建时应发送 OpenSettingsWindow 命令按需建窗"
         );
+    }
+
+    #[test]
+    fn show_settings_about_sets_pending_flag_and_emits_navigation_when_alive() {
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher).to_send();
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+        let mut events = host.subscribe();
+
+        // 1. 设置窗未存活时：置位待跳转标志并按需建窗。
+        host.show_settings_about();
+        assert!(host.take_pending_settings_about());
+        assert!(
+            !host.take_pending_settings_about(),
+            "消费后待跳转标志应复位"
+        );
+        assert!(matches!(
+            command_rx.try_recv(),
+            Ok(super::HostCommand::OpenSettingsWindow)
+        ));
+
+        // 2. 设置窗已存活时：既置位标志又广播 NavigateSettingsAbout 事件。
+        host.settings_alive.store(true, Ordering::Release);
+        host.show_settings_about();
+        assert!(host.take_pending_settings_about());
+        let received = events.try_recv().expect("已存活设置窗应收到跳转关于页事件");
+        assert!(matches!(received, HostEvent::NavigateSettingsAbout));
+    }
+
+    #[test]
+    fn tray_update_available_label_persists_across_language_switch() {
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher).to_send();
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+
+        let dir =
+            std::env::temp_dir().join(format!("hare-host-tray-i18n-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("zh-Hans.json"),
+            r#"{"tray":{"showSettings":"设置","refreshDatabase":"刷新","reregisterHotkeys":"热键","gameMode":"游戏","exitProgram":"退出","checkUpdate":"检查更新","updateAvailable":"发现新版本 v{version}"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("en.json"),
+            r#"{"tray":{"showSettings":"Settings","refreshDatabase":"Refresh","reregisterHotkeys":"Hotkeys","gameMode":"Game","exitProgram":"Exit","checkUpdate":"Check for updates","updateAvailable":"Update available (v{version})"}}"#,
+        )
+        .unwrap();
+
+        let i18n = hare_core::core::i18n::I18nManager::load(dir.clone());
+        i18n.set_language("zh-Hans");
+        host.set_i18n(i18n.clone());
+
+        assert_eq!(host.tray_labels().check_update, "检查更新");
+        host.tray_set_update_available(Some("0.2.0"));
+        assert_eq!(host.tray_labels().check_update, "发现新版本 v0.2.0");
+
+        i18n.set_language("en");
+        host.tray_update_language();
+        assert_eq!(host.tray_labels().check_update, "Update available (v0.2.0)");
+
+        host.tray_set_update_available(None);
+        assert_eq!(host.tray_labels().check_update, "Check for updates");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

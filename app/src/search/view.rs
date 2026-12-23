@@ -679,7 +679,9 @@ impl SearchView {
                 }
             }
             HostEvent::PluginToast { .. } => {}
-            HostEvent::InspectorStateUpdated => {}
+            HostEvent::InspectorStateUpdated
+            | HostEvent::UpdateStateChanged
+            | HostEvent::NavigateSettingsAbout => {}
             HostEvent::SystemThemeChanged => {
                 self.sync_appearance(window, cx);
             }

@@ -23,6 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub struct TrayLabels {
     /// 打开设置菜单项。
     pub show_settings: String,
+    /// 检查更新 / 发现新版本菜单项。
+    pub check_update: String,
     /// 刷新数据库菜单项。
     pub refresh: String,
     /// 重新注册快捷键菜单项。
@@ -54,6 +56,8 @@ enum TrayCommand {
 struct TrayItems {
     /// 打开设置菜单项。
     show_settings: MenuItem,
+    /// 检查更新 / 发现新版本菜单项。
+    check_update: MenuItem,
     /// 刷新数据库菜单项。
     refresh: MenuItem,
     /// 重新注册快捷键菜单项。
@@ -147,6 +151,7 @@ fn run(
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(|event: MenuEvent| {
         let command = match event.id().0.as_str() {
             "show_settings" => AppCommand::ShowSettings,
+            "check_update" => AppCommand::CheckForUpdates,
             "refresh" => AppCommand::RefreshCandidates,
             "reregister" => AppCommand::ReregisterHotkeys,
             "toggle_game_mode" => AppCommand::ToggleGameMode,
@@ -176,6 +181,7 @@ fn run(
                 TrayCommand::Labels(next) => {
                     if let Some((_, items)) = tray.as_mut() {
                         items.show_settings.set_text(&next.show_settings);
+                        items.check_update.set_text(&next.check_update);
                         items.refresh.set_text(&next.refresh);
                         items.reregister.set_text(&next.reregister);
                         items.game_mode.set_text(&next.game_mode);
@@ -249,6 +255,7 @@ fn build(
     game: bool,
 ) -> Option<(TrayIcon, TrayItems)> {
     let show_settings = MenuItem::with_id("show_settings", &labels.show_settings, true, None);
+    let check_update = MenuItem::with_id("check_update", &labels.check_update, true, None);
     let refresh = MenuItem::with_id("refresh", &labels.refresh, true, None);
     let reregister = MenuItem::with_id("reregister", &labels.reregister, true, None);
     let game_mode = CheckMenuItem::with_id("toggle_game_mode", &labels.game_mode, true, game, None);
@@ -258,6 +265,7 @@ fn build(
     let built = menu
         .append(&show_settings)
         .and_then(|_| menu.append(&PredefinedMenuItem::separator()))
+        .and_then(|_| menu.append(&check_update))
         .and_then(|_| menu.append(&refresh))
         .and_then(|_| menu.append(&reregister))
         .and_then(|_| menu.append(&game_mode))
@@ -286,6 +294,7 @@ fn build(
         tray,
         TrayItems {
             show_settings,
+            check_update,
             refresh,
             reregister,
             game_mode,

@@ -415,6 +415,7 @@ impl SettingsShell {
 
         let form = ComponentForm::new(state.clone());
         let models = ModelsPage::new(state.clone(), window, cx);
+        let open_about = host.take_pending_settings_about();
         let window_handle = window.window_handle();
         let focus_handle = cx.focus_handle();
         let mut view = Self {
@@ -424,8 +425,16 @@ impl SettingsShell {
             focus_handle,
             ime_escape_consumed: false,
             components,
-            category: Category::Core,
-            page: Page::Component,
+            category: if open_about {
+                Category::About
+            } else {
+                Category::Core
+            },
+            page: if open_about {
+                Page::About
+            } else {
+                Page::Component
+            },
             filter_input,
             filter_query: String::new(),
             form,
@@ -498,19 +507,21 @@ impl SettingsShell {
         );
         view.subscriptions.push(filter_subscription);
 
-        if let Some(component_id) = selected_component {
-            let category = view.category_for_component(&component_id);
-            view.form.selected_component = Some(component_id);
-            view.category = category;
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.load_component(window, cx);
-                });
-            })
-            .detach();
+        if !open_about {
+            if let Some(component_id) = selected_component {
+                let category = view.category_for_component(&component_id);
+                view.form.selected_component = Some(component_id);
+                view.category = category;
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.load_component(window, cx);
+                    });
+                })
+                .detach();
+            }
         }
 
         view.focus_handle.focus(window, cx);
@@ -1662,6 +1673,13 @@ impl SettingsShell {
                 self.refresh_inspector(cx);
             }
             HostEvent::InspectorStateUpdated => {}
+            HostEvent::UpdateStateChanged => {
+                cx.notify();
+            }
+            HostEvent::NavigateSettingsAbout => {
+                let _ = self.host.take_pending_settings_about();
+                self.select_category(Category::About, window, cx);
+            }
             _ => {}
         }
     }
@@ -1852,6 +1870,8 @@ impl SettingsShell {
         let selected = self.category() == category;
         let label = self.category_label(category);
         let icon = category_icon(category);
+        let show_update_dot =
+            category == Category::About && self.state.updater().has_available_update();
         h_flex()
             .id(("settings-category", category as u8 as usize))
             .h_8()
@@ -1878,6 +1898,16 @@ impl SettingsShell {
             }))
             .child(Icon::new(icon).size_4())
             .child(div().min_w_0().truncate().child(label))
+            .when(show_update_dot, |this| {
+                this.child(
+                    div()
+                        .ml_auto()
+                        .flex_shrink_0()
+                        .size_1p5()
+                        .rounded_full()
+                        .bg(cx.theme().primary),
+                )
+            })
             .into_any_element()
     }
 
