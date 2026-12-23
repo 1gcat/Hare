@@ -44,6 +44,9 @@ pub struct GeneralSettings {
     /// 启用本机 CLI HTTP 服务（`hare` 只读接口），默认启用。
     #[serde(rename = "enable_cli_server", default = "default_true")]
     pub enable_cli_server: bool,
+    /// 启动时是否自动检查新版本（默认启用）。
+    #[serde(rename = "check_update_on_startup", default = "default_true")]
+    pub check_update_on_startup: bool,
 }
 
 impl Default for GeneralSettings {
@@ -56,6 +59,7 @@ impl Default for GeneralSettings {
             is_show_tray_icon: true,
             language: default_language(),
             enable_cli_server: true,
+            check_update_on_startup: true,
         }
     }
 }
@@ -75,4 +79,25 @@ pub fn default_language() -> String {
 /// 返回布尔项默认值 `true`。
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn general_settings_defaults_check_update_on_startup_to_true_for_legacy_json() {
+        let legacy: GeneralSettings = serde_json::from_value(serde_json::json!({
+            "is_auto_start": false,
+            "log_level": "info"
+        }))
+        .expect("老版本 JSON 应成功反序列化");
+        assert!(legacy.check_update_on_startup);
+
+        let disabled: GeneralSettings = serde_json::from_value(serde_json::json!({
+            "check_update_on_startup": false
+        }))
+        .expect("显式关闭配置应成功反序列化");
+        assert!(!disabled.check_update_on_startup);
+    }
 }

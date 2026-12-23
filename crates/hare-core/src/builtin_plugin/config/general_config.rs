@@ -124,6 +124,19 @@ impl Configurable for GeneralConfigComponent {
             .order(6)
             .default(true)
             .build(),
+            SchemaBuilder::boolean(
+                "check_update_on_startup",
+                t_key!("general-config", "fields.check_update_on_startup.label"),
+                t_key!("general-config", "fields.check_update_on_startup.desc"),
+            )
+            .note(t_key!(
+                "general-config",
+                "fields.check_update_on_startup.note"
+            ))
+            .group(t_key!("general-config", "groups.general"))
+            .order(7)
+            .default(true)
+            .build(),
         ]
     }
 
