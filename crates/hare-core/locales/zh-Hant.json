@@ -548,7 +548,33 @@
       "exportLogsSuccess": "日誌已匯出至 {path}",
       "exportLogsSuccessTitle": "日誌已匯出",
       "exportLogsFailed": "匯出日誌失敗：{message}",
-      "exportLogsFailedTitle": "匯出日誌失敗"
+      "exportLogsFailedTitle": "匯出日誌失敗",
+      "editionInstaller": "安裝版",
+      "editionPortable": "可攜版",
+      "editionStandard": "標準版",
+      "updateTitle": "軟體更新",
+      "updateIdleHint": "檢查 GitHub Releases 是否有新的穩定版本",
+      "updateChecking": "正在檢查更新…",
+      "updateUpToDate": "目前已是最新版本（v{version}）",
+      "updateCheck": "檢查更新",
+      "updateRecheck": "重新檢查",
+      "updateInstallerHint": "點擊後將自動下載安裝包、靜默安裝並重新啟動 Hare（安裝前會彈出系統權限確認）。",
+      "updatePortableHint": "目前為可攜版，不會自動覆蓋程式目錄。請點擊開啟下載頁取得新版壓縮檔，結束 Hare 後解壓覆蓋原程式檔案，原有設定與資料將完整保留。",
+      "updateLinuxHint": "請點擊開啟下載頁取得新版壓縮檔，結束 Hare 後解壓覆蓋原程式檔案，原有設定與資料保留在 ~/.hare/。",
+      "updateInstallerAssetMissingHint": "目前發佈頁未找到適配本機架構的安裝包，請前往下載頁手動取得。",
+      "updateDownloadAndInstall": "下載並安裝",
+      "updateOpenDownload": "開啟下載",
+      "updateViewReleaseNotes": "檢視發佈說明",
+      "updateDownloadingTitle": "正在下載 v{version}",
+      "updateDownloadedOnly": "已下載 {downloaded}",
+      "updateInstallingTitle": "正在啟動 v{version} 安裝程式",
+      "updateInstallingHint": "請在系統提示中確認權限，安裝完成後 Hare 將自動重新啟動。",
+      "updateInstallingButton": "正在安裝…",
+      "updateCheckFailedTitle": "檢查更新失敗",
+      "updateDownloadFailedTitle": "下載更新失敗",
+      "updateInstallFailedTitle": "啟動安裝失敗",
+      "updateManualDownload": "前往 GitHub 手動下載",
+      "updateRetry": "重試"
     },
     "save": "應用",
     "searchPlaceholder": "搜尋設定項",
@@ -981,10 +1007,16 @@
   },
   "tray": {
     "showSettings": "設定視窗",
+    "checkUpdate": "檢查更新",
+    "updateAvailable": "發現新版本 v{version}",
     "refreshDatabase": "重新整理資料庫",
     "reregisterHotkeys": "重新註冊快速鍵",
     "gameMode": "遊戲模式",
     "exitProgram": "結束程式"
+  },
+  "updater": {
+    "notifyTitle": "發現 Hare 新版本 v{version}",
+    "notifyBody": "可從托盤選單或設定「關於」頁檢視更新說明並升級。"
   },
   "components": {
     "appearance-config": {
@@ -1306,6 +1338,11 @@
           "label": "本機 CLI 服務",
           "desc": "允許 hare 命令列工具透過本機唯讀 HTTP 介面查詢搜尋工作階段、插件與設定（只監聽 127.0.0.1，連接埠隨機）",
           "note": "唯讀介面，連線 token 寫入資料目錄的 cli-token.json；改完立刻生效，不用重新啟動"
+        },
+        "check_update_on_startup": {
+          "label": "啟動時檢查更新",
+          "desc": "程式啟動後在背景檢查 GitHub Releases 是否有新的穩定版本",
+          "note": "僅抓取唯讀版本清單，不上傳個人資料；關閉後仍可在「關於」頁或托盤選單手動檢查"
         }
       }
     },

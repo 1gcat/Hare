@@ -548,7 +548,33 @@
       "exportLogsSuccess": "日志已导出到 {path}",
       "exportLogsSuccessTitle": "日志已导出",
       "exportLogsFailed": "导出日志失败：{message}",
-      "exportLogsFailedTitle": "导出日志失败"
+      "exportLogsFailedTitle": "导出日志失败",
+      "editionInstaller": "安装版",
+      "editionPortable": "便携版",
+      "editionStandard": "标准版",
+      "updateTitle": "软件更新",
+      "updateIdleHint": "检查 GitHub Releases 是否有新的稳定版本",
+      "updateChecking": "正在检查更新…",
+      "updateUpToDate": "当前已是最新版本（v{version}）",
+      "updateCheck": "检查更新",
+      "updateRecheck": "重新检查",
+      "updateInstallerHint": "点击后将自动下载安装包、静默安装并重新启动 Hare（安装前会弹出系统权限确认）。",
+      "updatePortableHint": "当前为便携版，不会自动覆盖程序目录。请点击打开下载页获取新版压缩包，退出 Hare 后解压覆盖原程序文件，原有配置与数据将完整保留。",
+      "updateLinuxHint": "请点击打开下载页获取新版压缩包，退出 Hare 后解压覆盖原程序文件，原有配置与数据保留在 ~/.hare/。",
+      "updateInstallerAssetMissingHint": "当前发布页未找到适配本机架构的安装包，请前往下载页手动获取。",
+      "updateDownloadAndInstall": "下载并安装",
+      "updateOpenDownload": "打开下载",
+      "updateViewReleaseNotes": "查看发布说明",
+      "updateDownloadingTitle": "正在下载 v{version}",
+      "updateDownloadedOnly": "已下载 {downloaded}",
+      "updateInstallingTitle": "正在启动 v{version} 安装程序",
+      "updateInstallingHint": "请在系统提示中确认权限，安装完成后 Hare 将自动重新启动。",
+      "updateInstallingButton": "正在安装…",
+      "updateCheckFailedTitle": "检查更新失败",
+      "updateDownloadFailedTitle": "下载更新失败",
+      "updateInstallFailedTitle": "启动安装失败",
+      "updateManualDownload": "前往 GitHub 手动下载",
+      "updateRetry": "重试"
     },
     "save": "应用",
     "searchPlaceholder": "搜索设置项",
@@ -981,10 +1007,16 @@
   },
   "tray": {
     "showSettings": "设置窗口",
+    "checkUpdate": "检查更新",
+    "updateAvailable": "发现新版本 v{version}",
     "refreshDatabase": "刷新数据库",
     "reregisterHotkeys": "重新注册快捷键",
     "gameMode": "游戏模式",
     "exitProgram": "退出程序"
+  },
+  "updater": {
+    "notifyTitle": "发现 Hare 新版本 v{version}",
+    "notifyBody": "可从托盘菜单或设置「关于」页查看更新说明并升级。"
   },
   "components": {
     "appearance-config": {
@@ -1306,6 +1338,11 @@
           "label": "本机 CLI 服务",
           "desc": "允许 hare 命令行工具通过本机只读 HTTP 接口查询搜索会话、插件与配置（只监听 127.0.0.1，端口随机）",
           "note": "只读接口，连接 token 写入数据目录的 cli-token.json；改完立刻生效，不用重启"
+        },
+        "check_update_on_startup": {
+          "label": "启动时检查更新",
+          "desc": "程序启动后在后台检查 GitHub Releases 是否有新的稳定版本",
+          "note": "仅拉取只读版本清单，不上传个人数据；关闭后仍可在「关于」页或托盘菜单手动检查"
         }
       }
     },

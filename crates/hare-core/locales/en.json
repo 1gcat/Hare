@@ -548,7 +548,33 @@
       "exportLogsSuccess": "Logs exported to {path}",
       "exportLogsSuccessTitle": "Logs exported",
       "exportLogsFailed": "Failed to export logs: {message}",
-      "exportLogsFailedTitle": "Couldn’t export logs"
+      "exportLogsFailedTitle": "Couldn’t export logs",
+      "editionInstaller": "Installer",
+      "editionPortable": "Portable",
+      "editionStandard": "Standard",
+      "updateTitle": "Updates",
+      "updateIdleHint": "Check GitHub Releases for a newer stable version",
+      "updateChecking": "Checking for updates…",
+      "updateUpToDate": "Up to date (v{version})",
+      "updateCheck": "Check for updates",
+      "updateRecheck": "Check again",
+      "updateInstallerHint": "Downloads the installer, installs silently after UAC confirmation, and restarts Hare automatically.",
+      "updatePortableHint": "Portable edition does not overwrite its folder automatically. Open the download page to get the latest archive, exit Hare, and extract over the existing program files. Your settings and data are preserved.",
+      "updateLinuxHint": "Open the download page to get the latest archive, exit Hare, and extract over the existing program files. Your settings and data stay in ~/.hare/.",
+      "updateInstallerAssetMissingHint": "No installer package was found for this architecture. Open the download page to update manually.",
+      "updateDownloadAndInstall": "Download and install",
+      "updateOpenDownload": "Open download",
+      "updateViewReleaseNotes": "View release notes",
+      "updateDownloadingTitle": "Downloading v{version}",
+      "updateDownloadedOnly": "Downloaded {downloaded}",
+      "updateInstallingTitle": "Starting v{version} installer",
+      "updateInstallingHint": "Confirm the system permission prompt to install. Hare will restart automatically when done.",
+      "updateInstallingButton": "Installing…",
+      "updateCheckFailedTitle": "Couldn’t check for updates",
+      "updateDownloadFailedTitle": "Couldn’t download update",
+      "updateInstallFailedTitle": "Couldn’t start installer",
+      "updateManualDownload": "Download manually on GitHub",
+      "updateRetry": "Retry"
     },
     "save": "Apply",
     "searchPlaceholder": "Search settings",
@@ -981,10 +1007,16 @@
   },
   "tray": {
     "showSettings": "Settings",
+    "checkUpdate": "Check for Updates",
+    "updateAvailable": "Update Available (v{version})",
     "refreshDatabase": "Refresh Database",
     "reregisterHotkeys": "Reregister Hotkeys",
     "gameMode": "Game Mode",
     "exitProgram": "Exit"
+  },
+  "updater": {
+    "notifyTitle": "Hare v{version} is available",
+    "notifyBody": "Open Settings → About or use the tray menu to review and update."
   },
   "components": {
     "appearance-config": {
@@ -1306,6 +1338,11 @@
           "label": "Local CLI service",
           "desc": "Let the hare command-line tool query search sessions, plugins and settings over a read-only HTTP interface on 127.0.0.1 (random port only)",
           "note": "Read-only interface; the connection token is written to cli-token.json in the data directory. Changes apply immediately, no restart needed."
+        },
+        "check_update_on_startup": {
+          "label": "Check for updates on startup",
+          "desc": "Check GitHub Releases in the background for a newer stable release when Hare starts",
+          "note": "Fetches a read-only release manifest with no personal data. When disabled, you can still check manually from About or the tray menu."
         }
       }
     },

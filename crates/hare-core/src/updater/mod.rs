@@ -1073,4 +1073,54 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.abort();
     }
+
+    #[test]
+    fn updater_i18n_keys_exist_in_all_three_locales() {
+        let locales_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("locales");
+        let i18n = I18nManager::load(locales_dir);
+        let keys = [
+            "components.general-config.fields.check_update_on_startup.label",
+            "components.general-config.fields.check_update_on_startup.desc",
+            "components.general-config.fields.check_update_on_startup.note",
+            "tray.checkUpdate",
+            "tray.updateAvailable",
+            "updater.notifyTitle",
+            "updater.notifyBody",
+            "settings.aboutPage.editionInstaller",
+            "settings.aboutPage.editionPortable",
+            "settings.aboutPage.editionStandard",
+            "settings.aboutPage.updateTitle",
+            "settings.aboutPage.updateIdleHint",
+            "settings.aboutPage.updateChecking",
+            "settings.aboutPage.updateUpToDate",
+            "settings.aboutPage.updateCheck",
+            "settings.aboutPage.updateRecheck",
+            "settings.aboutPage.updateInstallerHint",
+            "settings.aboutPage.updatePortableHint",
+            "settings.aboutPage.updateLinuxHint",
+            "settings.aboutPage.updateInstallerAssetMissingHint",
+            "settings.aboutPage.updateDownloadAndInstall",
+            "settings.aboutPage.updateOpenDownload",
+            "settings.aboutPage.updateViewReleaseNotes",
+            "settings.aboutPage.updateDownloadingTitle",
+            "settings.aboutPage.updateDownloadedOnly",
+            "settings.aboutPage.updateInstallingTitle",
+            "settings.aboutPage.updateInstallingHint",
+            "settings.aboutPage.updateInstallingButton",
+            "settings.aboutPage.updateCheckFailedTitle",
+            "settings.aboutPage.updateDownloadFailedTitle",
+            "settings.aboutPage.updateInstallFailedTitle",
+            "settings.aboutPage.updateManualDownload",
+            "settings.aboutPage.updateRetry",
+        ];
+        for lang in ["zh-Hans", "zh-Hant", "en"] {
+            for key in keys {
+                let translated = i18n.t(lang, key);
+                assert!(
+                    !translated.trim().is_empty() && translated != key,
+                    "语言 {lang} 缺失更新文案 key: {key}"
+                );
+            }
+        }
+    }
 }

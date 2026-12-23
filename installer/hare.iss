@@ -75,6 +75,7 @@ Root: HKCU; Subkey: "Software\Classes\hare\shell\open\command"; ValueType: strin
 Filename: "{app}\hare-fs-daemon.exe"; Parameters: "install --owner=installer --silent"; Flags: runhidden waituntilterminated; Tasks: filesearchservice
 Filename: "{app}\hare-fs-daemon.exe"; Parameters: "uninstall --only-if-owner=installer --silent"; Flags: runhidden waituntilterminated; Tasks: not filesearchservice
 Filename: "{app}\Hare.exe"; Description: "{cm:LaunchProgram,Hare}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Hare.exe"; Flags: nowait runasoriginaluser; Check: ShouldRelaunchAfterSilentUpdate
 
 [UninstallRun]
 Filename: "{app}\hare-fs-daemon.exe"; Parameters: "uninstall --only-if-owner=installer --silent"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallFileSearchService"
@@ -196,15 +197,83 @@ begin
     RegWriteExpandStringValue(HKEY_LOCAL_MACHINE, SystemEnvSubKey, SystemPathValueName, NewPath);
 end;
 
+function HasSwitch(SwitchName: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), SwitchName) = 0 then
+    begin
+      Result := True;
+      exit;
+    end;
+  end;
+end;
+
+function GetSwitchValue(SwitchPrefix: String): String;
+var
+  I: Integer;
+  Arg: String;
+  PrefixLen: Integer;
+begin
+  Result := '';
+  PrefixLen := Length(SwitchPrefix);
+  for I := 1 to ParamCount do
+  begin
+    Arg := ParamStr(I);
+    if (Length(Arg) > PrefixLen) and
+       (CompareText(Copy(Arg, 1, PrefixLen), SwitchPrefix) = 0) then
+    begin
+      Result := Copy(Arg, PrefixLen + 1, MaxInt);
+      exit;
+    end;
+  end;
+end;
+
+function ShouldRelaunchAfterSilentUpdate: Boolean;
+begin
+  Result := HasSwitch('/RELAUNCH');
+end;
+
+procedure WaitForHostExitByPid(HostPid: String);
+var
+  Pid: Integer;
+  PidText: String;
+  CmdExe: String;
+  TasklistExe: String;
+  ResultCode: Integer;
+  Attempt: Integer;
+begin
+  Pid := StrToIntDef(Trim(HostPid), 0);
+  if Pid <= 0 then
+    exit;
+  PidText := IntToStr(Pid);
+  CmdExe := ExpandConstant('{cmd}');
+  TasklistExe := ExpandConstant('{sys}\tasklist.exe');
+  // 最多等待约 5 秒（20 × 250ms），让运行中的 Hare 完成退出前清理（配置落盘与插件停机）。
+  for Attempt := 1 to 20 do
+  begin
+    if (not Exec(CmdExe,
+      '/C ""' + TasklistExe + '" /FI "PID eq ' + PidText + '" /NH | findstr /C:"' + PidText + '" >nul"',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+      break;
+    Sleep(250);
+  end;
+end;
+
 procedure StopRunningHost;
 var
   TaskkillExe: String;
   ResultCode: Integer;
 begin
+  // 不使用 /T：自动更新时 SetupLdr 由 Hare.exe 非提权拉起，/T 会连带杀掉安装器进程树；
+  // 优雅退出时主程序已关闭全部插件子进程，兜底终止主程序后插件也会因管道断开自行退出。
   TaskkillExe := ExpandConstant('{sys}\taskkill.exe');
-  Exec(TaskkillExe, '/F /IM Hare.exe /T', '', SW_HIDE,
+  Exec(TaskkillExe, '/F /IM Hare.exe', '', SW_HIDE,
     ewWaitUntilTerminated, ResultCode);
-  Exec(TaskkillExe, '/F /IM hare-gpui.exe /T', '', SW_HIDE,
+  Exec(TaskkillExe, '/F /IM hare-gpui.exe', '', SW_HIDE,
     ewWaitUntilTerminated, ResultCode);
 end;
 
@@ -240,7 +309,17 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ReadyFile: String;
+  HostPid: String;
 begin
+  ReadyFile := GetSwitchValue('/HARE_READY_FILE=');
+  if ReadyFile <> '' then
+  begin
+    SaveStringToFile(ReadyFile, 'ready', False);
+    HostPid := GetSwitchValue('/HARE_PID=');
+    WaitForHostExitByPid(HostPid);
+  end;
   StopRunningHost;
   StopFileSearchService;
   Result := '';

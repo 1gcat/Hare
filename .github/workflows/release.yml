@@ -444,6 +444,79 @@ jobs:
           merge-multiple: true
           path: dist
 
+      - name: Generate latest.json manifest
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          REPO_PATH: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          dist = Path("dist")
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          prerelease = os.environ["IS_PRERELEASE"].lower() == "true"
+          repo = os.environ["REPO_PATH"]
+
+          expected_assets = {
+              "windows-x64-installer": f"Hare-{version}-windows-x64-setup.exe",
+              "windows-arm64-installer": f"Hare-{version}-windows-arm64-setup.exe",
+              "windows-x64-portable": f"Hare-{version}-windows-x64-portable.zip",
+              "windows-arm64-portable": f"Hare-{version}-windows-arm64-portable.zip",
+              "linux-x64-standard": f"Hare-{version}-linux-x64.tar.gz",
+              "linux-x64-portable": f"Hare-{version}-linux-x64-portable.tar.gz",
+              "linux-arm64-standard": f"Hare-{version}-linux-arm64.tar.gz",
+              "linux-arm64-portable": f"Hare-{version}-linux-arm64-portable.tar.gz",
+          }
+
+          assets = {}
+          for key, filename in expected_assets.items():
+              path = dist / filename
+              if not path.is_file():
+                  raise SystemExit(f"缺少用于生成 latest.json 的预期产物: {path}")
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              assets[key] = {
+                  "name": filename,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
+                  "size": path.stat().st_size,
+                  "sha256": digest.hexdigest(),
+              }
+
+          notes_path = dist / "release_notes.txt"
+          notes = notes_path.read_text(encoding="utf-8") if notes_path.is_file() else ""
+          published_at = (
+              datetime.datetime.now(datetime.timezone.utc)
+              .replace(microsecond=0)
+              .isoformat()
+              .replace("+00:00", "Z")
+          )
+
+          manifest = {
+              "schema_version": 1,
+              "version": version,
+              "tag_name": tag,
+              "prerelease": prerelease,
+              "published_at": published_at,
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "notes": notes,
+              "assets": assets,
+          }
+          (dist / "latest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
       - name: List release assets
         run: ls -lh dist
 
@@ -457,6 +530,7 @@ jobs:
             dist/*.exe
             dist/*.zip
             dist/*.tar.gz
+            dist/latest.json
           draft: false
           prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
         env:
