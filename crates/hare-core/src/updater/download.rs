@@ -1,0 +1,622 @@
+//! 安装包流式下载、完整性校验（字节数 + SHA-256）、缓存复用与取消清理。
+
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt as _;
+use sha2::{Digest as _, Sha256};
+use thiserror::Error;
+use tokio::io::AsyncWriteExt as _;
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+use super::InstallerAsset;
+
+/// 建立连接与接收响应头的超时时间。
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 流式下载期间单个数据块的空闲读超时时间。
+const DOWNLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 进度回调最小时间节流间隔，避免高频推送导致界面过度重绘。
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(150);
+
+/// 下载进度快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress {
+    /// 已下载字节数。
+    pub downloaded_bytes: u64,
+    /// 预期总字节数（可选）。
+    pub total_bytes: Option<u64>,
+}
+
+/// 安装包下载与校验错误。
+#[derive(Debug, Error)]
+pub enum DownloadError {
+    /// 用户主动取消下载。
+    #[error("下载已取消")]
+    Cancelled,
+    /// 网络传输失败或超时。
+    #[error("网络下载失败: {0}")]
+    Network(String),
+    /// 远端返回非成功 HTTP 状态码。
+    #[error("下载服务器返回异常状态: HTTP {0}")]
+    HttpStatus(u16),
+    /// 本地文件系统读写或重命名失败。
+    #[error("写入临时文件失败: {0}")]
+    Io(String),
+    /// 实际下载字节数与清单声明不符。
+    #[error("安装包大小校验失败（期望 {expected} 字节，实际 {actual} 字节）")]
+    SizeMismatch { expected: u64, actual: u64 },
+    /// 实际 SHA-256 摘要与清单声明不符。
+    #[error("安装包完整性校验失败（SHA-256 不匹配，期望 {expected}，实际 {actual}）")]
+    HashMismatch { expected: String, actual: String },
+}
+
+/// 返回默认的更新下载临时目录（`<temp_dir>/hare-updates`）。
+pub fn default_update_dir() -> PathBuf {
+    std::env::temp_dir().join("hare-updates")
+}
+
+/// 将字节切片编码为小写十六进制字符串。
+/// 参数：`bytes` - 哈希摘要字节切片。
+/// 返回：小写十六进制字符串。
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// 清理更新目录中不属于当前目标版本的残留 `.exe` / `.part` / `.sig` 文件，不触碰子目录。
+/// 参数：`update_dir` - 更新临时目录；`keep_filename` - 需要保留用于校验复用的当前目标文件名。
+/// 返回：无（单项删除失败仅记告警日志）。
+fn cleanup_stale_update_files(update_dir: &Path, keep_filename: &str) {
+    let Ok(entries) = std::fs::read_dir(update_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == keep_filename {
+            continue;
+        }
+        let is_managed_artifact =
+            name_str.ends_with(".exe") || name_str.ends_with(".part") || name_str.ends_with(".sig");
+        if is_managed_artifact {
+            if let Err(err) = std::fs::remove_file(entry.path()) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        path = %entry.path().display(),
+                        error = %err,
+                        "清理旧版更新临时文件失败"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 校验磁盘已有文件是否与预期字节数及 SHA-256 完全吻合。
+/// 参数：`path` - 本地文件路径；`expected_size` - 预期字节数；`expected_sha256` - 预期小写 64 位 SHA-256。
+/// 返回：文件存在且大小与哈希均精确匹配时返回 `true`，否则返回 `false`。
+fn verify_existing_file_sync(path: &Path, expected_size: u64, expected_sha256: &str) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() != expected_size {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    let actual = encode_hex_lower(hasher.finalize().as_slice());
+    actual.eq_ignore_ascii_case(expected_sha256)
+}
+
+/// 尽力删除临时 `.part` 文件。
+async fn remove_part_best_effort(part_path: &Path) {
+    if let Err(err) = tokio::fs::remove_file(part_path).await {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            warn!(
+                path = %part_path.display(),
+                error = %err,
+                "清理临时下载分片失败"
+            );
+        }
+    }
+}
+
+/// 流式下载并强校验安装包（精确字节数 + SHA-256），支持安全缓存复用、进度节流与取消清理。
+///
+/// 参数：`client` - 复用 HTTP 客户端；`asset` - 经清单校验的安装包元数据；
+///       `update_dir` - 落盘目录；`cancel` - 取消令牌；`on_progress` - 节流后的进度回调。
+/// 返回：校验通过后的最终安装包路径；取消、网络、I/O 或完整性校验失败返回 `DownloadError`。
+pub async fn download_verified_installer<F>(
+    client: &reqwest::Client,
+    asset: &InstallerAsset,
+    update_dir: &Path,
+    cancel: CancellationToken,
+    mut on_progress: F,
+) -> Result<PathBuf, DownloadError>
+where
+    F: FnMut(DownloadProgress),
+{
+    tokio::fs::create_dir_all(update_dir)
+        .await
+        .map_err(|err| DownloadError::Io(err.to_string()))?;
+
+    let dir_for_cleanup = update_dir.to_path_buf();
+    let keep_name = asset.name.clone();
+    let _ = crate::runtime::spawn_blocking(move || {
+        cleanup_stale_update_files(&dir_for_cleanup, &keep_name);
+    })
+    .await;
+
+    let final_path = update_dir.join(&asset.name);
+    let path_for_verify = final_path.clone();
+    let expected_size = asset.size;
+    let expected_sha256 = asset.sha256.clone();
+    let cache_valid = crate::runtime::spawn_blocking(move || {
+        verify_existing_file_sync(&path_for_verify, expected_size, &expected_sha256)
+    })
+    .await
+    .unwrap_or(false);
+    if cache_valid {
+        on_progress(DownloadProgress {
+            downloaded_bytes: asset.size,
+            total_bytes: Some(asset.size),
+        });
+        return Ok(final_path);
+    }
+
+    if cancel.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+
+    let user_agent = format!("Hare/{}", env!("CARGO_PKG_VERSION"));
+    let request_fut = client
+        .get(&asset.download_url)
+        .header(reqwest::header::USER_AGENT, user_agent)
+        .send();
+
+    let response = tokio::select! {
+        _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+        result = tokio::time::timeout(DOWNLOAD_CONNECT_TIMEOUT, request_fut) => {
+            match result {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) => return Err(DownloadError::Network(err.to_string())),
+                Err(_) => return Err(DownloadError::Network("连接超时".to_string())),
+            }
+        }
+    };
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(DownloadError::HttpStatus(status.as_u16()));
+    }
+
+    let part_path = update_dir.join(format!("{}.part", asset.name));
+    remove_part_best_effort(&part_path).await;
+    let mut part_file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|err| DownloadError::Io(err.to_string()))?;
+
+    let total_bytes = Some(asset.size);
+    let mut stream = response.bytes_stream();
+    let mut hasher = Sha256::new();
+    let mut downloaded_bytes: u64 = 0;
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    let mut last_percent: u64 = 0;
+
+    loop {
+        let next_chunk = tokio::select! {
+            _ = cancel.cancelled() => {
+                drop(part_file);
+                remove_part_best_effort(&part_path).await;
+                return Err(DownloadError::Cancelled);
+            }
+            chunk = tokio::time::timeout(DOWNLOAD_CHUNK_IDLE_TIMEOUT, stream.next()) => chunk,
+        };
+
+        let chunk_item = match next_chunk {
+            Ok(Some(Ok(bytes))) => bytes,
+            Ok(Some(Err(err))) => {
+                drop(part_file);
+                remove_part_best_effort(&part_path).await;
+                return Err(DownloadError::Network(err.to_string()));
+            }
+            Ok(None) => break,
+            Err(_) => {
+                drop(part_file);
+                remove_part_best_effort(&part_path).await;
+                return Err(DownloadError::Network("下载响应读取超时".to_string()));
+            }
+        };
+
+        downloaded_bytes = downloaded_bytes.saturating_add(chunk_item.len() as u64);
+        if downloaded_bytes > asset.size {
+            drop(part_file);
+            remove_part_best_effort(&part_path).await;
+            return Err(DownloadError::SizeMismatch {
+                expected: asset.size,
+                actual: downloaded_bytes,
+            });
+        }
+
+        if let Err(err) = part_file.write_all(&chunk_item).await {
+            drop(part_file);
+            remove_part_best_effort(&part_path).await;
+            return Err(DownloadError::Io(err.to_string()));
+        }
+        hasher.update(&chunk_item);
+
+        let percent = downloaded_bytes.saturating_mul(100) / asset.size.max(1);
+        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL || percent > last_percent {
+            last_emit = Instant::now();
+            last_percent = percent;
+            on_progress(DownloadProgress {
+                downloaded_bytes,
+                total_bytes,
+            });
+        }
+    }
+
+    if let Err(err) = part_file.flush().await {
+        drop(part_file);
+        remove_part_best_effort(&part_path).await;
+        return Err(DownloadError::Io(err.to_string()));
+    }
+    drop(part_file);
+
+    if downloaded_bytes != asset.size {
+        remove_part_best_effort(&part_path).await;
+        return Err(DownloadError::SizeMismatch {
+            expected: asset.size,
+            actual: downloaded_bytes,
+        });
+    }
+
+    let actual_sha256 = encode_hex_lower(hasher.finalize().as_slice());
+    if !actual_sha256.eq_ignore_ascii_case(&asset.sha256) {
+        remove_part_best_effort(&part_path).await;
+        return Err(DownloadError::HashMismatch {
+            expected: asset.sha256.clone(),
+            actual: actual_sha256,
+        });
+    }
+
+    on_progress(DownloadProgress {
+        downloaded_bytes,
+        total_bytes,
+    });
+
+    if let Err(err) = tokio::fs::remove_file(&final_path).await {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            remove_part_best_effort(&part_path).await;
+            return Err(DownloadError::Io(err.to_string()));
+        }
+    }
+    tokio::fs::rename(&part_path, &final_path)
+        .await
+        .map_err(|err| DownloadError::Io(err.to_string()))?;
+
+    Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::updater::InstallerAsset;
+    use axum::{body::Body, routing::get, Router};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        encode_hex_lower(hasher.finalize().as_slice())
+    }
+
+    #[tokio::test]
+    async fn download_verified_installer_streams_verifies_sha256_and_renames() {
+        let payload = vec![0x5A_u8; 64 * 1024];
+        let payload_clone = payload.clone();
+        let app = Router::new().route(
+            "/setup.exe",
+            get(move || {
+                let data = payload_clone.clone();
+                async move { data }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let asset = InstallerAsset {
+            name: "Hare-0.2.0-windows-x64-setup.exe".to_string(),
+            download_url: format!("http://{addr}/setup.exe"),
+            size: payload.len() as u64,
+            sha256: sha256_hex(&payload),
+        };
+        let mut progress_events = Vec::new();
+        let path = download_verified_installer(
+            &reqwest::Client::new(),
+            &asset,
+            dir.path(),
+            CancellationToken::new(),
+            |p| progress_events.push(p),
+        )
+        .await
+        .expect("下载与校验应成功");
+
+        assert_eq!(path, dir.path().join(&asset.name));
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert!(!dir.path().join(format!("{}.part", asset.name)).exists());
+        assert!(!progress_events.is_empty());
+        assert_eq!(
+            progress_events.last().unwrap().downloaded_bytes,
+            payload.len() as u64
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_verified_installer_reuses_cached_file_only_when_hash_matches() {
+        let payload = b"valid-installer-binary-content".to_vec();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let payload_clone = payload.clone();
+        let app = Router::new().route(
+            "/setup.exe",
+            get(move || {
+                let hits = hits_clone.clone();
+                let data = payload_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    data
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let asset = InstallerAsset {
+            name: "Hare-0.2.0-windows-x64-setup.exe".to_string(),
+            download_url: format!("http://{addr}/setup.exe"),
+            size: payload.len() as u64,
+            sha256: sha256_hex(&payload),
+        };
+
+        // 1. 磁盘已有合法缓存：直接复用，不发网络请求。
+        let target = dir.path().join(&asset.name);
+        std::fs::write(&target, &payload).unwrap();
+        let reused = download_verified_installer(
+            &reqwest::Client::new(),
+            &asset,
+            dir.path(),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("合法缓存应直接复用");
+        assert_eq!(reused, target);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2. 磁盘同路径文件大小相同但内容被篡改：必须拒绝复用并重新下载覆盖。
+        let tampered = vec![b'X'; payload.len()];
+        std::fs::write(&target, &tampered).unwrap();
+        let redownloaded = download_verified_installer(
+            &reqwest::Client::new(),
+            &asset,
+            dir.path(),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("篡改缓存应触发重新下载并覆盖");
+        assert_eq!(redownloaded, target);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_verified_installer_rejects_size_mismatch_and_deletes_part() {
+        let app = Router::new().route("/setup.exe", get(|| async { b"short".to_vec() }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let asset = InstallerAsset {
+            name: "Hare-0.2.0-windows-x64-setup.exe".to_string(),
+            download_url: format!("http://{addr}/setup.exe"),
+            size: 100,
+            sha256: sha256_hex(&[0_u8; 100]),
+        };
+        let err = download_verified_installer(
+            &reqwest::Client::new(),
+            &asset,
+            dir.path(),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect_err("字节数不匹配应失败");
+        assert!(matches!(err, DownloadError::SizeMismatch { .. }));
+        assert!(!dir.path().join(format!("{}.part", asset.name)).exists());
+        assert!(!dir.path().join(&asset.name).exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_verified_installer_rejects_sha256_mismatch_and_deletes_part() {
+        let body = b"0123456789abcdef".to_vec();
+        let app = Router::new().route(
+            "/setup.exe",
+            get({
+                let body = body.clone();
+                move || async move { body }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let asset = InstallerAsset {
+            name: "Hare-0.2.0-windows-x64-setup.exe".to_string(),
+            download_url: format!("http://{addr}/setup.exe"),
+            size: body.len() as u64,
+            sha256: "f".repeat(64),
+        };
+        let err = download_verified_installer(
+            &reqwest::Client::new(),
+            &asset,
+            dir.path(),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect_err("SHA-256 不匹配应失败");
+        assert!(matches!(err, DownloadError::HashMismatch { .. }));
+        assert!(!dir.path().join(format!("{}.part", asset.name)).exists());
+        assert!(!dir.path().join(&asset.name).exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_verified_installer_cleans_stale_files_in_update_dir() {
+        let payload = b"fresh-installer".to_vec();
+        let app = Router::new().route(
+            "/setup.exe",
+            get({
+                let payload = payload.clone();
+                move || async move { payload }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let old_exe = dir.path().join("Hare-0.1.0-windows-x64-setup.exe");
+        let old_part = dir.path().join("Hare-0.1.0-windows-x64-setup.exe.part");
+        let old_sig = dir.path().join("ready-123-abc.sig");
+        let unrelated_dir = dir.path().join("keep-subdir");
+        std::fs::write(&old_exe, b"old").unwrap();
+        std::fs::write(&old_part, b"part").unwrap();
+        std::fs::write(&old_sig, b"sig").unwrap();
+        std::fs::create_dir(&unrelated_dir).unwrap();
+
+        let asset = InstallerAsset {
+            name: "Hare-0.2.0-windows-x64-setup.exe".to_string(),
+            download_url: format!("http://{addr}/setup.exe"),
+            size: payload.len() as u64,
+            sha256: sha256_hex(&payload),
+        };
+        download_verified_installer(
+            &reqwest::Client::new(),
+            &asset,
+            dir.path(),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("下载应成功");
+
+        assert!(!old_exe.exists());
+        assert!(!old_part.exists());
+        assert!(!old_sig.exists());
+        assert!(unrelated_dir.is_dir(), "不应误删无关子目录");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_verified_installer_supports_cancellation_and_deletes_part() {
+        let app = Router::new().route(
+            "/slow.exe",
+            get(|| async {
+                let stream = futures_util::stream::unfold(0_usize, |step| async move {
+                    if step >= 20 {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Some((Ok::<_, std::io::Error>(vec![b'a'; 1024]), step + 1))
+                });
+                Body::from_stream(stream)
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let asset = InstallerAsset {
+            name: "Hare-0.2.0-windows-x64-setup.exe".to_string(),
+            download_url: format!("http://{addr}/slow.exe"),
+            size: 20 * 1024,
+            sha256: "b".repeat(64),
+        };
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        crate::runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cancel_trigger.cancel();
+        });
+
+        let err = download_verified_installer(
+            &reqwest::Client::new(),
+            &asset,
+            dir.path(),
+            cancel,
+            |_| {},
+        )
+        .await
+        .expect_err("取消下载应返回 Cancelled");
+        assert!(matches!(err, DownloadError::Cancelled));
+        assert!(!dir.path().join(format!("{}.part", asset.name)).exists());
+        server.abort();
+    }
+}

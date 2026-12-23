@@ -1,5 +1,6 @@
 //! 版本更新检查与升级编排模块。
 
+pub mod download;
 pub mod manifest;
 
 /// 当前程序的发行形态（编译期单一权威，不持久化）。
