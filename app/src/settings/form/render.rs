@@ -2108,8 +2108,7 @@ impl SettingsShell {
                                     .and_then(Value::as_array)
                                     .cloned()
                                     .unwrap_or_default();
-                                if index < next.len() {
-                                    next.remove(index);
+                                if next.try_remove(index).is_some() {
                                     this.set_value(
                                         &path_for_remove,
                                         Value::Array(next),

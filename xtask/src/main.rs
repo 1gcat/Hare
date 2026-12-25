@@ -490,7 +490,7 @@ const APP_EXE_NAME: &str = "hare-gpui.exe";
 const DAEMON_EXE_NAME: &str = "hare-fs-daemon.exe";
 /// CLI 可执行文件名（与 hare-cli/Cargo.toml 的 bin 名一致）。
 const CLI_EXE_NAME: &str = "hare.exe";
-/// 整仓基础许可证文件名（MITNC-1.0，跟随安装包与便携包共同分发）。
+/// 整仓基础许可证文件名（MITNC-1.1，跟随安装包与便携包共同分发）。
 const MITNC_LICENSE_FILE: &str = "LICENSE";
 /// 核心主程序开源许可证文件名（GPL-3.0-only，跟随安装包与便携包共同分发）。
 const LICENSE_FILE: &str = "LICENSE.txt";
@@ -682,7 +682,7 @@ fn create_portable_zip_at(inputs: &PortableZipInputs<'_>) -> Result<()> {
     // 便携版 CLI 与主程序同目录存放，自动读取同目录下的 cli-token.json。
     add_file_to_zip(&mut zip, inputs.cli_path, CLI_EXE_NAME, &options)?;
 
-    // 随二进制发行包附带 MITNC-1.0 / GPL-3.0 许可证、第三方依赖版权声明与隐私政策（与安装包、Linux tar.gz 一致）。
+    // 随二进制发行包附带 MITNC-1.1 / GPL-3.0 许可证、第三方依赖版权声明与隐私政策（与安装包、Linux tar.gz 一致）。
     add_file_to_zip(
         &mut zip,
         inputs.mitnc_license_path,
@@ -874,7 +874,7 @@ mod tests {
         fs::write(&app_exe, b"app").expect("write app exe");
         fs::write(&daemon_exe, b"daemon").expect("write daemon exe");
         fs::write(&cli_exe, b"cli").expect("write cli exe");
-        fs::write(&mitnc_license, b"MITNC-1.0").expect("write mitnc license");
+        fs::write(&mitnc_license, b"MITNC-1.1").expect("write mitnc license");
         fs::write(&license, b"GPL-3.0").expect("write license");
         fs::write(&notices, b"MIT notice").expect("write notices");
         fs::write(&privacy, b"privacy").expect("write privacy");

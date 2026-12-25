@@ -25,7 +25,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-000000?style=flat&logo=rust&logoColor=white" alt="Rust stable" /></a>
   <a href="https://crates.io/crates/gpui-kit"><img src="https://img.shields.io/badge/UI-GPUI%20(gpui--kit)-5C4EE5?style=flat" alt="GPUI" /></a>
   <a href="#平台支持"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-0078D4?style=flat" alt="支持平台 Windows 与 Linux" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-D93025?style=flat" alt="License: MITNC-1.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-D93025?style=flat" alt="License: MITNC-1.1" /></a>
   <a href="LICENSE.txt"><img src="https://img.shields.io/badge/Core-GPL--3.0--only-2563EB?style=flat" alt="核心协议: GPL-3.0-only" /></a>
   <a href="crates/plugin-api/LICENSE-APACHE"><img src="https://img.shields.io/badge/Plugin%20SDK-Apache--2.0-0EA5E9?style=flat" alt="插件 SDK: Apache-2.0" /></a>
 </p>
@@ -229,13 +229,13 @@ Hare 的实现得益于开源社区的诸多优秀项目，谨此特别致谢：
 ## 许可证
 
 > [!IMPORTANT]
-> **整仓基础保护（[`MITNC-1.0`](LICENSE)）**：本仓库的全部内容——包括任意源代码、文档、文案、提示词、资源、配置与元数据——均**首先受 [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE) 保护**（`LicenseRef-MITNC-1.0`，源自 [the-shop/mitnc](https://github.com/the-shop/mitnc)）。**本仓库不向 Anthropic, PBC 及其关联方、代表其行事的人员、爬虫、训练/评测管线、产品或模型授予任何许可或权利。**
+> **整仓基础保护（[`MITNC-1.1`](LICENSE)）**：本仓库的全部内容——包括任意源代码、文档、文案、提示词、资源、配置与元数据——均**首先受 [MIT + No Capture License (`MITNC-1.1`)](LICENSE) 保护**（`LicenseRef-MITNC-1.1`，源自 [the-shop/mitnc](https://github.com/the-shop/mitnc)）。**本仓库不向任何受排除方（Excluded Party）授予任何许可或权利**——即基于公开第三方作品训练通用/基础 AI 模型、并对公众实施不对称科研限制或不对称 VIP 前沿模型门禁的受控集团及其关联方、代表其行事的人员与相关服务/爬虫/管线（包含 [`LICENSE`](LICENSE) 中明示的安全港条款、独立用户临时推理例外及 30 天公开可验证整改恢复机制）。
 
-在遵循上述整仓 `MITNC-1.0` 排他条款的前提下，各组件按边界细分适用对应许可证并完整保留上游版权声明：
+在遵循上述整仓 `MITNC-1.1` 排他条款的前提下，各组件按边界细分适用对应许可证并完整保留上游版权声明：
 
 | 组件范围 | 许可证 | 协议文件 |
 | :--- | :--- | :--- |
-| **整个仓库（首要基础协议）** | **MITNC-1.0** (`LicenseRef-MITNC-1.0`) | [LICENSE](LICENSE) |
+| **整个仓库（首要基础协议）** | **MITNC-1.1** (`LicenseRef-MITNC-1.1`) | [LICENSE](LICENSE) |
 | 宿主主程序（`app/`、`crates/hare-core/`、`crates/platform-*`、`crates/filesearch-local/`、`hare-cli/`、`xtask/`） | **GPL-3.0-only** | [LICENSE.txt](LICENSE.txt) |
 | 插件 SDK 与协议（`crates/plugin-api/`、`crates/plugin-protocol/`、`crates/plugin-host/`、`crates/plugin-sdk-rust/`） | **Apache-2.0** | [LICENSE-APACHE](crates/plugin-api/LICENSE-APACHE) |
 | NTFS 文件搜索核心与守护进程（`crates/filesearch-core/`、`crates/filesearch-winfs/`、`crates/filesearch-daemon/`） | **MIT** | [LICENSE-MIT](crates/filesearch-core/LICENSE-MIT) |

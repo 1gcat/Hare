@@ -23,7 +23,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 authors = ["1gcat"]
 license-file = "LICENSE"
@@ -130,3 +130,4 @@ hare-platform-linux = { path = "crates/platform-linux" }
 codegen-units = 16
 panic = "abort"
 strip = true
+trim-paths = "object"

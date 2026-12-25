@@ -133,13 +133,11 @@ impl FrameHeaderParser {
 /// 参数：`line` - 已剥离换行符的非空头行字节切片；`content_length` - 累计的帧长度槽位。
 /// 返回：合法返回 `Ok(())`；重复或格式非法时返回 `ProtocolError::InvalidFrame`。
 fn parse_header_line(line: &[u8], content_length: &mut Option<usize>) -> Result<(), ProtocolError> {
-    let Some(colon_pos) = line.iter().position(|&b| b == b':') else {
+    let Some((name, value)) = line.split_once(|&b| b == b':') else {
         return Err(ProtocolError::InvalidFrame(
             "malformed header line: missing ':'".into(),
         ));
     };
-    let name = &line[..colon_pos];
-    let value = &line[colon_pos + 1..];
 
     if name.is_empty() || !name.iter().all(|&b| is_header_name_byte(b)) {
         return Err(ProtocolError::InvalidFrame("malformed header name".into()));

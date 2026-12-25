@@ -1378,10 +1378,12 @@ impl SettingsShell {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        if min_items.is_some_and(|min| values.len() <= min) || index >= values.len() {
+        if min_items.is_some_and(|min| values.len() <= min) {
             return;
         }
-        values.remove(index);
+        if values.try_remove(index).is_none() {
+            return;
+        }
         self.form.inputs.clear();
         self.form.color_pickers.clear();
         self.form.invalid_fields.clear();

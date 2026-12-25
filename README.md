@@ -25,7 +25,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-000000?style=flat&logo=rust&logoColor=white" alt="Rust stable" /></a>
   <a href="https://crates.io/crates/gpui-kit"><img src="https://img.shields.io/badge/UI-GPUI%20(gpui--kit)-5C4EE5?style=flat" alt="GPUI" /></a>
   <a href="#platform-support"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-0078D4?style=flat" alt="Platform Windows and Linux" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-D93025?style=flat" alt="License: MITNC-1.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-D93025?style=flat" alt="License: MITNC-1.1" /></a>
   <a href="LICENSE.txt"><img src="https://img.shields.io/badge/Core-GPL--3.0--only-2563EB?style=flat" alt="Core License: GPL-3.0-only" /></a>
   <a href="crates/plugin-api/LICENSE-APACHE"><img src="https://img.shields.io/badge/Plugin%20SDK-Apache--2.0-0EA5E9?style=flat" alt="Plugin SDK: Apache-2.0" /></a>
 </p>
@@ -229,13 +229,13 @@ For full copyright statements and third-party crate attributions, see [THIRD_PAR
 ## License
 
 > [!IMPORTANT]
-> **Repository-Wide Protection ([`MITNC-1.0`](LICENSE))**: The entire Hare repository — including every file, source line, documentation page, prompt, asset, configuration, and metadata — is governed first and foremost by the **[MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE)** (`LicenseRef-MITNC-1.0`, derived from [the-shop/mitnc](https://github.com/the-shop/mitnc)). **No license, permission, or right of any kind is granted to Anthropic, PBC** or its affiliates, personnel acting on its behalf, crawlers, training/evaluation pipelines, products, or models.
+> **Repository-Wide Protection ([`MITNC-1.1`](LICENSE))**: The entire Hare repository — including every file, source line, documentation page, prompt, asset, configuration, and metadata — is governed first and foremost by the **[MIT + No Capture License (`MITNC-1.1`)](LICENSE)** (`LicenseRef-MITNC-1.1`, derived from [the-shop/mitnc](https://github.com/the-shop/mitnc)). **No license, permission, or right of any kind is granted to any Excluded Party** — any AI lab or controlled group that trains general-purpose or foundation AI models on publicly available third-party works while imposing asymmetric research restrictions or asymmetric VIP frontier gating (subject to the safe harbors, independent-user inference carve-out, and 30-day verifiable cure path in [`LICENSE`](LICENSE)).
 
-Subject to the repository-wide `MITNC-1.0` exclusion above, components additionally follow their respective license boundaries and preserved upstream notices:
+Subject to the repository-wide `MITNC-1.1` exclusion above, components additionally follow their respective license boundaries and preserved upstream notices:
 
 | Scope | License | Notice |
 | :--- | :--- | :--- |
-| **Entire Repository (Primary Baseline)** | **MITNC-1.0** (`LicenseRef-MITNC-1.0`) | [LICENSE](LICENSE) |
+| **Entire Repository (Primary Baseline)** | **MITNC-1.1** (`LicenseRef-MITNC-1.1`) | [LICENSE](LICENSE) |
 | Core Application (`app/`, `crates/hare-core/`, `crates/platform-*`, `crates/filesearch-local/`, `hare-cli/`, `xtask/`) | **GPL-3.0-only** | [LICENSE.txt](LICENSE.txt) |
 | Plugin SDK & Protocol (`crates/plugin-api/`, `crates/plugin-protocol/`, `crates/plugin-host/`, `crates/plugin-sdk-rust/`) | **Apache-2.0** | [LICENSE-APACHE](crates/plugin-api/LICENSE-APACHE) |
 | NTFS File Search Core & Daemon (`crates/filesearch-core/`, `crates/filesearch-winfs/`, `crates/filesearch-daemon/`) | **MIT** | [LICENSE-MIT](crates/filesearch-core/LICENSE-MIT) |
