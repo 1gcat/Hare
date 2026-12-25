@@ -18,15 +18,15 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, img, rems, AnyElement, App, Context, Hsla, Image, ImageSource, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, WeakEntity, Window,
+    AnyElement, App, Context, Hsla, Image, ImageSource, InteractiveElement as _, IntoElement,
+    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement as _, Styled,
+    StyledImage as _, WeakEntity, Window, div, img, rems,
 };
-use hare_core::core::config::{SmartTriggerSettings, SMART_TRIGGER_CONFIG_ID};
+use hare_core::core::config::{SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
 use hare_core::core::host::Host;
 use hare_core::plugin_framework::panel_hotkey::{
     canonicalize_window_hotkey, resolve_hotkey_conflict_winner,
@@ -92,13 +92,13 @@ impl PluginsPage {
     /// 不影响搜索窗中同插件的 `Surface::Panel` 视图与运行时。
     pub(super) fn release_script_view(&mut self) {
         let prev_plugin = self.plugin_settings.take().map(|state| state.plugin_id);
-        if let Some(plugin_ui) = &self.plugin_ui {
-            if let Ok(mut ui) = plugin_ui.try_borrow_mut() {
-                if let Some(prev_id) = prev_plugin.or_else(|| ui.bridge().settings_plugin()) {
-                    ui.unload_surface(&prev_id, Surface::Settings);
-                }
-                ui.bridge().set_settings_plugin(None);
+        if let Some(plugin_ui) = &self.plugin_ui
+            && let Ok(mut ui) = plugin_ui.try_borrow_mut()
+        {
+            if let Some(prev_id) = prev_plugin.or_else(|| ui.bridge().settings_plugin()) {
+                ui.unload_surface(&prev_id, Surface::Settings);
             }
+            ui.bridge().set_settings_plugin(None);
         }
     }
 }
@@ -661,10 +661,10 @@ impl SettingsShell {
         }
         self.plugins.plugin_icons = icons;
         self.plugins.plugins_with_settings_entry = with_settings_entry;
-        if let Some(expanded) = self.plugins.expanded_plugin_diag.as_deref() {
-            if !self.plugins.plugins.iter().any(|p| p.plugin_id == expanded) {
-                self.plugins.expanded_plugin_diag = None;
-            }
+        if let Some(expanded) = self.plugins.expanded_plugin_diag.as_deref()
+            && !self.plugins.plugins.iter().any(|p| p.plugin_id == expanded)
+        {
+            self.plugins.expanded_plugin_diag = None;
         }
         cx.notify();
     }
@@ -2134,87 +2134,81 @@ impl SettingsShell {
                 })
                 .child(row_main);
 
-            if diag_expanded {
-                if let Some(d) = diag {
-                    let pid_str = d
-                        .pid
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "—".to_string());
-                    let restarts_str = d.restart_count.to_string();
-                    let err_copy = d.last_error.clone();
-                    row_wrap = row_wrap.child(
-                        v_flex()
-                            .px_3()
-                            .py_2()
-                            .gap_1()
-                            .bg(secondary)
-                            .border_t_1()
-                            .border_color(border)
-                            .child(
+            if diag_expanded && let Some(d) = diag {
+                let pid_str = d
+                    .pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "—".to_string());
+                let restarts_str = d.restart_count.to_string();
+                let err_copy = d.last_error.clone();
+                row_wrap = row_wrap.child(
+                    v_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .bg(secondary)
+                        .border_t_1()
+                        .border_color(border)
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_4()
+                                .text_xs()
+                                .text_color(muted)
+                                .font_family(mono.clone())
+                                .child(format!(
+                                    "{}: {}",
+                                    self.tr("settings.thirdPartyPlugins.fieldPluginId"),
+                                    id
+                                ))
+                                .child(format!(
+                                    "{}: {}",
+                                    self.tr("settings.thirdPartyPlugins.diagPid"),
+                                    pid_str
+                                ))
+                                .child(format!(
+                                    "{}: {}",
+                                    self.tr("settings.thirdPartyPlugins.diagRestarts"),
+                                    restarts_str
+                                )),
+                        )
+                        .when_some(err_copy, |this, err| {
+                            let copy_val = err.clone();
+                            this.child(
                                 h_flex()
-                                    .flex_wrap()
-                                    .gap_4()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .font_family(mono.clone())
-                                    .child(format!(
-                                        "{}: {}",
-                                        self.tr("settings.thirdPartyPlugins.fieldPluginId"),
-                                        id
-                                    ))
-                                    .child(format!(
-                                        "{}: {}",
-                                        self.tr("settings.thirdPartyPlugins.diagPid"),
-                                        pid_str
-                                    ))
-                                    .child(format!(
-                                        "{}: {}",
-                                        self.tr("settings.thirdPartyPlugins.diagRestarts"),
-                                        restarts_str
-                                    )),
+                                    .gap_2()
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(danger_fg)
+                                            .font_family(mono.clone())
+                                            .child(format!(
+                                                "{}: {err}",
+                                                self.tr("settings.thirdPartyPlugins.diagLastError")
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new(format!("plugin-copy-err-{id}"))
+                                            .icon(IconName::Copy)
+                                            .label(self.tr("error.copy"))
+                                            .outline()
+                                            .small()
+                                            .compact()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.copy_text_with_toast(
+                                                    &copy_val,
+                                                    "error.copied",
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                    ),
                             )
-                            .when_some(err_copy, |this, err| {
-                                let copy_val = err.clone();
-                                this.child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_start()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .text_color(danger_fg)
-                                                .font_family(mono.clone())
-                                                .child(format!(
-                                                    "{}: {err}",
-                                                    self.tr(
-                                                        "settings.thirdPartyPlugins.diagLastError"
-                                                    )
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new(format!("plugin-copy-err-{id}"))
-                                                .icon(IconName::Copy)
-                                                .label(self.tr("error.copy"))
-                                                .outline()
-                                                .small()
-                                                .compact()
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.copy_text_with_toast(
-                                                            &copy_val,
-                                                            "error.copied",
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    },
-                                                )),
-                                        ),
-                                )
-                            }),
-                    );
-                }
+                        }),
+                );
             }
 
             table = table.child(row_wrap);

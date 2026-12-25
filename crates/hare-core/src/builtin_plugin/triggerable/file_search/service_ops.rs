@@ -4,7 +4,7 @@
 //! 与 `filesearch_winfs::ServiceOp` 闭合白名单枚举，严禁通过环境变量、PATH 或任意字符串拼接命令行。
 
 use crate::core::i18n::I18nManager;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -93,12 +93,12 @@ fn locate_daemon_for_op(
         return Ok(sibling);
     }
 
-    if allow_installed_fallback {
-        if let Ok(installed) = filesearch_winfs::known_folders::program_files_daemon_path() {
-            if installed.is_absolute() && installed.is_file() {
-                return Ok(installed);
-            }
-        }
+    if allow_installed_fallback
+        && let Ok(installed) = filesearch_winfs::known_folders::program_files_daemon_path()
+        && installed.is_absolute()
+        && installed.is_file()
+    {
+        return Ok(installed);
     }
 
     let expected = current_exe

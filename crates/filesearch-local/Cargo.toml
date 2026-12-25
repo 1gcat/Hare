@@ -2,7 +2,7 @@
 name = "filesearch-local"
 description = "OS-agnostic unprivileged local directory collector (jwalk + notify) for Hare file search fallback"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 authors.workspace = true
 license-file.workspace = true
 repository.workspace = true

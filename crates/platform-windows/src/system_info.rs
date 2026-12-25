@@ -6,15 +6,15 @@ use std::os::windows::io::AsRawHandle;
 
 use hare_plugin_api::services::system::SystemInfoProvider;
 use tracing::warn;
-use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteLocalizedStrings,
-    DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection,
+    IDWriteLocalizedStrings,
 };
-use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
-use winreg::enums::HKEY_LOCAL_MACHINE;
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+use windows::core::{BOOL, PCWSTR, w};
 use winreg::RegKey;
+use winreg::enums::HKEY_LOCAL_MACHINE;
 
 /// Windows 系统信息提供器实现。
 ///
@@ -128,10 +128,10 @@ fn enumerate_directwrite_fonts() -> HashSet<String> {
         let Ok(names) = (unsafe { family.GetFamilyNames() }) else {
             continue;
         };
-        if let Some(name) = pick_family_name(&names) {
-            if !name.trim().is_empty() {
-                result.insert(name);
-            }
+        if let Some(name) = pick_family_name(&names)
+            && !name.trim().is_empty()
+        {
+            result.insert(name);
         }
     }
 
@@ -145,26 +145,26 @@ fn enumerate_directwrite_fonts() -> HashSet<String> {
 ///       最后回退索引 0；名称表为空或读取失败时返回 `None`。
 fn pick_family_name(names: &IDWriteLocalizedStrings) -> Option<String> {
     for locale in [w!("zh-cn"), w!("zh-hans")] {
-        if let Some(index) = find_locale_index(names, locale) {
-            if let Some(name) = read_localized_string(names, index) {
-                return Some(name);
-            }
+        if let Some(index) = find_locale_index(names, locale)
+            && let Some(name) = read_localized_string(names, index)
+        {
+            return Some(name);
         }
     }
 
     let count = unsafe { names.GetCount() };
     for index in 0..count {
-        if read_locale_name(names, index).is_some_and(|locale| is_chinese_locale(&locale)) {
-            if let Some(name) = read_localized_string(names, index) {
-                return Some(name);
-            }
+        if read_locale_name(names, index).is_some_and(|locale| is_chinese_locale(&locale))
+            && let Some(name) = read_localized_string(names, index)
+        {
+            return Some(name);
         }
     }
 
-    if let Some(index) = find_locale_index(names, w!("en-us")) {
-        if let Some(name) = read_localized_string(names, index) {
-            return Some(name);
-        }
+    if let Some(index) = find_locale_index(names, w!("en-us"))
+        && let Some(name) = read_localized_string(names, index)
+    {
+        return Some(name);
     }
 
     if count > 0 {

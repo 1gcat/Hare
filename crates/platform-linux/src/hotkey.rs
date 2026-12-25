@@ -6,10 +6,9 @@ use hare_plugin_api::host::HostApiError;
 use hare_plugin_api::services::hotkey::{
     CallbackRegistration, Hotkey, HotkeyCallback, HotkeyEvent, HotkeyEventFilter, HotkeyManager,
 };
-use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -21,8 +20,8 @@ const DOUBLE_CTRL_WINDOW: Duration = Duration::from_millis(400);
 /// XQueryKeymap 轮询间隔。
 const KEYMAP_POLL: Duration = Duration::from_millis(15);
 
-static HOTKEY_ID_MAP: Lazy<Mutex<Vec<(u32, Hotkey)>>> = Lazy::new(|| Mutex::new(Vec::new()));
-static EVENT_CALLBACK: Lazy<RwLock<Option<HotkeyCallback>>> = Lazy::new(|| RwLock::new(None));
+static HOTKEY_ID_MAP: Mutex<Vec<(u32, Hotkey)>> = Mutex::new(Vec::new());
+static EVENT_CALLBACK: RwLock<Option<HotkeyCallback>> = RwLock::new(None);
 static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// Linux 全局快捷键管理器（global-hotkey / X11）。
@@ -104,10 +103,10 @@ fn ensure_handler() {
             .iter()
             .find(|(id, _)| *id == event.id)
             .map(|(_, hk)| hk.clone());
-        if let Some(hotkey) = hotkey {
-            if let Some(cb) = EVENT_CALLBACK.read().as_ref() {
-                cb(HotkeyEvent::GlobalHotkey(hotkey));
-            }
+        if let Some(hotkey) = hotkey
+            && let Some(cb) = EVENT_CALLBACK.read().as_ref()
+        {
+            cb(HotkeyEvent::GlobalHotkey(hotkey));
         }
     }));
 }
@@ -245,15 +244,14 @@ impl LinuxHotkeyManager {
                     let down = any_control_down(&keymap, &control_codes);
                     if down && !last_down {
                         let now = Instant::now();
-                        if now.duration_since(last_press) < DOUBLE_CTRL_WINDOW {
-                            if press_count == 1 && last_was_release {
-                                press_count = 2;
-                            } else {
-                                press_count = 1;
-                            }
+                        press_count = if now.duration_since(last_press) < DOUBLE_CTRL_WINDOW
+                            && press_count == 1
+                            && last_was_release
+                        {
+                            2
                         } else {
-                            press_count = 1;
-                        }
+                            1
+                        };
                         last_press = now;
                         last_was_release = false;
                         if press_count == 2 {

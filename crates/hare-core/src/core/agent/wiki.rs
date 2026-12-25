@@ -129,9 +129,11 @@ mod tests {
     fn read_strips_code_references_and_accepts_title() {
         for page in PAGES {
             let body = read(page.id).expect("已存在的 id 必须能读取");
-            assert!(!body
-                .lines()
-                .any(|line| line.trim_start().starts_with("> 代码依据")));
+            assert!(
+                !body
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("> 代码依据"))
+            );
             assert_eq!(find(page.title).map(|found| found.id), Some(page.id));
         }
     }

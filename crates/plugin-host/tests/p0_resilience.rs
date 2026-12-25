@@ -16,13 +16,13 @@ use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use futures_util::stream::{self, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
@@ -42,8 +42,8 @@ use hare_plugin_host::manager::{
 };
 use hare_plugin_protocol::messages::{CachePutParams, ExecuteConfigActionParams, QueryParams};
 use hare_plugin_protocol::methods::{host as host_methods, plugin as plugin_methods};
-use hare_plugin_protocol::{codes, JsonRpcError, ProtocolError};
-use hare_plugin_sdk_rust::{host, PluginApp};
+use hare_plugin_protocol::{JsonRpcError, ProtocolError, codes};
+use hare_plugin_sdk_rust::{PluginApp, host};
 
 /// Windows 创建子进程隐藏控制台窗口标志。
 #[cfg(windows)]
@@ -387,22 +387,21 @@ impl Plugin for P0SdkPlugin {
 /// 以真实 `hare_plugin_sdk_rust::PluginApp` 运行子进程插件，并在请求时派生孙进程。
 /// 参数：`args` - 进程命令行参数。
 fn run_sdk_plugin(args: &[String]) {
-    if let Some(pos) = args.iter().position(|a| a == "--spawn-grandchild") {
-        if let Some(pid_file) = args.get(pos + 1) {
-            if let Ok(exe) = std::env::current_exe() {
-                let mut cmd = std::process::Command::new(exe);
-                cmd.args(["--grandchild-sleep", pid_file])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(CREATE_NO_WINDOW);
-                }
-                let _ = cmd.spawn();
-            }
+    if let Some(pos) = args.iter().position(|a| a == "--spawn-grandchild")
+        && let Some(pid_file) = args.get(pos + 1)
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--grandchild-sleep", pid_file])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        let _ = cmd.spawn();
     }
     let component_id = args
         .iter()
@@ -736,12 +735,12 @@ fn process_alive(pid: u32) -> bool {
             return false;
         }
         #[cfg(target_os = "linux")]
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            if let Some(after_comm) = stat.rfind(')') {
-                if after_comm + 2 < stat.len() && stat.as_bytes()[after_comm + 2] == b'Z' {
-                    return false;
-                }
-            }
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(after_comm) = stat.rfind(')')
+            && after_comm + 2 < stat.len()
+            && stat.as_bytes()[after_comm + 2] == b'Z'
+        {
+            return false;
         }
         // SAFETY: kill(pid, 0) 仅探测目标进程是否存在，不发送信号。
         let rc = unsafe { libc::kill(raw_pid, 0) };
@@ -773,14 +772,13 @@ struct PidCleanupGuard(Option<u32>);
 #[cfg(unix)]
 impl Drop for PidCleanupGuard {
     fn drop(&mut self) {
-        if let Some(pid) = self.0.take() {
-            if process_alive(pid) {
-                if let Ok(raw) = libc::pid_t::try_from(pid) {
-                    // SAFETY: 清理测试派生孙进程，避免 CI 残留后台睡眠进程。
-                    unsafe {
-                        let _ = libc::kill(raw, libc::SIGKILL);
-                    }
-                }
+        if let Some(pid) = self.0.take()
+            && process_alive(pid)
+            && let Ok(raw) = libc::pid_t::try_from(pid)
+        {
+            // SAFETY: 清理测试派生孙进程，避免 CI 残留后台睡眠进程。
+            unsafe {
+                let _ = libc::kill(raw, libc::SIGKILL);
             }
         }
     }

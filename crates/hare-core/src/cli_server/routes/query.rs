@@ -1,8 +1,8 @@
+use axum::Extension;
+use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::Extension;
-use axum::Json;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -77,7 +77,7 @@ mod tests {
     use super::*;
     use crate::cli_server::middleware::trace_middleware;
     use async_trait::async_trait;
-    use axum::{middleware, routing::post, Router};
+    use axum::{Router, middleware, routing::post};
     use hare_plugin_api::config::{ComponentCore, ComponentType, Configurable, SettingDefinition};
     use hare_plugin_api::{
         Plugin, PluginContext, PluginError, PluginHandle, PluginKind, PluginMetadata, PluginMode,

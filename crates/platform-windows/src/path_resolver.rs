@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use tracing::warn;
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_PublicDesktop, FOLDERID_RoamingAppData,
-    FOLDERID_StartMenu, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    FOLDERID_StartMenu, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 
 /// 应用数据文件夹名称（跨平台统一：Unix 惯例 . 前缀表示隐藏目录）。

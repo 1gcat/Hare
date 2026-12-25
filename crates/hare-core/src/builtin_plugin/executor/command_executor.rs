@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use hare_plugin_api::config::{ComponentCore, ComponentType, Configurable, SettingDefinition};
 use hare_plugin_api::host::PluginHandle;
-use hare_plugin_api::services::shell::CommandRunMode;
 use hare_plugin_api::services::IconRequest;
+use hare_plugin_api::services::shell::CommandRunMode;
 use hare_plugin_api::{
     ActionExecutor, ExecutionContext, ExecutionError, ExecutionTarget, ResultAction, TargetType,
 };
@@ -67,7 +67,7 @@ impl ActionExecutor for CommandExecutor {
             _ => {
                 return Err(ExecutionError::Failed(
                     "Invalid target type for CommandExecutor".into(),
-                ))
+                ));
             }
         };
 

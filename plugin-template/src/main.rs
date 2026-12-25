@@ -9,9 +9,9 @@ use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::{
     ListItem, Plugin, PluginContext, PluginError, PluginHandle, Query, QueryResponse, ResultAction,
 };
-use hare_plugin_sdk_rust::{host, HostError, PluginApp};
+use hare_plugin_sdk_rust::{HostError, PluginApp, host};
 use parking_lot::RwLock;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const PLUGIN_ID: &str = "com.example.my-plugin";
 
@@ -177,7 +177,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hare_plugin_sdk_rust::{with_host, MockHostProxy};
+    use hare_plugin_sdk_rust::{MockHostProxy, with_host};
 
     #[tokio::test]
     async fn query_uses_mock_host_and_settings_prefix() {

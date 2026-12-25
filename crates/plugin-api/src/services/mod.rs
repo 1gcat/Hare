@@ -46,7 +46,7 @@ pub use shell::*;
 pub use storage::*;
 pub use system::*;
 pub use theme::{Theme, ThemeProvider};
-pub use timer::{TimerCallback, TimerId, TimerManager, TimerMode};
 #[cfg(feature = "host-utils")]
-pub use timer::{TokioTimerManager, MIN_TIMER_INTERVAL};
+pub use timer::{MIN_TIMER_INTERVAL, TokioTimerManager};
+pub use timer::{TimerCallback, TimerId, TimerManager, TimerMode};
 pub use window::*;

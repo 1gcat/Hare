@@ -4,9 +4,9 @@
 //! 防止模型编造不存在的页面或键名。
 
 use super::AgentTool;
+use crate::core::agent::AgentStreamEvent;
 use crate::core::agent::actions::AgentUiAction;
 use crate::core::agent::manual::SettingsManual;
-use crate::core::agent::AgentStreamEvent;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
@@ -143,7 +143,9 @@ impl AgentTool for NavigateSettingsTool {
         match validated_field {
             Some(key) => {
                 let label = self.manual.field_label(component_id, &key).unwrap_or(&key);
-                format!("已将设置窗口跳转到「{comp_name} ({component_id})」并定位到字段「{label} ({key})」。")
+                format!(
+                    "已将设置窗口跳转到「{comp_name} ({component_id})」并定位到字段「{label} ({key})」。"
+                )
             }
             None => format!("已将设置窗口跳转到「{comp_name} ({component_id})」。"),
         }

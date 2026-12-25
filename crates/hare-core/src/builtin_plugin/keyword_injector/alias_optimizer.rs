@@ -1,11 +1,11 @@
 use crate::builtin_plugin::config::candidate_registry_config::CANDIDATE_REGISTRY_CONFIG_ID;
 use crate::core::config::setting_builders::SchemaBuilder;
 use async_trait::async_trait;
+use hare_plugin_api::KeywordInjector;
+use hare_plugin_api::SearchCandidate;
 use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, DataActionBinding, SettingDefinition,
 };
-use hare_plugin_api::KeywordInjector;
-use hare_plugin_api::SearchCandidate;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -77,55 +77,57 @@ impl Configurable for AliasOptimizer {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![SchemaBuilder::array(
-            "entries",
-            t_key!("alias-optimizer", "fields.entries.label"),
-            t_key!("alias-optimizer", "fields.entries.desc"),
-        )
-        .note(t_key!("alias-optimizer", "fields.entries.note"))
-        .group(t_key!("alias-optimizer", "groups.alias"))
-        .order(1)
-        .object_items(vec![
-            SchemaBuilder::text(
-                "target",
-                t_key!("alias-optimizer", "fields.target.label"),
-                t_key!("alias-optimizer", "fields.target.desc"),
-            )
-            .visible(false)
-            .editable(false)
-            .default("")
-            .build(),
+        vec![
             SchemaBuilder::array(
-                "aliases",
-                t_key!("alias-optimizer", "fields.aliases.label"),
-                t_key!("alias-optimizer", "fields.aliases.desc"),
+                "entries",
+                t_key!("alias-optimizer", "fields.entries.label"),
+                t_key!("alias-optimizer", "fields.entries.desc"),
             )
-            .note(t_key!("alias-optimizer", "fields.aliases.note"))
-            .primitive_item(hare_plugin_api::config::PrimitiveType::Text)
-            .tags_ui()
-            .min_items(0)
+            .note(t_key!("alias-optimizer", "fields.entries.note"))
+            .group(t_key!("alias-optimizer", "groups.alias"))
+            .order(1)
+            .object_items(vec![
+                SchemaBuilder::text(
+                    "target",
+                    t_key!("alias-optimizer", "fields.target.label"),
+                    t_key!("alias-optimizer", "fields.target.desc"),
+                )
+                .visible(false)
+                .editable(false)
+                .default("")
+                .build(),
+                SchemaBuilder::array(
+                    "aliases",
+                    t_key!("alias-optimizer", "fields.aliases.label"),
+                    t_key!("alias-optimizer", "fields.aliases.desc"),
+                )
+                .note(t_key!("alias-optimizer", "fields.aliases.note"))
+                .primitive_item(hare_plugin_api::config::PrimitiveType::Text)
+                .tags_ui()
+                .min_items(0)
+                .default(serde_json::json!([]))
+                .build_field(),
+                SchemaBuilder::text(
+                    "note",
+                    t_key!("alias-optimizer", "fields.note.label"),
+                    t_key!("alias-optimizer", "fields.note.desc"),
+                )
+                .default("")
+                .build_field(),
+            ])
+            .search_table_ui()
+            .data_action(DataActionBinding {
+                action: "search_candidates".into(),
+                component: Some(CANDIDATE_REGISTRY_CONFIG_ID.into()),
+                label_field: "name".into(),
+                label_field_label: "common.name".into(),
+                value_field: "target".into(),
+                merge_key: None,
+                field_mapping: vec![],
+            })
             .default(serde_json::json!([]))
-            .build_field(),
-            SchemaBuilder::text(
-                "note",
-                t_key!("alias-optimizer", "fields.note.label"),
-                t_key!("alias-optimizer", "fields.note.desc"),
-            )
-            .default("")
-            .build_field(),
-        ])
-        .search_table_ui()
-        .data_action(DataActionBinding {
-            action: "search_candidates".into(),
-            component: Some(CANDIDATE_REGISTRY_CONFIG_ID.into()),
-            label_field: "name".into(),
-            label_field_label: "common.name".into(),
-            value_field: "target".into(),
-            merge_key: None,
-            field_mapping: vec![],
-        })
-        .default(serde_json::json!([]))
-        .build()]
+            .build(),
+        ]
     }
 
     fn get_settings(&self) -> serde_json::Value {

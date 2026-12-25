@@ -4,17 +4,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
-    px, size, AppContext as _, Context, Entity, FocusHandle, Image, ScrollHandle, Subscription,
-    Task, Window,
+    AppContext as _, Context, Entity, FocusHandle, Image, ScrollHandle, Subscription, Task, Window,
+    px, size,
 };
-use hare_core::core::config::appearance_settings::{AppearanceSettings, APPEARANCE_CONFIG_ID};
+use hare_core::core::config::appearance_settings::{APPEARANCE_CONFIG_ID, AppearanceSettings};
 use hare_core::core::config::{
-    ConfigManager, HotkeySettings, WindowBehaviorSettings, GENERAL_CONFIG_ID, HOTKEY_CONFIG_ID,
-    WINDOW_BEHAVIOR_CONFIG_ID,
+    ConfigManager, GENERAL_CONFIG_ID, HOTKEY_CONFIG_ID, HotkeySettings, WINDOW_BEHAVIOR_CONFIG_ID,
+    WindowBehaviorSettings,
 };
 use hare_core::core::host::Host as _;
 use hare_core::kernel;
@@ -26,17 +26,17 @@ use tokio::sync::oneshot;
 
 use crate::host::{GpuiHost, HostEvent};
 use crate::platform;
-use crate::shell::{session_snapshot, PluginUiHost, PluginView, Surface};
+use crate::shell::{PluginUiHost, PluginView, Surface, session_snapshot};
 use crate::theme::{self, SearchPalette};
 
 use super::drag::{
-    evaluate_deactivate_on_drag, hide_main_window_and_persist_with, DeactivateDragAction,
-    X11DragState,
+    DeactivateDragAction, X11DragState, evaluate_deactivate_on_drag,
+    hide_main_window_and_persist_with,
 };
-use super::metrics::{compute_window_height, Metrics};
+use super::metrics::{Metrics, compute_window_height};
 use super::model::{
-    decode_icon, decode_image_bytes, ExcludeState, InlineState, Mode, PanelInputMatch, PanelState,
-    ParamState, SearchItem,
+    ExcludeState, InlineState, Mode, PanelInputMatch, PanelState, ParamState, SearchItem,
+    decode_icon, decode_image_bytes,
 };
 
 /// 搜索主视图（负责搜索窗生命周期、状态持有、宿主事件与第三方脚本桥接）。
@@ -387,13 +387,13 @@ impl SearchView {
                     .and_then(|panel| panel.plugin_id.clone())
             });
         self.plugin_view_error = None;
-        if let Some(plugin_ui) = &self.plugin_ui {
-            if let Ok(mut ui) = plugin_ui.try_borrow_mut() {
-                if let Some(prev_id) = prev_plugin.or_else(|| ui.bridge().session_plugin()) {
-                    ui.unload_surface(&prev_id, Surface::Panel);
-                }
-                ui.bridge().set_session(None, None);
+        if let Some(plugin_ui) = &self.plugin_ui
+            && let Ok(mut ui) = plugin_ui.try_borrow_mut()
+        {
+            if let Some(prev_id) = prev_plugin.or_else(|| ui.bridge().session_plugin()) {
+                ui.unload_surface(&prev_id, Surface::Panel);
             }
+            ui.bridge().set_session(None, None);
         }
     }
 

@@ -3,7 +3,7 @@
 //! 配置 id 与设置结构由消费侧（`core/agent/settings.rs`）拥有，本组件仅承载
 //! schema、校验与持久化；界面由「问 AI」内部设置抽屉承载，不再挂靠常规设置页。
 
-use crate::core::agent::{HelpAgentSettings, HELP_AGENT_CONFIG_ID};
+use crate::core::agent::{HELP_AGENT_CONFIG_ID, HelpAgentSettings};
 use crate::core::config::setting_builders::SchemaBuilder;
 use crate::plugin_framework::builtin_registry::{ConfigEntry, InventoryContext};
 use async_trait::async_trait;
@@ -129,18 +129,18 @@ impl Configurable for HelpAgentConfigComponent {
                 ));
             }
         }
-        if let Some(val) = settings.get("reasoning_effort") {
-            if !val.is_null() {
-                let Some(effort) = val.as_str() else {
-                    return Err(ConfigError::ValidationFailed(
-                        "reasoning_effort 必须为字符串或 null".to_string(),
-                    ));
-                };
-                if !ALLOWED_REASONING_EFFORTS.contains(&effort.trim()) {
-                    return Err(ConfigError::ValidationFailed(format!(
-                        "不支持的 reasoning_effort 取值: {effort}"
-                    )));
-                }
+        if let Some(val) = settings.get("reasoning_effort")
+            && !val.is_null()
+        {
+            let Some(effort) = val.as_str() else {
+                return Err(ConfigError::ValidationFailed(
+                    "reasoning_effort 必须为字符串或 null".to_string(),
+                ));
+            };
+            if !ALLOWED_REASONING_EFFORTS.contains(&effort.trim()) {
+                return Err(ConfigError::ValidationFailed(format!(
+                    "不支持的 reasoning_effort 取值: {effort}"
+                )));
             }
         }
         Ok(())
@@ -241,19 +241,23 @@ mod tests {
         assert_eq!(component.get_settings()["reasoning_effort"], "");
 
         // 非法值被拦截
-        assert!(component
-            .validate_settings(&serde_json::json!({
-                "model_id": "invalid-without-slash",
-                "reasoning_effort": ""
-            }))
-            .await
-            .is_err());
-        assert!(component
-            .validate_settings(&serde_json::json!({
-                "model_id": "anthropic/claude-sonnet-5-5",
-                "reasoning_effort": "ultra"
-            }))
-            .await
-            .is_err());
+        assert!(
+            component
+                .validate_settings(&serde_json::json!({
+                    "model_id": "invalid-without-slash",
+                    "reasoning_effort": ""
+                }))
+                .await
+                .is_err()
+        );
+        assert!(
+            component
+                .validate_settings(&serde_json::json!({
+                    "model_id": "anthropic/claude-sonnet-5-5",
+                    "reasoning_effort": "ultra"
+                }))
+                .await
+                .is_err()
+        );
     }
 }

@@ -1,5 +1,5 @@
-use hare_plugin_protocol::codec::{format_frame_header, FrameHeaderParser, MAX_FRAME_SIZE};
 use hare_plugin_protocol::ProtocolError;
+use hare_plugin_protocol::codec::{FrameHeaderParser, MAX_FRAME_SIZE, format_frame_header};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 从带缓冲的异步读取器读取下一条 LSP 风格 Content-Length 帧。

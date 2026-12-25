@@ -119,27 +119,27 @@ pub trait IconExtractor: Send + Sync {
         let uses_l1 = matches!(level, CacheLevel::Full | CacheLevel::CacheOnly);
 
         // L1 查询
-        if uses_l1 {
-            if let Some(data) = cache.get_l1(&hash_key) {
-                if is_raster_icon(&data) {
-                    return Ok(data);
-                }
-            }
+        if uses_l1
+            && let Some(data) = cache.get_l1(&hash_key)
+            && is_raster_icon(&data)
+        {
+            return Ok(data);
         }
 
         // L2 查询：命中回填 L1，供后续查询免磁盘读
-        if level != CacheLevel::SkipAll && cache.contains_l2(&hash_key) {
-            if let Some(data) = cache.get_l2(&hash_key).await {
-                if is_raster_icon(&data) {
-                    if uses_l1 {
-                        cache.set_l1(&hash_key, data.clone());
-                    }
-                    return Ok(data);
+        if level != CacheLevel::SkipAll
+            && cache.contains_l2(&hash_key)
+            && let Some(data) = cache.get_l2(&hash_key).await
+        {
+            if is_raster_icon(&data) {
+                if uses_l1 {
+                    cache.set_l1(&hash_key, data.clone());
                 }
-                // 非位图内容视为未命中；非只读等级走提取链路覆盖写回
-                if level != CacheLevel::CacheOnly {
-                    return extract_and_cache(self, cache, request, level, &hash_key).await;
-                }
+                return Ok(data);
+            }
+            // 非位图内容视为未命中；非只读等级走提取链路覆盖写回
+            if level != CacheLevel::CacheOnly {
+                return extract_and_cache(self, cache, request, level, &hash_key).await;
             }
         }
 

@@ -574,11 +574,11 @@ impl SearchView {
 
     /// 聚焦参数面板当前字段。
     pub(super) fn focus_param_field(&self, window: &mut Window, cx: &mut App) {
-        if let Some(params) = &self.params {
-            if let Some(field) = params.fields.get(params.focused) {
-                let handle = field.input.read(cx).focus_handle(cx).clone();
-                window.focus(&handle, cx);
-            }
+        if let Some(params) = &self.params
+            && let Some(field) = params.fields.get(params.focused)
+        {
+            let handle = field.input.read(cx).focus_handle(cx).clone();
+            window.focus(&handle, cx);
         }
     }
 
@@ -1402,12 +1402,12 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use std::path::PathBuf;
-        use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
         use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::{
-            px, size, AppContext as _, Bounds, KeyDownEvent, Point, WindowBounds, WindowOptions,
+            AppContext as _, Bounds, KeyDownEvent, Point, WindowBounds, WindowOptions, px, size,
         };
         use hare_core::core::agent::AgentHistoryStore;
         use hare_core::core::config::ConfigManager;
@@ -1657,12 +1657,12 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use std::path::PathBuf;
-        use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
         use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::{
-            point, px, size, AppContext as _, Bounds, Point, WindowBounds, WindowOptions,
+            AppContext as _, Bounds, Point, WindowBounds, WindowOptions, point, px, size,
         };
         use hare_core::core::agent::AgentHistoryStore;
         use hare_core::core::config::ConfigManager;

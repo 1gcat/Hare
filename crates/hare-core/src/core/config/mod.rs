@@ -13,18 +13,18 @@ pub mod smart_trigger_settings;
 pub mod store;
 pub mod window_behavior_settings;
 
-pub use appearance_settings::{AppearanceSettings, APPEARANCE_CONFIG_ID};
+pub use appearance_settings::{APPEARANCE_CONFIG_ID, AppearanceSettings};
 pub use bias_settings::{BiasEntry, BiasSettings};
 pub use event::{ConfigEvent, ConfigEventReceiver, ConfigEventSender, PluginConfigOp, PluginOpAck};
-pub use general_settings::{GeneralSettings, GENERAL_CONFIG_ID};
+pub use general_settings::{GENERAL_CONFIG_ID, GeneralSettings};
 pub use hotkey_settings::{
-    parse_hotkey_string, settings_to_action_hotkeys, settings_to_hotkey_config, ActionHotkeys,
-    HotkeySettings, HOTKEY_CONFIG_ID,
+    ActionHotkeys, HOTKEY_CONFIG_ID, HotkeySettings, parse_hotkey_string,
+    settings_to_action_hotkeys, settings_to_hotkey_config,
 };
 pub use manager::ConfigManager;
 pub use models::{ComponentPersistentState, PersistentConfig, PluginPersistentState};
 pub use reader::{ConfigReader, RuntimeStateFlusher};
 pub use registry::ConfigurableRegistry;
-pub use smart_trigger_settings::{SmartTriggerSettings, SMART_TRIGGER_CONFIG_ID};
+pub use smart_trigger_settings::{SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
 pub use store::ConfigStore;
-pub use window_behavior_settings::{WindowBehaviorSettings, WINDOW_BEHAVIOR_CONFIG_ID};
+pub use window_behavior_settings::{WINDOW_BEHAVIOR_CONFIG_ID, WindowBehaviorSettings};

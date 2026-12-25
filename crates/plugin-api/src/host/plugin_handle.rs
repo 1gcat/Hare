@@ -8,6 +8,7 @@ use parking_lot::RwLock;
 use crate::host::plugin_host::PluginHost;
 use crate::host::{CacheLevel, HostApiError, OpenTarget, PluginSdkConfig};
 use crate::platform::capabilities::PlatformCapabilities;
+use crate::services::IconRequest;
 use crate::services::app::AppInfo;
 use crate::services::focus_monitor::FocusCallback;
 use crate::services::hotkey::types::{HotkeyCallback, HotkeyEventFilter};
@@ -23,7 +24,6 @@ use crate::services::path::path_resolver::KnownPath;
 use crate::services::shell::CommandRunMode;
 use crate::services::theme::Theme;
 use crate::services::timer::types::{TimerCallback, TimerId};
-use crate::services::IconRequest;
 
 /// 插件服务句柄（插件接口层）。
 /// 绑定插件身份（plugin_id）、配置（PluginSdkConfig）与能力集，并持有宿主操作契约

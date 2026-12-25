@@ -19,21 +19,20 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, point, px, rems, Anchor, AnyElement, App, AppContext as _, Context, Entity,
-    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
-    TestSupportExt as _, WeakEntity, Window,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, TestSupportExt as _,
+    WeakEntity, Window, div, point, px, rems,
 };
 use hare_core::core::agent::{
-    unsaved_message_from_terminal_event, AgentActionProposal, AgentAppAction, AgentService,
-    AgentStreamEvent, AgentTurnEvent, AgentTurnRequest, AgentUiAction, AssistantConversation,
-    AssistantConversationSummary, AssistantHistoryMessage, AssistantHistorySnapshot,
-    AssistantMessageRole, ComponentNavigation, ManualHit, TerminalPersistOutcome,
-    HELP_AGENT_CONFIG_ID,
+    AgentActionProposal, AgentAppAction, AgentService, AgentStreamEvent, AgentTurnEvent,
+    AgentTurnRequest, AgentUiAction, AssistantConversation, AssistantConversationSummary,
+    AssistantHistoryMessage, AssistantHistorySnapshot, AssistantMessageRole, ComponentNavigation,
+    HELP_AGENT_CONFIG_ID, ManualHit, TerminalPersistOutcome, unsaved_message_from_terminal_event,
 };
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
@@ -44,12 +43,12 @@ use tokio::sync::watch;
 
 use super::form::pipeline_type_label_key;
 use super::model_picker::{
-    build_model_picker_items, filter_pool_models, ModelPickerItem, ModelPickerLabels,
-    ModelSelectionHealth,
+    ModelPickerItem, ModelPickerLabels, ModelSelectionHealth, build_model_picker_items,
+    filter_pool_models,
 };
 use super::shell::{
-    tr, Category, FlushTarget, Page, SettingsShell, SettingsSubView, SubViewEscapeEffect,
-    SubViewGuardState,
+    Category, FlushTarget, Page, SettingsShell, SettingsSubView, SubViewEscapeEffect,
+    SubViewGuardState, tr,
 };
 
 /// 滚底自动跟随判定容差（物理像素）；超过该距离说明用户主动上滚查看历史。
@@ -493,10 +492,10 @@ impl AssistantUiState {
                 };
                 if is_active && persist_error.is_some() {
                     // 仅当目标会话仍存在但写盘失败时，在内存视图保留本轮未落盘消息供用户阅读和复制。
-                    if let Some(conv) = self.active.as_mut() {
-                        if let Some(unsaved) = unsaved_message_from_terminal_event(conv_id, event) {
-                            conv.messages.push(unsaved);
-                        }
+                    if let Some(conv) = self.active.as_mut()
+                        && let Some(unsaved) = unsaved_message_from_terminal_event(conv_id, event)
+                    {
+                        conv.messages.push(unsaved);
                     }
                 }
                 StreamApplyOutcome {
@@ -1837,15 +1836,14 @@ impl SettingsShell {
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(Ok(())) => {
                     this.components = this.state.get_config_manager().get_all_components();
-                    if let Some(cid) = target_component.as_deref() {
-                        if this.page == Page::Component
-                            && this.form.selected_component.as_deref() == Some(cid)
-                            && !this.form.dirty
-                        {
-                            let saved_filter = this.form.field_filter.clone();
-                            this.load_component(window, cx);
-                            this.form.field_filter = saved_filter;
-                        }
+                    if let Some(cid) = target_component.as_deref()
+                        && this.page == Page::Component
+                        && this.form.selected_component.as_deref() == Some(cid)
+                        && !this.form.dirty
+                    {
+                        let saved_filter = this.form.field_filter.clone();
+                        this.load_component(window, cx);
+                        this.form.field_filter = saved_filter;
                     }
                     if touches_plugins {
                         this.reload_plugins(cx);
@@ -3573,21 +3571,21 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use std::path::PathBuf;
-        use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{Duration, Instant};
 
         use gpui_kit::component::WindowExt as _;
         use gpui_kit::test::TestWindowExt as _;
-        use gpui_kit::{px, size, AppContext as _, Bounds, Point, WindowBounds, WindowOptions};
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
         use hare_core::builtin_plugin::config::help_agent_config::HelpAgentConfigComponent;
         use hare_core::builtin_plugin::config::model_config::ModelConfigComponent;
         use hare_core::core::agent::{AgentHistoryStore, HELP_AGENT_CONFIG_ID};
         use hare_core::core::config::ConfigManager;
         use hare_core::core::i18n::I18nManager;
         use hare_core::core::model::{
-            ChatModelConfig, ModelConfigSettings, ModelEntryConfig, ProviderConfig,
-            ProviderProtocol, MODEL_CONFIG_ID,
+            ChatModelConfig, MODEL_CONFIG_ID, ModelConfigSettings, ModelEntryConfig,
+            ProviderConfig, ProviderProtocol,
         };
         use hare_core::plugin_framework::plugin_manager::PluginManager;
         use hare_core::runtime;

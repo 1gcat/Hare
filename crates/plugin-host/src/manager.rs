@@ -10,25 +10,25 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tokio::sync::mpsc;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use hare_plugin_api::config::Configurable;
 use hare_plugin_api::plugin::{PluginDiagnostics, PluginInfo, PluginMetadata, PluginRuntimeState};
+use hare_plugin_protocol::ProtocolError;
 use hare_plugin_protocol::manifest::Manifest;
 use hare_plugin_protocol::messages::{ComponentDescriptor, ComponentKind, KeywordOptimizerInfo};
 use hare_plugin_protocol::package::validate_relative_package_path;
 use hare_plugin_protocol::validate::{
-    validate_manifest_structure, ManifestValidationOptions, MAX_RESTART_LIMIT,
-    MAX_STARTUP_TIMEOUT_SECS, MIN_STARTUP_TIMEOUT_SECS,
+    MAX_RESTART_LIMIT, MAX_STARTUP_TIMEOUT_SECS, MIN_STARTUP_TIMEOUT_SECS,
+    ManifestValidationOptions, validate_manifest_structure,
 };
-use hare_plugin_protocol::ProtocolError;
 
 use crate::adapter::remote_component::{RemoteComponent, RemoteComponentKind};
 use crate::host_dispatch::HostCallHandler;
-use crate::installed::{metadata_from_manifest, InstalledCache};
+use crate::installed::{InstalledCache, metadata_from_manifest};
 use crate::process::{PluginProcess, ProcessExitEvent, ProcessState};
 
 /// 单个插件默认优雅关停超时。
@@ -232,10 +232,10 @@ impl PluginHostManager {
 
     /// 若指定插件当前正在崩溃退避等待中，取消其退避令牌以尽快释放操作锁。
     fn cancel_pending_backoff_if_idle(&self, plugin_id: &str) {
-        if !self.processes.contains_key(plugin_id) {
-            if let Some(ctx) = self.restart_contexts.get(plugin_id) {
-                ctx.cancel_token.cancel();
-            }
+        if !self.processes.contains_key(plugin_id)
+            && let Some(ctx) = self.restart_contexts.get(plugin_id)
+        {
+            ctx.cancel_token.cancel();
         }
     }
 
@@ -275,10 +275,10 @@ impl PluginHostManager {
         let manifest = match read_and_validate_manifest(plugin_dir) {
             Ok(m) => m,
             Err(e) => {
-                if let Ok(raw) = std::fs::read_to_string(plugin_dir.join("manifest.toml")) {
-                    if let Ok(parsed) = toml::from_str::<Manifest>(&raw) {
-                        self.last_errors.insert(parsed.plugin.id, e.to_string());
-                    }
+                if let Ok(raw) = std::fs::read_to_string(plugin_dir.join("manifest.toml"))
+                    && let Ok(parsed) = toml::from_str::<Manifest>(&raw)
+                {
+                    self.last_errors.insert(parsed.plugin.id, e.to_string());
                 }
                 return Err(e);
             }
@@ -1356,8 +1356,8 @@ async fn handle_crash(mgr: &PluginHostManager, event: ProcessExitEvent) {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_component_id_collision, restart_backoff, should_reset_restart_count,
-        HEALTH_RESET_WINDOW,
+        HEALTH_RESET_WINDOW, find_component_id_collision, restart_backoff,
+        should_reset_restart_count,
     };
     use std::time::Duration;
 
@@ -1403,15 +1403,15 @@ mod tests {
     /// 已被取消或被移除，`is_restart_cancelled` 必须判定为已取消。
     #[test]
     fn is_restart_cancelled_detects_cancelled_or_missing_active_context() {
-        use super::{is_restart_cancelled, PluginHostManager, PluginRestartContext};
+        use super::{PluginHostManager, PluginRestartContext, is_restart_cancelled};
         use crate::host_dispatch::HostCallHandler;
         use hare_plugin_api::PluginMode;
         use hare_plugin_protocol::error::JsonRpcError;
         use hare_plugin_protocol::manifest::{Manifest, PluginSection};
         use parking_lot::RwLock;
         use std::path::PathBuf;
-        use std::sync::atomic::AtomicU32;
         use std::sync::Arc;
+        use std::sync::atomic::AtomicU32;
         use tokio::sync::mpsc;
         use tokio_util::sync::CancellationToken;
 

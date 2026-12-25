@@ -3,13 +3,13 @@
 //! 流程：校验组件与字段存在性 → 拒绝只读与敏感字段 → 合并补丁并调用 `ConfigManager::validate_settings`
 //! 预检 → 通过后发出 `AgentUiAction::RequestActionConfirm`，等待用户点击确认后才由宿主写入配置。
 
-use super::get_settings::mask_sensitive_at;
 use super::AgentTool;
+use super::get_settings::mask_sensitive_at;
+use crate::core::agent::AgentStreamEvent;
 use crate::core::agent::actions::{
-    apply_settings_patch, read_setting_path, AgentActionProposal, AgentSettingChange, AgentUiAction,
+    AgentActionProposal, AgentSettingChange, AgentUiAction, apply_settings_patch, read_setting_path,
 };
 use crate::core::agent::manual::SettingsManual;
-use crate::core::agent::AgentStreamEvent;
 use crate::core::config::ConfigManager;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -132,7 +132,9 @@ impl AgentTool for ProposeUpdateSettingsTool {
                     .iter()
                     .any(|s| s == key || s.starts_with(&ancestor_prefix))
             {
-                return format!("拒绝修改：字段 '{key}' 为敏感字段或包含敏感字段（如密钥/令牌），请由用户直接在设置页手动配置");
+                return format!(
+                    "拒绝修改：字段 '{key}' 为敏感字段或包含敏感字段（如密钥/令牌），请由用户直接在设置页手动配置"
+                );
             }
         }
 
@@ -382,8 +384,8 @@ mod tests {
 
     /// 验证 `model-config` 的密钥脱敏、敏感祖先键写入拦截以及非敏感组件字段修改放行。
     #[tokio::test]
-    async fn propose_update_settings_rejects_sensitive_ancestor_key_and_allows_non_sensitive_nested_key(
-    ) {
+    async fn propose_update_settings_rejects_sensitive_ancestor_key_and_allows_non_sensitive_nested_key()
+     {
         use crate::builtin_plugin::config::help_agent_config::HelpAgentConfigComponent;
         use crate::builtin_plugin::config::model_config::ModelConfigComponent;
         use crate::core::agent::tools::GetSettingsTool;

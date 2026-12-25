@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use hare_plugin_api::config::{
     FieldUiMetadata, SchemaKind, SchemaNode, SettingsContribution, WidgetHint,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// 设置值中的一级路径：对象键或数组下标。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

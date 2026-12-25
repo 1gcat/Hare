@@ -9,7 +9,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -77,10 +77,10 @@ impl InstallationMonitor for LinuxInstallationMonitor {
                 };
                 for p in &paths {
                     let pb = PathBuf::from(p);
-                    if pb.exists() {
-                        if let Err(e) = watcher.watch(&pb, RecursiveMode::Recursive) {
-                            warn!("监控 {p} 失败: {e}");
-                        }
+                    if pb.exists()
+                        && let Err(e) = watcher.watch(&pb, RecursiveMode::Recursive)
+                    {
+                        warn!("监控 {p} 失败: {e}");
                     }
                 }
                 info!("Linux 安装监控已启动");

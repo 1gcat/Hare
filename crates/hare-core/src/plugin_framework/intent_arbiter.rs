@@ -564,10 +564,10 @@ pub fn arbitrate_results(
             for item in top.into_iter().take(top_take) {
                 entries.push(ArbitratedEntry::Dynamic(item.candidate));
             }
-            if first_static_take > 0 {
-                if let Some(first_static) = static_iter.next() {
-                    entries.push(ArbitratedEntry::Static(first_static));
-                }
+            if first_static_take > 0
+                && let Some(first_static) = static_iter.next()
+            {
+                entries.push(ArbitratedEntry::Static(first_static));
             }
             for item in after_strong.into_iter().take(after_strong_take) {
                 entries.push(ArbitratedEntry::Dynamic(item.candidate));
@@ -598,7 +598,7 @@ pub fn arbitrate_results(
 
 #[cfg(test)]
 mod tests {
-    use super::{arbitrate_results, classify_search_confidence, ArbitratedEntry, SearchConfidence};
+    use super::{ArbitratedEntry, SearchConfidence, arbitrate_results, classify_search_confidence};
     use crate::plugin_framework::trigger_feedback::TriggerFeedbackStore;
     use crate::plugin_framework::trigger_matcher::ResolvedTriggerCandidate;
     use hare_plugin_api::services::IconRequest;

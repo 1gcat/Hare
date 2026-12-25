@@ -4,14 +4,14 @@
 //! 仅由 `ConfigManager` 管理并经 `ModelManager` 消费，不直接发起网络探测。
 
 use crate::core::config::setting_builders::SchemaBuilder;
-use crate::core::model::{validate_model_config_settings, ModelConfigSettings, MODEL_CONFIG_ID};
+use crate::core::model::{MODEL_CONFIG_ID, ModelConfigSettings, validate_model_config_settings};
 use crate::plugin_framework::builtin_registry::{ConfigEntry, InventoryContext};
 use async_trait::async_trait;
 use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
 };
 use parking_lot::RwLock;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// 统一模型服务配置组件 —— 管理模型池内的多实例提供商配置清单。
@@ -342,16 +342,18 @@ impl Configurable for ModelConfigComponent {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![SchemaBuilder::array(
-            "providers",
-            t_key!("model-config", "fields.providers.label"),
-            t_key!("model-config", "fields.providers.desc"),
-        )
-        .group(t_key!("model-config", "groups.providers"))
-        .order(0)
-        .object_items(provider_entry_schema())
-        .default(json!([]))
-        .build()]
+        vec![
+            SchemaBuilder::array(
+                "providers",
+                t_key!("model-config", "fields.providers.label"),
+                t_key!("model-config", "fields.providers.desc"),
+            )
+            .group(t_key!("model-config", "groups.providers"))
+            .order(0)
+            .object_items(provider_entry_schema())
+            .default(json!([]))
+            .build(),
+        ]
     }
 
     fn get_settings(&self) -> Value {

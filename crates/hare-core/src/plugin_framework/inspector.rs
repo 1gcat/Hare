@@ -325,10 +325,12 @@ mod tests {
             inspector.invalidate_cache();
             let refreshed = inspector.snapshot(&cm);
             assert_eq!(refreshed.registered_plugins.len(), 2);
-            assert!(refreshed
-                .registered_plugins
-                .iter()
-                .any(|c| c.component_id == "comp.added"));
+            assert!(
+                refreshed
+                    .registered_plugins
+                    .iter()
+                    .any(|c| c.component_id == "comp.added")
+            );
         });
     }
 

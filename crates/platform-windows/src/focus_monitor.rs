@@ -6,10 +6,10 @@ use std::sync::Arc;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-    TranslateMessage, EVENT_SYSTEM_FOREGROUND, GA_ROOT, MSG, WINEVENT_OUTOFCONTEXT,
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
 };
 
 thread_local! {
@@ -65,24 +65,29 @@ impl WindowsFocusMonitor {
 /// 参数：target_window - 目标顶层窗口句柄；callbacks - 回调表。
 /// 返回：无。钩子安装失败时记录告警并退出线程。
 unsafe fn run_focus_hook(target_window: isize, callbacks: Arc<DashMap<String, FocusCallback>>) {
-    let target = GetAncestor(HWND(target_window as *mut c_void), GA_ROOT);
+    // SAFETY: target_window 由调用方提供，GetAncestor/GetForegroundWindow 对无效句柄返回空句柄。
+    let target = unsafe { GetAncestor(HWND(target_window as *mut c_void), GA_ROOT) };
+    let initial_foreground = unsafe { GetForegroundWindow() }.0 as isize;
     HOOK_STATE.with(|slot| {
         *slot.borrow_mut() = Some(FocusHookState {
             target: target.0 as isize,
             callbacks,
-            last_foreground: Cell::new(GetForegroundWindow().0 as isize),
+            last_foreground: Cell::new(initial_foreground),
         });
     });
 
-    let hook = SetWinEventHook(
-        EVENT_SYSTEM_FOREGROUND,
-        EVENT_SYSTEM_FOREGROUND,
-        None,
-        Some(on_foreground_changed),
-        0,
-        0,
-        WINEVENT_OUTOFCONTEXT,
-    );
+    // SAFETY: 注册当前线程的进程外 WinEvent 钩子并在消息循环退出前调用 UnhookWinEvent 释放。
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(on_foreground_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
     if hook.is_invalid() {
         warn!("安装前台窗口事件钩子失败");
         return;
@@ -90,11 +95,14 @@ unsafe fn run_focus_hook(target_window: isize, callbacks: Arc<DashMap<String, Fo
     info!("焦点监控已启动");
 
     let mut msg = MSG::default();
-    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    // SAFETY: 驱动当前线程标准 Win32 消息泵并在退出后摘除钩子。
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = UnhookWinEvent(hook);
     }
-    let _ = UnhookWinEvent(hook);
 }
 
 /// 前台窗口切换回调：目标窗口失去前台时推送 `FocusEvent::Lost`。
@@ -120,10 +128,11 @@ unsafe extern "system" fn on_foreground_changed(
             return (None, false);
         }
 
-        let previous_root = GetAncestor(HWND(previous as *mut c_void), GA_ROOT);
+        // SAFETY: previous 与 state.target 均为 Win32 窗口句柄数值，Win32 API 自行校验有效性。
+        let previous_root = unsafe { GetAncestor(HWND(previous as *mut c_void), GA_ROOT) };
         let lost = state.target != 0
             && previous_root.0 as isize == state.target
-            && !cursor_inside(state.target);
+            && !unsafe { cursor_inside(state.target) };
         (Some(state.callbacks.clone()), lost)
     });
 
@@ -140,7 +149,8 @@ unsafe extern "system" fn on_foreground_changed(
 unsafe fn cursor_inside(target: isize) -> bool {
     let hwnd = HWND(target as *mut c_void);
     let mut rect = RECT::default();
-    if GetClientRect(hwnd, &mut rect).is_err() {
+    // SAFETY: rect/origin/cursor 均为已初始化的栈上 Win32 结构体，hwnd 有效性由 API 返回值判定。
+    if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
         return false;
     }
 
@@ -148,12 +158,12 @@ unsafe fn cursor_inside(target: isize) -> bool {
         x: rect.left,
         y: rect.top,
     };
-    if ClientToScreen(hwnd, &mut origin).0 == 0 {
+    if unsafe { ClientToScreen(hwnd, &mut origin) }.0 == 0 {
         return false;
     }
 
     let mut cursor = POINT::default();
-    if GetCursorPos(&mut cursor).is_err() {
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
         return false;
     }
 

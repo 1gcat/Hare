@@ -3,10 +3,10 @@
 //! 直接消费 `ModelManager::list_models()` 产出的实时模型池，按 `ModelPickerFilter` 过滤并稳定排序，
 //! 为已停用/已删除的失效引用生成保底回显项并输出健康状态（`EmptyPool` / `Unset` / `Valid` / `Unavailable`）。
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::select::SelectItem;
-use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::{div, App, IntoElement, ParentElement as _, SharedString, Styled as _, Window};
+use gpui_kit::{App, IntoElement, ParentElement as _, SharedString, Styled as _, Window, div};
 use hare_core::core::model::format_model_option_label;
 use hare_core::state::app_state::AppState;
 use hare_plugin_api::config::ModelPickerFilter;
@@ -271,7 +271,7 @@ mod tests {
     };
 
     use super::{
-        build_model_picker_items, filter_pool_models, ModelPickerLabels, ModelSelectionHealth,
+        ModelPickerLabels, ModelSelectionHealth, build_model_picker_items, filter_pool_models,
     };
 
     fn chat_model(

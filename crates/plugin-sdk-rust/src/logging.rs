@@ -99,10 +99,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for HostForwardLayer {
 pub(crate) fn parse_env_filter(hare_plugin_log: Option<&str>, rust_log: Option<&str>) -> EnvFilter {
     for candidate in [hare_plugin_log, rust_log].into_iter().flatten() {
         let trimmed = candidate.trim();
-        if !trimmed.is_empty() {
-            if let Ok(filter) = EnvFilter::try_new(trimmed) {
-                return filter;
-            }
+        if !trimmed.is_empty()
+            && let Ok(filter) = EnvFilter::try_new(trimmed)
+        {
+            return filter;
         }
     }
     EnvFilter::new("info")
@@ -119,8 +119,8 @@ pub(crate) fn parse_env_filter(hare_plugin_log: Option<&str>, rust_log: Option<&
 ///
 /// 如果全局 subscriber 已被设置（例如在测试中），`try_init()` 会静默忽略。
 pub fn init_logging() -> mpsc::Receiver<LogEntry> {
-    use tracing_subscriber::prelude::*;
     use tracing_subscriber::Registry;
+    use tracing_subscriber::prelude::*;
 
     let (log_tx, log_rx) = mpsc::channel::<LogEntry>(LOG_CHANNEL_CAPACITY);
     let env_filter = parse_env_filter(

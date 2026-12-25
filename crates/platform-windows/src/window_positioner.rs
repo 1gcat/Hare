@@ -4,7 +4,7 @@ use hare_plugin_api::services::window::{
 };
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
 
@@ -40,13 +40,13 @@ impl WindowPositioner for WindowsWindowPositioner {
 
         // Strategy 1: drag-window mode — use saved position if still valid
         if request.enable_drag_window {
-            if let Some(saved) = request.saved_position {
-                if is_position_valid(&saved, &request.monitors) {
-                    return Ok(saved);
-                }
-                // Saved position is stale (e.g. external monitor disconnected);
-                // fall through to default centering.
+            if let Some(saved) = request.saved_position
+                && is_position_valid(&saved, &request.monitors)
+            {
+                return Ok(saved);
             }
+            // Saved position is stale (e.g. external monitor disconnected);
+            // fall through to default centering.
             return Ok(calculate_centered_position(
                 primary,
                 request.window_width,

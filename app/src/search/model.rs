@@ -2,17 +2,17 @@
 
 use std::sync::Arc;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{Entity, Image, ImageFormat, Subscription};
 use hare_core::core::config::exclusion_settings::ExclusionKind;
 use hare_core::core::session_state::{InputMatch, ResultActionDto};
 use hare_core::plugin_framework::CandidateExcludeOptions;
+use hare_plugin_api::PanelInteraction;
 use hare_plugin_api::keyword_trigger_match;
 use hare_plugin_api::plugin::{ListItem, PluginTriggerRef, ResultAction};
 use hare_plugin_api::services::IconRequest;
-use hare_plugin_api::PanelInteraction;
 use serde_json::Value;
 
 /// 当前会话形态。
@@ -366,7 +366,7 @@ pub fn decode_image_bytes(bytes: Vec<u8>) -> Option<Arc<Image>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_image_bytes, PanelInputMatch};
+    use super::{PanelInputMatch, decode_image_bytes};
     use gpui_kit::ImageFormat;
     use hare_core::core::session_state::InputMatch;
 

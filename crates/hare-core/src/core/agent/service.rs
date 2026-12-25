@@ -5,8 +5,8 @@
 //! 确保 UI 视图层不直接写盘且不持有取消落盘判定规则。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hare_plugin_api::host::PluginHandle;
@@ -14,10 +14,10 @@ use hare_plugin_api::services::model::{ModelChatMessage, ModelService};
 use tokio::sync::{mpsc, watch};
 
 use crate::core::agent::{
-    ask_from_config_stream, AgentAnswer, AgentHistoryStore, AgentPluginSummary, AgentReference,
-    AgentStreamEvent, AskRequest, AssistantConversation, AssistantConversationSummary,
-    AssistantHistoryMessage, AssistantMessageRole, ComponentNavigation, HelpAgentSettings,
-    ManualHit, SettingsManual,
+    AgentAnswer, AgentHistoryStore, AgentPluginSummary, AgentReference, AgentStreamEvent,
+    AskRequest, AssistantConversation, AssistantConversationSummary, AssistantHistoryMessage,
+    AssistantMessageRole, ComponentNavigation, HelpAgentSettings, ManualHit, SettingsManual,
+    ask_from_config_stream,
 };
 use crate::core::config::ConfigManager;
 use crate::core::i18n::I18nManager;
@@ -239,10 +239,11 @@ impl AgentService {
     ) -> AssistantHistorySnapshot {
         let (summaries, total_count) = self.list_summaries_with_total(query);
         let mut resolved_id = active_id.map(str::to_string);
-        if select_latest_if_empty && resolved_id.is_none() {
-            if let Some(first) = summaries.first() {
-                resolved_id = Some(first.id.clone());
-            }
+        if select_latest_if_empty
+            && resolved_id.is_none()
+            && let Some(first) = summaries.first()
+        {
+            resolved_id = Some(first.id.clone());
         }
         let active = resolved_id.as_deref().and_then(|id| self.store.get(id));
         if active.is_none() {
@@ -547,17 +548,17 @@ mod tests {
         ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
     };
     use hare_plugin_api::services::model::ModelStreamChunk;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tokio::sync::Notify;
 
     use super::{
-        persist_terminal_event, should_persist_cancelled_answer, AgentService, AgentTurnRequest,
-        TerminalPersistOutcome,
+        AgentService, AgentTurnRequest, TerminalPersistOutcome, persist_terminal_event,
+        should_persist_cancelled_answer,
     };
-    use crate::core::agent::tests::{test_agent_env, MockAgentModelService, MockRoundBehavior};
+    use crate::core::agent::tests::{MockAgentModelService, MockRoundBehavior, test_agent_env};
     use crate::core::agent::{
         AgentAnswer, AgentHistoryStore, AgentReference, AgentStreamEvent, AssistantMessageRole,
-        HelpAgentSettings, HELP_AGENT_CONFIG_ID,
+        HELP_AGENT_CONFIG_ID, HelpAgentSettings,
     };
     use crate::core::config::setting_builders::SchemaBuilder;
 
@@ -574,9 +575,11 @@ mod tests {
         }
 
         fn setting_schema(&self) -> Vec<SettingDefinition> {
-            vec![SchemaBuilder::select("model_id", "Model", "")
-                .default("")
-                .build()]
+            vec![
+                SchemaBuilder::select("model_id", "Model", "")
+                    .default("")
+                    .build(),
+            ]
         }
 
         fn get_settings(&self) -> Value {
@@ -808,10 +811,12 @@ mod tests {
             .await
             .expect("追加第一答失败")
             .expect("会话应存在");
-        assert!(service
-            .rename_conversation(&id1, "自定义会话")
-            .await
-            .unwrap());
+        assert!(
+            service
+                .rename_conversation(&id1, "自定义会话")
+                .await
+                .unwrap()
+        );
         assert_eq!(
             service.toggle_pin_conversation(&id1).await.unwrap(),
             Some(true)
@@ -888,13 +893,13 @@ mod tests {
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
-            if let Some(conv) = AgentHistoryStore::open(history_path.clone()).get(&conv_id) {
-                if conv.messages.len() == 2 {
-                    assert_eq!(conv.messages[1].content, "后台完成落盘");
-                    assert!(!conv.messages[1].stopped);
-                    assert!(!conv.messages[1].is_error);
-                    break;
-                }
+            if let Some(conv) = AgentHistoryStore::open(history_path.clone()).get(&conv_id)
+                && conv.messages.len() == 2
+            {
+                assert_eq!(conv.messages[1].content, "后台完成落盘");
+                assert!(!conv.messages[1].stopped);
+                assert!(!conv.messages[1].is_error);
+                break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,

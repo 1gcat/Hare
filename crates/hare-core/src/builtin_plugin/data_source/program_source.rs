@@ -5,8 +5,8 @@ use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, PrimitiveType, SettingDefinition,
 };
 use hare_plugin_api::host::PluginHandle;
-use hare_plugin_api::services::path::path_resolver::KnownPath;
 use hare_plugin_api::services::IconRequest;
+use hare_plugin_api::services::path::path_resolver::KnownPath;
 use hare_plugin_api::{CachedCandidateData, DataSource, ExecutionTarget, SearchCandidate};
 use parking_lot::RwLock;
 use regex::RegexSet;
@@ -324,129 +324,131 @@ impl Configurable for ProgramSource {
                 "C:\\Users\\Public\\Desktop".to_string()
             });
 
-        vec![SchemaBuilder::array(
-            "directories",
-            t_key!("program-source", "fields.directories.label"),
-            t_key!("program-source", "fields.directories.desc"),
-        )
-        .note(t_key!("program-source", "fields.directories.note"))
-        .group(t_key!("program-source", "groups.directoryScan"))
-        .order(1)
-        .object_items(vec![
-            SchemaBuilder::path(
-                "root_path",
-                t_key!("program-source", "fields.root_path.label"),
-                t_key!("program-source", "fields.root_path.desc"),
-            )
-            .note(t_key!("program-source", "fields.root_path.note"))
-            .directory()
-            .default("")
-            .build_field(),
-            SchemaBuilder::integer(
-                "max_depth",
-                t_key!("program-source", "fields.max_depth.label"),
-                t_key!("program-source", "fields.max_depth.desc"),
-            )
-            .note(t_key!("program-source", "fields.max_depth.note"))
-            .default(3.0)
-            .min(1.0)
-            .max(10.0)
-            .step(1.0)
-            .build_field(),
+        vec![
             SchemaBuilder::array(
-                "pattern",
-                t_key!("program-source", "fields.pattern.label"),
-                t_key!("program-source", "fields.pattern.desc"),
+                "directories",
+                t_key!("program-source", "fields.directories.label"),
+                t_key!("program-source", "fields.directories.desc"),
             )
-            .note(t_key!("program-source", "fields.pattern.note"))
-            .primitive_item(PrimitiveType::Text)
-            .tags_ui()
+            .note(t_key!("program-source", "fields.directories.note"))
+            .group(t_key!("program-source", "groups.directoryScan"))
+            .order(1)
+            .object_items(vec![
+                SchemaBuilder::path(
+                    "root_path",
+                    t_key!("program-source", "fields.root_path.label"),
+                    t_key!("program-source", "fields.root_path.desc"),
+                )
+                .note(t_key!("program-source", "fields.root_path.note"))
+                .directory()
+                .default("")
+                .build_field(),
+                SchemaBuilder::integer(
+                    "max_depth",
+                    t_key!("program-source", "fields.max_depth.label"),
+                    t_key!("program-source", "fields.max_depth.desc"),
+                )
+                .note(t_key!("program-source", "fields.max_depth.note"))
+                .default(3.0)
+                .min(1.0)
+                .max(10.0)
+                .step(1.0)
+                .build_field(),
+                SchemaBuilder::array(
+                    "pattern",
+                    t_key!("program-source", "fields.pattern.label"),
+                    t_key!("program-source", "fields.pattern.desc"),
+                )
+                .note(t_key!("program-source", "fields.pattern.note"))
+                .primitive_item(PrimitiveType::Text)
+                .tags_ui()
+                .min_items(0)
+                .default(serde_json::json!(["*.exe", "*.lnk", "*.url"]))
+                .build_field(),
+                SchemaBuilder::select(
+                    "pattern_type",
+                    t_key!("program-source", "fields.pattern_type.label"),
+                    t_key!("program-source", "fields.pattern_type.desc"),
+                )
+                .note(t_key!("program-source", "fields.pattern_type.note"))
+                .options(&["Wildcard", "Regex"])
+                .default("Wildcard")
+                .build_field(),
+                SchemaBuilder::array(
+                    "excluded_keywords",
+                    t_key!("program-source", "fields.excluded_keywords.label"),
+                    t_key!("program-source", "fields.excluded_keywords.desc"),
+                )
+                .note(t_key!("program-source", "fields.excluded_keywords.note"))
+                .primitive_item(PrimitiveType::Text)
+                .tags_ui()
+                .min_items(0)
+                .default(serde_json::json!(["uninstall", "帮助", "help", "卸载"]))
+                .build_field(),
+                SchemaBuilder::array(
+                    "forbidden_paths",
+                    t_key!("program-source", "fields.forbidden_paths.label"),
+                    t_key!("program-source", "fields.forbidden_paths.desc"),
+                )
+                .note(t_key!("program-source", "fields.forbidden_paths.note"))
+                .primitive_item(PrimitiveType::Text)
+                .tags_ui()
+                .min_items(0)
+                .default(serde_json::json!([]))
+                .build_field(),
+                SchemaBuilder::select(
+                    "symlink_mode",
+                    t_key!("program-source", "fields.symlink_mode.label"),
+                    t_key!("program-source", "fields.symlink_mode.desc"),
+                )
+                .note(t_key!("program-source", "fields.symlink_mode.note"))
+                .options(&["ExplicitOnly", "Auto"])
+                .default("ExplicitOnly")
+                .build_field(),
+            ])
             .min_items(0)
-            .default(serde_json::json!(["*.exe", "*.lnk", "*.url"]))
-            .build_field(),
-            SchemaBuilder::select(
-                "pattern_type",
-                t_key!("program-source", "fields.pattern_type.label"),
-                t_key!("program-source", "fields.pattern_type.desc"),
-            )
-            .note(t_key!("program-source", "fields.pattern_type.note"))
-            .options(&["Wildcard", "Regex"])
-            .default("Wildcard")
-            .build_field(),
-            SchemaBuilder::array(
-                "excluded_keywords",
-                t_key!("program-source", "fields.excluded_keywords.label"),
-                t_key!("program-source", "fields.excluded_keywords.desc"),
-            )
-            .note(t_key!("program-source", "fields.excluded_keywords.note"))
-            .primitive_item(PrimitiveType::Text)
-            .tags_ui()
-            .min_items(0)
-            .default(serde_json::json!(["uninstall", "帮助", "help", "卸载"]))
-            .build_field(),
-            SchemaBuilder::array(
-                "forbidden_paths",
-                t_key!("program-source", "fields.forbidden_paths.label"),
-                t_key!("program-source", "fields.forbidden_paths.desc"),
-            )
-            .note(t_key!("program-source", "fields.forbidden_paths.note"))
-            .primitive_item(PrimitiveType::Text)
-            .tags_ui()
-            .min_items(0)
-            .default(serde_json::json!([]))
-            .build_field(),
-            SchemaBuilder::select(
-                "symlink_mode",
-                t_key!("program-source", "fields.symlink_mode.label"),
-                t_key!("program-source", "fields.symlink_mode.desc"),
-            )
-            .note(t_key!("program-source", "fields.symlink_mode.note"))
-            .options(&["ExplicitOnly", "Auto"])
-            .default("ExplicitOnly")
-            .build_field(),
-        ])
-        .min_items(0)
-        .master_detail_ui()
-        .drop_item("root_path", Some("pattern"))
-        .default(serde_json::json!([
-            {
-                "root_path": common_start_menu,
-                "max_depth": 5,
-                "pattern": ["*.exe", "*.lnk", "*.url"],
-                "pattern_type": "Wildcard",
-                "excluded_keywords": ["uninstall", "帮助", "help", "卸载", "hare-core"],
-                "forbidden_paths": [],
-                "symlink_mode": "ExplicitOnly"
-            },
-            {
-                "root_path": user_start_menu,
-                "max_depth": 5,
-                "pattern": ["*.exe", "*.lnk", "*.url"],
-                "pattern_type": "Wildcard",
-                "excluded_keywords": ["uninstall", "帮助", "help", "卸载", "hare-core"],
-                "forbidden_paths": [],
-                "symlink_mode": "ExplicitOnly"
-            },
-            {
-                "root_path": user_desktop,
-                "max_depth": 3,
-                "pattern": ["*.exe", "*.lnk", "*.url"],
-                "pattern_type": "Wildcard",
-                "excluded_keywords": ["uninstall", "帮助", "help", "卸载", "hare-core"],
-                "forbidden_paths": [],
-                "symlink_mode": "ExplicitOnly"
-            },
-            {
-                "root_path": common_desktop,
-                "max_depth": 3,
-                "pattern": ["*.exe", "*.lnk", "*.url"],
-                "pattern_type": "Wildcard",
-                "excluded_keywords": ["uninstall", "帮助", "help", "卸载", "hare-core"],
-                "forbidden_paths": [],
-                "symlink_mode": "ExplicitOnly"
-            }
-        ]))
-        .build()]
+            .master_detail_ui()
+            .drop_item("root_path", Some("pattern"))
+            .default(serde_json::json!([
+                {
+                    "root_path": common_start_menu,
+                    "max_depth": 5,
+                    "pattern": ["*.exe", "*.lnk", "*.url"],
+                    "pattern_type": "Wildcard",
+                    "excluded_keywords": ["uninstall", "帮助", "help", "卸载", "hare-core"],
+                    "forbidden_paths": [],
+                    "symlink_mode": "ExplicitOnly"
+                },
+                {
+                    "root_path": user_start_menu,
+                    "max_depth": 5,
+                    "pattern": ["*.exe", "*.lnk", "*.url"],
+                    "pattern_type": "Wildcard",
+                    "excluded_keywords": ["uninstall", "帮助", "help", "卸载", "hare-core"],
+                    "forbidden_paths": [],
+                    "symlink_mode": "ExplicitOnly"
+                },
+                {
+                    "root_path": user_desktop,
+                    "max_depth": 3,
+                    "pattern": ["*.exe", "*.lnk", "*.url"],
+                    "pattern_type": "Wildcard",
+                    "excluded_keywords": ["uninstall", "帮助", "help", "卸载", "hare-core"],
+                    "forbidden_paths": [],
+                    "symlink_mode": "ExplicitOnly"
+                },
+                {
+                    "root_path": common_desktop,
+                    "max_depth": 3,
+                    "pattern": ["*.exe", "*.lnk", "*.url"],
+                    "pattern_type": "Wildcard",
+                    "excluded_keywords": ["uninstall", "帮助", "help", "卸载", "hare-core"],
+                    "forbidden_paths": [],
+                    "symlink_mode": "ExplicitOnly"
+                }
+            ]))
+            .build(),
+        ]
     }
 
     fn get_settings(&self) -> serde_json::Value {

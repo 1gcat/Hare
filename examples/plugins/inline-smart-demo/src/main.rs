@@ -9,7 +9,7 @@ use hare_plugin_api::{
     Plugin, PluginContext, PluginError, PluginHandle, Query, QueryResponse, ResultAction,
     TriggerAction, TriggerActionBehavior,
 };
-use hare_plugin_sdk_rust::{host, HostError, PluginApp};
+use hare_plugin_sdk_rust::{HostError, PluginApp, host};
 use serde_json::Value;
 
 const PLUGIN_ID: &str = "com.example.inline-smart-demo";
@@ -268,7 +268,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hare_plugin_sdk_rust::{with_host, MockHostProxy};
+    use hare_plugin_sdk_rust::{MockHostProxy, with_host};
 
     #[tokio::test]
     async fn match_candidate_handles_hex_color_and_rejects_invalid() {

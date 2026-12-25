@@ -1,5 +1,5 @@
-use axum::extract::{Path, Query, State};
 use axum::Json;
+use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -67,7 +67,7 @@ pub async fn handle_get_logs(
 mod tests {
     use super::*;
     use crate::plugin_framework::plugin_manager::PluginManager;
-    use axum::{routing::get, Router};
+    use axum::{Router, routing::get};
     use std::collections::HashSet;
     use tokio::net::TcpListener;
 

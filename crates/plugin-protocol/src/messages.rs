@@ -1,5 +1,6 @@
 use hare_plugin_api::config::ComponentType;
 use hare_plugin_api::host::{OpenTarget, PluginSdkConfig};
+use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::services::focus_monitor::FocusEvent;
 use hare_plugin_api::services::hotkey::types::{HotkeyEvent, HotkeyEventFilter};
 use hare_plugin_api::services::installation_monitor::types::InstallationEvent;
@@ -7,7 +8,6 @@ use hare_plugin_api::services::model::{ModelChatRequest, ModelStreamChunk};
 use hare_plugin_api::services::parameter::types::ParameterSnapshot;
 use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::services::shell::CommandRunMode;
-use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::{
     CandidateId, CandidateIndexEntry, CandidateMatchRequest, ExecutionContext, KeywordInputSource,
     PluginContext, Query, ScoredCandidate, SearchCandidate, TargetType,

@@ -67,10 +67,7 @@ const PROFILES: &[EmbeddingModelProfile] = &[
                 SemanticTask::Clustering,
                 "Instruct: Given a text, determine the cluster it belongs to\nQuery:{0}",
             ),
-            (
-                SemanticTask::PlainText,
-                "{0}",
-            ),
+            (SemanticTask::PlainText, "{0}"),
         ],
     },
     EmbeddingModelProfile {

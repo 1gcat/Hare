@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{Notify, mpsc};
 
 use hare_plugin_host::client::{IncomingRequest, JsonRpcClient};
 use hare_plugin_host::host_dispatch::HostCallHandler;
@@ -13,7 +13,7 @@ use hare_plugin_host::transport::codec::read_frame;
 use hare_plugin_protocol::codec::encode_frame;
 use hare_plugin_protocol::jsonrpc::{Message, Request, RequestId, Response};
 use hare_plugin_protocol::methods::host;
-use hare_plugin_protocol::{codes, to_raw, JsonRpcError, RawValue};
+use hare_plugin_protocol::{JsonRpcError, RawValue, codes, to_raw};
 
 /// 测试用 HostCallHandler：模拟慢 `host/model.chat`（2s）与即时 `host/log` / `host/i18n.get_locale`。
 struct SlowAndFastHostHandler {
@@ -174,12 +174,11 @@ async fn host_concurrent_dispatch_does_not_block_other_host_calls_during_slow_ca
                 }
             }
             Message::Response(resp) => {
-                if let Some(err) = resp.error {
-                    if err.code == codes::INTERNAL_ERROR
-                        && err.message.contains("host call queue full")
-                    {
-                        overflow_errors += 1;
-                    }
+                if let Some(err) = resp.error
+                    && err.code == codes::INTERNAL_ERROR
+                    && err.message.contains("host call queue full")
+                {
+                    overflow_errors += 1;
                 }
                 if got_ping && overflow_errors > 0 {
                     break;

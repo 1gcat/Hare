@@ -116,10 +116,9 @@ impl StorageService for LocalStorageService {
                 .await
                 .map(|t| t.is_file())
                 .unwrap_or(false)
+                && let Some(name) = entry.file_name().to_str()
             {
-                if let Some(name) = entry.file_name().to_str() {
-                    files.push(name.to_string());
-                }
+                files.push(name.to_string());
             }
         }
         debug!("本地列表完成: {} ({})", prefix, files.len());

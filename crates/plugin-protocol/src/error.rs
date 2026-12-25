@@ -26,7 +26,9 @@ pub enum ProtocolError {
     #[error("transport closed")]
     TransportClosed,
 
-    #[error("protocol version incompatible: plugin {plugin} declares {got}, host expects {expected} (major version must match)")]
+    #[error(
+        "protocol version incompatible: plugin {plugin} declares {got}, host expects {expected} (major version must match)"
+    )]
     ProtocolVersionIncompatible {
         plugin: String,
         expected: String,

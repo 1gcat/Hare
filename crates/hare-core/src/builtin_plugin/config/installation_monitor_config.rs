@@ -176,12 +176,11 @@ impl Configurable for InstallationMonitorConfigComponent {
         if let Some(debounce) = settings
             .get("monitor_debounce_secs")
             .and_then(|v| v.as_f64())
+            && !(1.0..=60.0).contains(&debounce)
         {
-            if !(1.0..=60.0).contains(&debounce) {
-                return Err(ConfigError::ValidationFailed(
-                    "去抖等待时间必须在 1-60 秒之间".to_string(),
-                ));
-            }
+            return Err(ConfigError::ValidationFailed(
+                "去抖等待时间必须在 1-60 秒之间".to_string(),
+            ));
         }
         Ok(())
     }
@@ -208,11 +207,11 @@ impl Configurable for InstallationMonitorConfigComponent {
 
             if enabled {
                 // 路径/去抖变更后重启 watcher 使配置生效（stop 幂等，未运行则直接启动）
-                if host_api.is_installation_monitor_running() {
-                    if let Err(e) = host_api.stop_installation_monitor().await {
-                        warn!("停止安装监控失败: {}", e);
-                        return;
-                    }
+                if host_api.is_installation_monitor_running()
+                    && let Err(e) = host_api.stop_installation_monitor().await
+                {
+                    warn!("停止安装监控失败: {}", e);
+                    return;
                 }
                 match host_api.start_installation_monitor().await {
                     Ok(()) => info!(

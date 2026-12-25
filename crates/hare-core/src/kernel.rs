@@ -5,16 +5,16 @@
 //! - `init` — 创建 HostApi、ConfigManager、PluginManager 并编排初始化顺序
 
 use crate::builtin_plugin::config::auto_refresh_config::AutoRefreshSettings;
+use hare_plugin_api::PluginContext;
 use hare_plugin_api::host::PluginSdkConfig;
 use hare_plugin_api::platform::PlatformServices;
+use hare_plugin_api::services::AppResourceService;
 use hare_plugin_api::services::hotkey::types::HotkeyEventFilter;
-use hare_plugin_api::services::parameter::types::ParameterSnapshot;
 use hare_plugin_api::services::parameter::DefaultParameterResolver;
+use hare_plugin_api::services::parameter::types::ParameterSnapshot;
 use hare_plugin_api::services::storage::local_storage::LocalStorageService;
 use hare_plugin_api::services::storage::storage_service::StorageService;
 use hare_plugin_api::services::timer::TokioTimerManager;
-use hare_plugin_api::services::AppResourceService;
-use hare_plugin_api::PluginContext;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,12 +23,12 @@ use tracing::{debug, info, warn};
 use crate::cli_server::server::apply_enabled as apply_cli_server_enabled;
 use crate::core::agent::AgentHistoryStore;
 use crate::core::app_command;
-use crate::core::config::bias_settings::{bias_settings_to_rules, BiasSettings};
+use crate::core::config::bias_settings::{BiasSettings, bias_settings_to_rules};
 use crate::core::config::event::create_plugin_event_bus;
 use crate::core::config::{
-    settings_to_hotkey_config, AppearanceSettings, ConfigEvent, ConfigManager, GeneralSettings,
-    HotkeySettings, SmartTriggerSettings, APPEARANCE_CONFIG_ID, GENERAL_CONFIG_ID,
-    HOTKEY_CONFIG_ID, SMART_TRIGGER_CONFIG_ID,
+    APPEARANCE_CONFIG_ID, AppearanceSettings, ConfigEvent, ConfigManager, GENERAL_CONFIG_ID,
+    GeneralSettings, HOTKEY_CONFIG_ID, HotkeySettings, SMART_TRIGGER_CONFIG_ID,
+    SmartTriggerSettings, settings_to_hotkey_config,
 };
 use crate::core::i18n::I18nManager;
 use crate::plugin_framework::inspector::Inspector;
@@ -37,7 +37,7 @@ use crate::plugin_framework::plugin_wake_executor::PluginWakeExecutor;
 use crate::runtime;
 use crate::sdk::HostApi;
 use crate::state::app_state::AppState;
-use crate::updater::{handle_check_for_updates_command, CheckTrigger};
+use crate::updater::{CheckTrigger, handle_check_for_updates_command};
 use crate::utils::trace_id::generate_trace_id;
 use crate::window::{
     prepare_window_position, save_window_position_if_drag, save_window_position_value_if_drag,
@@ -534,20 +534,15 @@ pub(crate) async fn init_plugin_system(
                         component_type,
                         enabled: false,
                     } = &event
+                        && *component_type != hare_plugin_api::config::ComponentType::SearchEngine
+                        && let Some(pm) = state_for_events.try_get_plugin_manager()
                     {
-                        if *component_type != hare_plugin_api::config::ComponentType::SearchEngine {
-                            if let Some(pm) = state_for_events.try_get_plugin_manager() {
-                                let component_id = component_id.clone();
-                                let host_for_stop = host_for_events.clone();
-                                runtime::spawn(async move {
-                                    pm.stop_if_all_components_disabled(
-                                        &component_id,
-                                        host_for_stop,
-                                    )
-                                    .await;
-                                });
-                            }
-                        }
+                        let component_id = component_id.clone();
+                        let host_for_stop = host_for_events.clone();
+                        runtime::spawn(async move {
+                            pm.stop_if_all_components_disabled(&component_id, host_for_stop)
+                                .await;
+                        });
                     }
                     // 将 SettingsChanged 事件桥接到宿主窗口层，实现跨窗口同步。
                     // 注：Registered/Unregistered 仅启动时触发（前端窗口未创建），

@@ -15,8 +15,8 @@ const SCHEME: &str = "hare";
 pub fn register_protocol(exe: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        use winreg::enums::HKEY_CURRENT_USER;
         use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
         let classes = RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(format!("Software\\Classes\\{SCHEME}"))?;
         let (key, _) = classes;

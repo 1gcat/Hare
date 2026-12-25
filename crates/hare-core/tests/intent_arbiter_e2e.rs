@@ -11,8 +11,8 @@ use hare_core::builtin_plugin::search_engine::launchy_search_model::LaunchySearc
 use hare_core::builtin_plugin::search_engine::skim_search_model::SkimSearchModel;
 use hare_core::builtin_plugin::search_engine::standard_search_model::StandardSearchModel;
 use hare_core::plugin_framework::{
-    arbitrate_results, ArbitratedEntry, CandidatePipeline, ResolvedTriggerCandidate,
-    SearchConfidence, SearchPipeline, TriggerFeedbackStore,
+    ArbitratedEntry, CandidatePipeline, ResolvedTriggerCandidate, SearchConfidence, SearchPipeline,
+    TriggerFeedbackStore, arbitrate_results,
 };
 use hare_core::utils::collapse_repeated_spaces;
 use hare_plugin_api::config::{ComponentCore, Configurable, SettingDefinition};
@@ -541,13 +541,13 @@ async fn three_engines_place_fallback_after_leading_relevant_hits() {
             }
         }
         // 当引擎本身将 Hare Docs 排在 ShareX 之前（如 Launchy / Skim）时，弱子串 ShareX 也排在 translator 之后
-        if let Some(sharex_pos) = hare_labels.iter().position(|l| l == "ShareX") {
-            if hare_docs_pos < sharex_pos {
-                assert!(
-                    sharex_pos > translator_pos,
-                    "[{engine_name}] 尾部弱子串 ShareX 应排在 translator 之后: {hare_labels:?}"
-                );
-            }
+        if let Some(sharex_pos) = hare_labels.iter().position(|l| l == "ShareX")
+            && hare_docs_pos < sharex_pos
+        {
+            assert!(
+                sharex_pos > translator_pos,
+                "[{engine_name}] 尾部弱子串 ShareX 应排在 translator 之后: {hare_labels:?}"
+            );
         }
 
         // 2. "studio code"（非粘贴）：Visual Studio Code（Weak）居第 1 位，translator 紧随居第 2 位（不沉底）

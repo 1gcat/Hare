@@ -592,12 +592,12 @@ fn value_hint(node: &SchemaNode, i18n: &I18nManager, lang: &str) -> String {
             parts.push(format!("对象（{} 个子字段）", properties.len()));
         }
     }
-    if let Some(default) = &node.default {
-        if !default.is_null() {
-            let rendered = default.to_string();
-            let shown: String = rendered.chars().take(40).collect();
-            parts.push(format!("默认 {shown}"));
-        }
+    if let Some(default) = &node.default
+        && !default.is_null()
+    {
+        let rendered = default.to_string();
+        let shown: String = rendered.chars().take(40).collect();
+        parts.push(format!("默认 {shown}"));
     }
     parts.join("，")
 }

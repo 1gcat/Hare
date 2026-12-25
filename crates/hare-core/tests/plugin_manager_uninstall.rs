@@ -5,14 +5,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use hare_core::builtin_plugin::config::smart_trigger_config::SmartTriggerConfigComponent;
-use hare_core::core::config::event::{create_plugin_event_bus, PluginEventSender};
+use hare_core::core::config::event::{PluginEventSender, create_plugin_event_bus};
 use hare_core::core::config::store::ConfigStore;
-use hare_core::core::config::{ConfigManager, SmartTriggerSettings, SMART_TRIGGER_CONFIG_ID};
+use hare_core::core::config::{ConfigManager, SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
 use hare_core::core::host::{Host, NoopHost};
 use hare_core::core::i18n::I18nManager;
 use hare_core::plugin_framework::plugin_manager::PluginManager;
 use hare_core::plugin_framework::trigger_feedback::TriggerFeedbackStore;
 use hare_core::sdk::HostApi;
+use hare_plugin_api::HostApiError;
 use hare_plugin_api::mock::helpers::mock_platform_services;
 use hare_plugin_api::mock::{StubModelService, StubParameterResolver};
 use hare_plugin_api::services::path::{KnownPath, PathResolver};
@@ -20,7 +21,6 @@ use hare_plugin_api::services::resource::AppResourceService;
 use hare_plugin_api::services::storage::local_storage::LocalStorageService;
 use hare_plugin_api::services::theme::{Theme, ThemeProvider};
 use hare_plugin_api::services::timer::TokioTimerManager;
-use hare_plugin_api::HostApiError;
 use tokio::task::JoinHandle;
 
 /// 测试用最小合法清单（[plugin] 必填字段 + components.provides）。

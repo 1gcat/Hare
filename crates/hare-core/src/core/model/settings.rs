@@ -463,29 +463,29 @@ pub fn validate_model_config_settings(settings: &ModelConfigSettings) -> Result<
 
             match entry {
                 ModelEntryConfig::Chat { config, .. } => {
-                    if let Some(temperature) = config.temperature {
-                        if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
-                            return Err(format!(
-                                "模型 `{}/{model_name}` 的 temperature ({temperature}) 必须在 0.0..=2.0 范围内",
-                                provider.id
-                            ));
-                        }
+                    if let Some(temperature) = config.temperature
+                        && (!temperature.is_finite() || !(0.0..=2.0).contains(&temperature))
+                    {
+                        return Err(format!(
+                            "模型 `{}/{model_name}` 的 temperature ({temperature}) 必须在 0.0..=2.0 范围内",
+                            provider.id
+                        ));
                     }
-                    if let Some(max_tokens) = config.max_tokens {
-                        if max_tokens == 0 {
-                            return Err(format!(
-                                "模型 `{}/{model_name}` 的 max_tokens 必须大于 0",
-                                provider.id
-                            ));
-                        }
+                    if let Some(max_tokens) = config.max_tokens
+                        && max_tokens == 0
+                    {
+                        return Err(format!(
+                            "模型 `{}/{model_name}` 的 max_tokens 必须大于 0",
+                            provider.id
+                        ));
                     }
-                    if let Some(top_p) = config.top_p {
-                        if !top_p.is_finite() || !(0.0..=1.0).contains(&top_p) {
-                            return Err(format!(
-                                "模型 `{}/{model_name}` 的 top_p ({top_p}) 必须在 0.0..=1.0 范围内",
-                                provider.id
-                            ));
-                        }
+                    if let Some(top_p) = config.top_p
+                        && (!top_p.is_finite() || !(0.0..=1.0).contains(&top_p))
+                    {
+                        return Err(format!(
+                            "模型 `{}/{model_name}` 的 top_p ({top_p}) 必须在 0.0..=1.0 范围内",
+                            provider.id
+                        ));
                     }
                     if !matches!(
                         config.reasoning_effort.as_str(),
@@ -622,75 +622,89 @@ mod tests {
         assert!(validate_model_config_settings(&ModelConfigSettings::default()).is_ok());
 
         // 非法 provider id：含 `/` 与空串
-        assert!(validate_model_config_settings(&ModelConfigSettings {
-            providers: vec![provider_with("a/b", vec![])],
-        })
-        .is_err());
-        assert!(validate_model_config_settings(&ModelConfigSettings {
-            providers: vec![provider_with("", vec![])],
-        })
-        .is_err());
+        assert!(
+            validate_model_config_settings(&ModelConfigSettings {
+                providers: vec![provider_with("a/b", vec![])],
+            })
+            .is_err()
+        );
+        assert!(
+            validate_model_config_settings(&ModelConfigSettings {
+                providers: vec![provider_with("", vec![])],
+            })
+            .is_err()
+        );
 
         // 重复 provider id
-        assert!(validate_model_config_settings(&ModelConfigSettings {
-            providers: vec![
-                provider_with("deepseek", vec![]),
-                provider_with("deepseek", vec![]),
-            ],
-        })
-        .is_err());
+        assert!(
+            validate_model_config_settings(&ModelConfigSettings {
+                providers: vec![
+                    provider_with("deepseek", vec![]),
+                    provider_with("deepseek", vec![]),
+                ],
+            })
+            .is_err()
+        );
 
         // 空模型名
-        assert!(validate_model_config_settings(&ModelConfigSettings {
-            providers: vec![provider_with("deepseek", vec![ModelEntryConfig::chat("")])],
-        })
-        .is_err());
+        assert!(
+            validate_model_config_settings(&ModelConfigSettings {
+                providers: vec![provider_with("deepseek", vec![ModelEntryConfig::chat("")])],
+            })
+            .is_err()
+        );
 
         // 同一提供方内模型重名
-        assert!(validate_model_config_settings(&ModelConfigSettings {
-            providers: vec![provider_with(
-                "deepseek",
-                vec![
-                    ModelEntryConfig::chat("deepseek-chat"),
-                    ModelEntryConfig::chat("deepseek-chat"),
-                ],
-            )],
-        })
-        .is_err());
+        assert!(
+            validate_model_config_settings(&ModelConfigSettings {
+                providers: vec![provider_with(
+                    "deepseek",
+                    vec![
+                        ModelEntryConfig::chat("deepseek-chat"),
+                        ModelEntryConfig::chat("deepseek-chat"),
+                    ],
+                )],
+            })
+            .is_err()
+        );
 
         // temperature 越界 (2.5 > 2.0)
-        assert!(validate_model_config_settings(&ModelConfigSettings {
-            providers: vec![provider_with(
-                "deepseek",
-                vec![ModelEntryConfig::Chat {
-                    name: "deepseek-chat".to_string(),
-                    display_name: String::new(),
-                    enabled: true,
-                    config: ChatModelConfig {
-                        temperature: Some(2.5),
-                        ..Default::default()
-                    },
-                }],
-            )],
-        })
-        .is_err());
+        assert!(
+            validate_model_config_settings(&ModelConfigSettings {
+                providers: vec![provider_with(
+                    "deepseek",
+                    vec![ModelEntryConfig::Chat {
+                        name: "deepseek-chat".to_string(),
+                        display_name: String::new(),
+                        enabled: true,
+                        config: ChatModelConfig {
+                            temperature: Some(2.5),
+                            ..Default::default()
+                        },
+                    }],
+                )],
+            })
+            .is_err()
+        );
 
         // dimensions 为 Some(0) 非法
-        assert!(validate_model_config_settings(&ModelConfigSettings {
-            providers: vec![provider_with(
-                "ollama",
-                vec![ModelEntryConfig::Embedding {
-                    name: "bge-m3".to_string(),
-                    display_name: String::new(),
-                    enabled: true,
-                    config: EmbeddingModelConfig {
-                        dimensions: Some(0),
-                        ..Default::default()
-                    },
-                }],
-            )],
-        })
-        .is_err());
+        assert!(
+            validate_model_config_settings(&ModelConfigSettings {
+                providers: vec![provider_with(
+                    "ollama",
+                    vec![ModelEntryConfig::Embedding {
+                        name: "bge-m3".to_string(),
+                        display_name: String::new(),
+                        enabled: true,
+                        config: EmbeddingModelConfig {
+                            dimensions: Some(0),
+                            ..Default::default()
+                        },
+                    }],
+                )],
+            })
+            .is_err()
+        );
     }
 
     #[test]

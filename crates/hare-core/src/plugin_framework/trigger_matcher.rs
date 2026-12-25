@@ -800,8 +800,8 @@ pub(crate) async fn resolve_trigger_candidates(
 mod tests {
     use super::super::circuit_breaker::TriggerCircuitBreaker;
     use super::{
-        compile_plugin_rules, resolve_trigger_candidates, TriggerMatchInput,
-        TRIGGER_REFINE_DEADLINE,
+        TRIGGER_REFINE_DEADLINE, TriggerMatchInput, compile_plugin_rules,
+        resolve_trigger_candidates,
     };
     use async_trait::async_trait;
     use hare_plugin_api::config::{ComponentCore, ComponentType, Configurable, SettingDefinition};
@@ -1152,9 +1152,11 @@ mod tests {
         let oversized_multiline = format!("你好\r\n{}", "你".repeat(2045));
         assert!(over_only.first_match(&oversized_multiline).is_none());
 
-        assert!(url_regex
-            .first_match("https://example.com\r\nsecond line")
-            .is_none());
+        assert!(
+            url_regex
+                .first_match("https://example.com\r\nsecond line")
+                .is_none()
+        );
         assert_eq!(
             over_only
                 .first_match("你好\r\n世界")

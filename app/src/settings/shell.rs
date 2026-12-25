@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui_kit::base::{GlobalState, StyledExt as _};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{
     AnyInputState, Escape, Input, InputEvent, InputState, TextareaState,
@@ -14,15 +15,14 @@ use gpui_kit::component::input::{
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, TitleBar,
+    ActiveTheme as _, Icon, IconName, Sizable as _, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle,
     Focusable as _, InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Task, Window,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
 };
 use hare_core::core::agent::{AgentReference, HELP_AGENT_CONFIG_ID};
 use hare_core::core::config::appearance_settings::{
@@ -48,8 +48,8 @@ use super::about::AboutPage;
 use super::assistant::AssistantPage;
 use super::debug::DebugPage;
 use super::form::{
-    pipeline_type_key, sort_category_components, sync_window_position_in_buffers, value_text,
-    ComponentForm, PluginComponentScope,
+    ComponentForm, PluginComponentScope, pipeline_type_key, sort_category_components,
+    sync_window_position_in_buffers, value_text,
 };
 use super::models::ModelsPage;
 use super::plugins::PluginsPage;
@@ -507,21 +507,19 @@ impl SettingsShell {
         );
         view.subscriptions.push(filter_subscription);
 
-        if !open_about {
-            if let Some(component_id) = selected_component {
-                let category = view.category_for_component(&component_id);
-                view.form.selected_component = Some(component_id);
-                view.category = category;
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(80))
-                        .await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.load_component(window, cx);
-                    });
-                })
-                .detach();
-            }
+        if !open_about && let Some(component_id) = selected_component {
+            let category = view.category_for_component(&component_id);
+            view.form.selected_component = Some(component_id);
+            view.category = category;
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.load_component(window, cx);
+                });
+            })
+            .detach();
         }
 
         view.focus_handle.focus(window, cx);
@@ -1330,14 +1328,13 @@ impl SettingsShell {
                 component_ids: vec![component_id.to_string()],
             });
         }
-        if self.category == Category::Pipeline {
-            if let Some(component) = self
+        if self.category == Category::Pipeline
+            && let Some(component) = self
                 .components
                 .iter()
                 .find(|component| component.component_id == component_id)
-            {
-                self.form.pipeline_group = pipeline_type_key(&component.component_type).to_string();
-            }
+        {
+            self.form.pipeline_group = pipeline_type_key(&component.component_type).to_string();
         }
         self.page = Page::Component;
         self.load_component(window, cx);
@@ -1540,40 +1537,37 @@ impl SettingsShell {
                 if self.form.selected_component.as_deref() == Some(component_id.as_str()) {
                     if !self.form.has_pending_edits() {
                         self.load_component(window, cx);
-                    } else if component_id == WINDOW_BEHAVIOR_CONFIG_ID {
-                        if let Some(latest) = self
+                    } else if component_id == WINDOW_BEHAVIOR_CONFIG_ID
+                        && let Some(latest) = self
                             .state
                             .get_config_manager()
                             .get_settings(WINDOW_BEHAVIOR_CONFIG_ID)
-                        {
-                            if let Some(dirty) = sync_window_position_in_buffers(
-                                self.form.selected_component.as_deref(),
-                                &mut self.form.draft,
-                                &mut self.form.saved,
-                                &latest,
-                            ) {
-                                self.form.dirty = dirty;
-                                for key in ["window_position_x", "window_position_y"] {
-                                    if let (Some(val), Some(input)) =
-                                        (latest.get(key), self.form.inputs.get(key).cloned())
-                                    {
-                                        let text = value_text(val);
-                                        input.update(cx, |state, cx| {
-                                            state.set_value(text, window, cx);
-                                        });
-                                    }
-                                }
-                                cx.notify();
+                        && let Some(dirty) = sync_window_position_in_buffers(
+                            self.form.selected_component.as_deref(),
+                            &mut self.form.draft,
+                            &mut self.form.saved,
+                            &latest,
+                        )
+                    {
+                        self.form.dirty = dirty;
+                        for key in ["window_position_x", "window_position_y"] {
+                            if let (Some(val), Some(input)) =
+                                (latest.get(key), self.form.inputs.get(key).cloned())
+                            {
+                                let text = value_text(val);
+                                input.update(cx, |state, cx| {
+                                    state.set_value(text, window, cx);
+                                });
                             }
                         }
+                        cx.notify();
                     }
                 }
-                if let Some(state) = &self.plugins.plugin_settings {
-                    if self.plugin_owns_component(&state.plugin_id, &component_id) {
-                        if let Some(view) = &state.view {
-                            view.refresh(cx);
-                        }
-                    }
+                if let Some(state) = &self.plugins.plugin_settings
+                    && self.plugin_owns_component(&state.plugin_id, &component_id)
+                    && let Some(view) = &state.view
+                {
+                    view.refresh(cx);
                 }
                 self.components = self.state.get_config_manager().get_all_components();
             }
@@ -2384,10 +2378,10 @@ mod tests {
     use std::sync::Arc;
 
     use hare_core::builtin_plugin::config::appearance_config::AppearanceConfigComponent;
-    use hare_core::core::config::appearance_settings::{
-        AppearanceSettings, APPEARANCE_CONFIG_ID, DEFAULT_THEME,
-    };
     use hare_core::core::config::ConfigManager;
+    use hare_core::core::config::appearance_settings::{
+        APPEARANCE_CONFIG_ID, AppearanceSettings, DEFAULT_THEME,
+    };
     use hare_core::sdk::HostApi;
     use hare_plugin_api::mock::helpers::mock_platform_services;
     use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
@@ -2396,12 +2390,12 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        escape_context_from_guards, has_any_active_overlay, persist_theme_mode, read_theme_mode,
-        resolve_close_guard, resolve_navigation_guard, resolve_post_flush_action,
+        CloseGuardAction, EscapeWindowInputs, FlushTarget, NavigationGuardKind, Page,
+        PostFlushAction, SettingsEscapeContext, SettingsEscapeOutcome, SettingsSubView,
+        SubViewGuardState, escape_context_from_guards, has_any_active_overlay, persist_theme_mode,
+        read_theme_mode, resolve_close_guard, resolve_navigation_guard, resolve_post_flush_action,
         resolve_settings_escape_action, should_handle_unfocused_escape,
-        sync_theme_field_in_buffers, CloseGuardAction, EscapeWindowInputs, FlushTarget,
-        NavigationGuardKind, Page, PostFlushAction, SettingsEscapeContext, SettingsEscapeOutcome,
-        SettingsSubView, SubViewGuardState,
+        sync_theme_field_in_buffers,
     };
     use crate::settings::about::AboutPage;
     use crate::settings::debug::DebugPage;

@@ -9,36 +9,38 @@ use std::sync::{Mutex, OnceLock};
 
 use hare_plugin_api::services::window::MonitorInfo;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::core::{w, BOOL, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED,
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWM_WINDOW_CORNER_PREFERENCE,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
+    DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmExtendFrameIntoClientArea,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::{
-    GetModuleHandleA, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    GetModuleHandleA, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SendInput, SetActiveWindow, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD,
-    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_MENU,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    ReleaseCapture, SendInput, SetActiveWindow, SetFocus, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    LoadImageW, PostMessageW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, HWND_TOPMOST, ICON_BIG,
-    ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, SC_MOVE, SM_CXICON, SM_CXSMICON,
-    SM_CYICON, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_RESTORE, SW_SHOW, WM_SETICON, WM_SYSCOMMAND, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    BringWindowToTop, GUI_INMOVESIZE, GUITHREADINFO, GWL_EXSTYLE, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic,
+    IsWindowVisible, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadImageW, PostMessageW, SC_MOVE, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, WM_SETICON, WM_SYSCOMMAND, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
 };
+use windows::core::{BOOL, PCSTR, PCWSTR, w};
 
 /// 进程级窗口图标句柄缓存（路径 → `(大图标 HICON, 小图标 HICON)`）。
 ///
@@ -217,16 +219,20 @@ unsafe fn disable_window_composition_accent(hwnd: HWND) {
     type SetWindowCompositionAttributeFn =
         unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
 
-    let Ok(user32) = GetModuleHandleA(PCSTR::from_raw(c"user32.dll".as_ptr().cast())) else {
+    // SAFETY: 动态解析 user32.dll 的 SetWindowCompositionAttribute 并传入有效栈结构体指针。
+    let Ok(user32) = (unsafe { GetModuleHandleA(PCSTR::from_raw(c"user32.dll".as_ptr().cast())) })
+    else {
         return;
     };
-    let Some(proc) = GetProcAddress(
-        user32,
-        PCSTR::from_raw(c"SetWindowCompositionAttribute".as_ptr().cast()),
-    ) else {
+    let Some(proc) = (unsafe {
+        GetProcAddress(
+            user32,
+            PCSTR::from_raw(c"SetWindowCompositionAttribute".as_ptr().cast()),
+        )
+    }) else {
         return;
     };
-    let set_wca: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
+    let set_wca: SetWindowCompositionAttributeFn = unsafe { std::mem::transmute(proc) };
     let mut policy = AccentPolicy {
         accent_state: 0, // ACCENT_DISABLED
         accent_flags: 0,
@@ -238,7 +244,7 @@ unsafe fn disable_window_composition_accent(hwnd: HWND) {
         pv_data: (&mut policy as *mut AccentPolicy).cast(),
         cb_data: std::mem::size_of::<AccentPolicy>(),
     };
-    let _ = set_wca(hwnd, &mut data);
+    let _ = unsafe { set_wca(hwnd, &mut data) };
 }
 
 /// Windows 10 1809 构建号下限（首次提供 `uxtheme.dll` 暗色模式序号接口）。
@@ -826,18 +832,19 @@ unsafe extern "system" fn collect_monitor(
     _rect: *mut RECT,
     data: LPARAM,
 ) -> BOOL {
-    let monitors = &mut *(data.0 as *mut Vec<MonitorInfo>);
+    // SAFETY: EnumDisplayMonitors 同步回调期间 data 指向调用方栈上的 Vec<MonitorInfo>。
+    let monitors = unsafe { &mut *(data.0 as *mut Vec<MonitorInfo>) };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    if !GetMonitorInfoW(hmonitor, &mut info).as_bool() {
+    if !unsafe { GetMonitorInfoW(hmonitor, &mut info) }.as_bool() {
         return BOOL(1);
     }
 
     let mut dpi_x = 96u32;
     let mut dpi_y = 96u32;
-    let _ = GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+    let _ = unsafe { GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
 
     monitors.push(MonitorInfo {
         x: info.rcMonitor.left,
@@ -923,16 +930,17 @@ pub(crate) fn is_dark_mode_allowed_for_app() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_dark_mode_strategy, compute_centered_origin, is_dark_mode_allowed_for_app,
-        lock_app_dark_mode_for_test, set_app_dark_mode, set_window_icon, AppDarkModeStrategy,
+        AppDarkModeStrategy, app_dark_mode_strategy, compute_centered_origin,
+        is_dark_mode_allowed_for_app, lock_app_dark_mode_for_test, set_app_dark_mode,
+        set_window_icon,
     };
-    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, IsZoomed, SendMessageW, HTCAPTION,
-        ICON_BIG, ICON_SMALL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETICON, WM_NCLBUTTONDBLCLK,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, HTCAPTION, ICON_BIG, ICON_SMALL, IsZoomed,
+        SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETICON, WM_NCLBUTTONDBLCLK,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
     };
+    use windows::core::PCWSTR;
 
     #[test]
     fn compute_centered_origin_centers_and_clamps_to_work_area() {

@@ -4,9 +4,9 @@ use async_trait::async_trait;
 use hare_plugin_api::host::HostApiError;
 use hare_plugin_api::services::app::AppLauncher;
 use tracing::debug;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
+    AO_NONE, ApplicationActivationManager, IApplicationActivationManager,
 };
 use windows_core::PCWSTR;
 

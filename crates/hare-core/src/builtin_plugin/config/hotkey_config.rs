@@ -1,7 +1,7 @@
 use crate::core::config::hotkey_settings::{
-    parse_hotkey_string, settings_to_hotkey_config, HotkeySettings, DEFAULT_ACTIVATE_WINDOW_KEY,
-    DEFAULT_COPY_PATH_KEY, DEFAULT_MOVE_DOWN_KEY, DEFAULT_MOVE_UP_KEY, DEFAULT_OPEN_FOLDER_KEY,
-    DEFAULT_OPEN_SEARCH_BAR, DEFAULT_RUN_AS_ADMIN_KEY, HOTKEY_CONFIG_ID,
+    DEFAULT_ACTIVATE_WINDOW_KEY, DEFAULT_COPY_PATH_KEY, DEFAULT_MOVE_DOWN_KEY, DEFAULT_MOVE_UP_KEY,
+    DEFAULT_OPEN_FOLDER_KEY, DEFAULT_OPEN_SEARCH_BAR, DEFAULT_RUN_AS_ADMIN_KEY, HOTKEY_CONFIG_ID,
+    HotkeySettings, parse_hotkey_string, settings_to_hotkey_config,
 };
 use crate::core::config::setting_builders::SchemaBuilder;
 use crate::sdk::HostApi;
@@ -423,10 +423,10 @@ impl Configurable for HotkeyConfigComponent {
                 info!("快捷键配置已成功应用");
 
                 // 首次应用时启动监听
-                if !host_api.is_hotkey_listening() {
-                    if let Err(e) = host_api.init_hotkey_listening().await {
-                        warn!("启动快捷键监听失败: {}", e);
-                    }
+                if !host_api.is_hotkey_listening()
+                    && let Err(e) = host_api.init_hotkey_listening().await
+                {
+                    warn!("启动快捷键监听失败: {}", e);
                 }
             }
         });
@@ -440,22 +440,24 @@ impl Configurable for HotkeyConfigComponent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::config::hotkey_settings::{settings_to_action_hotkeys, ActionHotkeys};
+    use crate::core::config::hotkey_settings::{ActionHotkeys, settings_to_action_hotkeys};
     use hare_plugin_api::services::hotkey::types::Hotkey;
 
     #[test]
     fn local_hotkey_validation_matrix_and_canonical_dedup() {
         // 合法默认集 & 空串禁用放行
-        assert!(validate_local_hotkeys(&serde_json::json!({
-            "open_search_bar": "Alt+Space",
-            "move_up_key": "Ctrl+K",
-            "move_down_key": "",
-            "open_folder_key": "Ctrl+Enter",
-            "activate_window_key": "Shift+Enter",
-            "run_as_admin_key": "Alt+Enter",
-            "copy_path_key": "Ctrl+Shift+1"
-        }))
-        .is_ok());
+        assert!(
+            validate_local_hotkeys(&serde_json::json!({
+                "open_search_bar": "Alt+Space",
+                "move_up_key": "Ctrl+K",
+                "move_down_key": "",
+                "open_folder_key": "Ctrl+Enter",
+                "activate_window_key": "Shift+Enter",
+                "run_as_admin_key": "Alt+Enter",
+                "copy_path_key": "Ctrl+Shift+1"
+            }))
+            .is_ok()
+        );
 
         // 无修饰单键拒绝
         assert!(validate_local_hotkeys(&serde_json::json!({"open_folder_key": "F"})).is_err());
@@ -469,17 +471,21 @@ mod tests {
             );
         }
         // 修饰键乱序 + 大小写判重（Shift+Ctrl+c == Ctrl+Shift+C）
-        assert!(validate_local_hotkeys(&serde_json::json!({
-            "open_folder_key": "shift+ctrl+c",
-            "copy_path_key": "Ctrl+Shift+C"
-        }))
-        .is_err());
+        assert!(
+            validate_local_hotkeys(&serde_json::json!({
+                "open_folder_key": "shift+ctrl+c",
+                "copy_path_key": "Ctrl+Shift+C"
+            }))
+            .is_err()
+        );
         // 显式传入的局部键与 open_search_bar 撞键拒绝
-        assert!(validate_local_hotkeys(&serde_json::json!({
-            "open_search_bar": "Alt+Space",
-            "copy_path_key": "alt+space"
-        }))
-        .is_err());
+        assert!(
+            validate_local_hotkeys(&serde_json::json!({
+                "open_search_bar": "Alt+Space",
+                "copy_path_key": "alt+space"
+            }))
+            .is_err()
+        );
 
         // 其余保留键与别名全覆盖
         for bad in [
@@ -514,12 +520,14 @@ mod tests {
         assert!(validate_local_hotkeys(&serde_json::json!({"open_folder_key": 123})).is_err());
 
         // 标点与 Shift 折叠符号的跨写法规范化、保留拦截及判重
-        assert!(validate_local_hotkeys(&serde_json::json!({
-            "open_folder_key": "Ctrl+Alt+Comma",
-            "activate_window_key": "Ctrl+Shift+Slash",
-            "copy_path_key": "Ctrl+Shift+1"
-        }))
-        .is_ok());
+        assert!(
+            validate_local_hotkeys(&serde_json::json!({
+                "open_folder_key": "Ctrl+Alt+Comma",
+                "activate_window_key": "Ctrl+Shift+Slash",
+                "copy_path_key": "Ctrl+Shift+1"
+            }))
+            .is_ok()
+        );
         // Ctrl+Comma / Ctrl+, / Meta+Comma 与 Ctrl+1 / Ctrl+! 均属保留键，必须拦截
         for reserved in ["Ctrl+Comma", "Ctrl+,", "Meta+Comma", "Ctrl+1", "Ctrl+!"] {
             assert!(
@@ -713,8 +721,8 @@ mod tests {
     #[test]
     fn on_settings_changed_skips_global_reapply_when_only_local_hotkeys_change() {
         use hare_plugin_api::host::HostApiError;
-        use hare_plugin_api::services::hotkey::types::{HotkeyCallback, HotkeyEventFilter};
         use hare_plugin_api::services::hotkey::HotkeyManager;
+        use hare_plugin_api::services::hotkey::types::{HotkeyCallback, HotkeyEventFilter};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         /// 记录全局热键替换与监听启动次数的桩。
@@ -777,20 +785,22 @@ mod tests {
             let comp = HotkeyConfigComponent::new(build_test_host_api(platform));
 
             // 校验路径：非法局部键先被 validate_local_hotkeys 拦截，合法局部键与全局键放行
-            assert!(comp
-                .validate_settings(&serde_json::json!({
+            assert!(
+                comp.validate_settings(&serde_json::json!({
                     "open_search_bar": "Alt+Space",
                     "open_folder_key": "F"
                 }))
                 .await
-                .is_err());
-            assert!(comp
-                .validate_settings(&serde_json::json!({
+                .is_err()
+            );
+            assert!(
+                comp.validate_settings(&serde_json::json!({
                     "open_search_bar": "Alt+Space",
                     "open_folder_key": "Ctrl+Enter"
                 }))
                 .await
-                .is_ok());
+                .is_ok()
+            );
 
             // 1. 首次应用：应调用 apply_hotkey_config 并启动监听
             comp.apply_settings(serde_json::json!({ "open_search_bar": "Alt+Space" }))

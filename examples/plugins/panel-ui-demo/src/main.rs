@@ -10,9 +10,9 @@ use hare_plugin_api::{
     PanelInteraction, PanelKeyAction, PanelKeyBinding, PanelQueryTrigger, Plugin, PluginContext,
     PluginError, PluginHandle, Query, QueryResponse, ResultAction,
 };
-use hare_plugin_sdk_rust::{host, PluginApp};
+use hare_plugin_sdk_rust::{PluginApp, host};
 use parking_lot::RwLock;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const PLUGIN_ID: &str = "com.example.panel-ui-demo";
 const CACHE_DOMAIN: &str = "notes";
@@ -54,10 +54,10 @@ impl PanelUiDemoPlugin {
     }
 
     async fn load_notes(&self) -> Vec<String> {
-        if let Ok(Some(bytes)) = host().cache_get(CACHE_DOMAIN, CACHE_KEY).await {
-            if let Ok(list) = serde_json::from_slice::<Vec<String>>(&bytes) {
-                return list;
-            }
+        if let Ok(Some(bytes)) = host().cache_get(CACHE_DOMAIN, CACHE_KEY).await
+            && let Ok(list) = serde_json::from_slice::<Vec<String>>(&bytes)
+        {
+            return list;
         }
         DEFAULT_NOTES.iter().map(|s| (*s).to_string()).collect()
     }
@@ -275,7 +275,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hare_plugin_sdk_rust::{with_host, MockHostProxy};
+    use hare_plugin_sdk_rust::{MockHostProxy, with_host};
 
     #[tokio::test]
     async fn panel_query_and_save_note_persist_via_mock_cache() {

@@ -14,6 +14,6 @@ pub use configurable::Configurable;
 pub use error::ConfigError;
 pub use setting_def::{
     CommitPolicy, DropSpec, FieldUiMetadata, ModelPickerFilter, PathMode, PrimitiveType,
-    SchemaKind, SchemaNode, SettingDefinition, SettingsContribution, VisibleWhen, WidgetHint,
-    SETTINGS_SCHEMA_VERSION,
+    SETTINGS_SCHEMA_VERSION, SchemaKind, SchemaNode, SettingDefinition, SettingsContribution,
+    VisibleWhen, WidgetHint,
 };

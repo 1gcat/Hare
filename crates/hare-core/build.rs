@@ -159,12 +159,12 @@ fn clean_inline(line: &str) -> String {
             '[' => {
                 if let Some(close) = chars[index + 1..].iter().position(|ch| *ch == ']') {
                     let close = index + 1 + close;
-                    if chars.get(close + 1) == Some(&'(') {
-                        if let Some(end) = chars[close + 2..].iter().position(|ch| *ch == ')') {
-                            out.extend(&chars[index + 1..close]);
-                            index = close + 2 + end + 1;
-                            continue;
-                        }
+                    if chars.get(close + 1) == Some(&'(')
+                        && let Some(end) = chars[close + 2..].iter().position(|ch| *ch == ')')
+                    {
+                        out.extend(&chars[index + 1..close]);
+                        index = close + 2 + end + 1;
+                        continue;
                     }
                 }
                 out.push('[');

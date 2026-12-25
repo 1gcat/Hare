@@ -2,7 +2,7 @@
 name = "filesearch-winfs"
 description = "Thin unsafe Win32 layer for Hare file search: volume handles, journal/MFT ioctls, hardened pipe security, Known Folders, and service elevation. Bytes and handles only; never parses record payloads."
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 authors.workspace = true
 license = "MIT"
 repository.workspace = true

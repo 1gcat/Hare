@@ -8,8 +8,8 @@ use std::process::Command;
 use tempfile::Builder;
 use tracing::{debug, info, warn};
 use windows::Win32::Globalization::GetACP;
-use winreg::enums::*;
 use winreg::RegKey;
+use winreg::enums::*;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -195,7 +195,7 @@ impl WindowsAutoStartManager {
             Err(e) => {
                 return Err(HostApiError::AutoStartFailed {
                     reason: format!("打开注册表键失败: {}", e),
-                })
+                });
             }
         };
 
@@ -293,17 +293,17 @@ impl WindowsAutoStartManager {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
 
-        if let Ok(output) = output {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let line = stdout.trim();
+        if let Ok(output) = output
+            && output.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let line = stdout.trim();
 
-                let parts: Vec<&str> = line.split(',').collect();
-                if let Some(sid_part) = parts.last() {
-                    let sid = sid_part.trim().trim_matches('"');
-                    if sid.starts_with("S-1-") {
-                        return sid.to_string();
-                    }
+            let parts: Vec<&str> = line.split(',').collect();
+            if let Some(sid_part) = parts.last() {
+                let sid = sid_part.trim().trim_matches('"');
+                if sid.starts_with("S-1-") {
+                    return sid.to_string();
                 }
             }
         }
@@ -339,11 +339,10 @@ impl AutoStartManager for WindowsAutoStartManager {
         if self
             .is_enabled_via_task_scheduler(task_name)
             .unwrap_or(false)
+            && let Err(e) = self.disable_via_task_scheduler(task_name)
         {
-            if let Err(e) = self.disable_via_task_scheduler(task_name) {
-                warn!("禁用任务计划程序失败: {}", e);
-                errors.push(format!("任务计划程序: {}", e));
-            }
+            warn!("禁用任务计划程序失败: {}", e);
+            errors.push(format!("任务计划程序: {}", e));
         }
 
         if let Err(e) = self.disable_via_registry(task_name) {

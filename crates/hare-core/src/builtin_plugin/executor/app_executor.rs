@@ -66,7 +66,7 @@ impl ActionExecutor for AppExecutor {
             _ => {
                 return Err(ExecutionError::Failed(
                     "Invalid target type for AppExecutor".into(),
-                ))
+                ));
             }
         };
 

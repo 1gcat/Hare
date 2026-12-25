@@ -7,13 +7,13 @@ use hare_plugin_api::services::installation_monitor::{
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use windows::Win32::UI::Shell::{
-    FOLDERID_CommonStartMenu, FOLDERID_StartMenu, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    FOLDERID_CommonStartMenu, FOLDERID_StartMenu, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 
 /// 默认去抖时长（毫秒），与配置组件 `monitor_debounce_secs` 的默认值 5.0 对应。
@@ -85,12 +85,11 @@ fn default_watch_paths() -> Vec<String> {
     let mut paths = Vec::new();
     unsafe {
         for folder_id in [&FOLDERID_CommonStartMenu, &FOLDERID_StartMenu] {
-            if let Ok(pwstr) = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None) {
-                if let Ok(s) = pwstr.to_string() {
-                    if !s.is_empty() {
-                        paths.push(s);
-                    }
-                }
+            if let Ok(pwstr) = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None)
+                && let Ok(s) = pwstr.to_string()
+                && !s.is_empty()
+            {
+                paths.push(s);
             }
         }
     }

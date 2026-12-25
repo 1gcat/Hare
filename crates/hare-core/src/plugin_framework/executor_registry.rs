@@ -305,8 +305,8 @@ mod tests {
     /// 禁用执行器后从 get_actions、resolve、resolve_fallback 退场，重新启用后恢复，注销时清除禁用态。
     #[test]
     fn set_enabled_filters_resolve_resolve_fallback_and_get_actions() {
-        use hare_plugin_api::services::parameter::types::ParameterSnapshot;
         use hare_plugin_api::ExecutionTarget;
+        use hare_plugin_api::services::parameter::types::ParameterSnapshot;
 
         let mut registry = ExecutorRegistry::new();
         registry

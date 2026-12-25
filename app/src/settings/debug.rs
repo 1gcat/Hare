@@ -4,9 +4,9 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{div, rems, AnyElement, App, Context, IntoElement, ParentElement, Styled, Window};
+use gpui_kit::{AnyElement, App, Context, IntoElement, ParentElement, Styled, Window, div, rems};
 use hare_core::plugin_framework::inspector::InspectorState;
 use hare_plugin_api::plugin::PluginKind;
 

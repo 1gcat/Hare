@@ -4,6 +4,7 @@
 use super::compose::{compose_embedding_texts, require_embedding_capability};
 use super::list_configured_models;
 use super::settings::{ChatModelConfig, ModelEntryConfig, ProviderConfig};
+use async_openai::Client;
 use async_openai::config::OpenAIConfig;
 use async_openai::types::chat::{
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls,
@@ -15,7 +16,6 @@ use async_openai::types::chat::{
     CreateChatCompletionRequestArgs, FinishReason, FunctionCall, FunctionObject, ReasoningEffort,
 };
 use async_openai::types::embeddings::{CreateEmbeddingRequestArgs, EmbeddingInput};
-use async_openai::Client;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use hare_plugin_api::services::model::{
@@ -60,14 +60,13 @@ fn ensure_reasoning_supported(
     entry: Option<&ModelEntryConfig>,
     reasoning_effort: &str,
 ) -> Result<(), ModelError> {
-    if reasoning_effort != "none" {
-        if let Some(config) = chat_config(entry) {
-            if !config.capabilities.contains(&ChatCapability::Reasoning) {
-                return Err(ModelError::InvalidRequest(
-                    "模型未声明支持 reasoning 能力".to_string(),
-                ));
-            }
-        }
+    if reasoning_effort != "none"
+        && let Some(config) = chat_config(entry)
+        && !config.capabilities.contains(&ChatCapability::Reasoning)
+    {
+        return Err(ModelError::InvalidRequest(
+            "模型未声明支持 reasoning 能力".to_string(),
+        ));
     }
     Ok(())
 }
@@ -104,12 +103,12 @@ fn apply_chat_params(
     let (temperature, max_tokens, top_p, reasoning_effort) = effective_chat_params(req, entry);
     ensure_reasoning_supported(entry, &reasoning_effort)?;
     if !req.tools.is_empty() {
-        if let Some(config) = chat_config(entry) {
-            if !config.capabilities.contains(&ChatCapability::Tools) {
-                return Err(ModelError::InvalidRequest(
-                    "模型未声明支持 tools 能力".to_string(),
-                ));
-            }
+        if let Some(config) = chat_config(entry)
+            && !config.capabilities.contains(&ChatCapability::Tools)
+        {
+            return Err(ModelError::InvalidRequest(
+                "模型未声明支持 tools 能力".to_string(),
+            ));
         }
         args.tools(
             req.tools
@@ -245,10 +244,10 @@ impl StreamToolCallAccumulator {
         arguments: Option<&str>,
     ) {
         let entry = self.calls.entry(index).or_default();
-        if let Some(id) = id.filter(|s| !s.is_empty()) {
-            if entry.id != id {
-                entry.id.push_str(id);
-            }
+        if let Some(id) = id.filter(|s| !s.is_empty())
+            && entry.id != id
+        {
+            entry.id.push_str(id);
         }
         if let Some(name) = name.filter(|s| !s.is_empty()) {
             entry.name.push_str(name);
@@ -279,8 +278,8 @@ async fn forward_openai_stream<S, E>(
 ) -> Result<(), ModelError>
 where
     S: futures_util::Stream<
-        Item = Result<async_openai::types::chat::CreateChatCompletionStreamResponse, E>,
-    >,
+            Item = Result<async_openai::types::chat::CreateChatCompletionStreamResponse, E>,
+        >,
     E: std::fmt::Display,
 {
     let mut stream = pin!(stream);
@@ -290,12 +289,12 @@ where
         match chunk {
             Ok(chunk) => {
                 if let Some(choice) = chunk.choices.first() {
-                    if let Some(delta) = choice.delta.content.as_deref() {
-                        if !delta.is_empty() {
-                            tx.send(ModelStreamChunk::Delta(delta.to_string()))
-                                .await
-                                .map_err(|_| ModelError::Transport("流通道已关闭".to_string()))?;
-                        }
+                    if let Some(delta) = choice.delta.content.as_deref()
+                        && !delta.is_empty()
+                    {
+                        tx.send(ModelStreamChunk::Delta(delta.to_string()))
+                            .await
+                            .map_err(|_| ModelError::Transport("流通道已关闭".to_string()))?;
                     }
                     if let Some(tool_calls) = &choice.delta.tool_calls {
                         for tc in tool_calls {
@@ -1009,8 +1008,8 @@ mod tests {
     #[tokio::test]
     async fn openai_stream_stops_when_receiver_closed() {
         use async_openai::types::chat::CreateChatCompletionStreamResponse;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let c1: CreateChatCompletionStreamResponse = serde_json::from_value(serde_json::json!({
             "id": "1",
@@ -1165,7 +1164,7 @@ mod tests {
         use axum::response::{IntoResponse, Response};
         use axum::routing::post;
         use axum::{Json, Router};
-        use serde_json::{json, Value};
+        use serde_json::{Value, json};
         use std::sync::{Arc, Mutex};
 
         let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));

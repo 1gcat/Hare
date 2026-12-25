@@ -13,14 +13,14 @@ use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectItem, SelectState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    div, App, AppContext as _, Context, Entity, Focusable as _, Hsla, Image, IntoElement,
-    KeyDownEvent, ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _,
-    Subscription, Window,
+    App, AppContext as _, Context, Entity, Focusable as _, Hsla, Image, IntoElement, KeyDownEvent,
+    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
+    div,
 };
-use hare_core::core::config::models::{ComponentInfo, ComponentSchema};
 use hare_core::core::config::WINDOW_BEHAVIOR_CONFIG_ID;
+use hare_core::core::config::models::{ComponentInfo, ComponentSchema};
 use hare_core::core::host::Host as _;
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
@@ -30,19 +30,19 @@ use hare_plugin_api::config::{
     FieldUiMetadata, ModelPickerFilter, PathMode, SchemaKind, SchemaNode, WidgetHint,
 };
 use hare_plugin_api::services::model::ModelService as _;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::hotkey::{record_hotkey_keystroke, RecordedHotkeyOutcome};
+use crate::hotkey::{RecordedHotkeyOutcome, record_hotkey_keystroke};
 use crate::search::decode_icon;
 use crate::theme;
 
 use super::model_picker::{
-    build_model_picker_items, ModelPickerItem, ModelPickerLabels, ModelSelectionHealth,
+    ModelPickerItem, ModelPickerLabels, ModelSelectionHealth, build_model_picker_items,
 };
 use super::schema::{self, FieldPath, Segment};
 use super::shell::{
-    resolve_post_flush_action, tr, FlushTarget, Page, PendingNavigation, PostFlushAction,
-    SettingsShell, SettingsSubView, SubViewEscapeEffect, SubViewGuardState,
+    FlushTarget, Page, PendingNavigation, PostFlushAction, SettingsShell, SettingsSubView,
+    SubViewEscapeEffect, SubViewGuardState, resolve_post_flush_action, tr,
 };
 
 /// 从插件管理页打开原生 schema 设置页时的归属范围（内置插件或无脚本第三方插件）。
@@ -1022,10 +1022,10 @@ impl SettingsShell {
     pub(super) fn field_visible(&self, ui: &FieldUiMetadata, scope: &[Segment]) -> bool {
         if scope.is_empty() {
             let key = ui.pointer.rsplit('/').next().unwrap_or(&ui.pointer);
-            if let Some(filter) = &self.form.field_filter {
-                if !matches_top_level_field_filter(key, filter) {
-                    return false;
-                }
+            if let Some(filter) = &self.form.field_filter
+                && !matches_top_level_field_filter(key, filter)
+            {
+                return false;
             }
             if !self.filter_query.trim().is_empty() {
                 let label = self.tr(&ui.label);
@@ -1954,18 +1954,18 @@ impl SettingsShell {
         match action {
             FieldAction::Data(binding) => {
                 if let Some(object) = value.as_object() {
-                    if !binding.value_field.is_empty() {
-                        if let Some(field_value) = object.get(&binding.value_field) {
-                            let next = self.merge_action_value(
-                                path,
-                                field_value,
-                                binding.merge_key.as_deref(),
-                            );
-                            let is_array = next.is_array();
-                            self.write_action_value(path, next, window, cx);
-                            if is_array {
-                                self.prepare_action_inputs(window, cx);
-                            }
+                    if !binding.value_field.is_empty()
+                        && let Some(field_value) = object.get(&binding.value_field)
+                    {
+                        let next = self.merge_action_value(
+                            path,
+                            field_value,
+                            binding.merge_key.as_deref(),
+                        );
+                        let is_array = next.is_array();
+                        self.write_action_value(path, next, window, cx);
+                        if is_array {
+                            self.prepare_action_inputs(window, cx);
                         }
                     }
                     for (source_field, target_field) in &binding.field_mapping {
@@ -2035,17 +2035,15 @@ impl SettingsShell {
                     self.form.action_feedback.remove(&key);
                     false
                 };
-                if let Some(object) = value.as_object() {
-                    if let Some(field_key) = path.last().and_then(|segment| match segment {
+                if let Some(object) = value.as_object()
+                    && let Some(field_key) = path.last().and_then(|segment| match segment {
                         Segment::Key(key) => Some(key.clone()),
                         Segment::Index(_) => None,
-                    }) {
-                        if should_write_effect_field(binding, &field_key) {
-                            if let Some(field_value) = object.get(&field_key) {
-                                self.write_action_value(path, field_value.clone(), window, cx);
-                            }
-                        }
-                    }
+                    })
+                    && should_write_effect_field(binding, &field_key)
+                    && let Some(field_value) = object.get(&field_key)
+                {
+                    self.write_action_value(path, field_value.clone(), window, cx);
                 }
                 if !has_inline_feedback {
                     self.push_settings_success_toast(
@@ -3583,16 +3581,16 @@ mod tests {
     use serde_json::json;
 
     use crate::hotkey::{
-        hotkey_main_key, record_hotkey_keystroke, shifted_symbol_key, RecordedHotkeyOutcome,
+        RecordedHotkeyOutcome, hotkey_main_key, record_hotkey_keystroke, shifted_symbol_key,
     };
 
     use super::{
-        apply_color_edit, apply_numeric_edit, array_item_path_mode, build_select_items,
-        font_source_key, has_pending_component_edits, is_inline_row_widget,
-        is_transient_effect_button_only, matches_field_filter, parse_action_feedback,
-        parse_color_edit, should_schedule_immediate_save, should_show_dirty_bar,
-        should_write_effect_field, sort_category_components, sync_window_position_in_buffers,
-        validate_can_save, Page, Segment, CANDIDATE_REGISTRY_CONFIG_ID,
+        CANDIDATE_REGISTRY_CONFIG_ID, Page, Segment, apply_color_edit, apply_numeric_edit,
+        array_item_path_mode, build_select_items, font_source_key, has_pending_component_edits,
+        is_inline_row_widget, is_transient_effect_button_only, matches_field_filter,
+        parse_action_feedback, parse_color_edit, should_schedule_immediate_save,
+        should_show_dirty_bar, should_write_effect_field, sort_category_components,
+        sync_window_position_in_buffers, validate_can_save,
     };
 
     /// 同组件多个字体字段未显式指定组件时应落到同一个来源键，避免重复枚举系统字体。
@@ -4366,12 +4364,12 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use std::path::PathBuf;
-        use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{Duration, Instant};
 
         use gpui_kit::test::TestWindowExt as _;
-        use gpui_kit::{px, size, AppContext as _, Bounds, Point, WindowBounds, WindowOptions};
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
         use hare_core::builtin_plugin::data_source::bookmark_source::BookmarkSource;
         use hare_core::core::agent::AgentHistoryStore;
         use hare_core::core::config::ConfigManager;
@@ -4601,19 +4599,19 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use std::path::PathBuf;
-        use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
         use gpui_kit::test::TestWindowExt as _;
-        use gpui_kit::{px, size, AppContext as _, Bounds, Point, WindowBounds, WindowOptions};
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
         use hare_core::builtin_plugin::config::model_config::ModelConfigComponent;
         use hare_core::builtin_plugin::triggerable::translator::TranslatorPlugin;
         use hare_core::core::agent::AgentHistoryStore;
         use hare_core::core::config::ConfigManager;
         use hare_core::core::i18n::I18nManager;
         use hare_core::core::model::{
-            ChatModelConfig, ModelConfigSettings, ModelEntryConfig, ProviderConfig,
-            ProviderProtocol, MODEL_CONFIG_ID,
+            ChatModelConfig, MODEL_CONFIG_ID, ModelConfigSettings, ModelEntryConfig,
+            ProviderConfig, ProviderProtocol,
         };
         use hare_core::plugin_framework::plugin_manager::PluginManager;
         use hare_core::runtime;

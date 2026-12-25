@@ -1,5 +1,5 @@
 use crate::core::config::appearance_settings::{
-    AppearanceSettings, APPEARANCE_CONFIG_ID, BG_OPACITY_RANGE, BG_SIZE_OPTIONS,
+    APPEARANCE_CONFIG_ID, AppearanceSettings, BG_OPACITY_RANGE, BG_SIZE_OPTIONS,
     DEFAULT_ACCENT_COLOR, DEFAULT_BG_OPACITY, DEFAULT_BG_PRIMARY, DEFAULT_BG_SECONDARY,
     DEFAULT_BG_SIZE, DEFAULT_BORDER_COLOR, DEFAULT_DARK_ACCENT_COLOR, DEFAULT_DARK_BG_PRIMARY,
     DEFAULT_DARK_BG_SECONDARY, DEFAULT_DARK_BORDER_COLOR, DEFAULT_DARK_HOVER_COLOR,
@@ -531,13 +531,13 @@ impl Configurable for AppearanceConfigComponent {
 
     async fn validate_settings(&self, settings: &serde_json::Value) -> Result<(), ConfigError> {
         // 主题
-        if let Some(theme) = settings.get("theme").and_then(|v| v.as_str()) {
-            if !THEME_OPTIONS.contains(&theme) {
-                return Err(ConfigError::ValidationFailed(format!(
-                    "Invalid theme value: {}",
-                    theme
-                )));
-            }
+        if let Some(theme) = settings.get("theme").and_then(|v| v.as_str())
+            && !THEME_OPTIONS.contains(&theme)
+        {
+            return Err(ConfigError::ValidationFailed(format!(
+                "Invalid theme value: {}",
+                theme
+            )));
         }
         // 数值范围校验
         let numeric_validations: [(&str, f64, f64); 11] = [
@@ -594,44 +594,43 @@ impl Configurable for AppearanceConfigComponent {
             ),
         ];
         for (key, min, max) in &numeric_validations {
-            if let Some(val) = settings.get(*key).and_then(|v| v.as_f64()) {
-                if val < *min || val > *max {
-                    return Err(ConfigError::ValidationFailed(format!(
-                        "{} value {} is out of range [{}, {}]",
-                        key, val, min, max
-                    )));
-                }
+            if let Some(val) = settings.get(*key).and_then(|v| v.as_f64())
+                && (val < *min || val > *max)
+            {
+                return Err(ConfigError::ValidationFailed(format!(
+                    "{} value {} is out of range [{}, {}]",
+                    key, val, min, max
+                )));
             }
         }
         // verticalPositionRatio
         if let Some(val) = settings
             .get("vertical_position_ratio")
             .and_then(|v| v.as_f64())
+            && !(VERTICAL_POSITION_RATIO_RANGE.0..=VERTICAL_POSITION_RATIO_RANGE.1).contains(&val)
         {
-            if !(VERTICAL_POSITION_RATIO_RANGE.0..=VERTICAL_POSITION_RATIO_RANGE.1).contains(&val) {
-                return Err(ConfigError::ValidationFailed(format!(
-                    "verticalPositionRatio value {} is out of range [{:.1}, {:.1}]",
-                    val, VERTICAL_POSITION_RATIO_RANGE.0, VERTICAL_POSITION_RATIO_RANGE.1
-                )));
-            }
+            return Err(ConfigError::ValidationFailed(format!(
+                "verticalPositionRatio value {} is out of range [{:.1}, {:.1}]",
+                val, VERTICAL_POSITION_RATIO_RANGE.0, VERTICAL_POSITION_RATIO_RANGE.1
+            )));
         }
         // bgOpacity
-        if let Some(val) = settings.get("bg_opacity").and_then(|v| v.as_f64()) {
-            if !(BG_OPACITY_RANGE.0..=BG_OPACITY_RANGE.1).contains(&val) {
-                return Err(ConfigError::ValidationFailed(format!(
-                    "bgOpacity value {} is out of range [{:.1}, {:.1}]",
-                    val, BG_OPACITY_RANGE.0, BG_OPACITY_RANGE.1
-                )));
-            }
+        if let Some(val) = settings.get("bg_opacity").and_then(|v| v.as_f64())
+            && !(BG_OPACITY_RANGE.0..=BG_OPACITY_RANGE.1).contains(&val)
+        {
+            return Err(ConfigError::ValidationFailed(format!(
+                "bgOpacity value {} is out of range [{:.1}, {:.1}]",
+                val, BG_OPACITY_RANGE.0, BG_OPACITY_RANGE.1
+            )));
         }
         // 背景图片缩放枚举校验
-        if let Some(v) = settings.get("bg_size").and_then(|v| v.as_str()) {
-            if !BG_SIZE_OPTIONS.contains(&v) {
-                return Err(ConfigError::ValidationFailed(format!(
-                    "Invalid bgSize value: {}",
-                    v
-                )));
-            }
+        if let Some(v) = settings.get("bg_size").and_then(|v| v.as_str())
+            && !BG_SIZE_OPTIONS.contains(&v)
+        {
+            return Err(ConfigError::ValidationFailed(format!(
+                "Invalid bgSize value: {}",
+                v
+            )));
         }
         Ok(())
     }
@@ -665,7 +664,9 @@ impl Configurable for AppearanceConfigComponent {
     }
 
     fn on_settings_changed(&self) {
-        info!("Appearance config changed — frontend will apply CSS variables via config-changed event");
+        info!(
+            "Appearance config changed — frontend will apply CSS variables via config-changed event"
+        );
     }
 
     fn default_enabled(&self) -> bool {
@@ -794,15 +795,17 @@ mod tests {
     #[tokio::test]
     async fn validation_rejects_removed_bg_size_option() {
         let comp = AppearanceConfigComponent::new(test_host_api());
-        assert!(comp
-            .validate_settings(&json!({ "bg_size": "100% auto" }))
-            .await
-            .is_err());
-        for valid in ["cover", "contain", "auto"] {
-            assert!(comp
-                .validate_settings(&json!({ "bg_size": valid }))
+        assert!(
+            comp.validate_settings(&json!({ "bg_size": "100% auto" }))
                 .await
-                .is_ok());
+                .is_err()
+        );
+        for valid in ["cover", "contain", "auto"] {
+            assert!(
+                comp.validate_settings(&json!({ "bg_size": valid }))
+                    .await
+                    .is_ok()
+            );
         }
     }
 

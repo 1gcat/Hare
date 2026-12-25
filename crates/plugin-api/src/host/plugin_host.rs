@@ -16,6 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::host::{CacheLevel, HostApiError, OpenTarget};
+use crate::services::IconRequest;
 use crate::services::app::AppInfo;
 use crate::services::focus_monitor::FocusCallback;
 use crate::services::hotkey::types::{HotkeyCallback, HotkeyEventFilter};
@@ -31,7 +32,6 @@ use crate::services::path::path_resolver::KnownPath;
 use crate::services::shell::CommandRunMode;
 use crate::services::theme::Theme;
 use crate::services::timer::types::{TimerCallback, TimerId};
-use crate::services::IconRequest;
 
 /// 宿主操作契约。实现方为宿主（真实 HostApi）或测试桩宿主。
 #[async_trait]
@@ -242,7 +242,7 @@ pub trait PluginHost: Send + Sync {
 
     /// 删除资源文件。
     async fn resource_delete(&self, plugin_id: &str, resource_id: &str)
-        -> Result<(), HostApiError>;
+    -> Result<(), HostApiError>;
 
     /// 列出指定插件的所有资源。
     async fn resource_list(&self, plugin_id: &str) -> Result<Vec<String>, HostApiError>;

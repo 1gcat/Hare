@@ -381,8 +381,8 @@ impl Default for CandidatePipeline {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use hare_plugin_api::config::{ComponentCore, ComponentType, SettingDefinition};
     use hare_plugin_api::KeywordInputSource;
+    use hare_plugin_api::config::{ComponentCore, ComponentType, SettingDefinition};
 
     #[async_trait]
     impl Configurable for MarkerOptimizer {
@@ -579,8 +579,8 @@ mod tests {
     /// 3 个各耗时 100ms 的 DataSource 并发采集，总耗时应 < 220ms（证明 join_all 并发而非 300ms 串行）。
     #[tokio::test]
     async fn collect_fetches_data_sources_concurrently() {
-        use hare_plugin_api::services::IconRequest;
         use hare_plugin_api::ExecutionTarget;
+        use hare_plugin_api::services::IconRequest;
 
         /// 模拟耗时数据源测试桩：等待固定延迟后产出单个候选项，用于验证 `collect` 并发拉取。
         ///
@@ -652,8 +652,8 @@ mod tests {
 
     #[tokio::test]
     async fn batched_keyword_pipeline_preserves_dag_semantics_and_caps_rpc_count() {
-        use hare_plugin_api::services::IconRequest;
         use hare_plugin_api::ExecutionTarget;
+        use hare_plugin_api::services::IconRequest;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         /// 静态测试数据源：直接产出预构造候选项列表。
@@ -1081,8 +1081,8 @@ mod tests {
     /// 验证单批异常（返回长度不匹配/空集合降级）仅影响对应批与对应组件，不中断其余批、优化器及注入器。
     #[tokio::test]
     async fn batched_keyword_pipeline_degrades_gracefully_on_batch_mismatch() {
-        use hare_plugin_api::services::IconRequest;
         use hare_plugin_api::ExecutionTarget;
+        use hare_plugin_api::services::IconRequest;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         /// 静态测试数据源：输出指定候选列表。
@@ -1328,9 +1328,9 @@ mod tests {
 
     #[tokio::test]
     async fn process_candidates_merges_trigger_keywords_into_searchable_keywords() {
+        use hare_plugin_api::ExecutionTarget;
         use hare_plugin_api::config::ConfigError;
         use hare_plugin_api::services::icon_request::IconRequest;
-        use hare_plugin_api::ExecutionTarget;
 
         struct TriggerSource {
             core: ComponentCore,

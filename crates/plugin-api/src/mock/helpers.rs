@@ -10,11 +10,12 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 
 use crate::host::{
-    build_resource_path, CacheLevel, HostApiError, OpenTarget, PluginHandle, PluginHost,
-    PluginSdkConfig,
+    CacheLevel, HostApiError, OpenTarget, PluginHandle, PluginHost, PluginSdkConfig,
+    build_resource_path,
 };
 use crate::mock::stubs::*;
 use crate::platform::{PlatformCapabilities, PlatformServices};
+use crate::services::IconRequest;
 use crate::services::app::AppInfo;
 use crate::services::focus_monitor::FocusCallback;
 use crate::services::hotkey::types::{HotkeyCallback, HotkeyEventFilter};
@@ -32,7 +33,6 @@ use crate::services::shell::CommandRunMode;
 use crate::services::storage::storage_service::StorageService;
 use crate::services::theme::Theme;
 use crate::services::timer::{TimerCallback, TimerId, TimerManager, TimerMode, TokioTimerManager};
-use crate::services::IconRequest;
 
 /// 构造全桩 PlatformServices（平台端口）：能力集为空，平台服务均为 Stub 实现。
 /// 用于测试构造 HostApi（镜像真实平台工厂的组件清单），不触达真实平台能力。

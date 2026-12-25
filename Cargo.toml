@@ -24,7 +24,7 @@ exclude = [
 
 [workspace.package]
 version = "0.1.5"
-edition = "2021"
+edition = "2024"
 authors = ["1gcat"]
 license-file = "LICENSE"
 repository = "https://github.com/1gcat/Hare"
@@ -53,7 +53,6 @@ tokio-util = "0.7.20"
 tracing = "0.1.45"
 parking_lot = "0.13.0"
 dashmap = { version = "6.2.1", features = ["serde"] }
-once_cell = "1.21.4"
 chrono = "0.4.46"
 notify-rust = "4.19.0"
 global-hotkey = "0.11.0"

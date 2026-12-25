@@ -10,9 +10,9 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{div, rems, AnyElement, App, Context, IntoElement, ParentElement, Styled, Window};
+use gpui_kit::{AnyElement, App, Context, IntoElement, ParentElement, Styled, Window, div, rems};
 use hare_core::logging::export_log_archive;
 use hare_core::runtime;
 use hare_core::updater::{CheckTrigger, InstallKind, UpdateFailureStage, UpdateState};
@@ -669,10 +669,10 @@ fn format_byte_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    use gpui_kit::{px, size, AppContext as _, Bounds, Point, WindowBounds, WindowOptions};
+    use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
     use hare_core::core::agent::AgentHistoryStore;
     use hare_core::core::config::ConfigManager;
     use hare_core::core::host::Host as _;

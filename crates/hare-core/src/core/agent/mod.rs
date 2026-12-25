@@ -22,8 +22,8 @@ mod tools;
 mod wiki;
 
 pub use actions::{
-    apply_settings_patch, read_setting_path, AgentActionProposal, AgentAppAction,
-    AgentPluginSummary, AgentSettingChange, AgentUiAction,
+    AgentActionProposal, AgentAppAction, AgentPluginSummary, AgentSettingChange, AgentUiAction,
+    apply_settings_patch, read_setting_path,
 };
 pub use history::{
     AgentHistoryStore, AssistantConversation, AssistantConversationSummary, AssistantHistoryFile,
@@ -31,11 +31,10 @@ pub use history::{
 };
 pub use manual::{ComponentNavigation, ManualHit, SettingsManual};
 pub use service::{
-    should_persist_cancelled_answer, unsaved_message_from_terminal_event, AgentService,
-    AgentTurnEvent, AgentTurnHandle, AgentTurnRequest, AssistantHistorySnapshot,
-    TerminalPersistOutcome,
+    AgentService, AgentTurnEvent, AgentTurnHandle, AgentTurnRequest, AssistantHistorySnapshot,
+    TerminalPersistOutcome, should_persist_cancelled_answer, unsaved_message_from_terminal_event,
 };
-pub use settings::{HelpAgentSettings, HELP_AGENT_CONFIG_ID};
+pub use settings::{HELP_AGENT_CONFIG_ID, HelpAgentSettings};
 pub use tools::AgentTool;
 pub use tools::MASK;
 
@@ -1621,8 +1620,8 @@ pub(super) mod tests {
 
     /// 验证 AgentReference 支持缺省字段反序列化，以及 ask_from_config_stream 的入口校验错误分发。
     #[tokio::test]
-    async fn ask_from_config_stream_validates_inputs_and_agent_reference_deserializes_with_defaults(
-    ) {
+    async fn ask_from_config_stream_validates_inputs_and_agent_reference_deserializes_with_defaults()
+     {
         let deserialized: AgentReference =
             serde_json::from_str(r#"{"componentId":"appearance-config"}"#).unwrap();
         assert_eq!(deserialized.component_id, "appearance-config");

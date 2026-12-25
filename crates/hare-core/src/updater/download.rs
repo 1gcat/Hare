@@ -94,16 +94,15 @@ fn cleanup_stale_update_files(update_dir: &Path, keep_filename: &str) {
         }
         let is_managed_artifact =
             name_str.ends_with(".exe") || name_str.ends_with(".part") || name_str.ends_with(".sig");
-        if is_managed_artifact {
-            if let Err(err) = std::fs::remove_file(entry.path()) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    warn!(
-                        path = %entry.path().display(),
-                        error = %err,
-                        "清理旧版更新临时文件失败"
-                    );
-                }
-            }
+        if is_managed_artifact
+            && let Err(err) = std::fs::remove_file(entry.path())
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(
+                path = %entry.path().display(),
+                error = %err,
+                "清理旧版更新临时文件失败"
+            );
         }
     }
 }
@@ -136,14 +135,14 @@ fn verify_existing_file_sync(path: &Path, expected_size: u64, expected_sha256: &
 
 /// 尽力删除临时 `.part` 文件。
 async fn remove_part_best_effort(part_path: &Path) {
-    if let Err(err) = tokio::fs::remove_file(part_path).await {
-        if err.kind() != std::io::ErrorKind::NotFound {
-            warn!(
-                path = %part_path.display(),
-                error = %err,
-                "清理临时下载分片失败"
-            );
-        }
+    if let Err(err) = tokio::fs::remove_file(part_path).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(
+            path = %part_path.display(),
+            error = %err,
+            "清理临时下载分片失败"
+        );
     }
 }
 
@@ -311,11 +310,11 @@ where
         total_bytes,
     });
 
-    if let Err(err) = tokio::fs::remove_file(&final_path).await {
-        if err.kind() != std::io::ErrorKind::NotFound {
-            remove_part_best_effort(&part_path).await;
-            return Err(DownloadError::Io(err.to_string()));
-        }
+    if let Err(err) = tokio::fs::remove_file(&final_path).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        remove_part_best_effort(&part_path).await;
+        return Err(DownloadError::Io(err.to_string()));
     }
     tokio::fs::rename(&part_path, &final_path)
         .await
@@ -328,10 +327,10 @@ where
 mod tests {
     use super::*;
     use crate::updater::InstallerAsset;
-    use axum::{body::Body, routing::get, Router};
+    use axum::{Router, body::Body, routing::get};
     use sha2::{Digest, Sha256};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;

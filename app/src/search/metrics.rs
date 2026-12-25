@@ -1,6 +1,7 @@
 //! 搜索窗外观尺寸与窗口高度计算（基于强类型 `AppearanceSettings`）。
 
 use gpui_kit::ObjectFit;
+use hare_core::core::config::ConfigManager;
 use hare_core::core::config::appearance_settings::{
     AppearanceSettings, BG_OPACITY_RANGE, BG_SIZE_OPTIONS, DEFAULT_BG_OPACITY, DEFAULT_BG_SIZE,
     DEFAULT_FOOTER_FONT_RATIO, DEFAULT_FOOTER_HEIGHT, DEFAULT_MAX_VISIBLE_RESULTS,
@@ -12,7 +13,6 @@ use hare_core::core::config::appearance_settings::{
     RESULT_ITEM_SUBTITLE_FONT_RATIO_RANGE, SEARCH_BAR_FONT_RATIO_RANGE, SEARCH_BAR_HEIGHT_RANGE,
     WINDOW_CORNER_RADIUS_RANGE, WINDOW_WIDTH_RANGE,
 };
-use hare_core::core::config::ConfigManager;
 
 use crate::theme;
 
@@ -289,7 +289,7 @@ mod tests {
 
     use gpui_kit::ObjectFit;
     use hare_core::core::config::appearance_settings::{
-        AppearanceSettings, APPEARANCE_CONFIG_ID, DEFAULT_BG_OPACITY, DEFAULT_BG_SIZE,
+        APPEARANCE_CONFIG_ID, AppearanceSettings, DEFAULT_BG_OPACITY, DEFAULT_BG_SIZE,
         DEFAULT_DARK_ACCENT_COLOR, DEFAULT_DARK_BG_PRIMARY, DEFAULT_FOOTER_HEIGHT,
         DEFAULT_MAX_VISIBLE_RESULTS, DEFAULT_RESULT_ITEM_HEIGHT, DEFAULT_SEARCH_BAR_HEIGHT,
         DEFAULT_SHOW_SUBTITLE, DEFAULT_WINDOW_CORNER_RADIUS, DEFAULT_WINDOW_WIDTH,

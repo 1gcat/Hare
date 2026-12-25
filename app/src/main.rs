@@ -23,29 +23,29 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::base::Root;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    point, px, size, transparent_black, App, AppContext as _, Bounds, QuitMode, Styled as _, Task,
-    TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
-    WindowOptions,
+    App, AppContext as _, Bounds, QuitMode, Styled as _, Task, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, point,
+    px, size, transparent_black,
 };
 use hare_core::core::host::Host as _;
 use hare_core::kernel::{self, KernelOptions, KernelPaths};
-use hare_core::logging::{init_logging, LoggingGuard};
+use hare_core::logging::{LoggingGuard, init_logging};
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
 #[cfg(target_os = "linux")]
 use hare_platform_linux::{
-    acquire_single_instance, exe_dir, linux_platform_services, start_system_theme_monitor,
-    LinuxPathResolver, LinuxSystemInfoProvider, SingleInstanceStatus,
+    LinuxPathResolver, LinuxSystemInfoProvider, SingleInstanceStatus, acquire_single_instance,
+    exe_dir, linux_platform_services, start_system_theme_monitor,
 };
 #[cfg(windows)]
 use hare_platform_windows::{
-    acquire_single_instance, exe_dir, start_system_theme_monitor, windows_platform_services,
     ComGuard, SingleInstanceStatus, WindowsPathResolver, WindowsSystemInfoProvider,
+    acquire_single_instance, exe_dir, start_system_theme_monitor, windows_platform_services,
 };
-use hare_plugin_api::services::path::path_resolver::PathResolver;
-use hare_plugin_api::services::path::KnownPath;
-use hare_plugin_api::services::system::SystemInfoProvider;
 use hare_plugin_api::services::AppResourceService;
+use hare_plugin_api::services::path::KnownPath;
+use hare_plugin_api::services::path::path_resolver::PathResolver;
+use hare_plugin_api::services::system::SystemInfoProvider;
 
 use crate::host::{GpuiHost, HostCommand};
 use crate::search::{Metrics, SearchView};
@@ -119,10 +119,10 @@ fn main() {
                 std::mem::forget(_com_guard);
             }
 
-            if let Ok(exe) = std::env::current_exe() {
-                if let Err(error) = deeplink::register_protocol(&exe) {
-                    tracing::warn!("注册深链接协议失败: {error}");
-                }
+            if let Ok(exe) = std::env::current_exe()
+                && let Err(error) = deeplink::register_protocol(&exe)
+            {
+                tracing::warn!("注册深链接协议失败: {error}");
             }
 
             init_kernel(&state, path_resolver);

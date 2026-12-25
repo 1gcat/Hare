@@ -199,7 +199,7 @@ pub fn verify_zip_central_directory<R: Read + Seek>(
             Err(e) => {
                 return Err(format!(
                     "failed to read zip central directory signature: {e}"
-                ))
+                ));
             }
         }
         if &sig != b"PK\x01\x02" {

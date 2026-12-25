@@ -82,7 +82,7 @@ impl ActionExecutor for UrlExecutor {
             _ => {
                 return Err(ExecutionError::Failed(
                     "Invalid target type for UrlExecutor".into(),
-                ))
+                ));
             }
         };
 

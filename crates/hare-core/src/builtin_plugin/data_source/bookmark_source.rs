@@ -5,8 +5,8 @@ use hare_plugin_api::config::{
     DetailActionDef, SettingDefinition,
 };
 use hare_plugin_api::host::PluginHandle;
-use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::services::IconRequest;
+use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::{CachedCandidateData, DataSource, ExecutionTarget, SearchCandidate};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -573,6 +573,7 @@ pub(crate) fn build_bookmark_source(
 mod tests {
     use super::*;
     use crate::sdk::{HostApi, PluginSdkConfig};
+    use hare_plugin_api::HostApiError;
     use hare_plugin_api::mock::helpers::mock_platform_services;
     use hare_plugin_api::mock::{
         StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
@@ -581,7 +582,6 @@ mod tests {
     use hare_plugin_api::services::resource::AppResourceService;
     use hare_plugin_api::services::storage::storage_service::StorageService;
     use hare_plugin_api::services::timer::TokioTimerManager;
-    use hare_plugin_api::HostApiError;
 
     /// 测试桩：将 `UserAppDataLocal` / `UserAppDataRoaming` 映射到临时目录。
     struct MockBrowserPathResolver {
@@ -657,9 +657,11 @@ mod tests {
             .await
             .expect("detect_browsers config action should succeed");
         let sources = action_res["sources"].as_array().unwrap();
-        assert!(sources
-            .iter()
-            .any(|s| s["name"] == "Google Chrome (Default)"));
+        assert!(
+            sources
+                .iter()
+                .any(|s| s["name"] == "Google Chrome (Default)")
+        );
 
         host_api.unregister("bookmark-source");
     }

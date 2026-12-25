@@ -25,8 +25,8 @@ use hare_plugin_api::services::installation_monitor::types::InstallationEvent;
 use hare_plugin_api::services::model::ModelStreamChunk;
 use hare_plugin_protocol::methods::event;
 use hare_plugin_protocol::{
-    parse_raw, FocusEventParams, HotkeyEventParams, InstallationEventParams, ModelStreamChunkEvent,
-    RawValue, TimerFiredParams,
+    FocusEventParams, HotkeyEventParams, InstallationEventParams, ModelStreamChunkEvent, RawValue,
+    TimerFiredParams, parse_raw,
 };
 use tokio::sync::mpsc;
 
@@ -74,15 +74,15 @@ impl EarlyTimerBuffer {
     fn push(&mut self, id: u64) {
         let now = Instant::now();
         self.prune_expired(now);
-        if !self.entries.contains_key(&id) && self.entries.len() >= MAX_EARLY_TIMERS {
-            if let Some(oldest_id) = self
+        if !self.entries.contains_key(&id)
+            && self.entries.len() >= MAX_EARLY_TIMERS
+            && let Some(oldest_id) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, e)| e.first_seen)
                 .map(|(&k, _)| k)
-            {
-                self.entries.remove(&oldest_id);
-            }
+        {
+            self.entries.remove(&oldest_id);
         }
         self.entries
             .entry(id)
@@ -130,10 +130,10 @@ pub(crate) struct TimerRegGuard;
 
 impl Drop for TimerRegGuard {
     fn drop(&mut self) {
-        if INFLIGHT_TIMER_REGS.fetch_sub(1, Ordering::AcqRel) == 1 {
-            if let Ok(mut early) = EARLY_TIMERS.lock() {
-                early.prune_expired(Instant::now());
-            }
+        if INFLIGHT_TIMER_REGS.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Ok(mut early) = EARLY_TIMERS.lock()
+        {
+            early.prune_expired(Instant::now());
         }
     }
 }
@@ -160,11 +160,7 @@ pub(crate) fn register_timer(id: u64, repeat: bool, handler: TimerHandler) {
                 },
             );
         }
-        if repeat {
-            count
-        } else {
-            count.min(1)
-        }
+        if repeat { count } else { count.min(1) }
     };
     for _ in 0..early_fires {
         let cb = Arc::clone(&handler);
@@ -340,10 +336,11 @@ pub(crate) fn dispatch(method: &str, params: Option<&RawValue>) -> bool {
                 } else {
                     MODEL_STREAMS.get(&p.stream_id).map(|e| e.value().clone())
                 };
-                if let Some(tx) = tx {
-                    if tx.send(p.chunk).is_err() && !is_terminal {
-                        MODEL_STREAMS.remove(&p.stream_id);
-                    }
+                if let Some(tx) = tx
+                    && tx.send(p.chunk).is_err()
+                    && !is_terminal
+                {
+                    MODEL_STREAMS.remove(&p.stream_id);
                 }
             }
             true

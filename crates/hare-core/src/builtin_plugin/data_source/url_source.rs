@@ -61,42 +61,44 @@ impl Configurable for UrlSource {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![SchemaBuilder::array(
-            "web_pages",
-            t_key!("url-source", "fields.web_pages.label"),
-            t_key!("url-source", "fields.web_pages.desc"),
-        )
-        .note(t_key!("url-source", "fields.web_pages.note"))
-        .group(t_key!("url-source", "groups.webIndex"))
-        .order(1)
-        .object_items(vec![
-            SchemaBuilder::text(
-                "name",
-                t_key!("url-source", "fields.name.label"),
-                t_key!("url-source", "fields.name.desc"),
+        vec![
+            SchemaBuilder::array(
+                "web_pages",
+                t_key!("url-source", "fields.web_pages.label"),
+                t_key!("url-source", "fields.web_pages.desc"),
             )
-            .default("")
-            .build_field(),
-            SchemaBuilder::text(
-                "url",
-                t_key!("url-source", "fields.url.label"),
-                t_key!("url-source", "fields.url.desc"),
-            )
-            .note(t_key!("url-source", "fields.url.note"))
-            .default("")
-            .build_field(),
-            SchemaBuilder::text(
-                "triggerKeywords",
-                t_key!("url-source", "fields.triggerKeywords.label"),
-                t_key!("url-source", "fields.triggerKeywords.desc"),
-            )
-            .note(t_key!("url-source", "fields.triggerKeywords.note"))
-            .default("")
-            .build_field(),
-        ])
-        .table_ui()
-        .default(serde_json::json!([]))
-        .build()]
+            .note(t_key!("url-source", "fields.web_pages.note"))
+            .group(t_key!("url-source", "groups.webIndex"))
+            .order(1)
+            .object_items(vec![
+                SchemaBuilder::text(
+                    "name",
+                    t_key!("url-source", "fields.name.label"),
+                    t_key!("url-source", "fields.name.desc"),
+                )
+                .default("")
+                .build_field(),
+                SchemaBuilder::text(
+                    "url",
+                    t_key!("url-source", "fields.url.label"),
+                    t_key!("url-source", "fields.url.desc"),
+                )
+                .note(t_key!("url-source", "fields.url.note"))
+                .default("")
+                .build_field(),
+                SchemaBuilder::text(
+                    "triggerKeywords",
+                    t_key!("url-source", "fields.triggerKeywords.label"),
+                    t_key!("url-source", "fields.triggerKeywords.desc"),
+                )
+                .note(t_key!("url-source", "fields.triggerKeywords.note"))
+                .default("")
+                .build_field(),
+            ])
+            .table_ui()
+            .default(serde_json::json!([]))
+            .build(),
+        ]
     }
 
     fn get_settings(&self) -> serde_json::Value {

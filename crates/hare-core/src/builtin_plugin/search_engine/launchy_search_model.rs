@@ -138,11 +138,11 @@ fn calculate_launchy_score(candidate: &CandidateIndexEntry, user_input: &str) ->
 
             let mut result = 0;
             for c in user_input.chars() {
-                if let Some(count) = compare_chars.get_mut(&c) {
-                    if *count > 0 {
-                        result += 1;
-                        *count -= 1;
-                    }
+                if let Some(count) = compare_chars.get_mut(&c)
+                    && *count > 0
+                {
+                    result += 1;
+                    *count -= 1;
                 }
             }
 

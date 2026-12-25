@@ -2,7 +2,7 @@ use dashmap::DashMap;
 use hare_plugin_api::{Plugin, PluginMetadata};
 use std::sync::Arc;
 
-use super::trigger_matcher::{compile_plugin_rules, CompiledRuleSet};
+use super::trigger_matcher::{CompiledRuleSet, compile_plugin_rules};
 
 /// 触发器查询所需的插件注册表条目三元组：`(插件实例, 元数据, 预编译规则集)`。
 ///

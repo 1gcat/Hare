@@ -25,7 +25,7 @@ pub use host_proxy::MockHostProxy;
 pub use host_proxy::{HostError, HostProxy, HostTransport, ModelChatStream};
 #[cfg(any(test, feature = "mock"))]
 pub use runtime::with_host;
-pub use runtime::{host, run, IntoShutdownHandler, PluginApp, PluginAppBuilder, RuntimeExitReason};
+pub use runtime::{IntoShutdownHandler, PluginApp, PluginAppBuilder, RuntimeExitReason, host, run};
 pub use trace::{instrument, span_for, with_trace};
 
 /// 当前插件 id：`plugin/initialize` 握手时由宿主下发并写入，

@@ -58,12 +58,11 @@ impl CandidateIndex {
     /// 参数：`id` - 候选项唯一标识符。
     /// 返回：匹配的索引条目引用；不存在时返回 `None`。
     pub fn get(&self, id: CandidateId) -> Option<&CandidateIndexEntry> {
-        if let Some(pos) = id.checked_sub(1).and_then(|v| usize::try_from(v).ok()) {
-            if let Some(entry) = self.entries.get(pos) {
-                if entry.id == id {
-                    return Some(entry);
-                }
-            }
+        if let Some(pos) = id.checked_sub(1).and_then(|v| usize::try_from(v).ok())
+            && let Some(entry) = self.entries.get(pos)
+            && entry.id == id
+        {
+            return Some(entry);
         }
         self.entries.iter().find(|entry| entry.id == id)
     }

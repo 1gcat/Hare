@@ -10,7 +10,7 @@ use regex::{Regex, RegexBuilder};
 
 use crate::manifest::{Manifest, PLUGIN_ID_RE, REQUIRED_PROVIDES_VALUES};
 use crate::package::validate_relative_package_path;
-use crate::{protocol_version_compatible, PROTOCOL_VERSION};
+use crate::{PROTOCOL_VERSION, protocol_version_compatible};
 
 /// 插件 ID 最大字符长度上限（防 Windows MAX_PATH 路径溢出）。
 pub const MAX_PLUGIN_ID_LEN: usize = 128;
@@ -103,12 +103,12 @@ pub fn validate_manifest_structure(
             manifest.plugin.version
         ));
     }
-    if let Some(proto_ver) = manifest.plugin.protocol_version.as_deref() {
-        if !protocol_version_compatible(proto_ver, PROTOCOL_VERSION) {
-            report.errors.push(format!(
+    if let Some(proto_ver) = manifest.plugin.protocol_version.as_deref()
+        && !protocol_version_compatible(proto_ver, PROTOCOL_VERSION)
+    {
+        report.errors.push(format!(
                 "unsupported plugin.protocolVersion '{proto_ver}' (host protocol is '{PROTOCOL_VERSION}')"
             ));
-        }
     }
 
     // 2. plugin.supportedOs
@@ -241,17 +241,16 @@ pub fn validate_manifest_structure(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                && let Err(err) = validate_relative_package_path(raw_entry)
             {
-                if let Err(err) = validate_relative_package_path(raw_entry) {
-                    report.errors.push(format!("invalid {field}: {err}"));
-                }
+                report.errors.push(format!("invalid {field}: {err}"));
             }
         }
     }
-    if let Some(icon) = &manifest.icon {
-        if let Err(err) = validate_relative_package_path(&icon.path) {
-            report.errors.push(format!("invalid icon.path: {err}"));
-        }
+    if let Some(icon) = &manifest.icon
+        && let Err(err) = validate_relative_package_path(&icon.path)
+    {
+        report.errors.push(format!("invalid icon.path: {err}"));
     }
 
     report
@@ -322,15 +321,14 @@ fn validate_match_rules(rules: &[MatchRule], errors: &mut Vec<String>) {
                         "matchRules[{id}] invalid length bounds: min={min_length}, max={max_length}"
                     ));
                 }
-                if let Some(excl) = exclude {
-                    if let Err(err) = RegexBuilder::new(excl)
+                if let Some(excl) = exclude
+                    && let Err(err) = RegexBuilder::new(excl)
                         .size_limit(MAX_RULE_REGEX_SIZE)
                         .build()
-                    {
-                        errors.push(format!(
-                            "matchRules[{id}] exclude regex compile failed: {err}"
-                        ));
-                    }
+                {
+                    errors.push(format!(
+                        "matchRules[{id}] exclude regex compile failed: {err}"
+                    ));
                 }
             }
         }
@@ -393,13 +391,15 @@ provides = ["plugin"]
         }
         let omitted = base_valid_manifest("", "");
         assert_eq!(omitted.plugin.protocol_version, None);
-        assert!(validate_manifest_structure(
-            &omitted,
-            ManifestValidationOptions {
-                require_current_os: true,
-            },
-        )
-        .is_valid());
+        assert!(
+            validate_manifest_structure(
+                &omitted,
+                ManifestValidationOptions {
+                    require_current_os: true,
+                },
+            )
+            .is_valid()
+        );
 
         for bad_ver in ["2.0", "4.0", "dev", ""] {
             let m = base_valid_manifest(&format!(r#"protocolVersion = "{bad_ver}""#), "");

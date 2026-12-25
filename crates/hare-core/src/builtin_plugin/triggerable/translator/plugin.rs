@@ -23,7 +23,7 @@ use super::provider::{
     LanguageSupport, SenseEntry, TranslateRequest, TranslationProvider, TranslationResult,
 };
 use super::providers::HostModelProvider;
-use super::query_parser::{parse_search_term, LangCatalog, ParseError, ParsedQuery};
+use super::query_parser::{LangCatalog, ParseError, ParsedQuery, parse_search_term};
 
 /// 翻译插件 — 解析带 `@语言码` 前缀的查询并调用已启用翻译引擎，将结果渲染为面板。
 ///
@@ -290,9 +290,11 @@ impl TranslatorPlugin {
         let message = if is_success {
             json!(null)
         } else {
-            json!(result
-                .error
-                .unwrap_or_else(|| "翻译失败，请稍后重试".into()))
+            json!(
+                result
+                    .error
+                    .unwrap_or_else(|| "翻译失败，请稍后重试".into())
+            )
         };
 
         let actions = if is_success {
@@ -987,12 +989,12 @@ mod tests {
         use crate::plugin_framework::builtin_registry::InventoryContext;
         use crate::plugin_framework::{PluginRegistry, SessionDispatcher};
         use crate::sdk::HostApi;
+        use hare_plugin_api::HostApiError;
         use hare_plugin_api::mock::helpers::mock_platform_services;
         use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
         use hare_plugin_api::services::resource::AppResourceService;
         use hare_plugin_api::services::theme::{Theme, ThemeProvider};
         use hare_plugin_api::services::timer::TokioTimerManager;
-        use hare_plugin_api::HostApiError;
 
         struct StubThemeProvider;
         impl ThemeProvider for StubThemeProvider {

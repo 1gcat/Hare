@@ -2,8 +2,8 @@
 
 use parking_lot::RwLock;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -15,7 +15,7 @@ use hare_plugin_protocol::manifest::Manifest;
 use hare_plugin_protocol::messages::*;
 use hare_plugin_protocol::methods::plugin as plugin_methods;
 use hare_plugin_protocol::{
-    protocol_version_compatible, ProtocolError, RawValue, PROTOCOL_VERSION,
+    PROTOCOL_VERSION, ProtocolError, RawValue, protocol_version_compatible,
 };
 
 use crate::client::{IncomingRequest, JsonRpcClient};
@@ -621,10 +621,8 @@ impl PluginProcess {
     /// 回收整棵进程树，再使用持有进程句柄确保直接子进程退出。
     pub(crate) async fn force_kill(&self) {
         let tree_killed = self.job.as_ref().is_some_and(ProcessJob::terminate);
-        if !tree_killed {
-            if let Some(pid) = self.pid {
-                force_kill_process(pid).await;
-            }
+        if !tree_killed && let Some(pid) = self.pid {
+            force_kill_process(pid).await;
         }
         if let Some(mut child) = self.child_handle.lock().take() {
             let _ = child.start_kill();
@@ -732,11 +730,11 @@ pub(crate) fn spawn_incoming_dispatchers_with_policy(
                     hare_plugin_protocol::codec::summarize_raw(params.as_deref())
                 );
             }
-            if method == notify_methods::POLICY_CHANGED {
-                if let Some(ref cb) = on_policy_changed {
-                    cb(&client);
-                    continue;
-                }
+            if method == notify_methods::POLICY_CHANGED
+                && let Some(ref cb) = on_policy_changed
+            {
+                cb(&client);
+                continue;
             }
             host_call_handler
                 .handle_host_notification(&method, params)
@@ -852,7 +850,7 @@ fn duplicate_process_handle(
     child: &tokio::process::Child,
 ) -> Option<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
-    use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     let raw = child.raw_handle()? as HANDLE;
@@ -902,10 +900,8 @@ async fn cleanup_failed_spawn(
     client.close_transport();
 
     let tree_killed = job.is_some_and(ProcessJob::terminate);
-    if !tree_killed {
-        if let Some(pid) = pid {
-            force_kill_process(pid).await;
-        }
+    if !tree_killed && let Some(pid) = pid {
+        force_kill_process(pid).await;
     }
 
     let taken_child = child_handle.lock().take();
@@ -934,13 +930,13 @@ pub(crate) async fn force_kill_process(pid: u32) {
         }
         #[cfg(unix)]
         {
-            if let Ok(raw_pid) = libc::pid_t::try_from(pid) {
-                if raw_pid > 0 {
-                    // SAFETY: kill(2) 向独立进程组 (-pgid) 与目标进程发送 SIGKILL。
-                    unsafe {
-                        let _ = libc::kill(-raw_pid, libc::SIGKILL);
-                        let _ = libc::kill(raw_pid, libc::SIGKILL);
-                    }
+            if let Ok(raw_pid) = libc::pid_t::try_from(pid)
+                && raw_pid > 0
+            {
+                // SAFETY: kill(2) 向独立进程组 (-pgid) 与目标进程发送 SIGKILL。
+                unsafe {
+                    let _ = libc::kill(-raw_pid, libc::SIGKILL);
+                    let _ = libc::kill(raw_pid, libc::SIGKILL);
                 }
             }
         }
@@ -1139,17 +1135,17 @@ async fn pump_stderr_to_log<R: tokio::io::AsyncRead + Unpin>(
 
 #[cfg(test)]
 mod tests {
-    use super::{spawn_event_forwarder, IncomingRequest, JsonRpcClient};
+    use super::{IncomingRequest, JsonRpcClient, spawn_event_forwarder};
     use hare_plugin_protocol::jsonrpc::Message;
     use serde_json::json;
-    use tokio::io::{duplex, BufReader};
+    use tokio::io::{BufReader, duplex};
     use tokio::sync::mpsc;
 
     /// 宿主事件推送在无 tokio 运行时线程上调用不得 panic（覆盖 Win32 窗口过程回调）。
     #[tokio::test]
     async fn event_sink_notify_is_callable_without_runtime() {
         use crate::transport::codec::read_frame;
-        use hare_plugin_protocol::{parse_raw, to_raw, RawValue};
+        use hare_plugin_protocol::{RawValue, parse_raw, to_raw};
 
         let (client_out, plugin_in) = duplex(64 * 1024);
         // 保持可读端存活而不发送 EOF，避免 read_loop 立即退出并联动中止 write_loop。
@@ -1189,7 +1185,7 @@ mod tests {
         use crate::host_dispatch::HostCallHandler;
         use hare_plugin_protocol::jsonrpc::Notification;
         use hare_plugin_protocol::methods::host as host_methods;
-        use hare_plugin_protocol::{parse_raw, RawValue};
+        use hare_plugin_protocol::{RawValue, parse_raw};
         use std::sync::Arc;
         use tokio::io::AsyncWriteExt;
 
@@ -1278,7 +1274,7 @@ mod tests {
         use hare_plugin_api::{PanelInteraction, Plugin, PluginKind, PluginMetadata, PluginMode};
         use hare_plugin_protocol::jsonrpc::{Notification, Response};
         use hare_plugin_protocol::methods::{notify as notify_methods, plugin as plugin_methods};
-        use hare_plugin_protocol::{parse_raw, to_raw, InteractionPolicyParams, RawValue};
+        use hare_plugin_protocol::{InteractionPolicyParams, RawValue, parse_raw, to_raw};
         use std::sync::Arc;
         use tokio::io::AsyncWriteExt;
 
@@ -1519,8 +1515,8 @@ mod tests {
 
     /// 可靠推送通道在消费端卡死满队时必须在超时后返回 Err，同时不得阻塞或影响有损 `notify()`。
     #[tokio::test]
-    async fn reliable_event_sink_returns_timeout_when_consumer_stalls_without_affecting_lossy_notify(
-    ) {
+    async fn reliable_event_sink_returns_timeout_when_consumer_stalls_without_affecting_lossy_notify()
+     {
         use crate::host_dispatch::PluginEventSink;
         use hare_plugin_protocol::to_raw;
         use std::time::Duration;

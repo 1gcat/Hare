@@ -1,8 +1,8 @@
 //! CLI HTTP server — local HTTP API with bearer token auth.
 
+use axum::Router;
 use axum::middleware;
 use axum::routing::{get, post};
-use axum::Router;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use tokio::net::TcpListener;
@@ -13,7 +13,7 @@ use tracing::{error, info, warn};
 use super::middleware::trace_middleware;
 use super::routes;
 use crate::core::cli_token::{
-    generate_token_string, persist_cli_token, remove_cli_token_file, CliToken,
+    CliToken, generate_token_string, persist_cli_token, remove_cli_token_file,
 };
 use crate::state::app_state::AppState;
 

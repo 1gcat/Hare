@@ -774,12 +774,13 @@ impl Host for GpuiHost {
         };
 
         let mut guard = self.tray.lock().expect("host tray lock poisoned");
-        if visible && guard.is_none() {
-            if let Some((icon_path, labels, game)) = prepared {
-                match Tray::new(icon_path, labels, true, game) {
-                    Ok(tray) => *guard = Some(tray),
-                    Err(error) => tracing::warn!("重试创建系统托盘失败: {error}"),
-                }
+        if visible
+            && guard.is_none()
+            && let Some((icon_path, labels, game)) = prepared
+        {
+            match Tray::new(icon_path, labels, true, game) {
+                Ok(tray) => *guard = Some(tray),
+                Err(error) => tracing::warn!("重试创建系统托盘失败: {error}"),
             }
         }
         if let Some(tray) = guard.as_ref() {
@@ -822,20 +823,20 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::thread::{current, ThreadId};
+    use std::thread::{ThreadId, current};
     use std::time::Duration;
 
     use gpui_kit::{ForegroundExecutor, PlatformDispatcher, Priority, RunnableVariant};
     use hare_core::core::host::Host as _;
     use hare_core::core::i18n::I18nManager;
     use tokio::sync::mpsc;
-    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, RegisterClassW,
-        SetWindowLongPtrW, GWLP_USERDATA, WINDOW_EX_STYLE, WM_ACTIVATE, WM_MOVE, WM_SHOWWINDOW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
+        RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WM_ACTIVATE, WM_MOVE, WM_SHOWWINDOW,
         WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
+    use windows::core::PCWSTR;
 
     use super::{GpuiHost, HostEvent};
     use crate::platform::{is_dark_mode_allowed_for_app, lock_app_dark_mode_for_test};
@@ -920,9 +921,11 @@ mod tests {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ProbeWindowState;
+        // SAFETY: 测试窗口销毁前始终先清空 GWLP_USERDATA，非空时指向调用方栈上存活的 ProbeWindowState。
+        let state_ptr =
+            unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ProbeWindowState;
         if !state_ptr.is_null() && matches!(msg, WM_SHOWWINDOW | WM_SIZE | WM_MOVE | WM_ACTIVATE) {
-            let state = &*state_ptr;
+            let state = unsafe { &*state_ptr };
             match state.app.try_borrow_mut() {
                 Ok(_guard) => {
                     state.clean_messages.fetch_add(1, Ordering::Relaxed);
@@ -932,7 +935,7 @@ mod tests {
                 }
             }
         }
-        DefWindowProcW(hwnd, msg, wparam, lparam)
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     /// 创建绑定 `ProbeWindowState` 的隐藏测试窗口。

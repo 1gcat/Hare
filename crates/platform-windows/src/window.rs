@@ -3,23 +3,23 @@ use hare_plugin_api::host::HostApiError;
 use hare_plugin_api::services::window::WindowManager;
 use std::time::Duration;
 use tracing::warn;
-use windows::core::GUID;
 use windows::Win32::Foundation::{CloseHandle, FALSE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+use windows::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, GetClassNameW, GetForegroundWindow, GetParent,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, SwitchToThisWindow, WindowFromPoint, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    PostMessageW, SwitchToThisWindow, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WindowFromPoint,
 };
+use windows::core::GUID;
 use windows_core::BOOL;
-use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
 use winreg::RegKey;
+use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
 
 /// Windows 平台窗口管理器实现。
 /// 通过 Win32 API 实现进程遍历、窗口枚举与窗口激活。
@@ -187,15 +187,16 @@ struct ElectronTrayWindowData {
 
 /// 查找指定进程的 Electron 托盘宿主窗口，仅限本文件内的窗口枚举使用。
 unsafe extern "system" fn find_electron_tray_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let data = &mut *(lparam.0 as *mut ElectronTrayWindowData);
+    // SAFETY: EnumWindows 同步回调期间 lparam 指向调用方栈上的 ElectronTrayWindowData。
+    let data = unsafe { &mut *(lparam.0 as *mut ElectronTrayWindowData) };
     let mut process_id = 0;
-    GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
     if process_id != data.process_id {
         return TRUE;
     }
 
     let mut class_name = [0u16; 64];
-    let length = GetClassNameW(hwnd, &mut class_name);
+    let length = unsafe { GetClassNameW(hwnd, &mut class_name) };
     let class_name = String::from_utf16_lossy(&class_name[..length.max(0) as usize]);
     if class_name == "Electron_NotifyIconHostWindow" {
         data.hwnd = Some(hwnd);
@@ -254,10 +255,10 @@ fn trigger_electron_tray_sync(process_name: &str) -> Option<u32> {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        if executable_name.eq_ignore_ascii_case(&target_name) {
-            if let Ok(icon_id) = icon_key.get_value::<u32, _>("UID") {
-                icon_ids.push(icon_id);
-            }
+        if executable_name.eq_ignore_ascii_case(&target_name)
+            && let Ok(icon_id) = icon_key.get_value::<u32, _>("UID")
+        {
+            icon_ids.push(icon_id);
         }
     }
     icon_ids.sort_unstable();
@@ -361,12 +362,13 @@ struct WindowEnumData {
 
 /// 窗口枚举回调函数，查找属于指定进程的可见窗口
 unsafe extern "system" fn find_process_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let data = &mut *(lparam.0 as *mut WindowEnumData);
+    // SAFETY: EnumWindows 同步回调期间 lparam 指向调用方栈上的 WindowEnumData。
+    let data = unsafe { &mut *(lparam.0 as *mut WindowEnumData) };
     let mut pid: u32 = 0;
 
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
 
-    if pid == data.process_id && IsWindowVisible(hwnd).as_bool() {
+    if pid == data.process_id && unsafe { IsWindowVisible(hwnd) }.as_bool() {
         data.hwnd = Some(hwnd);
         return FALSE;
     }

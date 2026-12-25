@@ -4,8 +4,8 @@ use crate::services::icon_request::IconRequest;
 use crate::services::parameter::types::ParameterSnapshot;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type CandidateId = u64;
 
@@ -1097,8 +1097,8 @@ mod tests {
         QueryChannel, QueryRevisionGate,
     };
     use serde_json::json;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     /// 验证门控：计数器未越过时当前查询仍有效，越过后失效。

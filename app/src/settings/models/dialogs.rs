@@ -17,19 +17,19 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, rems, Action, AnyElement, App, AppContext as _, Context, Entity, Focusable as _,
+    Action, AnyElement, App, AppContext as _, Context, Entity, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, WeakEntity,
-    Window,
+    Window, div, rems,
 };
 use hare_core::core::model::{
-    builtin_vendors, find_vendor, is_embedding_model_id, AnthropicAuthMode, ChatModelConfig,
-    DiscoveredModel, DiscoveredModelKind, EmbeddingModelConfig, FetchModelsError, ModelEntryConfig,
-    PlanPreset, ProviderProtocol, VendorPreset,
+    AnthropicAuthMode, ChatModelConfig, DiscoveredModel, DiscoveredModelKind, EmbeddingModelConfig,
+    FetchModelsError, ModelEntryConfig, PlanPreset, ProviderProtocol, VendorPreset,
+    builtin_vendors, find_vendor, is_embedding_model_id,
 };
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
@@ -37,7 +37,7 @@ use url::Url;
 
 use super::super::shell::SettingsShell;
 use super::render::protocol_label_key;
-use super::{find_plan_for_provider, tr, AddProviderSubmission, ModelKindFilter};
+use super::{AddProviderSubmission, ModelKindFilter, find_plan_for_provider, tr};
 
 /// 「添加提供商」弹窗中所选来源：内置 14 家厂商预设或 3 种自定义协议服务。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2414,22 +2414,22 @@ fn dialog_modal_footer(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        px, size, AppContext as _, Bounds, Point, TestAppContext, WindowBounds, WindowOptions,
+        AppContext as _, Bounds, Point, TestAppContext, WindowBounds, WindowOptions, px, size,
     };
     use hare_core::builtin_plugin::config::model_config::ModelConfigComponent;
     use hare_core::core::agent::AgentHistoryStore;
     use hare_core::core::config::ConfigManager;
     use hare_core::core::i18n::I18nManager;
     use hare_core::core::model::{
-        AnthropicAuthMode, ChatModelConfig, ModelConfigSettings, ModelEntryConfig, ProviderConfig,
-        ProviderProtocol, MODEL_CONFIG_ID,
+        AnthropicAuthMode, ChatModelConfig, MODEL_CONFIG_ID, ModelConfigSettings, ModelEntryConfig,
+        ProviderConfig, ProviderProtocol,
     };
     use hare_core::plugin_framework::plugin_manager::PluginManager;
     use hare_core::runtime;

@@ -7,9 +7,9 @@
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{div, rems, AnyElement, App, IntoElement, ParentElement, Styled};
+use gpui_kit::{AnyElement, App, IntoElement, ParentElement, Styled, div, rems};
 use hare_core::state::app_state::AppState;
 use serde_json::Value;
 
@@ -138,14 +138,13 @@ impl TranslatorPanelData {
     /// 计算展示用的源语言码（当 `query.source` 为 `auto` 且返回了 `detected_source` 时优先展示识别结果）。
     fn effective_source(&self) -> Option<&str> {
         let query = self.query.as_ref()?;
-        if query.source.eq_ignore_ascii_case("auto") {
-            if let Some(detected) = self
+        if query.source.eq_ignore_ascii_case("auto")
+            && let Some(detected) = self
                 .primary
                 .as_ref()
                 .and_then(|entry| entry.detected_source.as_deref())
-            {
-                return Some(detected);
-            }
+        {
+            return Some(detected);
         }
         Some(query.source.as_str())
     }

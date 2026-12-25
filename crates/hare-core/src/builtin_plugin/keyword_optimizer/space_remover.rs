@@ -8,8 +8,8 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use super::input_source::{
-    resolve_input_source, SOURCE_NORMALIZED_BASE, SOURCE_OPTIMIZER_OUTPUT, SOURCE_ORIGINAL_NAME,
-    SOURCE_REFINED,
+    SOURCE_NORMALIZED_BASE, SOURCE_OPTIMIZER_OUTPUT, SOURCE_ORIGINAL_NAME, SOURCE_REFINED,
+    resolve_input_source,
 };
 
 /// 空格移除器的可持久化配置

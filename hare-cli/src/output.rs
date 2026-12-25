@@ -241,15 +241,15 @@ pub fn format_plugin_info(value: &Value) -> String {
         out.push_str("  ── 运行时配置 ──\n");
         out.push_str(&fmt_field(r, "命令", "command"));
         let args = r["args"].as_array();
-        if let Some(args) = args {
-            if !args.is_empty() {
-                let args_str: Vec<String> = args
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .map(escape_terminal_text)
-                    .collect();
-                out.push_str(&format!("    参数: {}\n", args_str.join(" ")));
-            }
+        if let Some(args) = args
+            && !args.is_empty()
+        {
+            let args_str: Vec<String> = args
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(escape_terminal_text)
+                .collect();
+            out.push_str(&format!("    参数: {}\n", args_str.join(" ")));
         }
         out.push_str(&fmt_field(r, "启动超时", "startupTimeout"));
         out.push_str(&fmt_field(r, "自动重启", "autoRestart"));
@@ -272,29 +272,28 @@ pub fn format_plugin_info(value: &Value) -> String {
     }
 
     // 前端 UI
-    if let Some(ui) = value.get("ui") {
-        if let Some(obj) = ui.as_object() {
-            if !obj.is_empty() {
-                out.push_str("  ── 前端 UI ──\n");
-                for (k, v) in obj {
-                    if let Some(s) = v.as_str() {
-                        out.push_str(&format!(
-                            "    {}: {}\n",
-                            escape_terminal_text(k),
-                            escape_terminal_text(s)
-                        ));
-                    }
-                }
+    if let Some(ui) = value.get("ui")
+        && let Some(obj) = ui.as_object()
+        && !obj.is_empty()
+    {
+        out.push_str("  ── 前端 UI ──\n");
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                out.push_str(&format!(
+                    "    {}: {}\n",
+                    escape_terminal_text(k),
+                    escape_terminal_text(s)
+                ));
             }
         }
     }
 
     // 图标
-    if let Some(icon) = value.get("icon") {
-        if let Some(path) = icon["path"].as_str() {
-            out.push_str("  ── Icon ──\n");
-            out.push_str(&format!("    路径: {}\n", escape_terminal_text(path)));
-        }
+    if let Some(icon) = value.get("icon")
+        && let Some(path) = icon["path"].as_str()
+    {
+        out.push_str("  ── Icon ──\n");
+        out.push_str(&format!("    路径: {}\n", escape_terminal_text(path)));
     }
 
     out

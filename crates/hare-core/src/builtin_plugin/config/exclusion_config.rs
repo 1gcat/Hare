@@ -7,7 +7,7 @@ use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
 };
 
-use crate::core::config::exclusion_settings::{ExclusionSettings, EXCLUSION_CONFIG_ID};
+use crate::core::config::exclusion_settings::{EXCLUSION_CONFIG_ID, ExclusionSettings};
 use crate::core::config::setting_builders::SchemaBuilder;
 
 // ============================================================================
@@ -56,56 +56,58 @@ impl Configurable for ExclusionConfig {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![SchemaBuilder::array(
-            "rules",
-            t_key!("exclusion-config", "fields.rules.label"),
-            t_key!("exclusion-config", "fields.rules.desc"),
-        )
-        .note(t_key!("exclusion-config", "fields.rules.note"))
-        .group(t_key!("exclusion-config", "groups.exclusion"))
-        .order(1)
-        .object_items(vec![
-            // 下拉选项值必须与 ExclusionKind 的 serde rename 一致（exact / path_prefix / contains）
-            SchemaBuilder::select(
-                "kind",
-                t_key!("exclusion-config", "fields.kind.label"),
-                t_key!("exclusion-config", "fields.kind.desc"),
+        vec![
+            SchemaBuilder::array(
+                "rules",
+                t_key!("exclusion-config", "fields.rules.label"),
+                t_key!("exclusion-config", "fields.rules.desc"),
             )
-            .options_with_labels(&[
-                ("exact", t_key!("exclusion-config", "options.kind.exact")),
-                (
-                    "path_prefix",
-                    t_key!("exclusion-config", "options.kind.path_prefix"),
-                ),
-                (
-                    "contains",
-                    t_key!("exclusion-config", "options.kind.contains"),
-                ),
+            .note(t_key!("exclusion-config", "fields.rules.note"))
+            .group(t_key!("exclusion-config", "groups.exclusion"))
+            .order(1)
+            .object_items(vec![
+                // 下拉选项值必须与 ExclusionKind 的 serde rename 一致（exact / path_prefix / contains）
+                SchemaBuilder::select(
+                    "kind",
+                    t_key!("exclusion-config", "fields.kind.label"),
+                    t_key!("exclusion-config", "fields.kind.desc"),
+                )
+                .options_with_labels(&[
+                    ("exact", t_key!("exclusion-config", "options.kind.exact")),
+                    (
+                        "path_prefix",
+                        t_key!("exclusion-config", "options.kind.path_prefix"),
+                    ),
+                    (
+                        "contains",
+                        t_key!("exclusion-config", "options.kind.contains"),
+                    ),
+                ])
+                .default("exact")
+                .build_field(),
+                SchemaBuilder::text(
+                    "target",
+                    t_key!("exclusion-config", "fields.target.label"),
+                    t_key!("exclusion-config", "fields.target.desc"),
+                )
+                .default("")
+                .build_field(),
+                SchemaBuilder::text(
+                    "note",
+                    t_key!("exclusion-config", "fields.note.label"),
+                    t_key!("exclusion-config", "fields.note.desc"),
+                )
+                .default("")
+                .build_field(),
             ])
-            .default("exact")
-            .build_field(),
-            SchemaBuilder::text(
-                "target",
-                t_key!("exclusion-config", "fields.target.label"),
-                t_key!("exclusion-config", "fields.target.desc"),
-            )
-            .default("")
-            .build_field(),
-            SchemaBuilder::text(
-                "note",
-                t_key!("exclusion-config", "fields.note.label"),
-                t_key!("exclusion-config", "fields.note.desc"),
-            )
-            .default("")
-            .build_field(),
-        ])
-        // 表格 UI（可见条目 + 增删改）：搜索结果行内联 picker（searchTable）无法展示/恢复
-        // 已保存规则，而“查看并恢复已隐藏项”是命令的硬需求；条目主要来自结果页右键
-        //「不再显示」，也可在此手动补录路径/关键字。
-        .table_ui()
-        .min_items(0)
-        .default(serde_json::json!([]))
-        .build()]
+            // 表格 UI（可见条目 + 增删改）：搜索结果行内联 picker（searchTable）无法展示/恢复
+            // 已保存规则，而“查看并恢复已隐藏项”是命令的硬需求；条目主要来自结果页右键
+            //「不再显示」，也可在此手动补录路径/关键字。
+            .table_ui()
+            .min_items(0)
+            .default(serde_json::json!([]))
+            .build(),
+        ]
     }
 
     fn get_settings(&self) -> serde_json::Value {

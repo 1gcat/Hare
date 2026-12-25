@@ -1,6 +1,6 @@
 use crate::core::config::setting_builders::SchemaBuilder;
 use crate::core::config::window_behavior_settings::{
-    WindowBehaviorSettings, WINDOW_BEHAVIOR_CONFIG_ID,
+    WINDOW_BEHAVIOR_CONFIG_ID, WindowBehaviorSettings,
 };
 use async_trait::async_trait;
 use hare_plugin_api::config::{
@@ -270,9 +270,10 @@ mod tests {
     fn window_behavior_schema_omits_move_keys_and_includes_drag_note() {
         let comp = WindowBehaviorConfigComponent::new();
         let defs = comp.setting_schema();
-        assert!(defs
-            .iter()
-            .all(|d| d.key != "move_up_key" && d.key != "move_down_key"));
+        assert!(
+            defs.iter()
+                .all(|d| d.key != "move_up_key" && d.key != "move_down_key")
+        );
         let drag = defs
             .iter()
             .find(|d| d.key == "is_enable_drag_window")

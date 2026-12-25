@@ -4,12 +4,12 @@
 //! GPUI 视图层禁止直接发起 `reqwest` / `ollama-rs` 请求。
 
 use super::anthropic_provider::{anthropic_endpoint, apply_anthropic_auth};
-use super::settings::{default_chat_capabilities, AnthropicAuthMode, ProviderProtocol};
+use super::settings::{AnthropicAuthMode, ProviderProtocol, default_chat_capabilities};
 use futures_util::stream::{self, StreamExt};
 use hare_plugin_api::services::model::ChatCapability;
+use ollama_rs::Ollama;
 use ollama_rs::error::OllamaError;
 use ollama_rs::models::ModelInfo as OllamaModelInfo;
-use ollama_rs::Ollama;
 use reqwest::Client as HttpClient;
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -614,7 +614,7 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{get, post};
     use axum::{Json, Router};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
 
     /// 验证常见 embedding 模型命名与 chat 模型命名（含命名空间与 tag）的启发式分类准确性。

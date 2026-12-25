@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex};
 use hare_core::sdk::HostApi;
 #[cfg(target_os = "linux")]
 use hare_platform_linux::{
-    linux_platform_services as platform_services, LinuxPathResolver as PlatformPathResolver,
+    LinuxPathResolver as PlatformPathResolver, linux_platform_services as platform_services,
 };
 #[cfg(windows)]
 use hare_platform_windows::{
-    windows_platform_services as platform_services, WindowsPathResolver as PlatformPathResolver,
+    WindowsPathResolver as PlatformPathResolver, windows_platform_services as platform_services,
 };
 use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
 use hare_plugin_api::services::resource::AppResourceService;

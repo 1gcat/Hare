@@ -13,10 +13,10 @@ impl ThemeProvider for LinuxThemeProvider {
         if let Some(theme) = read_gsettings_color_scheme() {
             return Ok(theme);
         }
-        if let Ok(v) = std::env::var("GTK_THEME") {
-            if v.to_ascii_lowercase().contains("dark") {
-                return Ok(Theme::Dark);
-            }
+        if let Ok(v) = std::env::var("GTK_THEME")
+            && v.to_ascii_lowercase().contains("dark")
+        {
+            return Ok(Theme::Dark);
         }
         if let Ok(v) = std::env::var("HARE_FORCE_THEME") {
             return Ok(if v.eq_ignore_ascii_case("dark") {

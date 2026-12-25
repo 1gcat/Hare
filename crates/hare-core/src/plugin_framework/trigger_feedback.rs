@@ -456,8 +456,8 @@ impl TriggerFeedbackStore {
 #[cfg(test)]
 mod tests {
     use super::{
-        QueryOverrideKind, TriggerFeedbackSnapshot, TriggerFeedbackStore, HALF_LIFE_SECS,
-        MAX_FEEDBACK_ENTRIES,
+        HALF_LIFE_SECS, MAX_FEEDBACK_ENTRIES, QueryOverrideKind, TriggerFeedbackSnapshot,
+        TriggerFeedbackStore,
     };
 
     /// 验证 7 天半衰期指数衰减、两表 256 条 LRU 上限淘汰及 snapshot/restore 往返一致性。

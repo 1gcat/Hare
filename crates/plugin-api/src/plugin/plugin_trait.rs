@@ -25,7 +25,7 @@ pub trait Plugin: Configurable {
     ) -> Result<(), PluginError>;
 
     async fn query(&self, ctx: &PluginContext, query: &Query)
-        -> Result<QueryResponse, PluginError>;
+    -> Result<QueryResponse, PluginError>;
 
     /// 执行插件动作。
     /// `action_id` 为插件在 `ListItem.actions` / `CustomPanel.actions` / 面板按键

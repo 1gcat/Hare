@@ -2,7 +2,7 @@
 //!
 //! Routes host/* methods to the appropriate PluginHandle calls.
 
-use hare_plugin_protocol::{codes, JsonRpcError, RawValue};
+use hare_plugin_protocol::{JsonRpcError, RawValue, codes};
 
 /// 宿主 → 插件的事件推送通道：把注册的回调经此通道以 JSON-RPC
 /// 通知（`plugin/*` 命名空间，无 id）推送给插件进程。

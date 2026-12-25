@@ -3,8 +3,8 @@ use hare_plugin_api::config::SettingDefinition;
 use hare_plugin_api::config::{ComponentCore, ComponentType, ConfigError, Configurable};
 use hare_plugin_api::host::PluginHandle;
 use hare_plugin_api::keyword_trigger_match;
-use hare_plugin_api::services::shell::CommandRunMode;
 use hare_plugin_api::services::IconRequest;
+use hare_plugin_api::services::shell::CommandRunMode;
 use hare_plugin_api::{
     ListItem, Plugin, PluginContext, PluginError, PluginKind, PluginMetadata, PluginMode, Query,
     QueryResponse, ResultAction, TargetType,
@@ -96,14 +96,16 @@ impl Configurable for CmdRunPlugin {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![SchemaBuilder::boolean(
-            "close_after_run",
-            t_key!("cmd-run", "fields.close_after_run.label"),
-            t_key!("cmd-run", "fields.close_after_run.desc"),
-        )
-        .order(0)
-        .default(false)
-        .build()]
+        vec![
+            SchemaBuilder::boolean(
+                "close_after_run",
+                t_key!("cmd-run", "fields.close_after_run.label"),
+                t_key!("cmd-run", "fields.close_after_run.desc"),
+            )
+            .order(0)
+            .default(false)
+            .build(),
+        ]
     }
 
     fn get_settings(&self) -> serde_json::Value {

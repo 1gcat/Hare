@@ -1,7 +1,7 @@
 use async_trait::async_trait;
-use freedesktop_desktop_entry::{default_paths, DesktopEntry, Iter as DesktopIter};
-use hare_plugin_api::services::app::{AppEnumerator, AppInfo};
+use freedesktop_desktop_entry::{DesktopEntry, Iter as DesktopIter, default_paths};
 use hare_plugin_api::services::IconRequest;
+use hare_plugin_api::services::app::{AppEnumerator, AppInfo};
 use std::collections::HashSet;
 use tracing::debug;
 

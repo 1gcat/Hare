@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use freedesktop_desktop_entry::{default_paths, DesktopEntry, Iter as DesktopIter};
+use freedesktop_desktop_entry::{DesktopEntry, Iter as DesktopIter, default_paths};
 use hare_plugin_api::host::HostApiError;
 use hare_plugin_api::services::app::AppLauncher;
 use std::path::{Path, PathBuf};
@@ -129,10 +129,10 @@ where
 
     let expected_id = app_id.strip_suffix(".desktop").unwrap_or(app_id);
     for path in DesktopIter::new(search_dirs) {
-        if let Ok(entry) = DesktopEntry::from_path(path.clone(), None::<&[&str]>) {
-            if entry.id() == expected_id {
-                return Some(path);
-            }
+        if let Ok(entry) = DesktopEntry::from_path(path.clone(), None::<&[&str]>)
+            && entry.id() == expected_id
+        {
+            return Some(path);
         }
     }
     None

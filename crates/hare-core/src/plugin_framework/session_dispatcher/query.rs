@@ -3,23 +3,23 @@
 use hare_plugin_api::services::icon_request::IconRequest;
 use hare_plugin_api::services::parameter::template_parser::{Placeholder, TemplateParser};
 use hare_plugin_api::{
-    keyword_trigger_match, CachedCandidateData, ExecutionTarget, ListItem, MatchTier,
-    PanelInteraction, Plugin, PluginContext, PluginKind, PluginMetadata, PluginMode,
-    PluginTriggerRef, Query, QueryChannel, QueryResponse, QueryRevisionGate, ResultAction,
-    ScoredCandidate, TargetType, TriggerActionBehavior,
+    CachedCandidateData, ExecutionTarget, ListItem, MatchTier, PanelInteraction, Plugin,
+    PluginContext, PluginKind, PluginMetadata, PluginMode, PluginTriggerRef, Query, QueryChannel,
+    QueryResponse, QueryRevisionGate, ResultAction, ScoredCandidate, TargetType,
+    TriggerActionBehavior, keyword_trigger_match,
 };
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
 use super::super::inspector::RoutedQueryRecord;
-use super::super::intent_arbiter::{arbitrate_results, ArbitratedEntry, SearchConfidence};
+use super::super::intent_arbiter::{ArbitratedEntry, SearchConfidence, arbitrate_results};
 use super::super::trigger_matcher::{
-    resolve_trigger_candidates, ResolvedTriggerCandidate, TriggerMatchInput,
-    TRIGGER_REFINE_DEADLINE,
+    ResolvedTriggerCandidate, TRIGGER_REFINE_DEADLINE, TriggerMatchInput,
+    resolve_trigger_candidates,
 };
 use super::{
     CachedDynamicTriggerEntry, DynamicTriggerSnapshot, DynamicTriggerTable, SearchSubState,

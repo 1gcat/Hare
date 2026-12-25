@@ -7,7 +7,7 @@
 //!    复用 `ConfigManager` 的 `runtime_state.json` 读写通道。
 
 use crate::core::config::setting_builders::SchemaBuilder;
-use crate::core::config::smart_trigger_settings::{SmartTriggerSettings, SMART_TRIGGER_CONFIG_ID};
+use crate::core::config::smart_trigger_settings::{SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
 use crate::plugin_framework::builtin_registry::{ConfigEntry, InventoryContext};
 use crate::plugin_framework::trigger_feedback::{TriggerFeedbackSnapshot, TriggerFeedbackStore};
 use async_trait::async_trait;
@@ -69,16 +69,18 @@ impl Configurable for SmartTriggerConfigComponent {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![SchemaBuilder::array(
-            "disabled_plugins",
-            t_key!("smart-trigger-config", "fields.disabled_plugins.label"),
-            t_key!("smart-trigger-config", "fields.disabled_plugins.desc"),
-        )
-        .group(t_key!("smart-trigger-config", "groups.smartTrigger"))
-        .order(0)
-        .primitive_item(PrimitiveType::Text)
-        .default(serde_json::json!([]))
-        .build()]
+        vec![
+            SchemaBuilder::array(
+                "disabled_plugins",
+                t_key!("smart-trigger-config", "fields.disabled_plugins.label"),
+                t_key!("smart-trigger-config", "fields.disabled_plugins.desc"),
+            )
+            .group(t_key!("smart-trigger-config", "groups.smartTrigger"))
+            .order(0)
+            .primitive_item(PrimitiveType::Text)
+            .default(serde_json::json!([]))
+            .build(),
+        ]
     }
 
     fn get_settings(&self) -> serde_json::Value {
@@ -177,7 +179,7 @@ inventory::submit! {
 mod tests {
     use super::SmartTriggerConfigComponent;
     use crate::core::config::smart_trigger_settings::{
-        SmartTriggerSettings, SMART_TRIGGER_CONFIG_ID,
+        SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings,
     };
     use crate::plugin_framework::trigger_feedback::TriggerFeedbackStore;
     use hare_plugin_api::config::Configurable;

@@ -1,10 +1,10 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use dashmap::DashMap;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, warn};
@@ -12,8 +12,8 @@ use tracing::{debug, error, warn};
 use hare_plugin_protocol::messages::CancelRequestParams;
 use hare_plugin_protocol::methods::{cancel as cancel_methods, plugin as plugin_methods};
 use hare_plugin_protocol::{
-    codes, parse_raw, to_raw, JsonRpcError, Message, Notification, ProtocolError, RawValue,
-    Request, RequestId, Response,
+    JsonRpcError, Message, Notification, ProtocolError, RawValue, Request, RequestId, Response,
+    codes, parse_raw, to_raw,
 };
 
 use crate::transport::codec;

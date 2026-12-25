@@ -923,12 +923,16 @@ mod tests {
         assert!(def.schema.nullable);
         let contribution = hare_plugin_api::config::SettingsContribution::from_entries(vec![def])
             .expect("nullable number with null default should validate");
-        assert!(contribution
-            .validate_values(&serde_json::json!({ "temperature": null }))
-            .is_ok());
-        assert!(contribution
-            .validate_values(&serde_json::json!({ "temperature": 0.7 }))
-            .is_ok());
+        assert!(
+            contribution
+                .validate_values(&serde_json::json!({ "temperature": null }))
+                .is_ok()
+        );
+        assert!(
+            contribution
+                .validate_values(&serde_json::json!({ "temperature": 0.7 }))
+                .is_ok()
+        );
     }
 
     /// 模型选择字段生成 string + WidgetHint::Model 并保留能力过滤条件。
@@ -953,8 +957,10 @@ mod tests {
         );
         let contribution = hare_plugin_api::config::SettingsContribution::from_entries(vec![def])
             .expect("model widget definition should validate");
-        assert!(contribution
-            .validate_values(&serde_json::json!({ "model_id": "anthropic/claude-sonnet-5-5" }))
-            .is_ok());
+        assert!(
+            contribution
+                .validate_values(&serde_json::json!({ "model_id": "anthropic/claude-sonnet-5-5" }))
+                .is_ok()
+        );
     }
 }

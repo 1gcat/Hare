@@ -9,23 +9,24 @@ use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigActionDef, ConfigError, Configurable, SettingDefinition,
 };
 use hare_plugin_api::{
-    keyword_trigger_match, ActionExecutor, CachedCandidateData, CandidateId, CandidateIndex,
-    CandidateMatchOutcome, CandidateMatchRequest, DataSource, ExecutionContext, ExecutionError,
-    KeywordInjector, KeywordInputSource, KeywordOptimizer, PanelInteraction, Plugin, PluginContext,
-    PluginError, PluginHandle, PluginMetadata, Query, QueryResponse, ResultAction, ScoreBooster,
-    ScoreDetail, ScoreDetailKind, ScoredCandidate, SearchCandidate, SearchEngine, TargetType,
+    ActionExecutor, CachedCandidateData, CandidateId, CandidateIndex, CandidateMatchOutcome,
+    CandidateMatchRequest, DataSource, ExecutionContext, ExecutionError, KeywordInjector,
+    KeywordInputSource, KeywordOptimizer, PanelInteraction, Plugin, PluginContext, PluginError,
+    PluginHandle, PluginMetadata, Query, QueryResponse, ResultAction, ScoreBooster, ScoreDetail,
+    ScoreDetailKind, ScoredCandidate, SearchCandidate, SearchEngine, TargetType,
+    keyword_trigger_match,
 };
 use parking_lot::RwLock;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::circuit_breaker::TriggerCircuitBreaker;
 use crate::client::JsonRpcClient;
 use hare_plugin_protocol::messages::*;
 use hare_plugin_protocol::methods::plugin as plugin_methods;
-use hare_plugin_protocol::{codes, ProtocolError};
+use hare_plugin_protocol::{ProtocolError, codes};
 
 /// `plugin/match_query` 的 RPC 兜底超时（严格大于 `SessionDispatcher::CUSTOM_MATCH_TIMEOUT` = 100ms）。
 ///
@@ -1376,8 +1377,8 @@ mod tests {
         CandidateMatchOutcome, CandidateMatchPreview, CandidateMatchRequest, PluginKind,
         PluginMode, TriggerAction, TriggerActionBehavior,
     };
-    use hare_plugin_protocol::jsonrpc::{Message, RequestId, Response};
     use hare_plugin_protocol::JsonRpcError;
+    use hare_plugin_protocol::jsonrpc::{Message, RequestId, Response};
     use tokio::io::BufReader;
     use tokio::sync::mpsc;
 
@@ -2353,9 +2354,11 @@ mod tests {
         for _ in 0..3 {
             assert!(engine.calculate_scores(&index, "item").await.is_empty());
         }
-        assert!(engine
-            .search_circuit_breaker
-            .is_open("com.example.slow.engine"));
+        assert!(
+            engine
+                .search_circuit_breaker
+                .is_open("com.example.slow.engine")
+        );
 
         // 熔断冷却期内立即短路返回空，不发 RPC
         let started = std::time::Instant::now();
@@ -2367,9 +2370,11 @@ mod tests {
         let recovered = engine.calculate_scores(&index, "item").await;
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].score, 88.0);
-        assert!(!engine
-            .search_circuit_breaker
-            .is_open("com.example.slow.engine"));
+        assert!(
+            !engine
+                .search_circuit_breaker
+                .is_open("com.example.slow.engine")
+        );
 
         server.await.unwrap();
     }
@@ -2728,9 +2733,11 @@ mod tests {
         engine.sync_candidates(&index_v10).await.unwrap();
         assert_eq!(sync_v9_count.load(Ordering::SeqCst), 0);
         assert_eq!(sync_v10_count.load(Ordering::SeqCst), 1);
-        assert!(!engine
-            .search_circuit_breaker
-            .is_open("com.example.monotonic.engine"));
+        assert!(
+            !engine
+                .search_circuit_breaker
+                .is_open("com.example.monotonic.engine")
+        );
 
         client.close_transport();
         let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
@@ -3035,8 +3042,8 @@ mod tests {
     /// 验证 `RemoteComponent::inject_keywords_batch` 的 256 分片、RPC 失败及长度不匹配降级。
     #[tokio::test]
     async fn remote_keyword_inject_batch_chunks_at_256_and_degrades_on_failure_or_mismatch() {
-        use hare_plugin_api::services::IconRequest;
         use hare_plugin_api::ExecutionTarget;
+        use hare_plugin_api::services::IconRequest;
         use tokio::io::AsyncWriteExt;
 
         let (client, mut plugin_rx, mut plugin_tx) = connected_client();

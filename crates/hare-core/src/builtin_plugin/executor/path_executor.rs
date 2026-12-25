@@ -129,7 +129,7 @@ impl ActionExecutor for PathExecutor {
             _ => {
                 return Err(ExecutionError::Failed(
                     "Invalid target type for PathExecutor".into(),
-                ))
+                ));
             }
         };
 

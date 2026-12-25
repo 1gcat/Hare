@@ -19,7 +19,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use hare_plugin_api::config::Configurable;
@@ -28,12 +28,12 @@ use hare_plugin_api::{
     KeywordOptimizer, Plugin, ScoreBooster, SearchEngine,
 };
 use hare_plugin_protocol::codec::{
-    format_frame_header, summarize_message, summarize_raw, FrameHeaderParser, MAX_FRAME_SIZE,
+    FrameHeaderParser, MAX_FRAME_SIZE, format_frame_header, summarize_message, summarize_raw,
 };
-use hare_plugin_protocol::jsonrpc::{parse_raw, to_raw, Message, RequestId, Response};
+use hare_plugin_protocol::jsonrpc::{Message, RequestId, Response, parse_raw, to_raw};
 use hare_plugin_protocol::messages::*;
 use hare_plugin_protocol::methods::{cancel as cancel_methods, plugin as plugin_methods};
-use hare_plugin_protocol::{codes, JsonRpcError, ProtocolError, RawValue, PROTOCOL_VERSION};
+use hare_plugin_protocol::{JsonRpcError, PROTOCOL_VERSION, ProtocolError, RawValue, codes};
 
 use crate::events;
 use crate::host_proxy::{HostProxy, PendingHostCalls};
@@ -645,14 +645,15 @@ fn redirect_stdout_to_stderr() -> Option<std::fs::File> {
     use std::io::Write;
     use std::os::windows::io::{FromRawHandle, RawHandle};
     use windows_sys::Win32::Foundation::{
-        DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE,
+        DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::System::Console::{
-        GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    extern "C" {
+    // SAFETY: 声明 Windows CRT 标准导出的 `_dup2` 与 `fflush`，签名与 UCRT ABI 一致。
+    unsafe extern "C" {
         fn _dup2(src: core::ffi::c_int, dst: core::ffi::c_int) -> core::ffi::c_int;
         fn fflush(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
     }
@@ -3572,11 +3573,11 @@ mod tests {
             }
 
             fn send_notification_no_wait(&self, method: &str, params: Option<Box<RawValue>>) {
-                if method == host_methods::LOG {
-                    if let Ok(p) = parse_raw::<LogParams>(params.as_deref()) {
-                        self.logs.lock().unwrap().push((p.level, p.message));
-                        self.notify.notify_waiters();
-                    }
+                if method == host_methods::LOG
+                    && let Ok(p) = parse_raw::<LogParams>(params.as_deref())
+                {
+                    self.logs.lock().unwrap().push((p.level, p.message));
+                    self.notify.notify_waiters();
                 }
             }
         }

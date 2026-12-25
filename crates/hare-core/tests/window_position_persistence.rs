@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use hare_core::builtin_plugin::config::window_behavior_config::WindowBehaviorConfigComponent;
 use hare_core::core::config::{
-    ConfigEvent, ConfigManager, WindowBehaviorSettings, WINDOW_BEHAVIOR_CONFIG_ID,
+    ConfigEvent, ConfigManager, WINDOW_BEHAVIOR_CONFIG_ID, WindowBehaviorSettings,
 };
 use hare_core::window::save_window_position_value_if_drag;
 use tokio::sync::broadcast::error::TryRecvError;

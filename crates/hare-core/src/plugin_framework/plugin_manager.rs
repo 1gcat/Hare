@@ -34,16 +34,16 @@ use hare_plugin_protocol::{Manifest, PluginPermission};
 use super::host_handler::{PluginHostCallHandler, SnapshotProvider};
 use super::inspector::Inspector;
 use super::plugin_info::InstallError;
-use super::plugin_installer::{validate_plugin_id, PluginInstaller, BACKUP_DIR_PREFIX};
+use super::plugin_installer::{BACKUP_DIR_PREFIX, PluginInstaller, validate_plugin_id};
 use super::trigger_feedback::TriggerFeedbackStore;
 use crate::core::config::event::{
     PluginBundle, PluginConfigOp, PluginEventSender, PluginLoadAck, PluginOpAck, PluginRuntimeEvent,
 };
 use crate::core::config::{ConfigReader, RuntimeStateFlusher};
 use crate::core::i18n::I18nManager;
+use crate::plugin_framework::SessionDispatcher;
 use crate::plugin_framework::builtin_registry;
 use crate::plugin_framework::builtin_registry::{CollectedBuiltins, InventoryContext};
-use crate::plugin_framework::SessionDispatcher;
 use crate::sdk::HostApi;
 /// 校验面板形态插件的 UI 契约：声明热键的 Panel 形态插件须有 [ui].panelEntry，
 /// 否则唤醒后无法渲染面板 UI。仅告警，不阻断加载。
@@ -737,16 +737,15 @@ impl PluginManager {
                 ));
                 if let Err(e) = rename_dir_with_retry(&old_dir, &backup).await {
                     let _ = remove_dir_with_retry(&staging_dir).await;
-                    if was_running {
-                        if let Err(restore_err) =
+                    if was_running
+                        && let Err(restore_err) =
                             self.load_single_plugin(&old_dir, host.clone()).await
-                        {
-                            error!(
-                                plugin_id = %plugin_id,
-                                error = %restore_err,
-                                "覆盖备份失败后尝试恢复原插件进程失败"
-                            );
-                        }
+                    {
+                        error!(
+                            plugin_id = %plugin_id,
+                            error = %restore_err,
+                            "覆盖备份失败后尝试恢复原插件进程失败"
+                        );
                     }
                     return Err(PluginManagerError::Internal(format!(
                         "Cannot move old plugin dir to backup before overwrite: {}",
@@ -803,16 +802,15 @@ impl PluginManager {
                 match rename_dir_with_retry(&backup, &old_dir).await {
                     Ok(()) => {
                         self.host_manager().refresh_installed();
-                        if was_running || prev_persisted_enabled {
-                            if let Err(restore_err) =
+                        if (was_running || prev_persisted_enabled)
+                            && let Err(restore_err) =
                                 self.load_single_plugin(&old_dir, host.clone()).await
-                            {
-                                error!(
-                                    plugin_id = %plugin_id,
-                                    error = %restore_err,
-                                    "覆盖回滚后重新拉起旧版本插件失败"
-                                );
-                            }
+                        {
+                            error!(
+                                plugin_id = %plugin_id,
+                                error = %restore_err,
+                                "覆盖回滚后重新拉起旧版本插件失败"
+                            );
                         }
                     }
                     Err(restore_err) => {
@@ -831,18 +829,19 @@ impl PluginManager {
         }
 
         // 5. 新版本已稳定运行：清理备份目录并确保持久化启用状态一致。
-        if let Some(backup) = backup_dir {
-            if let Err(rm_err) = remove_dir_with_retry(&backup).await {
-                warn!(
-                    plugin_id = %plugin_id,
-                    backup = %backup.display(),
-                    "覆盖升级成功后清理备份目录失败: {}",
-                    rm_err
-                );
-            }
+        if let Some(backup) = backup_dir
+            && let Err(rm_err) = remove_dir_with_retry(&backup).await
+        {
+            warn!(
+                plugin_id = %plugin_id,
+                backup = %backup.display(),
+                "覆盖升级成功后清理备份目录失败: {}",
+                rm_err
+            );
         }
-        if overwrite && !prev_persisted_enabled {
-            if let Err(err) = self
+        if overwrite
+            && !prev_persisted_enabled
+            && let Err(err) = self
                 .sync_plugin_config(PluginConfigOp::SetPersistedEnabled {
                     plugin_id: plugin_id.clone(),
                     enabled: true,
@@ -850,13 +849,12 @@ impl PluginManager {
                     restore_all_disabled: false,
                 })
                 .await
-            {
-                warn!(
-                    plugin_id = %plugin_id,
-                    error = %err,
-                    "覆盖升级禁用插件后更新持久化启用态失败"
-                );
-            }
+        {
+            warn!(
+                plugin_id = %plugin_id,
+                error = %err,
+                "覆盖升级禁用插件后更新持久化启用态失败"
+            );
         }
 
         let hm = self.host_manager();
@@ -1094,17 +1092,17 @@ impl PluginManager {
 
         // 清理插件运行期数据目录 plugin-data/<id> 与兜底清理同级 plugin-cache/<id>。
         let data_dir = hm.data_dir_root.join(plugin_id);
-        if data_dir.exists() {
-            if let Err(e) = remove_dir_with_retry(&data_dir).await {
-                warn!("卸载插件 {} 后清理 plugin-data 目录失败: {}", plugin_id, e);
-            }
+        if data_dir.exists()
+            && let Err(e) = remove_dir_with_retry(&data_dir).await
+        {
+            warn!("卸载插件 {} 后清理 plugin-data 目录失败: {}", plugin_id, e);
         }
         if let Some(app_data_root) = hm.data_dir_root.parent() {
             let fallback_cache = app_data_root.join("plugin-cache").join(plugin_id);
-            if fallback_cache.exists() {
-                if let Err(e) = remove_dir_with_retry(&fallback_cache).await {
-                    warn!("卸载插件 {} 后清理 plugin-cache 目录失败: {}", plugin_id, e);
-                }
+            if fallback_cache.exists()
+                && let Err(e) = remove_dir_with_retry(&fallback_cache).await
+            {
+                warn!("卸载插件 {} 后清理 plugin-cache 目录失败: {}", plugin_id, e);
             }
         }
 
@@ -1117,10 +1115,10 @@ impl PluginManager {
             warn!("卸载插件 {} 后清理持久化配置失败: {}", plugin_id, e);
         }
 
-        if let Some(feedback_store) = self.feedback_store() {
-            if feedback_store.remove_plugin(plugin_id) {
-                self.flush_runtime_state();
-            }
+        if let Some(feedback_store) = self.feedback_store()
+            && feedback_store.remove_plugin(plugin_id)
+        {
+            self.flush_runtime_state();
         }
 
         self.invalidate_inspector(Some(host.as_ref()));
@@ -1156,16 +1154,15 @@ impl PluginManager {
         let dirs_to_load: Vec<PathBuf> = dirs
             .into_iter()
             .filter(|dir| {
-                if let Some(ref reader) = reader {
-                    if let Some(plugin_id) = read_manifest_plugin_id(dir) {
-                        if !reader.is_plugin_persisted_enabled(&plugin_id) {
-                            info!(
-                                plugin_id = %plugin_id,
-                                "第三方插件已在持久化配置中禁用，启动跳过拉起子进程"
-                            );
-                            return false;
-                        }
-                    }
+                if let Some(ref reader) = reader
+                    && let Some(plugin_id) = read_manifest_plugin_id(dir)
+                    && !reader.is_plugin_persisted_enabled(&plugin_id)
+                {
+                    info!(
+                        plugin_id = %plugin_id,
+                        "第三方插件已在持久化配置中禁用，启动跳过拉起子进程"
+                    );
+                    return false;
                 }
                 true
             })
@@ -1307,14 +1304,14 @@ impl PluginManager {
                     .all(|c| !reader.is_enabled(c.component_id()));
             all_disabled.then(|| reg.plugin_id.clone())
         });
-        if let Some(plugin_id) = target_plugin_id {
-            if let Err(e) = self.set_third_party_enabled(&plugin_id, false, host).await {
-                warn!(
-                    plugin_id = %plugin_id,
-                    error = %e,
-                    "全部组件禁用后自动关停第三方插件子进程失败"
-                );
-            }
+        if let Some(plugin_id) = target_plugin_id
+            && let Err(e) = self.set_third_party_enabled(&plugin_id, false, host).await
+        {
+            warn!(
+                plugin_id = %plugin_id,
+                error = %e,
+                "全部组件禁用后自动关停第三方插件子进程失败"
+            );
         }
     }
 
@@ -1964,12 +1961,12 @@ provides = ["data_source"]
     }
 
     fn build_test_host_api() -> Arc<HostApi> {
+        use hare_plugin_api::HostApiError;
         use hare_plugin_api::mock::helpers::mock_platform_services;
         use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
         use hare_plugin_api::services::resource::AppResourceService;
         use hare_plugin_api::services::theme::{Theme, ThemeProvider};
         use hare_plugin_api::services::timer::TokioTimerManager;
-        use hare_plugin_api::HostApiError;
 
         struct TestThemeProvider;
         impl ThemeProvider for TestThemeProvider {
@@ -2233,12 +2230,12 @@ provides = ["data_source"]
     /// 禁用第三方 ActionExecutor 后立即从 get_actions 与 resolve/resolve_fallback 退场。
     #[tokio::test]
     async fn disabled_plugin_skips_boot_spawn_and_disabled_executor_is_unroutable() {
-        use crate::core::config::event::{create_plugin_event_bus, ConfigEvent};
+        use crate::core::config::event::{ConfigEvent, create_plugin_event_bus};
         use crate::core::host::NoopHost;
         use crate::plugin_framework::{ExecutorRegistry, PluginRegistry};
         use hare_plugin_api::config::{ComponentCore, ComponentType, SettingDefinition};
-        use hare_plugin_api::services::parameter::types::ParameterSnapshot;
         use hare_plugin_api::services::IconRequest;
+        use hare_plugin_api::services::parameter::types::ParameterSnapshot;
         use hare_plugin_api::{
             ActionExecutor, ExecutionContext, ExecutionError, ExecutionTarget, ResultAction,
             TargetType,
@@ -2377,10 +2374,12 @@ provides = ["action_executor"]
         registry.register(exec.clone()).unwrap();
         assert!(registry.resolve(&exec_ctx, "ext_open").is_ok());
         assert!(registry.resolve_fallback(&exec_ctx, "ext_open").is_ok());
-        assert!(registry
-            .get_actions(TargetType::Path)
-            .iter()
-            .any(|a| a.id == "ext_open"));
+        assert!(
+            registry
+                .get_actions(TargetType::Path)
+                .iter()
+                .any(|a| a.id == "ext_open")
+        );
 
         registry.set_enabled("ext.exec", false);
         assert!(matches!(
@@ -2391,10 +2390,12 @@ provides = ["action_executor"]
             registry.resolve_fallback(&exec_ctx, "ext_open"),
             Err(ExecutionError::UnsupportedAction(TargetType::Path, ref id)) if id == "ext_open"
         ));
-        assert!(!registry
-            .get_actions(TargetType::Path)
-            .iter()
-            .any(|a| a.id == "ext_open"));
+        assert!(
+            !registry
+                .get_actions(TargetType::Path)
+                .iter()
+                .any(|a| a.id == "ext_open")
+        );
 
         registry.set_enabled("ext.exec", true);
         assert!(registry.resolve(&exec_ctx, "ext_open").is_ok());
@@ -2955,8 +2956,8 @@ provides = ["plugin"]
     /// 同时完整保留 `plugin_id`、`metadata` 与 `configurables`。
     #[tokio::test]
     async fn plugin_registration_to_bundle_projects_all_component_kinds() {
-        use hare_plugin_api::config::ComponentType;
         use hare_plugin_api::PanelInteraction;
+        use hare_plugin_api::config::ComponentType;
         use hare_plugin_host::adapter::remote_component::{RemoteComponent, RemoteComponentKind};
         use hare_plugin_host::client::JsonRpcClient;
         use hare_plugin_protocol::manifest::{Manifest, PluginSection};
@@ -3102,11 +3103,11 @@ provides = ["plugin"]
     /// 零死锁、零残留。
     #[tokio::test]
     async fn plugin_init_failure_rolls_back_cm_and_sd_without_deadlock_or_direct_cm_write() {
-        use crate::core::config::event::{create_plugin_event_bus, PluginOpAck};
         use crate::core::config::ConfigReader;
+        use crate::core::config::event::{PluginOpAck, create_plugin_event_bus};
         use crate::plugin_framework::PluginRegistry;
-        use hare_plugin_api::config::ComponentType;
         use hare_plugin_api::PanelInteraction;
+        use hare_plugin_api::config::ComponentType;
         use hare_plugin_host::adapter::remote_component::{RemoteComponent, RemoteComponentKind};
         use hare_plugin_host::client::JsonRpcClient;
         use hare_plugin_protocol::error::JsonRpcError;

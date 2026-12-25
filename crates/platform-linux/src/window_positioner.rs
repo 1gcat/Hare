@@ -32,10 +32,10 @@ impl WindowPositioner for LinuxWindowPositioner {
         let primary = primary_monitor(&request.monitors);
 
         if request.enable_drag_window {
-            if let Some(saved) = request.saved_position {
-                if is_position_valid(&saved, &request.monitors) {
-                    return Ok(saved);
-                }
+            if let Some(saved) = request.saved_position
+                && is_position_valid(&saved, &request.monitors)
+            {
+                return Ok(saved);
             }
             return Ok(calculate_centered_position(
                 primary,

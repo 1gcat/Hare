@@ -6,11 +6,12 @@
 //! - 测试路径通过 `HostProxy::from_transport(...)` 与 `MockHostProxy`（`mock` feature）
 //!   注入本地桩，支持第三方插件编写无全局状态冲突的并行单元测试。
 
-use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use dashmap::DashMap;
 use hare_plugin_api::host::{OpenTarget, PluginSdkConfig};
 use hare_plugin_api::platform::PlatformCapability;
+use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::services::app::AppInfo;
 use hare_plugin_api::services::focus_monitor::FocusEvent;
 use hare_plugin_api::services::hotkey::types::{HotkeyEvent, HotkeyEventFilter};
@@ -23,8 +24,7 @@ use hare_plugin_api::services::parameter::types::ParameterSnapshot;
 use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::services::shell::CommandRunMode;
 use hare_plugin_api::services::theme::Theme;
-use hare_plugin_api::services::IconRequest;
-use hare_plugin_protocol::jsonrpc::{parse_raw, to_raw, Message, Notification, Request};
+use hare_plugin_protocol::jsonrpc::{Message, Notification, Request, parse_raw, to_raw};
 use hare_plugin_protocol::messages::{
     AppIconPathParams, AppLaunchParams, CacheCleanupParams, CacheDeleteParams, CacheGetParams,
     CachePutParams, ClipboardSetTextParams, FocusSubscribeParams, FocusUnsubscribeParams,
@@ -39,13 +39,13 @@ use hare_plugin_protocol::messages::{
     WindowActivateByTitleParams, WindowActivateParams,
 };
 use hare_plugin_protocol::methods::{host, notify as notify_methods};
-use hare_plugin_protocol::{codes, JsonRpcError, RawValue};
-use serde::de::DeserializeOwned;
+use hare_plugin_protocol::{JsonRpcError, RawValue, codes};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
@@ -211,20 +211,20 @@ impl Drop for ModelStreamRegGuard {
     fn drop(&mut self) {
         if let Some(id) = self.stream_id.take() {
             events::unregister_model_stream(&id);
-            if self.notify_remote_cancel {
-                if let Ok(params) = to_raw(&ModelStreamCancelParams { stream_id: id }) {
-                    let transport = Arc::clone(&self.transport);
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(async move {
-                            let _ = transport
-                                .send_request(
-                                    host::MODEL_STREAM_CANCEL,
-                                    Some(params),
-                                    Duration::from_secs(5),
-                                )
-                                .await;
-                        });
-                    }
+            if self.notify_remote_cancel
+                && let Ok(params) = to_raw(&ModelStreamCancelParams { stream_id: id })
+            {
+                let transport = Arc::clone(&self.transport);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = transport
+                            .send_request(
+                                host::MODEL_STREAM_CANCEL,
+                                Some(params),
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                    });
                 }
             }
         }
@@ -1413,9 +1413,9 @@ impl MockHostProxy {
         &self,
         method: impl Into<String>,
         handler: impl Fn(Option<&RawValue>) -> Result<Option<Box<RawValue>>, HostError>
-            + Send
-            + Sync
-            + 'static,
+        + Send
+        + Sync
+        + 'static,
     ) {
         self.state
             .lock()
@@ -1878,11 +1878,13 @@ mod tests {
             .expect("model_info")
             .expect("should find seeded model");
         assert_eq!(info.name, "GPT-4o");
-        assert!(proxy
-            .model_info("missing/model")
-            .await
-            .expect("model_info miss")
-            .is_none());
+        assert!(
+            proxy
+                .model_info("missing/model")
+                .await
+                .expect("model_info miss")
+                .is_none()
+        );
     }
 
     /// `model_info` 与 `model_stream_chat` 完整覆盖查询、早到首片、全分片顺序投递、

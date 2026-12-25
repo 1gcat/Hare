@@ -4,8 +4,8 @@ use hare_plugin_api::services::parameter::provider::{ProviderError, SystemParame
 use tracing::{debug, warn};
 
 thread_local! {
-    static UI_AUTOMATION: once_cell::unsync::OnceCell<uiautomation::UIAutomation> =
-        const { once_cell::unsync::OnceCell::new() };
+    static UI_AUTOMATION: std::cell::OnceCell<uiautomation::UIAutomation> =
+        const { std::cell::OnceCell::new() };
 }
 
 /// 剪贴板参数提供者（Windows 实现）
@@ -173,8 +173,8 @@ impl SystemParameterProvider for WindowsSelectionProvider {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Level, Metadata, Subscriber};

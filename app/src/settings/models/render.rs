@@ -18,25 +18,25 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, relative, rems, Anchor, AnyElement, App, Context, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, WeakEntity, Window,
+    Anchor, AnyElement, App, Context, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, WeakEntity, Window, div, relative, rems,
 };
 use hare_core::core::model::{
-    find_vendor, AnthropicAuthMode, ConnectionTestOutcome, ModelEntryConfig, ProviderConfig,
-    ProviderProtocol,
+    AnthropicAuthMode, ConnectionTestOutcome, ModelEntryConfig, ProviderConfig, ProviderProtocol,
+    find_vendor,
 };
 use hare_plugin_api::services::model::{ChatCapability, EmbeddingCapability, ModelSimilarity};
 
 use super::super::assistant::{PENCIL_SVG, TRASH_SVG};
 use super::super::shell::SettingsShell;
 use super::{
-    find_plan_for_provider, find_preset_endpoint_for_provider, provider_requires_api_key,
-    ConnectionTestStatus, ModelKindFilter, ModelsSelection, SaveIndicator,
-    PROVIDER_FILTER_MIN_COUNT,
+    ConnectionTestStatus, ModelKindFilter, ModelsSelection, PROVIDER_FILTER_MIN_COUNT,
+    SaveIndicator, find_plan_for_provider, find_preset_endpoint_for_provider,
+    provider_requires_api_key,
 };
 
 /// 空配置状态页展示的高频厂商预设快捷入口顺序。
@@ -1770,14 +1770,14 @@ fn similarity_label_key(similarity: ModelSimilarity) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext,
-        WindowBounds, WindowOptions,
+        AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds,
+        WindowOptions, px, size,
     };
     use hare_core::builtin_plugin::config::model_config::ModelConfigComponent;
     use hare_core::core::agent::AgentHistoryStore;
@@ -1785,7 +1785,7 @@ mod tests {
     use hare_core::core::i18n::I18nManager;
     use hare_core::core::model::{
         AnthropicAuthMode, ChatModelConfig, ConnectionTestOutcome, ConnectionTestResult,
-        ModelConfigSettings, ModelEntryConfig, ProviderConfig, ProviderProtocol, MODEL_CONFIG_ID,
+        MODEL_CONFIG_ID, ModelConfigSettings, ModelEntryConfig, ProviderConfig, ProviderProtocol,
     };
     use hare_core::plugin_framework::plugin_manager::PluginManager;
     use hare_core::runtime;
@@ -1996,12 +1996,16 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(view.read(cx).models.selection, ModelsSelection::AllModels);
             assert!(window.try_find("models-all-overview").is_some());
-            assert!(window
-                .try_find("model-row-all-deepseek-deepseek-chat")
-                .is_some());
-            assert!(window
-                .try_find("model-row-all-opencode-go-glm-5.1")
-                .is_some());
+            assert!(
+                window
+                    .try_find("model-row-all-deepseek-deepseek-chat")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("model-row-all-opencode-go-glm-5.1")
+                    .is_some()
+            );
         })
         .expect("verify all models overview");
     }
@@ -2017,9 +2021,11 @@ mod tests {
             window.render_frame(cx);
 
             let status_group = window.find("models-provider-status-group");
-            assert!(status_group
-                .label()
-                .is_some_and(|label| !label.trim().is_empty()));
+            assert!(
+                status_group
+                    .label()
+                    .is_some_and(|label| !label.trim().is_empty())
+            );
             assert!(window.try_find("models-connection-strip").is_some());
             assert!(window.try_find("models-test-connection").is_some());
 

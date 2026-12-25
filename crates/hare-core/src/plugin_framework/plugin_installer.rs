@@ -10,15 +10,15 @@ use std::path::{Path, PathBuf};
 
 use hare_plugin_host::manager::{resolve_plugin_command, validate_manifest};
 use hare_plugin_protocol::package::{
+    MAX_MANIFEST_BYTES, MAX_SINGLE_FILE_BYTES, MAX_TOTAL_EXTRACTED_BYTES, MAX_ZIP_ENTRIES,
     find_single_root_prefix, normalize_archive_entry_path, path_to_slash,
-    validate_relative_package_path, verify_zip_central_directory, MAX_MANIFEST_BYTES,
-    MAX_SINGLE_FILE_BYTES, MAX_TOTAL_EXTRACTED_BYTES, MAX_ZIP_ENTRIES,
+    validate_relative_package_path, verify_zip_central_directory,
 };
 use hare_plugin_protocol::validate::{
-    validate_manifest_structure, validate_plugin_id as protocol_validate_plugin_id,
-    ManifestValidationOptions,
+    ManifestValidationOptions, validate_manifest_structure,
+    validate_plugin_id as protocol_validate_plugin_id,
 };
-use hare_plugin_protocol::{protocol_version_compatible, Manifest, PROTOCOL_VERSION};
+use hare_plugin_protocol::{Manifest, PROTOCOL_VERSION, protocol_version_compatible};
 use tracing::{info, warn};
 use walkdir::WalkDir;
 
@@ -65,12 +65,11 @@ impl StagingGuard {
 
 impl Drop for StagingGuard {
     fn drop(&mut self) {
-        if let Some(dir) = self.path.take() {
-            if dir.exists() {
-                if let Err(e) = std::fs::remove_dir_all(&dir) {
-                    warn!("清理失败暂存目录 {} 失败: {}", dir.display(), e);
-                }
-            }
+        if let Some(dir) = self.path.take()
+            && dir.exists()
+            && let Err(e) = std::fs::remove_dir_all(&dir)
+        {
+            warn!("清理失败暂存目录 {} 失败: {}", dir.display(), e);
         }
     }
 }
@@ -511,12 +510,12 @@ pub(crate) fn validate_plugin_id(id: &str) -> Result<(), InstallError> {
 fn parse_and_check_protocol_version(content: &str) -> Result<Manifest, InstallError> {
     let manifest: Manifest = toml::from_str(content)
         .map_err(|e| InstallError::Manifest(format!("invalid manifest: {}", e)))?;
-    if let Some(proto_ver) = manifest.plugin.protocol_version.as_deref() {
-        if !protocol_version_compatible(proto_ver, PROTOCOL_VERSION) {
-            return Err(InstallError::Manifest(format!(
-                "unsupported plugin.protocolVersion '{proto_ver}' (host protocol is '{PROTOCOL_VERSION}')"
-            )));
-        }
+    if let Some(proto_ver) = manifest.plugin.protocol_version.as_deref()
+        && !protocol_version_compatible(proto_ver, PROTOCOL_VERSION)
+    {
+        return Err(InstallError::Manifest(format!(
+            "unsupported plugin.protocolVersion '{proto_ver}' (host protocol is '{PROTOCOL_VERSION}')"
+        )));
     }
     Ok(manifest)
 }
@@ -761,8 +760,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), InstallError> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_plugin_id;
     use super::PluginInstaller;
+    use super::validate_plugin_id;
     use std::fs::File;
     use std::io::Write as _;
 

@@ -1,5 +1,6 @@
 use dashmap::DashMap;
 use hare_plugin_api::platform::{PlatformCapabilities, PlatformServices};
+use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::services::app::AppInfo;
 use hare_plugin_api::services::focus_monitor::FocusCallback;
 use hare_plugin_api::services::hotkey::types::{
@@ -20,11 +21,10 @@ use hare_plugin_api::services::storage::storage_service::StorageService;
 use hare_plugin_api::services::theme::Theme;
 use hare_plugin_api::services::timer::{TimerCallback, TimerId, TimerManager, TimerMode};
 use hare_plugin_api::services::window::{PositionRequest, WindowPosition};
-use hare_plugin_api::services::IconRequest;
 use parking_lot::RwLock;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::AsyncReadExt;
 
 /// `host/resource.upload` 未指定 `maxSize` 时的默认单文件上限（16 MiB）。
@@ -36,9 +36,9 @@ pub const DEFAULT_PLUGIN_DISK_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
 
 // Re-export from plugin-api
 pub use hare_plugin_api::host::{
-    build_cache_domain_dir, build_cache_path, build_resource_path, validate_safe_segment,
     CacheLevel, HostApiBuildError, HostApiError, OpenTarget, PluginHandle, PluginHost,
-    PluginSdkConfig,
+    PluginSdkConfig, build_cache_domain_dir, build_cache_path, build_resource_path,
+    validate_safe_segment,
 };
 
 /// 宿主（进程内唯一执行节点）。
@@ -186,20 +186,18 @@ impl HostApi {
         let pid = plugin_id.to_string();
         let _ = crate::runtime::spawn_blocking(move || {
             for (label, dir_opt) in [("resources", resource_dir), ("plugin-cache", cache_dir)] {
-                if let Some(dir) = dir_opt {
-                    if dir.exists() {
-                        if let Err(e) = std::fs::remove_dir_all(&dir) {
-                            if e.kind() != std::io::ErrorKind::NotFound {
-                                tracing::warn!(
-                                    plugin_id = %pid,
-                                    dir = %dir.display(),
-                                    "卸载清理插件 {} 目录失败: {}",
-                                    label,
-                                    e
-                                );
-                            }
-                        }
-                    }
+                if let Some(dir) = dir_opt
+                    && dir.exists()
+                    && let Err(e) = std::fs::remove_dir_all(&dir)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        plugin_id = %pid,
+                        dir = %dir.display(),
+                        "卸载清理插件 {} 目录失败: {}",
+                        label,
+                        e
+                    );
                 }
             }
         })
@@ -1580,10 +1578,10 @@ fn is_windows_device_or_pipe_path(file_path: &str) -> bool {
                 .flatten()
         }) {
             let mut segments = unc_rest.split('\\').filter(|s| !s.is_empty());
-            if let (Some(_host), Some(share)) = (segments.next(), segments.next()) {
-                if share == "pipe" {
-                    return true;
-                }
+            if let (Some(_host), Some(share)) = (segments.next(), segments.next())
+                && share == "pipe"
+            {
+                return true;
             }
         }
 
@@ -1759,10 +1757,10 @@ mod tests {
             _mode: TimerMode,
             callback: TimerCallback,
         ) -> Result<(), HostApiError> {
-            if let Some(owners) = self.owners_probe.get() {
-                if owners.contains_key(&id) {
-                    self.observed_pre_inserted.store(true, Ordering::SeqCst);
-                }
+            if let Some(owners) = self.owners_probe.get()
+                && owners.contains_key(&id)
+            {
+                self.observed_pre_inserted.store(true, Ordering::SeqCst);
             }
             if self.fail.load(Ordering::SeqCst) {
                 return Err(HostApiError::ExecutionFailed {
@@ -1888,10 +1886,12 @@ mod tests {
         let _ = mgr.owners_probe.set(api.timer_owners.clone());
         let handle = api.register("com.a.p", PluginSdkConfig::default());
 
-        assert!(handle
-            .set_timeout(std::time::Duration::from_millis(10), Arc::new(|_| {}))
-            .await
-            .is_err());
+        assert!(
+            handle
+                .set_timeout(std::time::Duration::from_millis(10), Arc::new(|_| {}))
+                .await
+                .is_err()
+        );
         assert!(
             mgr.observed_pre_inserted.load(Ordering::SeqCst),
             "set_timeout 调用 set_timer_with_id 前必须已预插入 timer_owners"
@@ -1902,10 +1902,12 @@ mod tests {
         );
 
         mgr.observed_pre_inserted.store(false, Ordering::SeqCst);
-        assert!(handle
-            .set_interval(std::time::Duration::from_millis(100), Arc::new(|_| {}))
-            .await
-            .is_err());
+        assert!(
+            handle
+                .set_interval(std::time::Duration::from_millis(100), Arc::new(|_| {}))
+                .await
+                .is_err()
+        );
         assert!(
             mgr.observed_pre_inserted.load(Ordering::SeqCst),
             "set_interval 调用 set_timer_with_id 前必须已预插入 timer_owners"
@@ -1919,10 +1921,12 @@ mod tests {
         let real_api =
             test_host_api_with_cache(tmp.path().to_path_buf(), Arc::new(TokioTimerManager::new()));
         let real_handle = real_api.register("com.a.p", PluginSdkConfig::default());
-        assert!(real_handle
-            .set_interval(std::time::Duration::from_millis(50), Arc::new(|_| {}))
-            .await
-            .is_err());
+        assert!(
+            real_handle
+                .set_interval(std::time::Duration::from_millis(50), Arc::new(|_| {}))
+                .await
+                .is_err()
+        );
         assert!(real_api.timer_owners.is_empty());
 
         api.unregister("com.a.p");

@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::exclusion_rule::{normalize_path, normalize_text, ExclusionRules};
+use crate::core::exclusion_rule::{ExclusionRules, normalize_path, normalize_text};
 
 /// 结果排除配置组件的 ID —— 组件注册与规则读写共用同一处声明。
 pub const EXCLUSION_CONFIG_ID: &str = "exclusion-config";

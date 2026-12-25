@@ -73,7 +73,7 @@ impl ActionExecutor for PluginWakeExecutor {
             _ => {
                 return Err(ExecutionError::Failed(
                     "Invalid target type for PluginWakeExecutor".into(),
-                ))
+                ));
             }
         };
         if action_id != ACTION_OPEN {

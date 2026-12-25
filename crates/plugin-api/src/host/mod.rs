@@ -11,8 +11,8 @@ pub use cache_level::CacheLevel;
 pub use error::HostApiError;
 pub use open_target::OpenTarget;
 pub use plugin_handle::{
-    build_cache_domain_dir, build_cache_path, build_resource_path, validate_safe_segment,
-    PluginHandle,
+    PluginHandle, build_cache_domain_dir, build_cache_path, build_resource_path,
+    validate_safe_segment,
 };
 pub use plugin_host::PluginHost;
 pub use sdk_config::PluginSdkConfig;

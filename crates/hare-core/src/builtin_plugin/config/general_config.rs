@@ -1,6 +1,6 @@
 use crate::core::config::general_settings::{
-    default_language, GeneralSettings, DEFAULT_LOG_LEVEL, GENERAL_CONFIG_ID, LANGUAGE_OPTIONS,
-    LOG_LEVEL_OPTIONS,
+    DEFAULT_LOG_LEVEL, GENERAL_CONFIG_ID, GeneralSettings, LANGUAGE_OPTIONS, LOG_LEVEL_OPTIONS,
+    default_language,
 };
 use crate::core::config::setting_builders::SchemaBuilder;
 use crate::sdk::HostApi;
@@ -158,21 +158,21 @@ impl Configurable for GeneralConfigComponent {
 
     async fn validate_settings(&self, settings: &serde_json::Value) -> Result<(), ConfigError> {
         // 语言
-        if let Some(lang) = settings.get("language").and_then(|v| v.as_str()) {
-            if !LANGUAGE_OPTIONS.contains(&lang) {
-                return Err(ConfigError::ValidationFailed(format!(
-                    "Invalid language value: {}",
-                    lang
-                )));
-            }
+        if let Some(lang) = settings.get("language").and_then(|v| v.as_str())
+            && !LANGUAGE_OPTIONS.contains(&lang)
+        {
+            return Err(ConfigError::ValidationFailed(format!(
+                "Invalid language value: {}",
+                lang
+            )));
         }
-        if let Some(level) = settings.get("log_level").and_then(|v| v.as_str()) {
-            if !LOG_LEVEL_OPTIONS.contains(&level) {
-                return Err(ConfigError::ValidationFailed(format!(
-                    "无效的日志级别: {}",
-                    level
-                )));
-            }
+        if let Some(level) = settings.get("log_level").and_then(|v| v.as_str())
+            && !LOG_LEVEL_OPTIONS.contains(&level)
+        {
+            return Err(ConfigError::ValidationFailed(format!(
+                "无效的日志级别: {}",
+                level
+            )));
         }
         Ok(())
     }

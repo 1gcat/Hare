@@ -11,6 +11,6 @@ mod translator;
 mod view;
 
 pub use metrics::Metrics;
-pub(crate) use model::decode_icon;
 pub use model::Mode;
+pub(crate) use model::decode_icon;
 pub use view::SearchView;

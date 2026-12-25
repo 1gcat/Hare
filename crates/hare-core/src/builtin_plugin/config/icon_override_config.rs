@@ -75,84 +75,86 @@ impl Configurable for IconOverrideConfig {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![SchemaBuilder::array(
-            "entries",
-            t_key!("icon-override-config", "fields.entries.label"),
-            t_key!("icon-override-config", "fields.entries.desc"),
-        )
-        .note(t_key!("icon-override-config", "fields.entries.note"))
-        .group(t_key!("icon-override-config", "groups.iconOverride"))
-        .order(1)
-        .object_items(vec![
-            SchemaBuilder::text(
-                "target",
-                t_key!("icon-override-config", "fields.target.label"),
-                t_key!("icon-override-config", "fields.target.desc"),
+        vec![
+            SchemaBuilder::array(
+                "entries",
+                t_key!("icon-override-config", "fields.entries.label"),
+                t_key!("icon-override-config", "fields.entries.desc"),
             )
-            .visible(false)
-            .editable(false)
-            .default("")
-            .build(),
-            SchemaBuilder::text(
-                "target_type",
-                t_key!("icon-override-config", "fields.target_type.label"),
-                t_key!("icon-override-config", "fields.target_type.desc"),
-            )
-            .visible(false)
-            .editable(false)
-            .default("")
-            .build(),
-            SchemaBuilder::text(
-                "icon_request_json",
-                t_key!("icon-override-config", "fields.icon_request_json.label"),
-                t_key!("icon-override-config", "fields.icon_request_json.desc"),
-            )
-            .visible(false)
-            .editable(false)
-            .default("")
-            .build(),
-            SchemaBuilder::path(
-                "custom_icon_path",
-                t_key!("icon-override-config", "fields.custom_icon_path.label"),
-                t_key!("icon-override-config", "fields.custom_icon_path.desc"),
-            )
-            .file()
-            .default("")
-            .effect_action(EffectActionBinding {
-                action: "apply_override".into(),
-                component: None,
+            .note(t_key!("icon-override-config", "fields.entries.note"))
+            .group(t_key!("icon-override-config", "groups.iconOverride"))
+            .order(1)
+            .object_items(vec![
+                SchemaBuilder::text(
+                    "target",
+                    t_key!("icon-override-config", "fields.target.label"),
+                    t_key!("icon-override-config", "fields.target.desc"),
+                )
+                .visible(false)
+                .editable(false)
+                .default("")
+                .build(),
+                SchemaBuilder::text(
+                    "target_type",
+                    t_key!("icon-override-config", "fields.target_type.label"),
+                    t_key!("icon-override-config", "fields.target_type.desc"),
+                )
+                .visible(false)
+                .editable(false)
+                .default("")
+                .build(),
+                SchemaBuilder::text(
+                    "icon_request_json",
+                    t_key!("icon-override-config", "fields.icon_request_json.label"),
+                    t_key!("icon-override-config", "fields.icon_request_json.desc"),
+                )
+                .visible(false)
+                .editable(false)
+                .default("")
+                .build(),
+                SchemaBuilder::path(
+                    "custom_icon_path",
+                    t_key!("icon-override-config", "fields.custom_icon_path.label"),
+                    t_key!("icon-override-config", "fields.custom_icon_path.desc"),
+                )
+                .file()
+                .default("")
+                .effect_action(EffectActionBinding {
+                    action: "apply_override".into(),
+                    component: None,
+                    field_mapping: vec![
+                        ("custom_icon_path".into(), "custom_icon_path".into()),
+                        ("icon_request_json".into(), "icon_request_json".into()),
+                    ],
+                    transient: true,
+                })
+                .build(),
+                // note 字段：可选备注
+                SchemaBuilder::text(
+                    "note",
+                    t_key!("icon-override-config", "fields.note.label"),
+                    t_key!("icon-override-config", "fields.note.desc"),
+                )
+                .default("")
+                .build_field(),
+            ])
+            .search_table_ui()
+            .data_action(DataActionBinding {
+                action: "search_candidates".into(),
+                component: Some(CANDIDATE_REGISTRY_CONFIG_ID.into()),
+                label_field: "name".into(),
+                label_field_label: "common.name".into(),
+                value_field: "target".into(),
+                merge_key: None,
                 field_mapping: vec![
-                    ("custom_icon_path".into(), "custom_icon_path".into()),
-                    ("icon_request_json".into(), "icon_request_json".into()),
+                    ("iconRequestJson".into(), "icon_request_json".into()),
+                    ("targetType".into(), "target_type".into()),
                 ],
-                transient: true,
             })
+            .min_items(0)
+            .default(serde_json::json!([]))
             .build(),
-            // note 字段：可选备注
-            SchemaBuilder::text(
-                "note",
-                t_key!("icon-override-config", "fields.note.label"),
-                t_key!("icon-override-config", "fields.note.desc"),
-            )
-            .default("")
-            .build_field(),
-        ])
-        .search_table_ui()
-        .data_action(DataActionBinding {
-            action: "search_candidates".into(),
-            component: Some(CANDIDATE_REGISTRY_CONFIG_ID.into()),
-            label_field: "name".into(),
-            label_field_label: "common.name".into(),
-            value_field: "target".into(),
-            merge_key: None,
-            field_mapping: vec![
-                ("iconRequestJson".into(), "icon_request_json".into()),
-                ("targetType".into(), "target_type".into()),
-            ],
-        })
-        .min_items(0)
-        .default(serde_json::json!([]))
-        .build()]
+        ]
     }
 
     fn config_actions(&self) -> Vec<ConfigActionDef> {

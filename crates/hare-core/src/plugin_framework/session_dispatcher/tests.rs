@@ -18,19 +18,19 @@ use hare_plugin_api::services::storage::storage_service::StorageService;
 use hare_plugin_api::services::theme::{Theme, ThemeProvider};
 use hare_plugin_api::services::timer::TokioTimerManager;
 use hare_plugin_api::{
-    keyword_trigger_match, ActionExecutor, CachedCandidateData, CandidateId, CandidateMatchOutcome,
-    CandidateMatchPreview, CandidateMatchRequest, ExecutionContext, ExecutionError,
-    ExecutionTarget, HostApiError, ListItem, MatchRule, Plugin, PluginError, PluginHandle,
-    PluginKind, PluginMetadata, PluginMode, PluginTriggerRef, Query, QueryChannel, QueryResponse,
-    RefineMode, ResultAction, SearchCandidate, TargetType, TriggerAction, TriggerActionBehavior,
+    ActionExecutor, CachedCandidateData, CandidateId, CandidateMatchOutcome, CandidateMatchPreview,
+    CandidateMatchRequest, ExecutionContext, ExecutionError, ExecutionTarget, HostApiError,
+    ListItem, MatchRule, Plugin, PluginError, PluginHandle, PluginKind, PluginMetadata, PluginMode,
+    PluginTriggerRef, Query, QueryChannel, QueryResponse, RefineMode, ResultAction,
+    SearchCandidate, TargetType, TriggerAction, TriggerActionBehavior, keyword_trigger_match,
 };
 use parking_lot::{Mutex, RwLock};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crate::core::config::setting_builders::SchemaBuilder;
 use crate::core::config::ConfigManager;
+use crate::core::config::setting_builders::SchemaBuilder;
 use async_trait::async_trait;
 use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, PrimitiveType, SettingDefinition,
@@ -2070,10 +2070,12 @@ async fn locate_plugin_short_circuits_keyword_plugins_without_rpc() {
 
     // 含空格普通查询："visual studio code" —— 关键词插件零 RPC 返回 None；规则插件也不调用 match_query；
     // 仅旧式检测器被调用 1 次。
-    assert!(dispatcher
-        .locate_plugin("visual studio code")
-        .await
-        .is_none());
+    assert!(
+        dispatcher
+            .locate_plugin("visual studio code")
+            .await
+            .is_none()
+    );
     assert_eq!(
         kw_calls.load(Ordering::SeqCst),
         0,
@@ -2925,10 +2927,12 @@ async fn smart_trigger_toggle_disables_first_candidate_but_keeps_short_keyword()
             &self.core
         }
         fn setting_schema(&self) -> Vec<SettingDefinition> {
-            vec![SchemaBuilder::array("disabled_plugins", "禁用", "禁用列表")
-                .primitive_item(PrimitiveType::Text)
-                .default(serde_json::json!([]))
-                .build()]
+            vec![
+                SchemaBuilder::array("disabled_plugins", "禁用", "禁用列表")
+                    .primitive_item(PrimitiveType::Text)
+                    .default(serde_json::json!([]))
+                    .build(),
+            ]
         }
         fn get_settings(&self) -> serde_json::Value {
             self.settings.read().clone()
@@ -3185,8 +3189,8 @@ async fn panel_wake_does_not_hijack_route_query_ui_as_locked_session() {
 /// 慢速 `Panel` 插件在 `EnterSession` 唤醒期间被更新的 `route_query_ui` 取代时：
 /// `route_confirm` 应返回 `Err(InvalidState)`，不得清空新查询的动态触发缓存，也不得记录正反馈。
 #[tokio::test]
-async fn stale_panel_trigger_confirm_returns_invalid_state_without_clearing_newer_triggers_or_recording_feedback(
-) {
+async fn stale_panel_trigger_confirm_returns_invalid_state_without_clearing_newer_triggers_or_recording_feedback()
+ {
     let dispatcher = Arc::new(SessionDispatcher::new(Arc::new(PluginRegistry::new())));
     dispatcher.set_host_api(test_host_api());
     dispatcher.set_search_pipeline(SearchPipeline::without_engine(Vec::new(), 10));
@@ -3285,9 +3289,11 @@ async fn stale_panel_trigger_confirm_returns_invalid_state_without_clearing_newe
             table.raw_query, "calc_b",
             "过期唤醒不得清空更新查询的动态触发路由表"
         );
-        assert!(table
-            .entries
-            .contains_key(&("dyn.newer".to_string(), "r_calc".to_string())));
+        assert!(
+            table
+                .entries
+                .contains_key(&("dyn.newer".to_string(), "r_calc".to_string()))
+        );
     }
     assert!(
         dispatcher
@@ -3520,9 +3526,11 @@ async fn failed_or_stale_plugin_trigger_confirm_does_not_record_feedback() {
             table.raw_query, "second_q",
             "过期 Inline 锁入失败不得清空新查询的动态触发路由表"
         );
-        assert!(table
-            .entries
-            .contains_key(&("inline.b".to_string(), "r_b".to_string())));
+        assert!(
+            table
+                .entries
+                .contains_key(&("inline.b".to_string(), "r_b".to_string()))
+        );
     }
     assert!(
         dispatcher2
@@ -4746,10 +4754,12 @@ async fn transactional_init_timeout_rejects_routing_and_rolls_back_config() {
     let ack_res = ack_rx.await.expect("ack 不应丢失");
     let err = ack_res.expect_err("init 超时时 ack 必须返回 Err");
     assert!(err.contains("超时"), "错误消息应说明 init 超时: {err}");
-    assert!(dispatcher
-        .plugin_registry()
-        .get("com.ext.inittimeout")
-        .is_none());
+    assert!(
+        dispatcher
+            .plugin_registry()
+            .get("com.ext.inittimeout")
+            .is_none()
+    );
     assert!(cm.find_configurable("ext.inittimeout.plugin").is_some());
     cm.handle_plugin_event(&PluginRuntimeEvent::PluginUnloaded { bundle, ack: None })
         .await;

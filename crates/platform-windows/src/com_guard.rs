@@ -15,7 +15,8 @@ impl ComGuard {
     /// 必须在调用 COM API 的线程上调用。
     pub unsafe fn init() -> Self {
         const RPC_E_CHANGED_MODE: i32 = -2147417850; // 0x80010106
-        let hr = CoInitialize(None);
+        // SAFETY: 调用方保证在目标线程初始化 COM，成功时由 Drop 配对调用 CoUninitialize。
+        let hr = unsafe { CoInitialize(None) };
         if hr.is_ok() {
             return Self {
                 should_uninit: true,

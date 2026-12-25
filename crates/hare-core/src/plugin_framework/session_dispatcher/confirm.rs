@@ -1,7 +1,7 @@
 //! 会话确认与执行分发子模块：宿主候选执行、插件面板动作转发、动态触发确认与唤醒优先策略。
 
-use hare_plugin_api::services::parameter::template_parser::TemplateParser;
 use hare_plugin_api::services::ParameterSnapshot;
+use hare_plugin_api::services::parameter::template_parser::TemplateParser;
 use hare_plugin_api::{
     CandidateId, ExecutionContext, ExecutionError, ExecutionTarget, PanelInteraction,
     PluginContext, PluginKind, PluginMode, TriggerActionBehavior,

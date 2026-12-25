@@ -6,15 +6,15 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{debug, warn};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::Foundation::{ERROR_CANCELLED, GetLastError};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteExW, ShellExecuteW,
-    SHELLEXECUTEINFOW,
+    ILCreateFromPathW, ILFree, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems, ShellExecuteExW,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::PCWSTR;
 
 /// 去除 Windows 规范化路径的 `\\?\` 扩展前缀并统一反斜杠，保证 Shell PIDL API 可解析。
 /// 参数：`path` - 已解析路径。
@@ -390,14 +390,14 @@ impl ShellExecutor for WindowsShellExecutor {
     ) -> Result<InstallerLaunchResult, HostApiError> {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        if let Err(err) = std::fs::remove_file(ready_signal_path) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                warn!(
-                    path = %ready_signal_path.display(),
-                    error = %err,
-                    "清理残留安装握手文件失败"
-                );
-            }
+        if let Err(err) = std::fs::remove_file(ready_signal_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(
+                path = %ready_signal_path.display(),
+                error = %err,
+                "清理残留安装握手文件失败"
+            );
         }
 
         let mut cmd = tokio::process::Command::new(path);

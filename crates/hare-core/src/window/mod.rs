@@ -7,8 +7,8 @@ use std::sync::Arc;
 use tracing::warn;
 
 use crate::core::config::{
-    AppearanceSettings, ConfigManager, WindowBehaviorSettings, APPEARANCE_CONFIG_ID,
-    WINDOW_BEHAVIOR_CONFIG_ID,
+    APPEARANCE_CONFIG_ID, AppearanceSettings, ConfigManager, WINDOW_BEHAVIOR_CONFIG_ID,
+    WindowBehaviorSettings,
 };
 use crate::core::host::Host;
 use crate::sdk::HostApi;

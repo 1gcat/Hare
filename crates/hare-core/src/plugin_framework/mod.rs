@@ -27,7 +27,7 @@ pub use hare_plugin_api::{
 
 pub use candidate_pipeline::CandidatePipeline;
 pub use executor_registry::ExecutorRegistry;
-pub use intent_arbiter::{arbitrate_results, ArbitratedEntry, ArbitratedList, SearchConfidence};
+pub use intent_arbiter::{ArbitratedEntry, ArbitratedList, SearchConfidence, arbitrate_results};
 pub use plugin_manager::PluginManagerError;
 pub use registry::PluginRegistry;
 pub use search_pipeline::*;
@@ -36,7 +36,8 @@ pub use trigger_matcher::ResolvedTriggerCandidate;
 // 会话调度与状态（Dispatcher 直接内嵌默认搜索与插件逻辑，无流程抽象层）
 pub use crate::core::session_state::*;
 pub use session_dispatcher::{
-    build_exclusion_settings_with_candidate, CandidateExcludeOptions, ConfirmError, ConfirmOutcome,
-    ConfirmRequest, RoutedConfirm, RoutedQuery, SessionDispatcher, SessionDispatcherError,
+    CandidateExcludeOptions, ConfirmError, ConfirmOutcome, ConfirmRequest, RoutedConfirm,
+    RoutedQuery, SessionDispatcher, SessionDispatcherError,
+    build_exclusion_settings_with_candidate,
 };
 pub use trigger_feedback::{QueryOverrideKind, TriggerFeedbackSnapshot, TriggerFeedbackStore};

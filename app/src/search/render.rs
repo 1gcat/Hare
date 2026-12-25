@@ -3,13 +3,13 @@
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{h_flex, v_flex, Icon, IconName, Sizable as _};
+use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    canvas, div, img, point, px, size, AnyElement, Bounds, DispatchPhase, FontWeight, ImageSource,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ParentElement, Render, StatefulInteractiveElement as _, Styled, StyledImage as _,
-    Window, WindowControlArea,
+    AnyElement, Bounds, DispatchPhase, FontWeight, ImageSource, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, Window, WindowControlArea, canvas,
+    div, img, point, px, size,
 };
 
 use hare_core::core::config::exclusion_settings::ExclusionKind;
@@ -18,12 +18,12 @@ use hare_core::state::app_state::AppState;
 use crate::platform;
 use crate::squircle::{self, DEFAULT_SMOOTHING};
 
+use super::Mode;
 use super::drag::should_arm_input_slot_drag;
 use super::input::format_shortcut_for_display;
 use super::model::{ActionInfo, PanelInputMatch, ParamState, SearchItem};
 use super::translator::render_translator_panel;
-use super::view::{tr, SearchView};
-use super::Mode;
+use super::view::{SearchView, tr};
 
 impl Render for SearchView {
     fn render(
@@ -416,10 +416,10 @@ impl SearchView {
         if let Some(panel) = &self.panel {
             return self.render_panel(panel, cx);
         }
-        if let Some(inline) = &self.inline {
-            if self.mode == Mode::InlineParam {
-                return self.render_inline_hint(inline, cx);
-            }
+        if let Some(inline) = &self.inline
+            && self.mode == Mode::InlineParam
+        {
+            return self.render_inline_hint(inline, cx);
         }
         self.render_results(cx)
     }
@@ -923,13 +923,13 @@ impl SearchView {
         cx: &mut gpui_kit::Context<Self>,
     ) -> AnyElement {
         let palette = self.palette;
-        if let Some(view) = &self.plugin_view {
-            if panel.plugin_id.as_deref() == Some(view.plugin_id.as_str()) {
-                return div()
-                    .size_full()
-                    .child(view.view.clone())
-                    .into_any_element();
-            }
+        if let Some(view) = &self.plugin_view
+            && panel.plugin_id.as_deref() == Some(view.plugin_id.as_str())
+        {
+            return div()
+                .size_full()
+                .child(view.view.clone())
+                .into_any_element();
         }
         if panel.panel_type.starts_with("third-party:") {
             if let Some(error) = &self.plugin_view_error {

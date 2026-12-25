@@ -33,8 +33,9 @@ impl ProcessJob {
         {
             use windows_sys::Win32::Foundation::HANDLE;
             use windows_sys::Win32::System::JobObjects::{
-                CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
             };
 
             // SAFETY: CreateJobObjectW 传入空指针创建匿名 Job Object；失败时返回 NULL。
@@ -118,12 +119,11 @@ impl ProcessJob {
 
         #[cfg(unix)]
         {
-            if let Some(pid) = child.id() {
-                if let Ok(pgid) = libc::pid_t::try_from(pid) {
-                    if pgid > 0 {
-                        self.pgids.lock().push(pgid);
-                    }
-                }
+            if let Some(pid) = child.id()
+                && let Ok(pgid) = libc::pid_t::try_from(pid)
+                && pgid > 0
+            {
+                self.pgids.lock().push(pgid);
             }
         }
 

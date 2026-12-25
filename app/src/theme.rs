@@ -3,15 +3,15 @@
 //! 2. 搜索窗专属 `SearchPalette` 独立消费 `appearance-config` 的 14 项自定义浅/深配色。
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{px, rgb, App, Hsla, Rgba};
+use gpui_kit::{App, Hsla, Rgba, px, rgb};
+use hare_core::core::config::ConfigManager;
 use hare_core::core::config::appearance_settings::{
-    AppearanceSettings, APPEARANCE_CONFIG_ID, DEFAULT_ACCENT_COLOR, DEFAULT_BG_PRIMARY,
+    APPEARANCE_CONFIG_ID, AppearanceSettings, DEFAULT_ACCENT_COLOR, DEFAULT_BG_PRIMARY,
     DEFAULT_BG_SECONDARY, DEFAULT_BORDER_COLOR, DEFAULT_DARK_ACCENT_COLOR, DEFAULT_DARK_BG_PRIMARY,
     DEFAULT_DARK_BG_SECONDARY, DEFAULT_DARK_BORDER_COLOR, DEFAULT_DARK_HOVER_COLOR,
     DEFAULT_DARK_TEXT_PRIMARY, DEFAULT_DARK_TEXT_SECONDARY, DEFAULT_HOVER_COLOR,
     DEFAULT_TEXT_PRIMARY, DEFAULT_TEXT_SECONDARY,
 };
-use hare_core::core::config::ConfigManager;
 use hare_core::sdk::HostApi;
 use hare_core::state::app_state::AppState;
 use hare_plugin_api::services::theme::Theme as SystemTheme;
@@ -639,7 +639,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use hare_core::core::config::appearance_settings::{
-            AppearanceSettings, APPEARANCE_CONFIG_ID, DEFAULT_ACCENT_COLOR, DEFAULT_BG_PRIMARY,
+            APPEARANCE_CONFIG_ID, AppearanceSettings, DEFAULT_ACCENT_COLOR, DEFAULT_BG_PRIMARY,
             DEFAULT_BG_SECONDARY, DEFAULT_BORDER_COLOR, DEFAULT_DARK_ACCENT_COLOR,
             DEFAULT_DARK_BG_PRIMARY, DEFAULT_DARK_BG_SECONDARY, DEFAULT_DARK_BORDER_COLOR,
             DEFAULT_DARK_HOVER_COLOR, DEFAULT_DARK_TEXT_PRIMARY, DEFAULT_DARK_TEXT_SECONDARY,

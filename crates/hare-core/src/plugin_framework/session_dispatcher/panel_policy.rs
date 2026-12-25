@@ -1,12 +1,12 @@
 //! 面板策略与热路径设置缓存子模块：内置面板策略、面板热键裁决、面板类型规范化、动作快捷键覆写及配置缓存刷新。
 
 use hare_plugin_api::{
-    keyword_trigger_match, PluginInfo, PluginKind, PluginRuntimeState, QueryResponse,
+    PluginInfo, PluginKind, PluginRuntimeState, QueryResponse, keyword_trigger_match,
 };
 use serde_json::Value;
 use std::fmt;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tracing::warn;
 
 use super::super::panel_hotkey::{canonicalize_window_hotkey, resolve_window_local_panel_hotkey};
@@ -16,8 +16,8 @@ use crate::core::action_ids::{
     ACTION_FILE_SEARCH_REVEAL, ACTION_FILE_SEARCH_RUN_AS_ADMIN, ACTION_OPEN_FOLDER,
 };
 use crate::core::config::{
-    settings_to_action_hotkeys, ActionHotkeys, GeneralSettings, HotkeySettings,
-    WindowBehaviorSettings, GENERAL_CONFIG_ID, HOTKEY_CONFIG_ID, WINDOW_BEHAVIOR_CONFIG_ID,
+    ActionHotkeys, GENERAL_CONFIG_ID, GeneralSettings, HOTKEY_CONFIG_ID, HotkeySettings,
+    WINDOW_BEHAVIOR_CONFIG_ID, WindowBehaviorSettings, settings_to_action_hotkeys,
 };
 use crate::core::session_state::{InputMatch, PluginIdentity, PluginView, SessionOwner};
 

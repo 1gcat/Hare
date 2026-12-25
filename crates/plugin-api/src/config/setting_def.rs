@@ -1,16 +1,16 @@
 use crate::config::{DetailActionDef, FieldAction};
 use crate::services::model::{ChatCapability, EmbeddingCapability};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 /// 编译后的正则表达式缓存，按 pattern 字符串共享。
 /// validate_node 中每次匹配都从该缓存取编译结果，避免重复编译。
-static REGEX_CACHE: Lazy<Mutex<HashMap<String, Regex>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static REGEX_CACHE: LazyLock<Mutex<HashMap<String, Regex>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Settings schema 版本号，用于向前兼容判断。
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 /// Schema 树最大嵌套深度（允许 0..=6 共 7 层，支持 providers->Provider->models->Model->caps->String）。
@@ -675,18 +675,18 @@ fn validate_schema_node(
             if enum_values.len() > 256 || enum_values.iter().any(|v| v.len() > 4096) {
                 return Err("string enum exceeds limit".to_string());
             }
-            if let (Some(min), Some(max)) = (min_length, max_length) {
-                if min > max {
-                    return Err("minLength cannot exceed maxLength".to_string());
-                }
+            if let (Some(min), Some(max)) = (min_length, max_length)
+                && min > max
+            {
+                return Err("minLength cannot exceed maxLength".to_string());
             }
             if pattern.as_ref().is_some_and(|p| p.len() > 512) {
                 return Err("pattern exceeds limit".to_string());
             }
-            if let Some(pattern) = pattern {
-                if regex::Regex::new(pattern).is_err() {
-                    return Err("pattern is not a valid regular expression".to_string());
-                }
+            if let Some(pattern) = pattern
+                && regex::Regex::new(pattern).is_err()
+            {
+                return Err("pattern is not a valid regular expression".to_string());
             }
         }
         SchemaKind::Number {
@@ -694,10 +694,10 @@ fn validate_schema_node(
             maximum,
             multiple_of,
         } => {
-            if let (Some(min), Some(max)) = (minimum, maximum) {
-                if min > max {
-                    return Err("minimum cannot exceed maximum".to_string());
-                }
+            if let (Some(min), Some(max)) = (minimum, maximum)
+                && min > max
+            {
+                return Err("minimum cannot exceed maximum".to_string());
             }
             if multiple_of.is_some_and(|v| v <= 0.0 || !v.is_finite()) {
                 return Err("multipleOf must be finite and positive".to_string());
@@ -708,10 +708,10 @@ fn validate_schema_node(
             maximum,
             multiple_of,
         } => {
-            if let (Some(min), Some(max)) = (minimum, maximum) {
-                if min > max {
-                    return Err("minimum cannot exceed maximum".to_string());
-                }
+            if let (Some(min), Some(max)) = (minimum, maximum)
+                && min > max
+            {
+                return Err("minimum cannot exceed maximum".to_string());
             }
             if multiple_of.is_some_and(|v| v <= 0) {
                 return Err("multipleOf must be positive".to_string());
@@ -727,10 +727,10 @@ fn validate_schema_node(
             if max_items.unwrap_or(1024) > 1024 {
                 return Err("maxItems exceeds limit".to_string());
             }
-            if let (Some(min), Some(max)) = (min_items, max_items) {
-                if min > max {
-                    return Err("minItems cannot exceed maxItems".to_string());
-                }
+            if let (Some(min), Some(max)) = (min_items, max_items)
+                && min > max
+            {
+                return Err("minItems cannot exceed maxItems".to_string());
             }
             validate_schema_node(items, depth + 1, node_count)?;
         }
@@ -783,15 +783,15 @@ fn validate_node(
                 .as_str()
                 .ok_or_else(|| format!("{} must be a string", pointer))?;
             let len = text.chars().count();
-            if let Some(min) = min_length {
-                if len < *min {
-                    return Err(format!("{} is too short (min {})", pointer, min));
-                }
+            if let Some(min) = min_length
+                && len < *min
+            {
+                return Err(format!("{} is too short (min {})", pointer, min));
             }
-            if let Some(max) = max_length {
-                if len > *max {
-                    return Err(format!("{} is too long (max {})", pointer, max));
-                }
+            if let Some(max) = max_length
+                && len > *max
+            {
+                return Err(format!("{} is too long (max {})", pointer, max));
             }
             if !enum_values.is_empty() && !enum_values.iter().any(|v| v == text) {
                 return Err(format!("{} is not an allowed value", pointer));
@@ -816,15 +816,15 @@ fn validate_node(
                 .as_f64()
                 .filter(|n| n.is_finite())
                 .ok_or_else(|| format!("{} must be a finite number", pointer))?;
-            if let Some(min) = minimum {
-                if number < *min {
-                    return Err(format!("{} is below minimum {}", pointer, min));
-                }
+            if let Some(min) = minimum
+                && number < *min
+            {
+                return Err(format!("{} is below minimum {}", pointer, min));
             }
-            if let Some(max) = maximum {
-                if number > *max {
-                    return Err(format!("{} is above maximum {}", pointer, max));
-                }
+            if let Some(max) = maximum
+                && number > *max
+            {
+                return Err(format!("{} is above maximum {}", pointer, max));
             }
             if let Some(step) = multiple_of {
                 let quotient = number / step;
@@ -845,20 +845,20 @@ fn validate_node(
                 .filter(|v| *v >= i64::MIN as f64 && *v <= i64::MAX as f64)
                 .map(|v| v as i64)
                 .ok_or_else(|| format!("{} must be an integer", pointer))?;
-            if let Some(min) = minimum {
-                if number < *min {
-                    return Err(format!("{} is below minimum {}", pointer, min));
-                }
+            if let Some(min) = minimum
+                && number < *min
+            {
+                return Err(format!("{} is below minimum {}", pointer, min));
             }
-            if let Some(max) = maximum {
-                if number > *max {
-                    return Err(format!("{} is above maximum {}", pointer, max));
-                }
+            if let Some(max) = maximum
+                && number > *max
+            {
+                return Err(format!("{} is above maximum {}", pointer, max));
             }
-            if let Some(step) = multiple_of {
-                if number % step != 0 {
-                    return Err(format!("{} is not a multiple of {}", pointer, step));
-                }
+            if let Some(step) = multiple_of
+                && number % step != 0
+            {
+                return Err(format!("{} is not a multiple of {}", pointer, step));
             }
         }
         SchemaKind::Boolean => {
@@ -876,15 +876,15 @@ fn validate_node(
             let array = value
                 .as_array()
                 .ok_or_else(|| format!("{} must be an array", pointer))?;
-            if let Some(min) = min_items {
-                if array.len() < *min {
-                    return Err(format!("{} has too few items (min {})", pointer, min));
-                }
+            if let Some(min) = min_items
+                && array.len() < *min
+            {
+                return Err(format!("{} has too few items (min {})", pointer, min));
             }
-            if let Some(max) = max_items {
-                if array.len() > *max {
-                    return Err(format!("{} has too many items (max {})", pointer, max));
-                }
+            if let Some(max) = max_items
+                && array.len() > *max
+            {
+                return Err(format!("{} has too many items (max {})", pointer, max));
             }
             for (index, item) in array.iter().enumerate() {
                 validate_node(items, item, &format!("{}/{}", pointer, index), depth + 1)?;
@@ -1071,9 +1071,11 @@ mod tests {
             },
         }])
         .unwrap();
-        assert!(contribution
-            .validate_values(&serde_json::json!({"other": true}))
-            .is_err());
+        assert!(
+            contribution
+                .validate_values(&serde_json::json!({"other": true}))
+                .is_err()
+        );
     }
 
     #[test]
@@ -1202,11 +1204,13 @@ mod tests {
             ui: test_ui("/profile"),
         }])
         .unwrap();
-        assert!(contribution
-            .validate_values(&serde_json::json!({
-                "profile": {"name": "value"}
-            }))
-            .is_ok());
+        assert!(
+            contribution
+                .validate_values(&serde_json::json!({
+                    "profile": {"name": "value"}
+                }))
+                .is_ok()
+        );
     }
 
     /// 验证嵌套 object 缺失 UI metadata 时被拒绝而不是静默降级。

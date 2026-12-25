@@ -472,10 +472,12 @@ mod tests {
         assert_eq!(huge_store.len(), 1);
         let huge_boost = huge_store.boost_for(huge_query, t_new);
         assert!(huge_boost.is_finite() && huge_boost > 0.0 && huge_boost <= MAX_FRECENCY_BOOST);
-        assert!(huge_store
-            .entries
-            .values()
-            .all(|e| e.score.is_finite() && e.score <= MAX_STORED_FRECENCY_SCORE));
+        assert!(
+            huge_store
+                .entries
+                .values()
+                .all(|e| e.score.is_finite() && e.score <= MAX_STORED_FRECENCY_SCORE)
+        );
 
         // (c) 超大持久化条目集（2,500 条）一次性按衰减分批量裁剪至 max_entries 且保留最高分。
         let mut big_entries = serde_json::Map::new();

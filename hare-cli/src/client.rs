@@ -149,13 +149,13 @@ fn parse_response(resp: reqwest::blocking::Response) -> Result<Value> {
     let status = resp.status();
     let text = resp.text()?;
     if !status.is_success() {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
-            if is_structured_error_json(&parsed) {
-                return Err(anyhow::Error::new(StructuredHttpError {
-                    status: status.as_u16(),
-                    payload: parsed,
-                }));
-            }
+        if let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && is_structured_error_json(&parsed)
+        {
+            return Err(anyhow::Error::new(StructuredHttpError {
+                status: status.as_u16(),
+                payload: parsed,
+            }));
         }
         anyhow::bail!("HTTP {}：{}", status.as_u16(), text.trim());
     }

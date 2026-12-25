@@ -316,7 +316,7 @@ pub async fn fetch_latest_manifest(
 mod tests {
     use super::*;
     use crate::updater::InstallKind;
-    use axum::{http::StatusCode, routing::get, Router};
+    use axum::{Router, http::StatusCode, routing::get};
     use std::collections::HashMap;
     use tokio::net::TcpListener;
 
@@ -423,13 +423,15 @@ mod tests {
     fn evaluate_manifest_rejects_unsupported_schema_version_or_non_https_release_url() {
         let mut bad_schema = sample_manifest("0.2.0", false);
         bad_schema.schema_version = 2;
-        assert!(evaluate_manifest(
-            &bad_schema,
-            "0.1.3",
-            InstallKind::WindowsInstaller,
-            Some("x64"),
-        )
-        .is_err());
+        assert!(
+            evaluate_manifest(
+                &bad_schema,
+                "0.1.3",
+                InstallKind::WindowsInstaller,
+                Some("x64"),
+            )
+            .is_err()
+        );
 
         for bad_url in [
             "http://github.com/1gcat/Hare/releases/tag/v0.2.0",

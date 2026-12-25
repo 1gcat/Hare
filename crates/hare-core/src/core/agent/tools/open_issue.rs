@@ -7,8 +7,8 @@ use super::AgentTool;
 use async_trait::async_trait;
 use hare_plugin_api::host::{OpenTarget, PluginHandle};
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 新建 issue 的页面路径（拼在仓库地址之后）。
 const NEW_ISSUE_PATH: &str = "/issues/new";
@@ -113,7 +113,7 @@ impl AgentTool for OpenIssueTool {
                     return format!(
                         "打开失败：正文过长（链接上限 {MAX_URL_LEN} 字符）且写入剪贴板也失败（{error}）。\
 请把下面的正文交给用户，让其在 GitHub 上手动提交：\n\n{body}"
-                    )
+                    );
                 }
             }
         };

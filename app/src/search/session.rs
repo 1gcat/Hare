@@ -20,10 +20,10 @@ use hare_plugin_api::{PanelInteraction, PanelQueryTrigger, PluginHost as _, Quer
 use tokio::sync::oneshot;
 
 use super::model::{
-    decode_icon, parse_inline_args, ActionInfo, InlineState, Mode, PanelInputMatch, PanelState,
-    ParamField, ParamState, QueryOutcome, SearchItem,
+    ActionInfo, InlineState, Mode, PanelInputMatch, PanelState, ParamField, ParamState,
+    QueryOutcome, SearchItem, decode_icon, parse_inline_args,
 };
-use super::view::{tr, SearchView};
+use super::view::{SearchView, tr};
 
 /// 行内插件输入变化后的查询调度方式（仅本模块与单元测试使用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,10 +260,10 @@ impl SearchView {
                     if let Some(interaction) = outcome.list_interaction {
                         self.panel_interaction = Some(interaction);
                     }
-                    if !matches!(self.panel_input_match, Some(PanelInputMatch::Locked { .. })) {
-                        if let Some(input_match) = outcome.list_input_match {
-                            self.panel_input_match = Some(input_match);
-                        }
+                    if !matches!(self.panel_input_match, Some(PanelInputMatch::Locked { .. }))
+                        && let Some(input_match) = outcome.list_input_match
+                    {
+                        self.panel_input_match = Some(input_match);
                     }
                 } else if !should_keep_panel_interaction(self.mode, self.list_plugin_id.as_deref())
                 {
@@ -345,13 +345,12 @@ impl SearchView {
                                 &input,
                                 window,
                                 move |this, _input, event, _window, cx| {
-                                    if matches!(event, InputEvent::Change) {
-                                        if let Some(params) = this.params.as_mut() {
-                                            if params.invalid {
-                                                params.invalid = false;
-                                                cx.notify();
-                                            }
-                                        }
+                                    if matches!(event, InputEvent::Change)
+                                        && let Some(params) = this.params.as_mut()
+                                        && params.invalid
+                                    {
+                                        params.invalid = false;
+                                        cx.notify();
                                     }
                                 },
                             );

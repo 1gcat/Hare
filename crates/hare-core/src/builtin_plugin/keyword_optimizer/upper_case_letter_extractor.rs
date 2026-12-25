@@ -8,8 +8,8 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use super::input_source::{
-    resolve_input_source, SOURCE_NORMALIZED_BASE, SOURCE_OPTIMIZER_OUTPUT, SOURCE_ORIGINAL_NAME,
-    SOURCE_REFINED,
+    SOURCE_NORMALIZED_BASE, SOURCE_OPTIMIZER_OUTPUT, SOURCE_ORIGINAL_NAME, SOURCE_REFINED,
+    resolve_input_source,
 };
 
 /// 大写字母提取器的可持久化配置
@@ -212,8 +212,8 @@ impl KeywordOptimizer for UpperCaseLetterExtractor {
 use crate::plugin_framework::builtin_registry::KeywordOptimizerEntry;
 use std::sync::Arc;
 
-pub(crate) fn build_upper_case_letter_extractor(
-) -> (Arc<dyn Configurable>, Arc<dyn KeywordOptimizer>) {
+pub(crate) fn build_upper_case_letter_extractor()
+-> (Arc<dyn Configurable>, Arc<dyn KeywordOptimizer>) {
     let opt: Arc<dyn KeywordOptimizer> = Arc::new(UpperCaseLetterExtractor::new());
     let configurable: Arc<dyn Configurable> = opt.clone();
     (configurable, opt)

@@ -104,7 +104,7 @@ impl ActionExecutor for FileExecutor {
             _ => {
                 return Err(ExecutionError::Failed(
                     "Invalid target type for FileExecutor".into(),
-                ))
+                ));
             }
         };
 

@@ -14,18 +14,18 @@ mod presets;
 mod settings;
 
 pub use discovery::{
-    fetch_remote_models, is_embedding_model_id, test_provider_connection, ConnectionTestOutcome,
-    ConnectionTestResult, DiscoveredModel, DiscoveredModelKind, FetchModelsError,
+    ConnectionTestOutcome, ConnectionTestResult, DiscoveredModel, DiscoveredModelKind,
+    FetchModelsError, fetch_remote_models, is_embedding_model_id, test_provider_connection,
 };
 pub use embedding_cache::EmbeddingCache;
 pub use presets::{
-    builtin_vendors, default_provider_id_base, find_endpoint, find_plan, find_vendor,
-    generate_provider_id, is_valid_provider_id, PlanPreset, ProtocolEndpoint, VendorCategory,
-    VendorPreset,
+    PlanPreset, ProtocolEndpoint, VendorCategory, VendorPreset, builtin_vendors,
+    default_provider_id_base, find_endpoint, find_plan, find_vendor, generate_provider_id,
+    is_valid_provider_id,
 };
 pub use settings::{
-    validate_model_config_settings, AnthropicAuthMode, ChatModelConfig, EmbeddingModelConfig,
-    ModelConfigSettings, ModelEntryConfig, ProviderConfig, ProviderProtocol, MODEL_CONFIG_ID,
+    AnthropicAuthMode, ChatModelConfig, EmbeddingModelConfig, MODEL_CONFIG_ID, ModelConfigSettings,
+    ModelEntryConfig, ProviderConfig, ProviderProtocol, validate_model_config_settings,
 };
 
 use self::compose::require_embedding_capability;
@@ -1331,22 +1331,24 @@ mod tests {
                 hare_plugin_api::config::ComponentType::Core,
                 1,
             ),
-            schema: vec![SchemaBuilder::array("providers", "Providers", "")
-                .object_items(vec![
-                    SchemaBuilder::text("id", "ID", "").build(),
-                    SchemaBuilder::text("name", "Name", "").build(),
-                    SchemaBuilder::text("protocol", "Protocol", "").build(),
-                    SchemaBuilder::text("base_url", "URL", "").build(),
-                    SchemaBuilder::text("api_key", "Key", "").build(),
-                    SchemaBuilder::boolean("enabled", "Enabled", "").build(),
-                    SchemaBuilder::array("models", "Models", "")
-                        .object_items(vec![
-                            SchemaBuilder::text("name", "Name", "").build(),
-                            SchemaBuilder::text("kind", "Kind", "").build(),
-                        ])
-                        .build(),
-                ])
-                .build()],
+            schema: vec![
+                SchemaBuilder::array("providers", "Providers", "")
+                    .object_items(vec![
+                        SchemaBuilder::text("id", "ID", "").build(),
+                        SchemaBuilder::text("name", "Name", "").build(),
+                        SchemaBuilder::text("protocol", "Protocol", "").build(),
+                        SchemaBuilder::text("base_url", "URL", "").build(),
+                        SchemaBuilder::text("api_key", "Key", "").build(),
+                        SchemaBuilder::boolean("enabled", "Enabled", "").build(),
+                        SchemaBuilder::array("models", "Models", "")
+                            .object_items(vec![
+                                SchemaBuilder::text("name", "Name", "").build(),
+                                SchemaBuilder::text("kind", "Kind", "").build(),
+                            ])
+                            .build(),
+                    ])
+                    .build(),
+            ],
             payload: std::sync::Mutex::new(serde_json::json!({
                 "providers": [
                     {
@@ -1579,15 +1581,17 @@ mod tests {
     #[tokio::test]
     async fn model_manager_discovery_entrypoints_delegate_validation() {
         let manager = ModelManager::new();
-        assert!(manager
-            .test_provider_connection(
-                ProviderProtocol::OpenAiCompatible,
-                "   ",
-                "",
-                AnthropicAuthMode::XApiKey,
-            )
-            .await
-            .is_err());
+        assert!(
+            manager
+                .test_provider_connection(
+                    ProviderProtocol::OpenAiCompatible,
+                    "   ",
+                    "",
+                    AnthropicAuthMode::XApiKey,
+                )
+                .await
+                .is_err()
+        );
         assert!(matches!(
             manager
                 .fetch_remote_models(

@@ -44,10 +44,10 @@ pub use platform_services::windows_platform_services;
 pub use resource_loader::WindowsResourceLoader;
 pub use shell::WindowsShellExecutor;
 pub use single_instance::{
-    acquire_single_instance, SecondaryInstanceCallback, SingleInstanceStatus,
+    SecondaryInstanceCallback, SingleInstanceStatus, acquire_single_instance,
 };
 pub use system_info::WindowsSystemInfoProvider;
-pub use theme::{start_system_theme_monitor, WindowsThemeProvider};
+pub use theme::{WindowsThemeProvider, start_system_theme_monitor};
 pub use utils::exe_dir;
 pub use window::WindowsWindowManager;
 pub use window_positioner::WindowsWindowPositioner;

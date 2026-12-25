@@ -4,8 +4,8 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::path::PathBuf;
-use windows::core::PCWSTR;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::core::PCWSTR;
 
 /// 当前进程可执行文件所在目录（便携数据目录与打包资源目录均以此为基准）。
 ///

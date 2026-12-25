@@ -9,11 +9,11 @@ use hare_core::plugin_framework::{ConfirmOutcome, ConfirmRequest};
 use hare_core::state::app_state::AppState;
 #[cfg(target_os = "linux")]
 use hare_platform_linux::{
-    linux_platform_services as platform_services, LinuxPathResolver as PlatformPathResolver,
+    LinuxPathResolver as PlatformPathResolver, linux_platform_services as platform_services,
 };
 #[cfg(windows)]
 use hare_platform_windows::{
-    windows_platform_services as platform_services, WindowsPathResolver as PlatformPathResolver,
+    WindowsPathResolver as PlatformPathResolver, windows_platform_services as platform_services,
 };
 use hare_plugin_api::plugin::{Query, QueryResponse};
 use serde_json::json;

@@ -3,8 +3,8 @@ use crate::services::timer::timer_manager::TimerManager;
 use crate::services::timer::types::{TimerCallback, TimerId, TimerMode};
 use async_trait::async_trait;
 use dashmap::DashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
@@ -143,26 +143,29 @@ mod tests {
     #[tokio::test]
     async fn set_interval_rejects_zero_and_sub_100ms_without_panic() {
         let mgr = TokioTimerManager::new();
-        assert!(mgr
-            .set_timer(Duration::ZERO, TimerMode::Interval, Arc::new(|_| {}))
-            .await
-            .is_err());
-        assert!(mgr
-            .set_timer(
+        assert!(
+            mgr.set_timer(Duration::ZERO, TimerMode::Interval, Arc::new(|_| {}))
+                .await
+                .is_err()
+        );
+        assert!(
+            mgr.set_timer(
                 Duration::from_millis(50),
                 TimerMode::Interval,
                 Arc::new(|_| {})
             )
             .await
-            .is_err());
-        assert!(mgr
-            .set_timer(
+            .is_err()
+        );
+        assert!(
+            mgr.set_timer(
                 Duration::from_millis(100),
                 TimerMode::Interval,
                 Arc::new(|_| {})
             )
             .await
-            .is_ok());
+            .is_ok()
+        );
         let _ = mgr.cancel_all().await;
     }
 }

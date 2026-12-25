@@ -8,19 +8,18 @@
 use std::sync::mpsc::channel;
 use std::thread::{self, JoinHandle};
 
-use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::{
-    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-    RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD,
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
-    TranslateMessage, GWLP_USERDATA, MSG, WM_CLOSE, WM_DESTROY, WM_INPUT, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
+    GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
+    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_INPUT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
+use windows::core::w;
 
 /// 通用桌面设备（键盘/鼠标）的 HID 用途页与用途 ID。
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
@@ -163,21 +162,22 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // SAFETY: 由 Win32 消息循环派发，hwnd/wparam/lparam 均来自系统窗口过程契约。
     match msg {
-        WM_INPUT => {
+        WM_INPUT => unsafe {
             deliver_key_event(hwnd, lparam);
             // WM_INPUT 必须交回默认处理，系统才能完成原始输入缓冲清理
             DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
+        },
         WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
+            let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
         WM_DESTROY => {
-            PostQuitMessage(0);
+            unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
@@ -188,32 +188,41 @@ unsafe fn deliver_key_event(hwnd: HWND, lparam: LPARAM) {
     let handle = HRAWINPUT(lparam.0 as *mut std::ffi::c_void);
     let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
     let mut size = 0u32;
-    if GetRawInputData(handle, RID_INPUT, None, &mut size, header_size) == u32::MAX || size == 0 {
+    // SAFETY: 首次调用传入 None 仅查询所需字节数。
+    if unsafe { GetRawInputData(handle, RID_INPUT, None, &mut size, header_size) } == u32::MAX
+        || size == 0
+    {
         return;
     }
     // RAWINPUT 含指针成员，用 u64 缓冲保证指针对齐
     let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
-    let read = GetRawInputData(
-        handle,
-        RID_INPUT,
-        Some(buffer.as_mut_ptr() as *mut std::ffi::c_void),
-        &mut size,
-        header_size,
-    );
+    // SAFETY: buffer 按 u64 对齐且容量至少为 size 字节，满足 GetRawInputData 写入与 RAWINPUT 读取前提。
+    let read = unsafe {
+        GetRawInputData(
+            handle,
+            RID_INPUT,
+            Some(buffer.as_mut_ptr() as *mut std::ffi::c_void),
+            &mut size,
+            header_size,
+        )
+    };
     if read == u32::MAX || read == 0 {
         return;
     }
-    let raw = &*(buffer.as_ptr() as *const RAWINPUT);
+    // SAFETY: GetRawInputData 已向 8 字节对齐缓冲区写入有效 RAWINPUT 结构；仅在 dwType 为键盘时读取 union 的 keyboard 分支。
+    let raw = unsafe { &*(buffer.as_ptr() as *const RAWINPUT) };
     if raw.header.dwType != RIM_TYPEKEYBOARD.0 {
         return;
     }
-    let keyboard = raw.data.keyboard;
+    let keyboard = unsafe { raw.data.keyboard };
     let event = RawKeyEvent {
         vk: keyboard.VKey,
         is_down: keyboard.Flags & RI_KEY_BREAK == 0,
     };
-    let callback = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Box<dyn Fn(RawKeyEvent) + Send>;
+    // SAFETY: GWLP_USERDATA 指向本线程在窗口生命周期内持有的有效 Box 回调指针。
+    let callback =
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Box<dyn Fn(RawKeyEvent) + Send>;
     if !callback.is_null() {
-        (*callback)(event);
+        unsafe { (*callback)(event) };
     }
 }

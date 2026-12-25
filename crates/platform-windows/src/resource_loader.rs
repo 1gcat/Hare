@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use tracing::warn;
 use windows::Win32::Foundation::FreeLibrary;
-use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE};
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_AS_DATAFILE, LoadLibraryExW};
 use windows::Win32::UI::WindowsAndMessaging::LoadStringW;
 use windows_core::{PCWSTR, PWSTR};
 

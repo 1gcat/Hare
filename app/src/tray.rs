@@ -12,7 +12,7 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
+    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
 };
 
 /// 托盘菜单当前语言的文案快照。
@@ -189,10 +189,10 @@ fn run(
                     }
                 }
                 TrayCommand::Visible(visible) => {
-                    if let Some((icon, _)) = tray.as_ref() {
-                        if let Err(error) = icon.set_visible(visible) {
-                            tracing::warn!("切换托盘图标失败: {error}");
-                        }
+                    if let Some((icon, _)) = tray.as_ref()
+                        && let Err(error) = icon.set_visible(visible)
+                    {
+                        tracing::warn!("切换托盘图标失败: {error}");
                     }
                 }
                 TrayCommand::Game(checked) => {

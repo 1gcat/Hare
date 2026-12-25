@@ -53,55 +53,57 @@ impl Configurable for BiasConfig {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![SchemaBuilder::array(
-            "entries",
-            t_key!("bias-config", "fields.entries.label"),
-            t_key!("bias-config", "fields.entries.desc"),
-        )
-        .note(t_key!("bias-config", "fields.entries.note"))
-        .group(t_key!("bias-config", "groups.fixedOffset"))
-        .order(1)
-        .object_items(vec![
-            SchemaBuilder::text(
-                "target",
-                t_key!("bias-config", "fields.target.label"),
-                t_key!("bias-config", "fields.target.desc"),
+        vec![
+            SchemaBuilder::array(
+                "entries",
+                t_key!("bias-config", "fields.entries.label"),
+                t_key!("bias-config", "fields.entries.desc"),
             )
-            .visible(false)
-            .editable(false)
-            .default("")
+            .note(t_key!("bias-config", "fields.entries.note"))
+            .group(t_key!("bias-config", "groups.fixedOffset"))
+            .order(1)
+            .object_items(vec![
+                SchemaBuilder::text(
+                    "target",
+                    t_key!("bias-config", "fields.target.label"),
+                    t_key!("bias-config", "fields.target.desc"),
+                )
+                .visible(false)
+                .editable(false)
+                .default("")
+                .build(),
+                SchemaBuilder::number(
+                    "bias",
+                    t_key!("bias-config", "fields.bias.label"),
+                    t_key!("bias-config", "fields.bias.desc"),
+                )
+                .default(0.0)
+                .min(-10.0)
+                .max(10.0)
+                .step(0.1)
+                .build_field(),
+                SchemaBuilder::text(
+                    "note",
+                    t_key!("bias-config", "fields.note.label"),
+                    t_key!("bias-config", "fields.note.desc"),
+                )
+                .default("")
+                .build_field(),
+            ])
+            .search_table_ui()
+            .data_action(DataActionBinding {
+                action: "search_candidates".into(),
+                component: Some(CANDIDATE_REGISTRY_CONFIG_ID.into()),
+                label_field: "name".into(),
+                label_field_label: "common.name".into(),
+                value_field: "target".into(),
+                merge_key: None,
+                field_mapping: vec![],
+            })
+            .min_items(0)
+            .default(serde_json::json!([]))
             .build(),
-            SchemaBuilder::number(
-                "bias",
-                t_key!("bias-config", "fields.bias.label"),
-                t_key!("bias-config", "fields.bias.desc"),
-            )
-            .default(0.0)
-            .min(-10.0)
-            .max(10.0)
-            .step(0.1)
-            .build_field(),
-            SchemaBuilder::text(
-                "note",
-                t_key!("bias-config", "fields.note.label"),
-                t_key!("bias-config", "fields.note.desc"),
-            )
-            .default("")
-            .build_field(),
-        ])
-        .search_table_ui()
-        .data_action(DataActionBinding {
-            action: "search_candidates".into(),
-            component: Some(CANDIDATE_REGISTRY_CONFIG_ID.into()),
-            label_field: "name".into(),
-            label_field_label: "common.name".into(),
-            value_field: "target".into(),
-            merge_key: None,
-            field_mapping: vec![],
-        })
-        .min_items(0)
-        .default(serde_json::json!([]))
-        .build()]
+        ]
     }
 
     fn get_settings(&self) -> serde_json::Value {

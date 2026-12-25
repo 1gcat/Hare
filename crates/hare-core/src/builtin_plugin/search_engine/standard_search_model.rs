@@ -10,7 +10,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tracing::{debug, enabled, Level};
+use tracing::{Level, debug, enabled};
 
 use crate::core::config::setting_builders::SchemaBuilder;
 
@@ -57,17 +57,17 @@ impl StandardSearchModel {
         let version = index.version;
         {
             let cached = self.stats.read();
-            if let Some(stats) = cached.as_ref() {
-                if stats.version == version {
-                    return Arc::clone(stats);
-                }
+            if let Some(stats) = cached.as_ref()
+                && stats.version == version
+            {
+                return Arc::clone(stats);
             }
         }
         let mut cache = self.stats.write();
-        if let Some(stats) = cache.as_ref() {
-            if stats.version == version {
-                return Arc::clone(stats);
-            }
+        if let Some(stats) = cache.as_ref()
+            && stats.version == version
+        {
+            return Arc::clone(stats);
         }
         let built = Arc::new(CorpusStats::build(&index.entries, version));
         let should_store = match cache.as_ref() {
@@ -906,9 +906,11 @@ mod tests {
             .into_iter()
             .map(|handle| handle.join().expect("语料统计构建不应 panic"))
             .collect();
-        assert!(stats
-            .iter()
-            .all(|snapshot| Arc::ptr_eq(snapshot, &stats[0])));
+        assert!(
+            stats
+                .iter()
+                .all(|snapshot| Arc::ptr_eq(snapshot, &stats[0]))
+        );
         assert_eq!(stats[0].doc_count, 40.0);
         assert_eq!(stats[0].version, index.version);
     }

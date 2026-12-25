@@ -11,13 +11,13 @@ use hare_plugin_api::services::model::{
     ModelEmbeddingRequest, ModelEmbeddingResponse, ModelError, ModelInfo, ModelProvider,
     ModelStreamChunk, ModelTool, ModelToolCall,
 };
-use ollama_rs::generation::chat::request::ChatMessageRequest;
+use ollama_rs::Ollama;
 use ollama_rs::generation::chat::ChatMessage;
+use ollama_rs::generation::chat::request::ChatMessageRequest;
 use ollama_rs::generation::embeddings::request::{EmbeddingsInput, GenerateEmbeddingsRequest};
 use ollama_rs::generation::parameters::ThinkType;
 use ollama_rs::generation::tools::{ToolCall, ToolCallFunction, ToolInfo};
 use ollama_rs::models::ModelOptions;
-use ollama_rs::Ollama;
 use std::pin::pin;
 use tokio::sync::mpsc;
 
@@ -98,11 +98,11 @@ async fn forward_ollama_stream<S>(
 ) -> Result<(), ModelError>
 where
     S: futures_util::Stream<
-        Item = Result<
-            ollama_rs::generation::chat::ChatMessageResponse,
-            ollama_rs::error::OllamaError,
+            Item = Result<
+                ollama_rs::generation::chat::ChatMessageResponse,
+                ollama_rs::error::OllamaError,
+            >,
         >,
-    >,
 {
     let mut stream = pin!(stream);
     let mut collected_tools: Vec<ModelToolCall> = Vec::new();
@@ -222,14 +222,13 @@ fn build_chat_request(
         .reasoning_effort
         .clone()
         .unwrap_or(defaults.reasoning_effort);
-    if reasoning_effort != "none" {
-        if let Some(config) = chat_config(entry) {
-            if !config.capabilities.contains(&ChatCapability::Reasoning) {
-                return Err(ModelError::InvalidRequest(
-                    "模型未声明支持 reasoning 能力".to_string(),
-                ));
-            }
-        }
+    if reasoning_effort != "none"
+        && let Some(config) = chat_config(entry)
+        && !config.capabilities.contains(&ChatCapability::Reasoning)
+    {
+        return Err(ModelError::InvalidRequest(
+            "模型未声明支持 reasoning 能力".to_string(),
+        ));
     }
     let think = match reasoning_effort.as_str() {
         "none" => ThinkType::False,
@@ -244,12 +243,12 @@ fn build_chat_request(
     };
     request = request.think(think);
     if !req.tools.is_empty() {
-        if let Some(config) = chat_config(entry) {
-            if !config.capabilities.contains(&ChatCapability::Tools) {
-                return Err(ModelError::InvalidRequest(
-                    "模型未声明支持 tools 能力".to_string(),
-                ));
-            }
+        if let Some(config) = chat_config(entry)
+            && !config.capabilities.contains(&ChatCapability::Tools)
+        {
+            return Err(ModelError::InvalidRequest(
+                "模型未声明支持 tools 能力".to_string(),
+            ));
         }
         request = request.tools(to_ollama_tools(&req.tools)?);
     }
@@ -754,8 +753,8 @@ mod tests {
     #[tokio::test]
     async fn ollama_stream_stops_when_receiver_closed() {
         use ollama_rs::generation::chat::{ChatMessageResponse, MessageRole};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let mk = |text: &str| ChatMessageResponse {
             model: "qwen3:8b".to_string(),
@@ -829,7 +828,7 @@ mod tests {
         );
 
         // 真实命中反向代理子路径 `/ollama/api/chat`（而非 `/ollamaapi/chat`）
-        use axum::{routing::post, Json, Router};
+        use axum::{Json, Router, routing::post};
         use serde_json::json;
 
         let app = Router::new().route(

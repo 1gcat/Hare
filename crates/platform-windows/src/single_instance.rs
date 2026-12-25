@@ -3,24 +3,25 @@
 //! 首个实例创建互斥量与隐藏窗口；后续实例发现互斥量已存在时，
 //! 向隐藏窗口发送工作目录与命令行参数，然后退出。
 
-use std::ffi::{c_void, CStr, OsStr};
+use std::ffi::{CStr, OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::Arc;
 
 use tracing::{info, warn};
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, FindWindowW, GetWindowLongPtrW,
-    GetWindowThreadProcessId, RegisterClassExW, SendMessageW, SetWindowLongPtrW, CREATESTRUCTW,
-    GWLP_USERDATA, GWL_STYLE, WM_COPYDATA, WM_CREATE, WM_DESTROY, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
+    AllowSetForegroundWindow, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, FindWindowW,
+    GWL_STYLE, GWLP_USERDATA, GetWindowLongPtrW, GetWindowThreadProcessId, RegisterClassExW,
+    SendMessageW, SetWindowLongPtrW, WM_COPYDATA, WM_CREATE, WM_DESTROY, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP,
+    WS_VISIBLE,
 };
+use windows::core::PCWSTR;
 
 /// WM_COPYDATA 的私有标识，区分本应用的单实例消息。
 const SINGLE_INSTANCE_COPYDATA_MAGIC: usize = 0x5A4C;
@@ -90,9 +91,12 @@ pub fn acquire_single_instance(
 /// 返回：无；发送失败由系统忽略。
 unsafe fn notify_primary(hwnd: HWND) {
     let mut primary_pid: u32 = 0;
-    let _ = GetWindowThreadProcessId(hwnd, Some(&mut primary_pid));
-    if primary_pid != 0 {
-        let _ = AllowSetForegroundWindow(primary_pid);
+    // SAFETY: hwnd 为已定位的首实例隐藏窗口，查询其 PID 并授予置前权限。
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut primary_pid));
+        if primary_pid != 0 {
+            let _ = AllowSetForegroundWindow(primary_pid);
+        }
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let cwd = cwd.to_string_lossy();
@@ -104,12 +108,15 @@ unsafe fn notify_primary(hwnd: HWND) {
         cbData: bytes.len() as u32,
         lpData: bytes.as_ptr() as *mut c_void,
     };
-    SendMessageW(
-        hwnd,
-        WM_COPYDATA,
-        Some(WPARAM(0)),
-        Some(LPARAM(&cds as *const _ as isize)),
-    );
+    // SAFETY: cds 与 bytes 在同步 SendMessageW 返回前保持存活。
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&cds as *const _ as isize)),
+        );
+    }
 }
 
 /// 创建接收 WM_COPYDATA 的隐藏窗口。
@@ -120,7 +127,8 @@ unsafe fn create_event_target_window(
     window_name: &[u16],
     userdata: *mut SingleInstanceUserData,
 ) -> windows::core::Result<HWND> {
-    let module = GetModuleHandleW(None)?;
+    // SAFETY: class_name/window_name 为 NUL 结尾 UTF-16 切片，userdata 由窗口过程接管并在 WM_DESTROY 释放。
+    let module = unsafe { GetModuleHandleW(None) }?;
     let instance = HINSTANCE(module.0);
     let window_class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -129,25 +137,27 @@ unsafe fn create_event_target_window(
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()
     };
-    RegisterClassExW(&window_class);
+    unsafe { RegisterClassExW(&window_class) };
 
-    let hwnd = CreateWindowExW(
-        WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-        PCWSTR(class_name.as_ptr()),
-        PCWSTR(window_name.as_ptr()),
-        WS_OVERLAPPED,
-        0,
-        0,
-        0,
-        0,
-        None,
-        None,
-        Some(instance),
-        Some(userdata as *const c_void),
-    )?;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(window_name.as_ptr()),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            Some(userdata as *const c_void),
+        )
+    }?;
 
     // 隐藏窗口需要可见样式才能参与部分消息分发，LAYERED 保证不显示。
-    SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_VISIBLE | WS_POPUP).0 as isize);
+    unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_VISIBLE | WS_POPUP).0 as isize) };
     Ok(hwnd)
 }
 
@@ -162,16 +172,23 @@ unsafe extern "system" fn single_instance_window_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
-            let create_struct = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create_struct.lpCreateParams as isize);
+            // SAFETY: Win32 保证 WM_CREATE 的 lparam 指向有效 CREATESTRUCTW，其中 lpCreateParams 为 userdata。
+            unsafe {
+                let create_struct = &*(lparam.0 as *const CREATESTRUCTW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create_struct.lpCreateParams as isize);
+            }
             LRESULT(0)
         }
         WM_COPYDATA => {
-            let copy_data = &*(lparam.0 as *const COPYDATASTRUCT);
+            // SAFETY: Win32 保证 WM_COPYDATA 的 lparam 指向有效 COPYDATASTRUCT；魔数匹配时 lpData 为 NUL 结尾 UTF-8 字符串，GWLP_USERDATA 为有效 SingleInstanceUserData。
+            let copy_data = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
             if copy_data.dwData == SINGLE_INSTANCE_COPYDATA_MAGIC {
-                let userdata =
-                    &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SingleInstanceUserData);
-                let data = CStr::from_ptr(copy_data.lpData as *const i8).to_string_lossy();
+                let (userdata, data) = unsafe {
+                    let userdata =
+                        &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SingleInstanceUserData);
+                    let data = CStr::from_ptr(copy_data.lpData as *const i8).to_string_lossy();
+                    (userdata, data)
+                };
                 let mut parts = data.split('|');
                 let cwd = parts.next().unwrap_or_default().to_string();
                 let args = parts.map(str::to_string).collect();
@@ -180,13 +197,17 @@ unsafe extern "system" fn single_instance_window_proc(
             LRESULT(1)
         }
         WM_DESTROY => {
-            let userdata = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SingleInstanceUserData;
-            if !userdata.is_null() {
-                drop(Box::from_raw(userdata));
+            // SAFETY: WM_DESTROY 仅触发一次，收回在 create_event_target_window 存入的 Box 裸指针所有权。
+            unsafe {
+                let userdata =
+                    GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SingleInstanceUserData;
+                if !userdata.is_null() {
+                    drop(Box::from_raw(userdata));
+                }
             }
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 

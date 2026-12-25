@@ -41,10 +41,10 @@ pub use platform_services::linux_platform_services;
 pub use resource_loader::LinuxResourceLoader;
 pub use shell::LinuxShellExecutor;
 pub use single_instance::{
-    acquire_single_instance, SecondaryInstanceCallback, SingleInstanceStatus,
+    SecondaryInstanceCallback, SingleInstanceStatus, acquire_single_instance,
 };
 pub use system_info::LinuxSystemInfoProvider;
-pub use theme::{start_system_theme_monitor, LinuxThemeProvider};
+pub use theme::{LinuxThemeProvider, start_system_theme_monitor};
 pub use utils::exe_dir;
 pub use window::LinuxWindowManager;
 pub use window_positioner::LinuxWindowPositioner;

@@ -2,7 +2,7 @@
 name = "filesearch-daemon"
 description = "Privileged Windows NTFS indexing daemon (hare-fs-daemon.exe) for Hare: MFT bootstrap, USN journal tail, hardened named-pipe query server, and ownership metadata"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 authors.workspace = true
 license = "MIT"
 repository.workspace = true

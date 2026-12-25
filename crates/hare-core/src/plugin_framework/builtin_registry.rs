@@ -357,6 +357,7 @@ mod tests {
     use super::*;
     use crate::core::config::ConfigManager;
     use crate::plugin_framework::{PluginRegistry, SessionDispatcher};
+    use hare_plugin_api::HostApiError;
     use hare_plugin_api::config::Configurable;
     use hare_plugin_api::mock::helpers::mock_platform_services;
     use hare_plugin_api::mock::*;
@@ -364,7 +365,6 @@ mod tests {
     use hare_plugin_api::services::storage::storage_service::StorageService;
     use hare_plugin_api::services::theme::{Theme, ThemeProvider};
     use hare_plugin_api::services::timer::TokioTimerManager;
-    use hare_plugin_api::HostApiError;
 
     /// 测试主题提供器，固定返回浅色主题。
     struct StubThemeProvider;

@@ -10,14 +10,14 @@ use parking_lot::Mutex;
 
 use crate::host::error::HostApiError;
 use crate::host::open_target::OpenTarget;
+use crate::services::app::AppInfo;
 use crate::services::app::app_enumerator::AppEnumerator;
 use crate::services::app::app_launcher::AppLauncher;
-use crate::services::app::AppInfo;
 use crate::services::autostart::AutoStartManager;
 use crate::services::clipboard::ClipboardManager;
 use crate::services::focus_monitor::{FocusCallback, FocusMonitor};
-use crate::services::hotkey::types::{Hotkey, HotkeyCallback, HotkeyEventFilter};
 use crate::services::hotkey::HotkeyManager;
+use crate::services::hotkey::types::{Hotkey, HotkeyCallback, HotkeyEventFilter};
 use crate::services::icon::icon_extractor::IconExtractor;
 use crate::services::installation_monitor::{InstallationCallback, InstallationMonitor};
 use crate::services::parameter::provider::{ProviderError, SystemParameterProvider};
@@ -30,10 +30,10 @@ use crate::services::shell::{CommandRunMode, InstallerLaunchResult, ShellExecuto
 use crate::services::storage::storage_error::StorageError;
 use crate::services::storage::storage_service::StorageService;
 use crate::services::system::SystemInfoProvider;
+use crate::services::window::WindowManager;
 use crate::services::window::window_positioner::{
     PositionRequest, WindowPosition, WindowPositioner,
 };
-use crate::services::window::WindowManager;
 
 // ===== 主题提供方 =====
 

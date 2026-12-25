@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
+use fuzzy_matcher::skim::SkimMatcherV2;
 use hare_plugin_api::config::{ComponentCore, ComponentType, Configurable, SettingDefinition};
 use hare_plugin_api::{
     CandidateIndex, CandidateIndexEntry, ScoreDetail, ScoreDetailKind, ScoredCandidate,

@@ -24,9 +24,9 @@ mod tests {
     use super::symbol_remover::SymbolRemover;
     use super::upper_case_letter_extractor::UpperCaseLetterExtractor;
     use super::version_number_remover::VersionNumberRemover;
-    use hare_plugin_api::config::Configurable;
     use hare_plugin_api::KeywordInputSource;
     use hare_plugin_api::KeywordOptimizer;
+    use hare_plugin_api::config::Configurable;
 
     /// 收集各优化器并验证默认输入来源与 schema 一致性。
     fn collect() -> Vec<(String, Box<dyn KeywordOptimizer>, KeywordInputSource)> {

@@ -7,7 +7,7 @@
 
 use hare_plugin_api::{CachedCandidateData, ExecutionTarget, SearchCandidate};
 
-use crate::core::exclusion_rule::{normalize_path, normalize_text, ExclusionRules};
+use crate::core::exclusion_rule::{ExclusionRules, normalize_path, normalize_text};
 
 /// 判断候选项是否命中排除规则。
 /// 参数：candidate - 待判定候选项（执行目标与显示名参与匹配）；rules - 归一化规则集。
@@ -87,7 +87,7 @@ pub(crate) fn filter_candidates(
 mod tests {
     use super::*;
     use crate::core::config::exclusion_settings::{
-        exclusion_settings_to_rules, ExclusionKind, ExclusionRuleEntry, ExclusionSettings,
+        ExclusionKind, ExclusionRuleEntry, ExclusionSettings, exclusion_settings_to_rules,
     };
     use hare_plugin_api::services::IconRequest;
 

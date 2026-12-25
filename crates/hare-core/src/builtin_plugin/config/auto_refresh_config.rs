@@ -71,28 +71,30 @@ impl Configurable for AutoRefreshConfigComponent {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![SchemaBuilder::number(
-            "auto_refresh_interval_mins",
-            t_key!(
+        vec![
+            SchemaBuilder::number(
+                "auto_refresh_interval_mins",
+                t_key!(
+                    "auto-refresh-config",
+                    "fields.auto_refresh_interval_mins.label"
+                ),
+                t_key!(
+                    "auto-refresh-config",
+                    "fields.auto_refresh_interval_mins.desc"
+                ),
+            )
+            .note(t_key!(
                 "auto-refresh-config",
-                "fields.auto_refresh_interval_mins.label"
-            ),
-            t_key!(
-                "auto-refresh-config",
-                "fields.auto_refresh_interval_mins.desc"
-            ),
-        )
-        .note(t_key!(
-            "auto-refresh-config",
-            "fields.auto_refresh_interval_mins.note"
-        ))
-        .group(t_key!("auto-refresh-config", "groups.scheduledRefresh"))
-        .order(0)
-        .default(30.0)
-        .min(0.0)
-        .max(1440.0)
-        .step(1.0)
-        .build()]
+                "fields.auto_refresh_interval_mins.note"
+            ))
+            .group(t_key!("auto-refresh-config", "groups.scheduledRefresh"))
+            .order(0)
+            .default(30.0)
+            .min(0.0)
+            .max(1440.0)
+            .step(1.0)
+            .build(),
+        ]
     }
 
     fn get_settings(&self) -> serde_json::Value {
@@ -115,12 +117,11 @@ impl Configurable for AutoRefreshConfigComponent {
         if let Some(v) = settings
             .get("auto_refresh_interval_mins")
             .and_then(|v| v.as_f64())
+            && !(0.0..=1440.0).contains(&v)
         {
-            if !(0.0..=1440.0).contains(&v) {
-                return Err(ConfigError::ValidationFailed(
-                    "自动刷新间隔必须在 0-1440 分钟之间".to_string(),
-                ));
-            }
+            return Err(ConfigError::ValidationFailed(
+                "自动刷新间隔必须在 0-1440 分钟之间".to_string(),
+            ));
         }
         Ok(())
     }

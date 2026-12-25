@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::value::{to_raw_value, RawValue};
+use serde_json::value::{RawValue, to_raw_value};
 
 use crate::error::JsonRpcError;
 
@@ -612,15 +612,19 @@ mod tests {
     /// 校验 JSON-RPC 2.0 信封版本、响应字段完整性与字符串 RequestId 支持。
     #[test]
     fn jsonrpc_envelope_validates_version_and_response_fields() {
-        assert!(serde_json::from_str::<Message>(
-            r#"{"jsonrpc":"1.0","id":1,"method":"x","params":null}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<Message>(
+                r#"{"jsonrpc":"1.0","id":1,"method":"x","params":null}"#
+            )
+            .is_err()
+        );
         assert!(serde_json::from_str::<Message>(r#"{"jsonrpc":"2.0","id":1}"#).is_err());
-        assert!(serde_json::from_str::<Message>(
-            r#"{"jsonrpc":"2.0","id":"req-1","method":"x","params":null}"#
-        )
-        .is_ok());
+        assert!(
+            serde_json::from_str::<Message>(
+                r#"{"jsonrpc":"2.0","id":"req-1","method":"x","params":null}"#
+            )
+            .is_ok()
+        );
         // 含 null result 与 null error 的成功响应（Response::ok(id, None) 序列化形态）必须可往返
         let ok_null = serde_json::to_string(&Response::ok(7u64, None)).unwrap();
         assert!(matches!(
@@ -642,10 +646,12 @@ mod tests {
             serde_json::from_str::<Message>(r#"{"jsonrpc":"2.0","id":1,"error":null}"#).is_err()
         );
         // 同时含非空 result 与 error 必须失败
-        assert!(serde_json::from_str::<Message>(
-            r#"{"jsonrpc":"2.0","id":1,"result":1,"error":{"code":-32600,"message":"bad"}}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<Message>(
+                r#"{"jsonrpc":"2.0","id":1,"result":1,"error":{"code":-32600,"message":"bad"}}"#
+            )
+            .is_err()
+        );
         // id 为 null 的非法请求不得被误降级为 Notification
         assert!(
             serde_json::from_str::<Message>(r#"{"jsonrpc":"2.0","id":null,"method":"x"}"#).is_err()
@@ -724,9 +730,11 @@ mod tests {
         }
 
         // 重复的 params: null 必须被拒绝
-        assert!(serde_json::from_str::<Message>(
-            r#"{"jsonrpc":"2.0","id":1,"method":"x","params":null,"params":null}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<Message>(
+                r#"{"jsonrpc":"2.0","id":1,"method":"x","params":null,"params":null}"#
+            )
+            .is_err()
+        );
     }
 }

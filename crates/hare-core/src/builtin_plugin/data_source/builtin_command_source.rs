@@ -155,6 +155,7 @@ mod tests {
     use crate::builtin_plugin::search_engine::standard_search_model::StandardSearchModel;
     use crate::plugin_framework::CandidatePipeline;
     use crate::sdk::{HostApi, PluginSdkConfig};
+    use hare_plugin_api::SearchEngine;
     use hare_plugin_api::mock::helpers::mock_platform_services;
     use hare_plugin_api::mock::{
         StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
@@ -162,7 +163,6 @@ mod tests {
     use hare_plugin_api::services::resource::AppResourceService;
     use hare_plugin_api::services::storage::storage_service::StorageService;
     use hare_plugin_api::services::timer::TokioTimerManager;
-    use hare_plugin_api::SearchEngine;
 
     /// 验证内置命令的英文触发词经 `CandidatePipeline` 合并后可被搜索引擎直接命中。
     #[tokio::test]

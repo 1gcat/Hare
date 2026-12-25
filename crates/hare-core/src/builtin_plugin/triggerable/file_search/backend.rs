@@ -5,18 +5,18 @@
 //! 断线 150 ms 单次重试、30 秒退避探测节流，以及与 `LocalIndexEngine` 的懒加载与互斥切换。
 
 use async_trait::async_trait;
-use filesearch_core::proto::{
-    decode_server_payload, encode_client_frame, CancelReq, ClientMessage, FrameDecoder,
-    HandshakeReq, ProtoError, ProtoErrorCode, QueryReq, QueryResp, RescanReq, RescanResp,
-    ServerMessage, SortMode, StatusReq, StatusResp, PROTOCOL_VERSION,
-};
 use filesearch_core::QueryExecError;
+use filesearch_core::proto::{
+    CancelReq, ClientMessage, FrameDecoder, HandshakeReq, PROTOCOL_VERSION, ProtoError,
+    ProtoErrorCode, QueryReq, QueryResp, RescanReq, RescanResp, ServerMessage, SortMode, StatusReq,
+    StatusResp, decode_server_payload, encode_client_frame,
+};
 use filesearch_local::LocalIndexEngine;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
 use tokio::sync::oneshot;
@@ -759,18 +759,17 @@ impl DaemonClient {
             let mut writer = self.writer.lock().await;
             if prev_in_flight {
                 let cancel = ClientMessage::Cancel(CancelReq { query_id: prev_id });
-                if let Ok(cancel_bytes) = encode_client_frame(&cancel) {
-                    if let Err(e) = tokio::time::timeout(PIPE_WRITE_TIMEOUT, async {
+                if let Ok(cancel_bytes) = encode_client_frame(&cancel)
+                    && let Err(e) = tokio::time::timeout(PIPE_WRITE_TIMEOUT, async {
                         writer.write_all(&cancel_bytes).await?;
                         writer.flush().await
                     })
                     .await
                     .map_err(|_| DaemonRpcError::BrokenPipe("cancel write timed out".into()))
                     .and_then(|r| r.map_err(|e| DaemonRpcError::BrokenPipe(e.to_string())))
-                    {
-                        self.fail_connection(&e);
-                        return Err(e);
-                    }
+                {
+                    self.fail_connection(&e);
+                    return Err(e);
                 }
             }
 
@@ -925,10 +924,7 @@ async fn read_handshake_response(
                     if !resp.accepted || resp.server_version != PROTOCOL_VERSION {
                         Err(ConnectFailure::IncompatibleProtocol(format!(
                             "daemon '{}' protocol v{} is incompatible with client v{} (accepted={})",
-                            resp.server_name,
-                            resp.server_version,
-                            PROTOCOL_VERSION,
-                            resp.accepted
+                            resp.server_name, resp.server_version, PROTOCOL_VERSION, resp.accepted
                         )))
                     } else {
                         Ok(resp.server_name)
@@ -1363,10 +1359,10 @@ impl FileSearchBackend {
     ) -> Result<Arc<DaemonClient>, BackendTrack> {
         {
             let mut guard = self.state.lock();
-            if let BackendState::Daemon { client } = &*guard {
-                if Arc::ptr_eq(client, failed_client) || !client.is_alive() {
-                    *guard = BackendState::Unprobed;
-                }
+            if let BackendState::Daemon { client } = &*guard
+                && (Arc::ptr_eq(client, failed_client) || !client.is_alive())
+            {
+                *guard = BackendState::Unprobed;
             }
         }
 
@@ -1753,7 +1749,7 @@ fn classify_connect_failure(failure: &ConnectFailure) -> (Option<String>, Option
 mod tests {
     use super::*;
     use filesearch_core::proto::{
-        decode_client_payload, encode_server_frame, HandshakeResp, SearchHit,
+        HandshakeResp, SearchHit, decode_client_payload, encode_server_frame,
     };
     use std::sync::atomic::AtomicUsize;
 
@@ -2283,21 +2279,18 @@ mod tests {
         let srv_task = crate::runtime::spawn(async move {
             let mut decoder = FrameDecoder::new();
             let mut buf = [0u8; 512];
-            if let Ok(n) = srv_read.read(&mut buf).await {
-                if let Ok(frames) = decoder.push_and_drain(&buf[..n]) {
-                    if let Some(payload) = frames.first() {
-                        if let Ok(ClientMessage::Handshake(_)) = decode_client_payload(payload) {
-                            let frame =
-                                encode_server_frame(&ServerMessage::Handshake(HandshakeResp {
-                                    server_version: PROTOCOL_VERSION,
-                                    accepted: true,
-                                    server_name: "hare-fs-daemon 1.5.5".to_string(),
-                                }))
-                                .unwrap();
-                            let _ = srv_write.write_all(&frame).await;
-                        }
-                    }
-                }
+            if let Ok(n) = srv_read.read(&mut buf).await
+                && let Ok(frames) = decoder.push_and_drain(&buf[..n])
+                && let Some(payload) = frames.first()
+                && let Ok(ClientMessage::Handshake(_)) = decode_client_payload(payload)
+            {
+                let frame = encode_server_frame(&ServerMessage::Handshake(HandshakeResp {
+                    server_version: PROTOCOL_VERSION,
+                    accepted: true,
+                    server_name: "hare-fs-daemon 1.5.5".to_string(),
+                }))
+                .unwrap();
+                let _ = srv_write.write_all(&frame).await;
             }
             // Hold srv_write open while dropping srv_read so writer fails on next query without reader EOF yet.
             drop(srv_read);

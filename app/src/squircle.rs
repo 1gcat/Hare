@@ -6,7 +6,7 @@
 //! - 圆弧衔接点处按精确闭式解 `d0 = 1.5 * d1^2 / (r * sin θ)` 设定曲率恒为 `1/r`（与圆弧 G2 连续）；
 //! - 半径为 0 或接近短边一半时自动平滑退化，永不自交。
 
-use gpui_kit::{point, px, Bounds, Path, PathBuilder, Pixels, Point};
+use gpui_kit::{Bounds, Path, PathBuilder, Pixels, Point, point, px};
 
 /// 默认圆角平滑系数（Apple / Figma 连续圆角标准值 `0.6`）。
 pub const DEFAULT_SMOOTHING: f32 = 0.6;
@@ -255,8 +255,8 @@ fn emit_corner(builder: &mut PathBuilder, c: &G2Corner, map: impl Fn(f32, f32) -
 
 #[cfg(test)]
 mod tests {
-    use super::{build_g2_fill_path, build_g2_stroke_path, compute_g2_corner, DEFAULT_SMOOTHING};
-    use gpui_kit::{point, px, size, Bounds};
+    use super::{DEFAULT_SMOOTHING, build_g2_fill_path, build_g2_stroke_path, compute_g2_corner};
+    use gpui_kit::{Bounds, point, px, size};
 
     fn cubic_curvature_at_0(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) -> f32 {
         let v1 = (p1.0 - p0.0, p1.1 - p0.1);

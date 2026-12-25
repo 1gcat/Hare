@@ -1,21 +1,21 @@
 use crate::core::agent::{
-    apply_settings_patch, AgentActionProposal, AgentAppAction, AgentHistoryStore,
-    AgentPluginSummary, AgentService,
+    AgentActionProposal, AgentAppAction, AgentHistoryStore, AgentPluginSummary, AgentService,
+    apply_settings_patch,
 };
 use crate::core::cli_token::CliToken;
 use crate::core::config::exclusion_settings::{
-    ExclusionKind, ExclusionSettings, EXCLUSION_CONFIG_ID,
+    EXCLUSION_CONFIG_ID, ExclusionKind, ExclusionSettings,
 };
 use crate::core::config::{
-    ConfigManager, GeneralSettings, SmartTriggerSettings, GENERAL_CONFIG_ID,
-    SMART_TRIGGER_CONFIG_ID,
+    ConfigManager, GENERAL_CONFIG_ID, GeneralSettings, SMART_TRIGGER_CONFIG_ID,
+    SmartTriggerSettings,
 };
 use crate::core::host::{Host, NoopHost};
 use crate::core::i18n::I18nManager;
 use crate::core::model::ModelManager;
 use crate::plugin_framework::plugin_manager::PluginManager;
 use crate::plugin_framework::{
-    build_exclusion_settings_with_candidate, PluginRegistry, SessionDispatcher,
+    PluginRegistry, SessionDispatcher, build_exclusion_settings_with_candidate,
 };
 use crate::sdk::HostApi;
 use crate::updater::UpdateManager;
@@ -591,14 +591,14 @@ impl std::fmt::Debug for AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::{trigger_text, AppState};
+    use super::{AppState, trigger_text};
     use crate::core::config::setting_builders::SchemaBuilder;
     use crate::core::config::{ConfigManager, GENERAL_CONFIG_ID};
     use async_trait::async_trait;
+    use hare_plugin_api::PluginMode;
     use hare_plugin_api::config::{
         ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
     };
-    use hare_plugin_api::PluginMode;
     use std::sync::Arc;
 
     struct GeneralSettingsStub {
@@ -722,9 +722,9 @@ mod tests {
         use crate::builtin_plugin::config::exclusion_config::ExclusionConfig;
         use crate::builtin_plugin::config::smart_trigger_config::SmartTriggerConfigComponent;
         use crate::core::config::exclusion_settings::{
-            ExclusionKind, ExclusionSettings, EXCLUSION_CONFIG_ID,
+            EXCLUSION_CONFIG_ID, ExclusionKind, ExclusionSettings,
         };
-        use crate::core::config::{SmartTriggerSettings, SMART_TRIGGER_CONFIG_ID};
+        use crate::core::config::{SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
         use hare_plugin_api::services::IconRequest;
         use hare_plugin_api::{
             CachedCandidateData, ExecutionTarget, Plugin, PluginContext, PluginError, PluginKind,

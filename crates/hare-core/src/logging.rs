@@ -14,12 +14,12 @@ use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
-use tracing::{debug, error, info, warn, Level};
+use tracing::{Level, debug, error, info, warn};
 use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::fmt::format::{DefaultFields, DefaultVisitor};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{reload, EnvFilter};
+use tracing_subscriber::{EnvFilter, reload};
 
 // ============================================================================
 // 多 Layer 类型隔离包装
@@ -458,10 +458,10 @@ fn parse_managed_log_date(file_name: &str, prefix: &str) -> Option<NaiveDate> {
 fn build_env_filter_with_override(level: Level, rust_log_override: Option<&str>) -> EnvFilter {
     if let Some(raw) = rust_log_override {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            if let Ok(filter) = EnvFilter::try_new(trimmed) {
-                return filter;
-            }
+        if !trimmed.is_empty()
+            && let Ok(filter) = EnvFilter::try_new(trimmed)
+        {
+            return filter;
         }
     }
 
@@ -827,29 +827,29 @@ pub fn cleanup_old_logs(log_dir: impl AsRef<Path>, retention_days: i64) {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() {
-            if let Ok(metadata) = std::fs::metadata(&path) {
-                let file_size = metadata.len();
+        if path.is_file()
+            && let Ok(metadata) = std::fs::metadata(&path)
+        {
+            let file_size = metadata.len();
 
-                if let Ok(modified) = metadata.modified() {
-                    let modified_datetime: DateTime<Local> = modified.into();
-                    let age = now.signed_duration_since(modified_datetime);
+            if let Ok(modified) = metadata.modified() {
+                let modified_datetime: DateTime<Local> = modified.into();
+                let age = now.signed_duration_since(modified_datetime);
 
-                    if age.num_days() > retention_days {
-                        match std::fs::remove_file(&path) {
-                            Ok(_) => {
-                                cleaned_count += 1;
-                                total_size_cleaned += file_size;
-                                info!(
-                                    "已删除旧日志文件: {:?} (大小: {} bytes, 年龄: {} 天)",
-                                    path,
-                                    file_size,
-                                    age.num_days()
-                                );
-                            }
-                            Err(e) => {
-                                error!("无法删除旧日志文件 '{:?}': {}", path, e);
-                            }
+                if age.num_days() > retention_days {
+                    match std::fs::remove_file(&path) {
+                        Ok(_) => {
+                            cleaned_count += 1;
+                            total_size_cleaned += file_size;
+                            info!(
+                                "已删除旧日志文件: {:?} (大小: {} bytes, 年龄: {} 天)",
+                                path,
+                                file_size,
+                                age.num_days()
+                            );
+                        }
+                        Err(e) => {
+                            error!("无法删除旧日志文件 '{:?}': {}", path, e);
                         }
                     }
                 }
@@ -943,8 +943,8 @@ pub fn update_log_level(new_level: Level) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_env_filter_with_override, daily_log_path, parse_managed_log_date, write_log_archive,
-        LogArchiveError, LoggingConfig, RotatingLogWriter,
+        LogArchiveError, LoggingConfig, RotatingLogWriter, build_env_filter_with_override,
+        daily_log_path, parse_managed_log_date, write_log_archive,
     };
     use chrono::NaiveDate;
     use std::io::{Read, Write};

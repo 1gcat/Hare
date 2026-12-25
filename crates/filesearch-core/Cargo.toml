@@ -2,7 +2,7 @@
 name = "filesearch-core"
 description = "Pure OS-agnostic core file search engine for Hare: deduplicated name/path index, Everything 1.5 query engine, USN/layout parsers, VolumeSource contract, and v1 wire protocol"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 authors.workspace = true
 license = "MIT"
 repository.workspace = true

@@ -6,8 +6,8 @@ use hare_core::core::config::exclusion_settings::ExclusionKind;
 use hare_core::plugin_framework::CandidateExcludeOptions;
 use hare_core::runtime;
 
-use super::model::{available_exclude_kinds, ExcludeState};
-use super::view::{tr, SearchView};
+use super::model::{ExcludeState, available_exclude_kinds};
+use super::view::{SearchView, tr};
 
 /// 根据候选项可用隐藏方式在选项列表中循环步进。
 ///

@@ -225,15 +225,17 @@ impl Configurable for UrlDetectPlugin {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![SchemaBuilder::boolean(
-            "bare_domain_enabled",
-            t_key!("url-detect", "fields.bare_domain_enabled.label"),
-            t_key!("url-detect", "fields.bare_domain_enabled.desc"),
-        )
-        .note(t_key!("url-detect", "fields.bare_domain_enabled.note"))
-        .order(1)
-        .default(true)
-        .build()]
+        vec![
+            SchemaBuilder::boolean(
+                "bare_domain_enabled",
+                t_key!("url-detect", "fields.bare_domain_enabled.label"),
+                t_key!("url-detect", "fields.bare_domain_enabled.desc"),
+            )
+            .note(t_key!("url-detect", "fields.bare_domain_enabled.note"))
+            .order(1)
+            .default(true)
+            .build(),
+        ]
     }
 
     fn get_settings(&self) -> serde_json::Value {

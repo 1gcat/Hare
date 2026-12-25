@@ -11,11 +11,11 @@ use std::path::Path;
 use std::process::Stdio;
 
 use hare_plugin_api::config::{FieldUiMetadata, SchemaNode, SettingDefinition, WidgetHint};
+use hare_plugin_protocol::PROTOCOL_VERSION;
 use hare_plugin_protocol::codec::encode_frame;
 use hare_plugin_protocol::error::JsonRpcError;
 use hare_plugin_protocol::jsonrpc::{Message, Request, RequestId, Response};
 use hare_plugin_protocol::methods::{host as host_methods, plugin as plugin_methods};
-use hare_plugin_protocol::PROTOCOL_VERSION;
 
 /// 本 fixture 默认声明的组件 id（测试依赖它构造冲突场景）。
 pub const FIXTURE_COMPONENT_ID: &str = "fixture.hello";
@@ -32,17 +32,16 @@ fn main() {
         return;
     }
 
-    if let Some(pos) = args.iter().position(|a| a == "--spawn-grandchild") {
-        if let Some(pid_file) = args.get(pos + 1) {
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe)
-                    .args(["--grandchild-sleep", pid_file])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-            }
-        }
+    if let Some(pos) = args.iter().position(|a| a == "--spawn-grandchild")
+        && let Some(pid_file) = args.get(pos + 1)
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let _ = std::process::Command::new(exe)
+            .args(["--grandchild-sleep", pid_file])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     }
 
     let component_id =
@@ -68,26 +67,24 @@ fn main() {
         };
 
         if request.method == plugin_methods::INITIALIZE {
-            if let Some(ref path) = pid_log {
-                if let Ok(mut f) = std::fs::OpenOptions::new()
+            if let Some(ref path) = pid_log
+                && let Ok(mut f) = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(path)
-                {
-                    let _ = writeln!(f, "{}", std::process::id());
-                }
+            {
+                let _ = writeln!(f, "{}", std::process::id());
             }
-            if let Some(marker) = hang_init_marker.as_deref() {
-                if wait_on_marker_until_eof(marker, &mut input) {
-                    return;
-                }
+            if let Some(marker) = hang_init_marker.as_deref()
+                && wait_on_marker_until_eof(marker, &mut input)
+            {
+                return;
             }
-        } else if request.method == plugin_methods::GET_COMPONENTS {
-            if let Some(marker) = hang_discover_marker.as_deref() {
-                if wait_on_marker_until_eof(marker, &mut input) {
-                    return;
-                }
-            }
+        } else if request.method == plugin_methods::GET_COMPONENTS
+            && let Some(marker) = hang_discover_marker.as_deref()
+            && wait_on_marker_until_eof(marker, &mut input)
+        {
+            return;
         }
 
         let should_fail_init = fail_init
@@ -128,10 +125,9 @@ fn main() {
         } else if request.method == plugin_methods::APPLY_SETTINGS && with_settings {
             if let Ok(params) =
                 hare_plugin_protocol::parse_raw::<serde_json::Value>(request.params.as_deref())
+                && let Some(settings) = params.get("settings")
             {
-                if let Some(settings) = params.get("settings") {
-                    stored_settings = settings.clone();
-                }
+                stored_settings = settings.clone();
             }
             Response::with_result(request.id.clone(), &serde_json::json!({})).unwrap()
         } else if request.method == plugin_methods::EXECUTE_CONFIG_ACTION {
@@ -198,12 +194,11 @@ fn read_frame_sync(input: &mut impl BufRead) -> Option<Vec<u8>> {
         if trimmed.is_empty() {
             break;
         }
-        if let Some(rest) = trimmed.split_once(':') {
-            if rest.0.trim().eq_ignore_ascii_case("content-length") {
-                if let Ok(value) = rest.1.trim().parse::<usize>() {
-                    content_length = Some(value);
-                }
-            }
+        if let Some(rest) = trimmed.split_once(':')
+            && rest.0.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(value) = rest.1.trim().parse::<usize>()
+        {
+            content_length = Some(value);
         }
     }
     let len = content_length?;
@@ -303,13 +298,13 @@ fn call_host_sync(
         return (false, Some("failed to write host request".to_string()));
     }
     while let Some(body) = read_frame_sync(input) {
-        if let Ok(Message::Response(resp)) = serde_json::from_slice::<Message>(&body) {
-            if resp.id == RequestId::Number(id) {
-                return match resp.error {
-                    None => (true, None),
-                    Some(err) => (false, Some(err.message)),
-                };
-            }
+        if let Ok(Message::Response(resp)) = serde_json::from_slice::<Message>(&body)
+            && resp.id == RequestId::Number(id)
+        {
+            return match resp.error {
+                None => (true, None),
+                Some(err) => (false, Some(err.message)),
+            };
         }
     }
     (

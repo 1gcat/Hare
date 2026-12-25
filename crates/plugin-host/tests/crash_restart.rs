@@ -72,10 +72,9 @@ fn fixture_bin() -> &'static PathBuf {
                     .and_then(|t| t.get("name"))
                     .and_then(|n| n.as_str())
                     == Some("fixture_plugin")
+                && let Some(exe) = msg.get("executable").and_then(|v| v.as_str())
             {
-                if let Some(exe) = msg.get("executable").and_then(|v| v.as_str()) {
-                    return PathBuf::from(exe);
-                }
+                return PathBuf::from(exe);
             }
         }
         panic!(

@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use hare_core::core::config::event::{
-    create_plugin_event_bus, PluginEventReceiver, PluginRuntimeEvent,
-};
 use hare_core::core::config::ConfigManager;
+use hare_core::core::config::event::{
+    PluginEventReceiver, PluginRuntimeEvent, create_plugin_event_bus,
+};
 use hare_core::core::host::{Host, NoopHost};
 use hare_core::core::i18n::I18nManager;
 use hare_core::plugin_framework::plugin_manager::PluginManager;
@@ -67,10 +67,9 @@ fn fixture_bin() -> &'static PathBuf {
                     .and_then(|t| t.get("name"))
                     .and_then(|n| n.as_str())
                     == Some("fixture_plugin")
+                && let Some(exe) = msg.get("executable").and_then(|v| v.as_str())
             {
-                if let Some(exe) = msg.get("executable").and_then(|v| v.as_str()) {
-                    return PathBuf::from(exe);
-                }
+                return PathBuf::from(exe);
             }
         }
         panic!(
@@ -384,7 +383,7 @@ provides = ["plugin"]
             .expect("plugin event channel closed")
         {
             PluginRuntimeEvent::PluginLoaded { bundle: reg, .. } if reg.plugin_id == plugin_id => {
-                break reg
+                break reg;
             }
             _ => continue,
         }
@@ -532,7 +531,7 @@ provides = ["plugin"]
             .expect("plugin event channel closed")
         {
             PluginRuntimeEvent::PluginLoaded { bundle: reg, .. } if reg.plugin_id == plugin_id => {
-                break reg
+                break reg;
             }
             _ => continue,
         }
@@ -713,7 +712,7 @@ provides = ["plugin"]
             .expect("plugin event channel closed")
         {
             PluginRuntimeEvent::PluginLoaded { bundle: reg, .. } if reg.plugin_id == plugin_id => {
-                break reg
+                break reg;
             }
             _ => continue,
         }
@@ -863,7 +862,7 @@ provides = ["plugin"]
             .expect("plugin event channel closed")
         {
             PluginRuntimeEvent::PluginLoaded { bundle: reg, .. } if reg.plugin_id == plugin_id => {
-                break reg
+                break reg;
             }
             _ => continue,
         }
@@ -887,7 +886,7 @@ provides = ["plugin"]
             .expect("channel closed")
         {
             PluginRuntimeEvent::PluginUnloaded { bundle: u, .. } if u.plugin_id == plugin_id => {
-                break
+                break;
             }
             _ => continue,
         }
@@ -1395,12 +1394,12 @@ provides = ["plugin"]
 /// 2. 调用 `set_third_party_enabled(false)` 时，先发送 `on_enabled_changed(false)` 再停进程并持久化 `Disabled`；
 /// 3. 调用 `set_third_party_enabled(true)` 时，按需重新拉起新进程并恢复 `Running` 态。
 async fn set_third_party_enabled_stops_and_restarts_process_and_partial_disable_keeps_running() {
-    use hare_core::core::config::store::ConfigStore;
     use hare_core::core::config::ConfigEvent;
+    use hare_core::core::config::store::ConfigStore;
     use hare_core::plugin_framework::{ConfirmRequest, SearchPipeline, SessionDispatcherError};
+    use hare_plugin_api::PluginRuntimeState;
     use hare_plugin_api::config::ComponentType;
     use hare_plugin_api::services::IconRequest;
-    use hare_plugin_api::PluginRuntimeState;
     use hare_plugin_api::{
         CachedCandidateData, ExecutionTarget, Query, QueryResponse, SearchCandidate,
     };
@@ -1483,12 +1482,11 @@ provides = ["plugin", "action_executor"]
                         component_type,
                         enabled: false,
                     } = &ev
+                        && *component_type != ComponentType::SearchEngine
                     {
-                        if *component_type != ComponentType::SearchEngine {
-                            pm_loop
-                                .stop_if_all_components_disabled(component_id, host_loop.clone())
-                                .await;
-                        }
+                        pm_loop
+                            .stop_if_all_components_disabled(component_id, host_loop.clone())
+                            .await;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -1527,10 +1525,10 @@ provides = ["plugin", "action_executor"]
     cm.set_enabled("core.multi.exec", false).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if let Ok(log) = std::fs::read_to_string(&enabled_log) {
-                if log.contains("core.multi.exec=false") {
-                    break;
-                }
+            if let Ok(log) = std::fs::read_to_string(&enabled_log)
+                && log.contains("core.multi.exec=false")
+            {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

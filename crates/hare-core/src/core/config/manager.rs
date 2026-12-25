@@ -1,11 +1,11 @@
 use crate::core::config::event::{
-    create_event_bus, ConfigEvent, ConfigEventSender, PluginConfigOp, PluginRuntimeEvent,
+    ConfigEvent, ConfigEventSender, PluginConfigOp, PluginRuntimeEvent, create_event_bus,
 };
 use crate::core::config::models::{
     ComponentInfo, ComponentPersistentState, ComponentSchema, PersistentConfig,
 };
 use crate::core::config::registry::ConfigurableRegistry;
-use crate::core::config::smart_trigger_settings::{SmartTriggerSettings, SMART_TRIGGER_CONFIG_ID};
+use crate::core::config::smart_trigger_settings::{SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
 use crate::core::config::store::ConfigStore;
 use dashmap::DashMap;
 use hare_plugin_api::config::{ComponentType, ConfigError, Configurable};
@@ -790,14 +790,14 @@ impl ConfigManager {
                 }
             };
 
-            if let Some(existing) = base.plugins.get(&plugin_id) {
-                if existing.component_ids == deduped {
-                    let mut guard = inner.loaded_config.write();
-                    if guard.is_none() {
-                        *guard = Some(base);
-                    }
-                    return;
+            if let Some(existing) = base.plugins.get(&plugin_id)
+                && existing.component_ids == deduped
+            {
+                let mut guard = inner.loaded_config.write();
+                if guard.is_none() {
+                    *guard = Some(base);
                 }
+                return;
             }
 
             base.plugins
@@ -1340,24 +1340,29 @@ mod tests {
         let cm = ConfigManager::new(dir.path().to_path_buf());
 
         let mut comp = StatefulTestComponent::new("nested-transient-comp", "init");
-        comp.schema = vec![SchemaBuilder::array("entries", "Entries", "Test entries")
-            .object_items(vec![
-                SchemaBuilder::text("target", "Target", "Target")
-                    .default("")
-                    .build_field(),
-                SchemaBuilder::path("custom_icon_path", "Icon", "Icon path")
-                    .file()
-                    .default("")
-                    .effect_action(EffectActionBinding {
-                        action: "apply_override".into(),
-                        component: None,
-                        field_mapping: vec![("custom_icon_path".into(), "custom_icon_path".into())],
-                        transient: true,
-                    })
-                    .build_field(),
-            ])
-            .default(json!([]))
-            .build()];
+        comp.schema = vec![
+            SchemaBuilder::array("entries", "Entries", "Test entries")
+                .object_items(vec![
+                    SchemaBuilder::text("target", "Target", "Target")
+                        .default("")
+                        .build_field(),
+                    SchemaBuilder::path("custom_icon_path", "Icon", "Icon path")
+                        .file()
+                        .default("")
+                        .effect_action(EffectActionBinding {
+                            action: "apply_override".into(),
+                            component: None,
+                            field_mapping: vec![(
+                                "custom_icon_path".into(),
+                                "custom_icon_path".into(),
+                            )],
+                            transient: true,
+                        })
+                        .build_field(),
+                ])
+                .default(json!([]))
+                .build(),
+        ];
         comp.default_settings = json!({ "entries": [] });
         *comp.settings.write() = json!({ "entries": [] });
 
@@ -1679,9 +1684,11 @@ mod tests {
                     ComponentType::Plugin,
                     0,
                 ),
-                schema: vec![SchemaBuilder::text("v", "Value", "Test value")
-                    .default(default_val)
-                    .build()],
+                schema: vec![
+                    SchemaBuilder::text("v", "Value", "Test value")
+                        .default(default_val)
+                        .build(),
+                ],
                 settings: RwLock::new(json!({ "v": default_val })),
                 default_settings: json!({ "v": default_val }),
                 active_count: std::sync::atomic::AtomicUsize::new(0),
@@ -2075,19 +2082,18 @@ mod tests {
     #[tokio::test]
     async fn update_settings_atomic_serializes_concurrent_rmw_without_lost_update() {
         use crate::core::config::setting_builders::SchemaBuilder;
-        use crate::core::config::{SmartTriggerSettings, SMART_TRIGGER_CONFIG_ID};
+        use crate::core::config::{SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
 
         let dir = tempfile::tempdir().unwrap();
         let cm = Arc::new(ConfigManager::new(dir.path().to_path_buf()));
 
         let mut st_comp = StatefulTestComponent::new(SMART_TRIGGER_CONFIG_ID, "");
-        st_comp.schema =
-            vec![
-                SchemaBuilder::array("disabled_plugins", "Disabled", "Disabled plugins")
-                    .primitive_item(hare_plugin_api::config::PrimitiveType::Text)
-                    .default(json!([]))
-                    .build(),
-            ];
+        st_comp.schema = vec![
+            SchemaBuilder::array("disabled_plugins", "Disabled", "Disabled plugins")
+                .primitive_item(hare_plugin_api::config::PrimitiveType::Text)
+                .default(json!([]))
+                .build(),
+        ];
         st_comp.default_settings = json!({ "disabled_plugins": [] });
         *st_comp.settings.write() = json!({ "disabled_plugins": [] });
         st_comp.apply_delay = std::time::Duration::from_millis(25);

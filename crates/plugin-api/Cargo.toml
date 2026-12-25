@@ -33,7 +33,6 @@ mock = ["host-utils"]
 [dependencies]
 async-trait.workspace = true
 base64 = { workspace = true, optional = true }
-once_cell.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

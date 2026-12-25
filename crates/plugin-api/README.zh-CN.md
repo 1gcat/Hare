@@ -18,7 +18,7 @@ Hare 插件平台核心契约与领域类型库 —— 定义插件 / 搜索流�
 [package]
 name = "my-hare-plugin"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]

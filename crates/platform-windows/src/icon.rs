@@ -17,17 +17,17 @@ use tracing::{debug, warn};
 use url::Url;
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetBitmapBits, GetObjectW, BITMAP, BITMAPINFOHEADER, BI_RGB, HBITMAP, HGDIOBJ,
+    BI_RGB, BITMAP, BITMAPINFOHEADER, DeleteObject, GetBitmapBits, GetObjectW, HBITMAP, HGDIOBJ,
 };
-use windows::Win32::Networking::WinInet::{InternetGetConnectedState, INTERNET_CONNECTION};
+use windows::Win32::Networking::WinInet::{INTERNET_CONNECTION, InternetGetConnectedState};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::Shell::SHFILEINFOW;
-use windows::Win32::UI::Shell::{SHGetFileInfoW, SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_LARGEICON};
+use windows::Win32::UI::Shell::{SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
-use windows::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON, LR_LOADFROMFILE};
+use windows::Win32::UI::WindowsAndMessaging::{IMAGE_ICON, LR_LOADFROMFILE, LoadImageW};
 use windows_core::BOOL;
 use windows_core::PCWSTR;
 
@@ -248,7 +248,7 @@ impl WindowsIconExtractor {
             }
 
             if attempt < MAX_RETRIES {
-                use rand::{rng, RngExt};
+                use rand::{RngExt, rng};
                 let delay_ms = rng().random_range(50..=250);
                 tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
                 debug!(
@@ -327,7 +327,7 @@ impl WindowsIconExtractor {
             }
 
             if attempt < MAX_RETRIES {
-                use rand::{rng, RngExt};
+                use rand::{RngExt, rng};
                 let delay_ms = rng().random_range(50..=250);
                 tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
                 debug!(
@@ -384,12 +384,11 @@ impl WindowsIconExtractor {
                 || icon_path_lower.ends_with(".icl")
             {
                 return Self::extract_icon_by_index(&icon_path, icon_index).await;
-            } else if let Ok(data) = tokio::fs::read(&icon_path).await {
-                if let Ok(png_data) = ImageUtils::convert_image_to_png(data).await {
-                    if let Ok(img) = image::load_from_memory(&png_data) {
-                        return Some(img.to_rgba8());
-                    }
-                }
+            } else if let Ok(data) = tokio::fs::read(&icon_path).await
+                && let Ok(png_data) = ImageUtils::convert_image_to_png(data).await
+                && let Ok(img) = image::load_from_memory(&png_data)
+            {
+                return Some(img.to_rgba8());
             }
         }
 
@@ -451,7 +450,7 @@ impl WindowsIconExtractor {
             }
 
             if attempt < MAX_RETRIES {
-                use rand::{rng, RngExt};
+                use rand::{RngExt, rng};
                 let delay_ms = rng().random_range(50..=250);
                 tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
                 debug!(
@@ -545,25 +544,35 @@ impl WindowsIconExtractor {
                 }
             })?;
 
-        let mut info = ICONINFO {
-            fIcon: BOOL(0),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: std::mem::zeroed::<HBITMAP>() as HBITMAP,
-            hbmColor: std::mem::zeroed::<HBITMAP>() as HBITMAP,
+        // SAFETY: HBITMAP 为空指针包装类型，全零位表示空句柄，随后由 GetIconInfo 填充并由 DeleteObject 释放。
+        let mut info = unsafe {
+            ICONINFO {
+                fIcon: BOOL(0),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: std::mem::zeroed::<HBITMAP>(),
+                hbmColor: std::mem::zeroed::<HBITMAP>(),
+            }
         };
-        GetIconInfo(icon, &mut info).map_err(|_| HostApiError::IconExtractionFailed {
-            request: "convert_icon_to_image".to_string(),
-            reason: "Failed to get icon information".to_string(),
+        // SAFETY: icon 由调用方保证为有效 HICON，info 为有效可写栈内存。
+        unsafe { GetIconInfo(icon, &mut info) }.map_err(|_| {
+            HostApiError::IconExtractionFailed {
+                request: "convert_icon_to_image".to_string(),
+                reason: "Failed to get icon information".to_string(),
+            }
         })?;
-        DeleteObject(HGDIOBJ(info.hbmMask.0)).expect("Failed to delete mask object");
+        // SAFETY: info.hbmMask 由 GetIconInfo 返回，此处立即释放不再使用。
+        unsafe { DeleteObject(HGDIOBJ(info.hbmMask.0)) }.expect("Failed to delete mask object");
         let mut bitmap: MaybeUninit<BITMAP> = MaybeUninit::uninit();
 
-        let result = GetObjectW(
-            HGDIOBJ(info.hbmColor.0),
-            bitmap_size_i32,
-            Some(bitmap.as_mut_ptr() as *mut c_void),
-        );
+        // SAFETY: bitmap 指向有效 BITMAP 大小的未初始化内存，仅在返回值等于 bitmap_size_i32 时读取。
+        let result = unsafe {
+            GetObjectW(
+                HGDIOBJ(info.hbmColor.0),
+                bitmap_size_i32,
+                Some(bitmap.as_mut_ptr() as *mut c_void),
+            )
+        };
 
         if result != bitmap_size_i32 {
             return Err(HostApiError::IconExtractionFailed {
@@ -571,7 +580,8 @@ impl WindowsIconExtractor {
                 reason: "Failed to get bitmap object information".to_string(),
             });
         }
-        let bitmap = bitmap.assume_init_ref();
+        // SAFETY: GetObjectW 已完整写入 bitmap_size_i32 字节到 bitmap。
+        let bitmap = unsafe { bitmap.assume_init_ref() };
 
         let width_u32 =
             u32::try_from(bitmap.bmWidth).map_err(|_| HostApiError::IconExtractionFailed {
@@ -604,7 +614,9 @@ impl WindowsIconExtractor {
                 ),
             })?;
 
-        let dc: windows::Win32::Graphics::Gdi::HDC = windows::Win32::Graphics::Gdi::GetDC(None);
+        // SAFETY: 获取屏幕 DC，在下方校验非空后成对调用 ReleaseDC。
+        let dc: windows::Win32::Graphics::Gdi::HDC =
+            unsafe { windows::Win32::Graphics::Gdi::GetDC(None) };
         if dc == windows::Win32::Graphics::Gdi::HDC(std::ptr::null_mut()) {
             return Err(HostApiError::IconExtractionFailed {
                 request: "convert_icon_to_image".to_string(),
@@ -627,19 +639,22 @@ impl WindowsIconExtractor {
         };
 
         let mut bmp: Vec<u8> = vec![0; buf_size];
-        let _mr_right = GetBitmapBits(
-            info.hbmColor,
-            buf_size as i32,
-            bmp.as_mut_ptr() as *mut c_void,
-        );
-        let result = windows::Win32::Graphics::Gdi::ReleaseDC(None, dc);
+        // SAFETY: bmp 长度恰为 buf_size，GetBitmapBits 最多写入 buf_size 字节；随后释放 dc 与 hbmColor。
+        let _mr_right = unsafe {
+            GetBitmapBits(
+                info.hbmColor,
+                buf_size as i32,
+                bmp.as_mut_ptr() as *mut c_void,
+            )
+        };
+        let result = unsafe { windows::Win32::Graphics::Gdi::ReleaseDC(None, dc) };
         if result != 1 {
             return Err(HostApiError::IconExtractionFailed {
                 request: "convert_icon_to_image".to_string(),
                 reason: "Failed to release device context".to_string(),
             });
         }
-        DeleteObject(HGDIOBJ(info.hbmColor.0)).expect("Failed to delete color object");
+        unsafe { DeleteObject(HGDIOBJ(info.hbmColor.0)) }.expect("Failed to delete color object");
 
         // BGR → RGB：as_chunks_mut 保证每块恰为 4 字节，解构不可反驳（无残缺块）。
         for [b, _, r, _] in bmp.as_chunks_mut::<4>().0 {
@@ -688,22 +703,22 @@ impl WindowsIconExtractor {
         // 3. https://example.com/ (父域名根)
         let mut candidate_urls = vec![url.to_string()];
 
-        if let Ok(parsed_url) = Url::parse(url) {
-            if let Some(host) = parsed_url.host_str() {
-                let segments: Vec<&str> = host.split('.').collect();
-                let scheme = parsed_url.scheme();
+        if let Ok(parsed_url) = Url::parse(url)
+            && let Some(host) = parsed_url.host_str()
+        {
+            let segments: Vec<&str> = host.split('.').collect();
+            let scheme = parsed_url.scheme();
 
-                for i in 0..(segments.len().saturating_sub(1)) {
-                    let current_host = segments[i..].join(".");
-                    let root_url = format!("{}://{}/", scheme, current_host);
+            for i in 0..(segments.len().saturating_sub(1)) {
+                let current_host = segments[i..].join(".");
+                let root_url = format!("{}://{}/", scheme, current_host);
 
-                    let is_duplicate = candidate_urls
-                        .iter()
-                        .any(|c| c.trim_end_matches('/') == root_url.trim_end_matches('/'));
+                let is_duplicate = candidate_urls
+                    .iter()
+                    .any(|c| c.trim_end_matches('/') == root_url.trim_end_matches('/'));
 
-                    if !is_duplicate {
-                        candidate_urls.push(root_url);
-                    }
+                if !is_duplicate {
+                    candidate_urls.push(root_url);
                 }
             }
         }
@@ -780,17 +795,17 @@ impl WindowsIconExtractor {
                     reason: format!("Failed to fetch website: {}", e),
                 })?;
 
-        if let Some(ct) = response.headers().get(reqwest::header::CONTENT_TYPE) {
-            if ct.to_str().unwrap_or("").starts_with("image/") {
-                return Ok(response
-                    .bytes()
-                    .await
-                    .map_err(|e| HostApiError::IconExtractionFailed {
-                        request: url.to_string(),
-                        reason: format!("Failed to read image bytes: {}", e),
-                    })?
-                    .to_vec());
-            }
+        if let Some(ct) = response.headers().get(reqwest::header::CONTENT_TYPE)
+            && ct.to_str().unwrap_or("").starts_with("image/")
+        {
+            return Ok(response
+                .bytes()
+                .await
+                .map_err(|e| HostApiError::IconExtractionFailed {
+                    request: url.to_string(),
+                    reason: format!("Failed to read image bytes: {}", e),
+                })?
+                .to_vec());
         }
 
         let html_content =
@@ -836,22 +851,22 @@ impl WindowsIconExtractor {
                 })?;
 
                 for element in document.select(&selector) {
-                    if let Some(href) = element.value().attr("href") {
-                        if let Ok(icon_url) = base_url.join(href) {
-                            let size = if let Some(sizes_attr) = element.value().attr("sizes") {
-                                Self::parse_icon_size(sizes_attr)
-                            } else if selector_str.contains("apple-touch-icon") {
-                                180
-                            } else {
-                                32
-                            };
+                    if let Some(href) = element.value().attr("href")
+                        && let Ok(icon_url) = base_url.join(href)
+                    {
+                        let size = if let Some(sizes_attr) = element.value().attr("sizes") {
+                            Self::parse_icon_size(sizes_attr)
+                        } else if selector_str.contains("apple-touch-icon") {
+                            180
+                        } else {
+                            32
+                        };
 
-                            candidates.push(IconCandidate {
-                                url: icon_url.to_string(),
-                                size,
-                                priority: base_priority,
-                            });
-                        }
+                        candidates.push(IconCandidate {
+                            url: icon_url.to_string(),
+                            size,
+                            priority: base_priority,
+                        });
                     }
                 }
             }
@@ -880,22 +895,22 @@ impl WindowsIconExtractor {
 
         debug!("Downloading favicon from: {}", icon_url);
 
-        if icon_url.starts_with("data:") {
-            if let Some(comma_pos) = icon_url.find(',') {
-                let meta = &icon_url[5..comma_pos];
-                let data = &icon_url[comma_pos + 1..];
+        if icon_url.starts_with("data:")
+            && let Some(comma_pos) = icon_url.find(',')
+        {
+            let meta = &icon_url[5..comma_pos];
+            let data = &icon_url[comma_pos + 1..];
 
-                if meta.ends_with(";base64") {
-                    let decoded = BASE64_STANDARD.decode(data).map_err(|e| {
-                        HostApiError::IconExtractionFailed {
-                            request: url.to_string(),
-                            reason: format!("Failed to decode base64 data URI: {}", e),
-                        }
-                    })?;
-                    return Ok(decoded);
-                } else {
-                    return Ok(data.as_bytes().to_vec());
-                }
+            if meta.ends_with(";base64") {
+                let decoded = BASE64_STANDARD.decode(data).map_err(|e| {
+                    HostApiError::IconExtractionFailed {
+                        request: url.to_string(),
+                        reason: format!("Failed to decode base64 data URI: {}", e),
+                    }
+                })?;
+                return Ok(decoded);
+            } else {
+                return Ok(data.as_bytes().to_vec());
             }
         }
 

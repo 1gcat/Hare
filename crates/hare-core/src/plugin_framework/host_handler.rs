@@ -3,8 +3,8 @@
 //! 通知推送给插件进程；通道在进程 spawn 后注入，卸载/崩溃前 detach 清理。
 
 use crate::core::host::Host;
-use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use parking_lot::Mutex;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -24,26 +24,26 @@ use hare_plugin_api::services::model::{
 use hare_plugin_api::services::parameter::types::ParameterSnapshot;
 use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::services::theme::Theme;
-use hare_plugin_api::services::timer::types::{TimerCallback, TimerId};
 use hare_plugin_api::services::timer::MIN_TIMER_INTERVAL;
+use hare_plugin_api::services::timer::types::{TimerCallback, TimerId};
 use hare_plugin_api::{HostApiError, PluginRuntimeState};
 use hare_plugin_host::host_dispatch::{HostCallHandler, PluginEventSink};
 use hare_plugin_protocol::codec::summarize_raw;
 use hare_plugin_protocol::methods::{event, host};
 use hare_plugin_protocol::{
-    codes, parse_raw, to_raw, AppIconPathParams, AppLaunchParams, CacheCleanupParams,
-    CacheDeleteParams, CacheGetParams, CachePutParams, ClipboardSetTextParams, FocusEventParams,
-    FocusSubscribeParams, FocusUnsubscribeParams, HotkeyEventParams, HotkeySubscribeParams,
-    HotkeyUnsubscribeParams, IconRequestParams, InstallationEventParams,
-    InstallationSubscribeParams, InstallationUnsubscribeParams, JsonRpcError, LogParams,
-    ModelInfoParams, ModelStreamCancelParams, ModelStreamChatParams, ModelStreamChunkEvent,
-    NotifyParams, ParameterResolveParams, ParameterTemplateParams, PathLocalizedNamesParams,
+    AppIconPathParams, AppLaunchParams, CacheCleanupParams, CacheDeleteParams, CacheGetParams,
+    CachePutParams, ClipboardSetTextParams, FocusEventParams, FocusSubscribeParams,
+    FocusUnsubscribeParams, HotkeyEventParams, HotkeySubscribeParams, HotkeyUnsubscribeParams,
+    IconRequestParams, InstallationEventParams, InstallationSubscribeParams,
+    InstallationUnsubscribeParams, JsonRpcError, LogParams, ModelInfoParams,
+    ModelStreamCancelParams, ModelStreamChatParams, ModelStreamChunkEvent, NotifyParams,
+    ParameterResolveParams, ParameterTemplateParams, PathLocalizedNamesParams,
     PathResolveLnkParams, PathResolveParams, PluginPermission, RawValue, ResourceDeleteParams,
     ResourceGetParams, ResourceListParams, ResourcePutParams, ResourceUploadParams,
     SdkConfigUpdateParams, ShellExecuteCommandParams, ShellExecuteElevationParams,
     ShellOpenFolderParams, ShellOpenParams, TimerCancelAllParams, TimerCancelParams,
     TimerFiredParams, TimerSetIntervalParams, TimerSetTimeoutParams, WindowActivateByProcessParams,
-    WindowActivateByTitleParams, WindowActivateParams,
+    WindowActivateByTitleParams, WindowActivateParams, codes, parse_raw, to_raw,
 };
 
 use crate::core::i18n::I18nManager;
@@ -600,12 +600,10 @@ impl PluginHostCallHandler {
         is_oneshot: bool,
     ) -> TimerCallback {
         Arc::new(move |id: TimerId| {
-            if is_oneshot {
-                if let Some(state_arc) = sink_state.upgrade() {
-                    let mut state = state_arc.lock();
-                    if !state.timers.active.remove(&id) && state.timers.pending > 0 {
-                        state.timers.early_fired.insert(id);
-                    }
+            if is_oneshot && let Some(state_arc) = sink_state.upgrade() {
+                let mut state = state_arc.lock();
+                if !state.timers.active.remove(&id) && state.timers.pending > 0 {
+                    state.timers.early_fired.insert(id);
                 }
             }
             match to_raw(&TimerFiredParams { id: id.value() }) {
@@ -1558,14 +1556,14 @@ fn model_error_to_rpc(e: hare_plugin_api::services::model::ModelError) -> JsonRp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hare_plugin_api::HostApiError;
     use hare_plugin_api::host::PluginSdkConfig;
     use hare_plugin_api::mock::helpers::mock_platform_services;
     use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
     use hare_plugin_api::services::resource::AppResourceService;
     use hare_plugin_api::services::theme::{Theme, ThemeProvider};
     use hare_plugin_api::services::timer::TokioTimerManager;
-    use hare_plugin_api::HostApiError;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     struct TestThemeProvider;
 
@@ -1878,10 +1876,10 @@ mod tests {
     #[tokio::test]
     async fn ungranted_high_risk_host_calls_return_permission_denied() {
         use hare_plugin_api::host::OpenTarget;
+        use hare_plugin_api::services::IconRequest;
         use hare_plugin_api::services::hotkey::types::HotkeyEventFilter;
         use hare_plugin_api::services::path::KnownPath;
         use hare_plugin_api::services::shell::CommandRunMode;
-        use hare_plugin_api::services::IconRequest;
         use hare_plugin_protocol::PluginPermission;
         use std::collections::HashSet;
 
@@ -2154,83 +2152,99 @@ mod tests {
             .await;
             assert!(res.is_ok(), "基础路径 {app_kind:?} 应允许: {res:?}");
         }
-        assert!(call_host_json(&handler, host::GET_THEME, Value::Null)
-            .await
-            .is_ok());
+        assert!(
+            call_host_json(&handler, host::GET_THEME, Value::Null)
+                .await
+                .is_ok()
+        );
         assert!(
             call_host_json(&handler, host::THEME_GET_SYSTEM, Value::Null)
                 .await
                 .is_ok()
         );
-        assert!(call_host_json(&handler, host::GET_LOCALE, Value::Null)
-            .await
-            .is_ok());
+        assert!(
+            call_host_json(&handler, host::GET_LOCALE, Value::Null)
+                .await
+                .is_ok()
+        );
         assert!(
             call_host_json(&handler, host::PLATFORM_CAPABILITIES, Value::Null)
                 .await
                 .is_ok()
         );
-        assert!(call_host_json(
-            &handler,
-            host::LOG,
-            serde_json::to_value(LogParams {
-                level: "info".into(),
-                message: "ok".into(),
-            })
-            .unwrap(),
-        )
-        .await
-        .is_ok());
-        assert!(call_host_json(
-            &handler,
-            host::ICON_GET,
-            serde_json::to_value(IconRequestParams {
-                request: IconRequest::Extension(".txt".into()),
-            })
-            .unwrap(),
-        )
-        .await
-        .is_ok());
-        assert!(call_host_json(
-            &handler,
-            host::PARAMETER_COUNT_USER,
-            serde_json::to_value(ParameterTemplateParams {
-                template: "hello {}".into(),
-            })
-            .unwrap(),
-        )
-        .await
-        .is_ok());
-        assert!(call_host_json(
-            &handler,
-            host::PARAMETER_HAS_SYSTEM,
-            serde_json::to_value(ParameterTemplateParams {
-                template: "hello {clip}".into(),
-            })
-            .unwrap(),
-        )
-        .await
-        .is_ok());
-        assert!(call_host_json(
-            &handler,
-            host::SDK_CONFIG_UPDATE,
-            serde_json::to_value(SdkConfigUpdateParams {
-                config: PluginSdkConfig::default(),
-            })
-            .unwrap(),
-        )
-        .await
-        .is_ok());
-        assert!(call_host_json(
-            &handler,
-            host::APP_ICON_PATH,
-            serde_json::to_value(AppIconPathParams {
-                name: "settings".into(),
-            })
-            .unwrap(),
-        )
-        .await
-        .is_ok());
+        assert!(
+            call_host_json(
+                &handler,
+                host::LOG,
+                serde_json::to_value(LogParams {
+                    level: "info".into(),
+                    message: "ok".into(),
+                })
+                .unwrap(),
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            call_host_json(
+                &handler,
+                host::ICON_GET,
+                serde_json::to_value(IconRequestParams {
+                    request: IconRequest::Extension(".txt".into()),
+                })
+                .unwrap(),
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            call_host_json(
+                &handler,
+                host::PARAMETER_COUNT_USER,
+                serde_json::to_value(ParameterTemplateParams {
+                    template: "hello {}".into(),
+                })
+                .unwrap(),
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            call_host_json(
+                &handler,
+                host::PARAMETER_HAS_SYSTEM,
+                serde_json::to_value(ParameterTemplateParams {
+                    template: "hello {clip}".into(),
+                })
+                .unwrap(),
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            call_host_json(
+                &handler,
+                host::SDK_CONFIG_UPDATE,
+                serde_json::to_value(SdkConfigUpdateParams {
+                    config: PluginSdkConfig::default(),
+                })
+                .unwrap(),
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            call_host_json(
+                &handler,
+                host::APP_ICON_PATH,
+                serde_json::to_value(AppIconPathParams {
+                    name: "settings".into(),
+                })
+                .unwrap(),
+            )
+            .await
+            .is_ok()
+        );
 
         // 授予全部 8 类权限后，权限门控均放行
         let all_perms = HashSet::from([
@@ -2332,8 +2346,8 @@ mod tests {
     #[tokio::test]
     async fn quotas_reject_excess_timers_notifications_and_oversized_upload() {
         use crate::core::host::NoopHost;
-        use hare_plugin_api::services::window::MonitorInfo;
         use hare_plugin_api::CandidateId;
+        use hare_plugin_api::services::window::MonitorInfo;
         use std::collections::HashSet;
 
         struct RecordingHost {
@@ -2430,13 +2444,15 @@ mod tests {
         call_host_json(&handler, host::TIMER_CANCEL, json!({ "id": timer_ids[0] }))
             .await
             .expect("取消定时器应释放配额");
-        assert!(call_host_json(
-            &handler,
-            host::TIMER_SET_TIMEOUT,
-            json!({ "delayMs": 5000 })
-        )
-        .await
-        .is_ok());
+        assert!(
+            call_host_json(
+                &handler,
+                host::TIMER_SET_TIMEOUT,
+                json!({ "delayMs": 5000 })
+            )
+            .await
+            .is_ok()
+        );
         call_host_json(&handler, host::TIMER_CANCEL_ALL, json!({}))
             .await
             .unwrap();
@@ -2622,13 +2638,15 @@ mod tests {
         .await
         .expect_err("第 17 个 hotkey 订阅必须返回 QUOTA_EXCEEDED");
         assert_eq!(sub_err.code, codes::QUOTA_EXCEEDED);
-        assert!(call_host_json(
-            &handler,
-            host::FOCUS_SUBSCRIBE,
-            serde_json::to_value(FocusSubscribeParams { id: "fc-0".into() }).unwrap(),
-        )
-        .await
-        .is_ok());
+        assert!(
+            call_host_json(
+                &handler,
+                host::FOCUS_SUBSCRIBE,
+                serde_json::to_value(FocusSubscribeParams { id: "fc-0".into() }).unwrap(),
+            )
+            .await
+            .is_ok()
+        );
         call_host_json(
             &handler,
             host::HOTKEY_UNSUBSCRIBE,
@@ -2636,17 +2654,19 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(call_host_json(
-            &handler,
-            host::HOTKEY_SUBSCRIBE,
-            serde_json::to_value(HotkeySubscribeParams {
-                id: "hk-new".into(),
-                filter: HotkeyEventFilter::All,
-            })
-            .unwrap(),
-        )
-        .await
-        .is_ok());
+        assert!(
+            call_host_json(
+                &handler,
+                host::HOTKEY_SUBSCRIBE,
+                serde_json::to_value(HotkeySubscribeParams {
+                    id: "hk-new".into(),
+                    filter: HotkeyEventFilter::All,
+                })
+                .unwrap(),
+            )
+            .await
+            .is_ok()
+        );
 
         // 2. 并发 model.* 上限 4：第 5 个立即返回 QUOTA_EXCEEDED
         let chat_payload = json!({

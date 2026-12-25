@@ -10,16 +10,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
+use hare_plugin_protocol::Manifest;
 use hare_plugin_protocol::package::{
-    find_single_root_prefix, normalize_archive_entry_path, path_to_slash,
-    validate_relative_package_path, verify_zip_central_directory, MAX_ICON_BYTES,
-    MAX_MANIFEST_BYTES, MAX_SINGLE_FILE_BYTES, MAX_TOTAL_EXTRACTED_BYTES, MAX_ZIP_ENTRIES,
+    MAX_ICON_BYTES, MAX_MANIFEST_BYTES, MAX_SINGLE_FILE_BYTES, MAX_TOTAL_EXTRACTED_BYTES,
+    MAX_ZIP_ENTRIES, find_single_root_prefix, normalize_archive_entry_path, path_to_slash,
+    validate_relative_package_path, verify_zip_central_directory,
 };
 use hare_plugin_protocol::validate::{
-    validate_manifest_structure, validate_plugin_id as protocol_validate_plugin_id,
-    ManifestValidationOptions,
+    ManifestValidationOptions, validate_manifest_structure,
+    validate_plugin_id as protocol_validate_plugin_id,
 };
-use hare_plugin_protocol::Manifest;
 use serde::Serialize;
 use serde_json::Value;
 use walkdir::WalkDir;
@@ -237,11 +237,11 @@ pub fn pack_package_with_options(
         None => std::env::current_dir()?.join(default_name),
     };
 
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("创建输出目录失败: {}", parent.display()))?;
-        }
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建输出目录失败: {}", parent.display()))?;
     }
 
     let canonical_dir = dir.canonicalize()?;
@@ -890,13 +890,13 @@ fn validate_package_content(
         {
             anyhow::bail!("i18n 目录内仅允许 .json 语言包文件: {rel_path}");
         }
-        if let Some(stem) = path_obj.file_stem().and_then(|s| s.to_str()) {
-            if !SUPPORTED_LANGUAGES.contains(&stem) {
-                warnings.push(format!(
-                    "i18n 文件 '{}' 的语言标识 '{}' 不在内置支持列表 {:?} 中",
-                    rel_path, stem, SUPPORTED_LANGUAGES
-                ));
-            }
+        if let Some(stem) = path_obj.file_stem().and_then(|s| s.to_str())
+            && !SUPPORTED_LANGUAGES.contains(&stem)
+        {
+            warnings.push(format!(
+                "i18n 文件 '{}' 的语言标识 '{}' 不在内置支持列表 {:?} 中",
+                rel_path, stem, SUPPORTED_LANGUAGES
+            ));
         }
         validate_i18n_json_bytes(rel_path, bytes)?;
     }
@@ -1203,7 +1203,7 @@ fn render_scaffold_cargo(slug: &str, sdk_dirs: Option<&(PathBuf, PathBuf)>) -> R
         r#"[package]
 name = "{slug}"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]

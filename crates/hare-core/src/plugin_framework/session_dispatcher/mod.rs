@@ -21,7 +21,7 @@ mod tests;
 
 pub use confirm::{ConfirmError, ConfirmOutcome, ConfirmRequest, RoutedConfirm};
 pub use panel_policy::BuiltinPanelPolicy;
-pub use pipeline::{build_exclusion_settings_with_candidate, CandidateExcludeOptions};
+pub use pipeline::{CandidateExcludeOptions, build_exclusion_settings_with_candidate};
 pub use query::RoutedQuery;
 
 use dashmap::{DashMap, DashSet};
@@ -33,8 +33,8 @@ use hare_plugin_api::{
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
@@ -735,11 +735,7 @@ impl SessionDispatcher {
     /// 当前会话形态的 snake_case 词（CLI `/v1/session` 等只读场景）。
     pub fn current_view_str(&self) -> &'static str {
         // 形态词是 'static：单次加锁读数后守卫即释放，无非原子多次读取。
-        let view = {
-            let session = self.active_session.read();
-            session.owner.view_str()
-        };
-        view
+        self.active_session.read().owner.view_str()
     }
 
     /// 当前会话代际。
@@ -832,13 +828,13 @@ impl SessionDispatcher {
         }
         // 形态校验：仅 panel 形态插件可热键唤醒（后端权威裁决，行内插件即使声明 hotkey 也被拒绝）
         let meta = self.plugin_registry.get_metadata(plugin_id);
-        if let Some(ref meta) = meta {
-            if meta.mode != PluginMode::Panel {
-                return Err(SessionDispatcherError::InvalidState(format!(
-                    "热键唤醒的插件 {} 为行内形态（mode=inline），仅 panel 形态插件可热键唤醒",
-                    plugin_id
-                )));
-            }
+        if let Some(ref meta) = meta
+            && meta.mode != PluginMode::Panel
+        {
+            return Err(SessionDispatcherError::InvalidState(format!(
+                "热键唤醒的插件 {} 为行内形态（mode=inline），仅 panel 形态插件可热键唤醒",
+                plugin_id
+            )));
         }
         // 版本门控：唤醒与会写会话的查询共用同一版本域——占用版本号使在途 UI 查询过期，
         // 查询返回后校验自身是否仍为最新，过期则丢弃（不写快照、不进入会话）。

@@ -5,16 +5,16 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Local};
+use filesearch_core::VolumeStatus;
 use filesearch_core::filetime::{filetime_to_unix_ms, format_filetime_utc};
 use filesearch_core::proto::{SearchHit, SortMode, StatusResp};
-use filesearch_core::VolumeStatus;
 use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigActionDef, ConfigError, Configurable, EffectActionBinding,
     PathMode, PrimitiveType, SettingDefinition,
 };
 use hare_plugin_api::host::{OpenTarget, PluginHandle};
-use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::services::IconRequest;
+use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::{
     CandidateId, ListItem, PanelInteraction, PanelQueryTrigger, Plugin, PluginContext, PluginError,
     PluginKind, PluginMetadata, PluginMode, Query, QueryChannel, QueryResponse, ResultAction,
@@ -22,18 +22,18 @@ use hare_plugin_api::{
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::backend::{
-    BackendQueryOutcome, BackendTrack, FallbackStatusSummary, FileSearchBackend, CLIENT_VERSION,
+    BackendQueryOutcome, BackendTrack, CLIENT_VERSION, FallbackStatusSummary, FileSearchBackend,
 };
 use super::icon::icon_for_entry;
-use super::ranking::{FrecencyStore, DEFAULT_MAX_FRECENCY_ENTRIES};
+use super::ranking::{DEFAULT_MAX_FRECENCY_ENTRIES, FrecencyStore};
 use super::service_ops::{self, ActionFeedbackPayload};
 use crate::core::action_ids::{
     ACTION_FILE_SEARCH_COPY_PATH, ACTION_FILE_SEARCH_REVEAL, ACTION_FILE_SEARCH_RUN_AS_ADMIN,
@@ -366,10 +366,10 @@ pub(crate) fn format_hit_subtitle(hit: &SearchHit) -> String {
             parts.push(parent_text.into_owned());
         }
     }
-    if !hit.is_dir {
-        if let Some(size) = hit.size {
-            parts.push(format_human_size(size));
-        }
+    if !hit.is_dir
+        && let Some(size) = hit.size
+    {
+        parts.push(format_human_size(size));
     }
     if let Some(ft) = hit.modified_ft {
         parts.push(format_modified_date(ft));
@@ -1195,15 +1195,15 @@ impl Plugin for FileSearchPlugin {
             }
             None => self.handle.read().clone(),
         };
-        if let Some(h) = effective_handle.as_ref() {
-            if let Ok(cache_root) = h.resolve_path(KnownPath::AppCacheDir) {
-                let trimmed = cache_root.trim();
-                if !trimmed.is_empty() {
-                    let snapshot_path = PathBuf::from(trimmed)
-                        .join("file-search")
-                        .join("local.zlfs.zst");
-                    self.backend.set_fallback_snapshot_path(snapshot_path);
-                }
+        if let Some(h) = effective_handle.as_ref()
+            && let Ok(cache_root) = h.resolve_path(KnownPath::AppCacheDir)
+        {
+            let trimmed = cache_root.trim();
+            if !trimmed.is_empty() {
+                let snapshot_path = PathBuf::from(trimmed)
+                    .join("file-search")
+                    .join("local.zlfs.zst");
+                self.backend.set_fallback_snapshot_path(snapshot_path);
             }
         }
         if !ctx.locale.is_empty() {
@@ -1510,8 +1510,8 @@ mod tests {
     use crate::builtin_plugin::triggerable::file_search::icon::icon_for_entry;
     use filesearch_core::filetime::FILETIME_UNIX_EPOCH;
     use filesearch_core::proto::{
-        decode_client_payload, encode_server_frame, ClientMessage, FrameDecoder, HandshakeResp,
-        QueryResp, ServerMessage, PROTOCOL_VERSION,
+        ClientMessage, FrameDecoder, HandshakeResp, PROTOCOL_VERSION, QueryResp, ServerMessage,
+        decode_client_payload, encode_server_frame,
     };
     use hare_plugin_api::host::OpenTarget;
     use hare_plugin_api::mock::helpers::mock_plugin_handle_recording;
@@ -1531,21 +1531,18 @@ mod tests {
             crate::runtime::spawn(async move {
                 let mut decoder = FrameDecoder::new();
                 let mut buf = [0u8; 1024];
-                if let Ok(n) = server.read(&mut buf).await {
-                    if let Ok(frames) = decoder.push_and_drain(&buf[..n]) {
-                        if let Some(payload) = frames.first() {
-                            if let Ok(ClientMessage::Handshake(_)) = decode_client_payload(payload)
-                            {
-                                let resp = ServerMessage::Handshake(HandshakeResp {
-                                    server_version: PROTOCOL_VERSION + 1,
-                                    accepted: false,
-                                    server_name: "hare-fs-daemon-future".to_string(),
-                                });
-                                if let Ok(frame) = encode_server_frame(&resp) {
-                                    let _ = server.write_all(&frame).await;
-                                }
-                            }
-                        }
+                if let Ok(n) = server.read(&mut buf).await
+                    && let Ok(frames) = decoder.push_and_drain(&buf[..n])
+                    && let Some(payload) = frames.first()
+                    && let Ok(ClientMessage::Handshake(_)) = decode_client_payload(payload)
+                {
+                    let resp = ServerMessage::Handshake(HandshakeResp {
+                        server_version: PROTOCOL_VERSION + 1,
+                        accepted: false,
+                        server_name: "hare-fs-daemon-future".to_string(),
+                    });
+                    if let Ok(frame) = encode_server_frame(&resp) {
+                        let _ = server.write_all(&frame).await;
                     }
                 }
             });
@@ -1766,8 +1763,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_action_resolves_previous_generation_candidate_and_fails_cleanly_on_missing_path(
-    ) {
+    async fn execute_action_resolves_previous_generation_candidate_and_fails_cleanly_on_missing_path()
+     {
         let temp = tempfile::tempdir().expect("create tempdir");
         let vanished = temp.path().join("vanished.txt");
         let live_file = temp.path().join("present.txt");
@@ -2151,9 +2148,11 @@ mod tests {
             .await
             .expect("check_status ok");
         assert_eq!(status_val["success"], json!(true));
-        assert!(status_val["message"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty()));
+        assert!(
+            status_val["message"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
         assert!(status_val["details"].is_array());
 
         let rebuild_val = plugin
@@ -2167,8 +2166,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compatible_handshake_with_older_daemon_version_keeps_daemon_active_and_surfaces_upgrade_hint(
-    ) {
+    async fn compatible_handshake_with_older_daemon_version_keeps_daemon_active_and_surfaces_upgrade_hint()
+     {
         /// 测试桩：返回较旧语义版本 `hare-fs-daemon 1.0.0` 但协议仍兼容的守护进程连接器。
         struct OlderVersionDaemonConnector;
 
@@ -2384,9 +2383,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plugin_lifecycle_init_apply_settings_idempotent_enable_and_shutdown_flushes_app_cache_snapshot(
-    ) {
+    async fn plugin_lifecycle_init_apply_settings_idempotent_enable_and_shutdown_flushes_app_cache_snapshot()
+     {
         use crate::sdk::{HostApi, PluginSdkConfig};
+        use hare_plugin_api::HostApiError;
         use hare_plugin_api::mock::helpers::mock_platform_services;
         use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
         use hare_plugin_api::services::path::PathResolver;
@@ -2394,7 +2394,6 @@ mod tests {
         use hare_plugin_api::services::storage::storage_service::StorageService;
         use hare_plugin_api::services::theme::{Theme, ThemeProvider};
         use hare_plugin_api::services::timer::TokioTimerManager;
-        use hare_plugin_api::HostApiError;
 
         /// 测试桩：始终返回离线错误，驱动插件进入本地回退轨道（仅限本测试）。
         struct OfflinePipeConnector;
@@ -2907,8 +2906,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frecency_fuses_with_launcher_relevance_persists_runtime_state_and_bypasses_explicit_sort(
-    ) {
+    async fn frecency_fuses_with_launcher_relevance_persists_runtime_state_and_bypasses_explicit_sort()
+     {
         use crate::core::config::ConfigManager;
         use std::sync::Mutex as StdMutex;
 
@@ -3405,6 +3404,7 @@ mod tests {
     async fn file_search_preserves_explicit_empty_fallback_dirs() {
         use crate::core::i18n::I18nManager;
         use crate::sdk::{HostApi, PluginSdkConfig};
+        use hare_plugin_api::HostApiError;
         use hare_plugin_api::mock::helpers::mock_platform_services;
         use hare_plugin_api::mock::{
             StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
@@ -3413,7 +3413,6 @@ mod tests {
         use hare_plugin_api::services::resource::AppResourceService;
         use hare_plugin_api::services::storage::storage_service::StorageService;
         use hare_plugin_api::services::timer::TokioTimerManager;
-        use hare_plugin_api::HostApiError;
 
         /// 测试桩：按 KnownPath 返回独立临时目录，验证构造期通过 PluginHandle 解析默认回退目录。
         struct KnownDirsPathResolver {
@@ -3470,10 +3469,12 @@ mod tests {
         let i18n = I18nManager::load(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("locales"));
         let plugin = FileSearchPlugin::with_context(handle.clone(), i18n);
 
-        assert!(plugin
-            .metadata
-            .supported_os
-            .contains(&"windows".to_string()));
+        assert!(
+            plugin
+                .metadata
+                .supported_os
+                .contains(&"windows".to_string())
+        );
         assert!(plugin.metadata.supported_os.contains(&"linux".to_string()));
 
         let expected_dirs = json!([

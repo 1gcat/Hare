@@ -1,15 +1,15 @@
 use crate::com_guard::ComGuard;
 use crate::utils::get_u16_vec;
 use async_trait::async_trait;
-use hare_plugin_api::services::app::{AppEnumerator, AppInfo};
 use hare_plugin_api::services::IconRequest;
+use hare_plugin_api::services::app::{AppEnumerator, AppInfo};
 use image::ImageReader;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::warn;
 use windows::Win32::Foundation::PROPERTYKEY;
-use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PSGetPropertyKeyFromName};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_PropertyStore, IEnumShellItems, IShellItem, SHCreateItemFromParsingName,
@@ -95,18 +95,14 @@ impl WindowsAppEnumerator {
 
         for entry in entries.flatten() {
             let entry_path = entry.path();
-            if entry_path.is_file() {
-                if let Some(ext) = entry_path.extension().and_then(OsStr::to_str) {
-                    if ext.eq_ignore_ascii_case("png") {
-                        if let Some(file_stem) = entry_path.file_stem().and_then(OsStr::to_str) {
-                            if file_stem.starts_with(icon_prefix) {
-                                if let Some(resolution) = Self::get_image_resolution(&entry_path) {
-                                    matching_icons.push((entry_path, resolution));
-                                }
-                            }
-                        }
-                    }
-                }
+            if entry_path.is_file()
+                && let Some(ext) = entry_path.extension().and_then(OsStr::to_str)
+                && ext.eq_ignore_ascii_case("png")
+                && let Some(file_stem) = entry_path.file_stem().and_then(OsStr::to_str)
+                && file_stem.starts_with(icon_prefix)
+                && let Some(resolution) = Self::get_image_resolution(&entry_path)
+            {
+                matching_icons.push((entry_path, resolution));
             }
         }
 
@@ -474,11 +470,13 @@ mod tests {
             WindowsAppEnumerator::app_id_keywords("C:\\Program Files\\App\\App.exe", "App")
                 .is_empty()
         );
-        assert!(WindowsAppEnumerator::app_id_keywords(
-            "{6D809377-6AF0-444B-8957-A3773F02200E}\\App.exe",
-            "App"
-        )
-        .is_empty());
+        assert!(
+            WindowsAppEnumerator::app_id_keywords(
+                "{6D809377-6AF0-444B-8957-A3773F02200E}\\App.exe",
+                "App"
+            )
+            .is_empty()
+        );
         // 英文系统上展示名已覆盖空格形式，只保留连写别名
         assert_eq!(
             WindowsAppEnumerator::app_id_keywords(

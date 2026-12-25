@@ -17,7 +17,7 @@ use hare_plugin_api::services::model::{
     ModelStreamChunk, ModelThinkingBlock, ModelTokenUsage, ModelTool, ModelToolCall,
 };
 use reqwest::{Client as HttpClient, RequestBuilder};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -203,19 +203,17 @@ fn push_anthropic_message(out: &mut Vec<Value>, role: &str, content: Value) {
         .and_then(|msg| msg.get("role"))
         .and_then(Value::as_str)
         == Some(role);
-    if same_role {
-        if let Some(last) = out.last_mut() {
-            let existing = last
-                .get_mut("content")
-                .map(Value::take)
-                .unwrap_or(Value::Null);
-            let mut merged = content_to_blocks(existing);
-            merged.extend(content_to_blocks(content));
-            if let Some(obj) = last.as_object_mut() {
-                obj.insert("content".to_string(), Value::Array(merged));
-            }
-            return;
+    if same_role && let Some(last) = out.last_mut() {
+        let existing = last
+            .get_mut("content")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
+        let mut merged = content_to_blocks(existing);
+        merged.extend(content_to_blocks(content));
+        if let Some(obj) = last.as_object_mut() {
+            obj.insert("content".to_string(), Value::Array(merged));
         }
+        return;
     }
     out.push(json!({
         "role": role,
@@ -345,14 +343,13 @@ fn build_messages_payload(
 ) -> Result<Value, ModelError> {
     let chat_cfg = chat_config_of(entry);
 
-    if !req.tools.is_empty() {
-        if let Some(cfg) = chat_cfg {
-            if !cfg.capabilities.contains(&ChatCapability::Tools) {
-                return Err(ModelError::InvalidRequest(
-                    "模型未声明支持 tools 能力".to_string(),
-                ));
-            }
-        }
+    if !req.tools.is_empty()
+        && let Some(cfg) = chat_cfg
+        && !cfg.capabilities.contains(&ChatCapability::Tools)
+    {
+        return Err(ModelError::InvalidRequest(
+            "模型未声明支持 tools 能力".to_string(),
+        ));
     }
 
     let effective_effort = req
@@ -365,12 +362,12 @@ fn build_messages_payload(
     let mut thinking_budget = thinking_budget_for_effort(effective_effort)?;
 
     if thinking_budget.is_some() {
-        if let Some(cfg) = chat_cfg {
-            if !cfg.capabilities.contains(&ChatCapability::Reasoning) {
-                return Err(ModelError::InvalidRequest(
-                    "模型未声明支持 reasoning 能力".to_string(),
-                ));
-            }
+        if let Some(cfg) = chat_cfg
+            && !cfg.capabilities.contains(&ChatCapability::Reasoning)
+        {
+            return Err(ModelError::InvalidRequest(
+                "模型未声明支持 reasoning 能力".to_string(),
+            ));
         }
         // 若历史助手消息含 tool_use 但缺少有效 thinking_blocks（如跨模型续聊或签名缺失），
         // Anthropic 服务端会返回 HTTP 400；此处自动跳过 thinking 保证对话可继续。
@@ -392,10 +389,10 @@ fn build_messages_payload(
         .max_tokens
         .or_else(|| chat_cfg.and_then(|c| c.max_tokens))
         .unwrap_or(DEFAULT_MAX_TOKENS);
-    if let Some(budget) = thinking_budget {
-        if max_tokens <= budget {
-            max_tokens = budget.saturating_add(DEFAULT_MAX_TOKENS);
-        }
+    if let Some(budget) = thinking_budget
+        && max_tokens <= budget
+    {
+        max_tokens = budget.saturating_add(DEFAULT_MAX_TOKENS);
     }
 
     let (system, messages) = convert_messages(&req.messages);
@@ -534,14 +531,13 @@ fn parse_chat_response(model_id: String, body: &Value) -> Result<ModelChatRespon
 
 /// 从 Anthropic 非 2xx 响应体中提取可读错误摘要。
 fn extract_anthropic_error_message(status: u16, body: &str) -> String {
-    if let Ok(val) = serde_json::from_str::<Value>(body) {
-        if let Some(msg) = val
+    if let Ok(val) = serde_json::from_str::<Value>(body)
+        && let Some(msg) = val
             .get("error")
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
-        {
-            return format!("Anthropic HTTP {status}: {msg}");
-        }
+    {
+        return format!("Anthropic HTTP {status}: {msg}");
     }
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -698,10 +694,10 @@ where
                             );
                         }
                         Some("text") => {
-                            if let Some(text) = cb.get("text").and_then(Value::as_str) {
-                                if !text.is_empty() {
-                                    return Ok((Some(text.to_string()), false));
-                                }
+                            if let Some(text) = cb.get("text").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                return Ok((Some(text.to_string()), false));
                             }
                         }
                         _ => {}
@@ -714,37 +710,34 @@ where
                 if let Some(delta) = payload.get("delta") {
                     match delta.get("type").and_then(Value::as_str) {
                         Some("text_delta") => {
-                            if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                                if !text.is_empty() {
-                                    return Ok((Some(text.to_string()), false));
-                                }
+                            if let Some(text) = delta.get("text").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                return Ok((Some(text.to_string()), false));
                             }
                         }
                         Some("thinking_delta") => {
-                            if let Some(part) = delta.get("thinking").and_then(Value::as_str) {
-                                if let Some(SseBlockState::Thinking { thinking, .. }) =
+                            if let Some(part) = delta.get("thinking").and_then(Value::as_str)
+                                && let Some(SseBlockState::Thinking { thinking, .. }) =
                                     blocks.get_mut(&index)
-                                {
-                                    thinking.push_str(part);
-                                }
+                            {
+                                thinking.push_str(part);
                             }
                         }
                         Some("signature_delta") => {
-                            if let Some(sig) = delta.get("signature").and_then(Value::as_str) {
-                                if let Some(SseBlockState::Thinking { signature, .. }) =
+                            if let Some(sig) = delta.get("signature").and_then(Value::as_str)
+                                && let Some(SseBlockState::Thinking { signature, .. }) =
                                     blocks.get_mut(&index)
-                                {
-                                    signature.push_str(sig);
-                                }
+                            {
+                                signature.push_str(sig);
                             }
                         }
                         Some("input_json_delta") => {
-                            if let Some(part) = delta.get("partial_json").and_then(Value::as_str) {
-                                if let Some(SseBlockState::ToolUse { arguments, .. }) =
+                            if let Some(part) = delta.get("partial_json").and_then(Value::as_str)
+                                && let Some(SseBlockState::ToolUse { arguments, .. }) =
                                     blocks.get_mut(&index)
-                                {
-                                    arguments.push_str(part);
-                                }
+                            {
+                                arguments.push_str(part);
                             }
                         }
                         _ => {}
@@ -838,10 +831,10 @@ where
             raw_buf.drain(..delim_len);
             match process_event(&event_bytes, &mut blocks, &mut finish_reason) {
                 Ok((maybe_delta, is_stop)) => {
-                    if let Some(delta) = maybe_delta {
-                        if tx.send(ModelStreamChunk::Delta(delta)).await.is_err() {
-                            return Err(ModelError::Transport("下游流接收端已关闭".to_string()));
-                        }
+                    if let Some(delta) = maybe_delta
+                        && tx.send(ModelStreamChunk::Delta(delta)).await.is_err()
+                    {
+                        return Err(ModelError::Transport("下游流接收端已关闭".to_string()));
                     }
                     if is_stop {
                         for terminal_chunk in
@@ -873,10 +866,10 @@ where
         if !raw_buf.iter().all(|b| b.is_ascii_whitespace()) {
             match process_event(&raw_buf, &mut blocks, &mut finish_reason) {
                 Ok((maybe_delta, is_stop)) => {
-                    if let Some(delta) = maybe_delta {
-                        if tx.send(ModelStreamChunk::Delta(delta)).await.is_err() {
-                            return Err(ModelError::Transport("下游流接收端已关闭".to_string()));
-                        }
+                    if let Some(delta) = maybe_delta
+                        && tx.send(ModelStreamChunk::Delta(delta)).await.is_err()
+                    {
+                        return Err(ModelError::Transport("下游流接收端已关闭".to_string()));
                     }
                     saw_stop = is_stop;
                 }

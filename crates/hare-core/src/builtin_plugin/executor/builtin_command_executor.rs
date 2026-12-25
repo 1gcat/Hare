@@ -80,7 +80,7 @@ impl ActionExecutor for BuiltinCommandExecutor {
             _ => {
                 return Err(ExecutionError::Failed(
                     "Invalid target type for BuiltinCommandExecutor".into(),
-                ))
+                ));
             }
         };
 
@@ -97,7 +97,7 @@ impl ActionExecutor for BuiltinCommandExecutor {
                         return Err(ExecutionError::Failed(format!(
                             "Unknown builtin command: {}",
                             command
-                        )))
+                        )));
                     }
                 };
 

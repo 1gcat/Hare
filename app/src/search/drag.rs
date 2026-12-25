@@ -221,23 +221,25 @@ impl SearchView {
         self.os_drag_task = None;
         if let Some(drag) = self.x11_drag.take() {
             self.host.disarm_deactivate_guard();
-            if drag.moved && self.drag_enabled {
-                if let Some(pos) = platform::window_position(drag.hwnd) {
-                    let state = self.state.clone();
-                    runtime::spawn(async move {
-                        kernel::persist_search_window_position(&state, pos).await;
-                    });
-                }
+            if drag.moved
+                && self.drag_enabled
+                && let Some(pos) = platform::window_position(drag.hwnd)
+            {
+                let state = self.state.clone();
+                runtime::spawn(async move {
+                    kernel::persist_search_window_position(&state, pos).await;
+                });
             }
         } else if was_os_dragging {
             self.host.disarm_deactivate_guard();
-            if self.drag_enabled && self.host.is_main_window_visible() {
-                if let Some(pos) = self.host.main_window_position() {
-                    let state = self.state.clone();
-                    runtime::spawn(async move {
-                        kernel::persist_search_window_position(&state, pos).await;
-                    });
-                }
+            if self.drag_enabled
+                && self.host.is_main_window_visible()
+                && let Some(pos) = self.host.main_window_position()
+            {
+                let state = self.state.clone();
+                runtime::spawn(async move {
+                    kernel::persist_search_window_position(&state, pos).await;
+                });
             }
         }
     }

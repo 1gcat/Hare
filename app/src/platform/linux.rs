@@ -28,11 +28,11 @@ thread_local! {
 /// 返回：请求成功时返回 `Some(T)`；连接或请求失败时返回 `None`。
 fn with_conn<T>(mut f: impl FnMut(&RustConnection, usize) -> Option<T>) -> Option<T> {
     let cached = X11_CONN.with(|slot| slot.borrow_mut().take());
-    if let Some((conn, screen)) = cached {
-        if let Some(res) = f(&conn, screen) {
-            X11_CONN.with(|slot| *slot.borrow_mut() = Some((conn, screen)));
-            return Some(res);
-        }
+    if let Some((conn, screen)) = cached
+        && let Some(res) = f(&conn, screen)
+    {
+        X11_CONN.with(|slot| *slot.borrow_mut() = Some((conn, screen)));
+        return Some(res);
     }
     let (conn, screen) = RustConnection::connect(None).ok()?;
     let res = f(&conn, screen);
@@ -158,11 +158,7 @@ pub fn csd_outer_size_hint(wayland_client_csd: bool, width: f32, height: f32) ->
 }
 
 fn xid(hwnd: isize) -> Option<u32> {
-    if hwnd <= 0 {
-        None
-    } else {
-        Some(hwnd as u32)
-    }
+    if hwnd <= 0 { None } else { Some(hwnd as u32) }
 }
 
 pub fn configure_launcher(hwnd: isize) {
@@ -223,17 +219,17 @@ pub fn show_window(hwnd: isize) {
             &xproto::ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
         );
         // 普通 WM 托管窗口（如设置窗）需经 _NET_ACTIVE_WINDOW 请求窗口管理器置前并授予输入焦点。
-        if let Ok(cookie) = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW") {
-            if let Ok(reply) = cookie.reply() {
-                let data = xproto::ClientMessageData::from([1u32, x11rb::CURRENT_TIME, 0, 0, 0]);
-                let event = xproto::ClientMessageEvent::new(32, window, reply.atom, data);
-                let _ = conn.send_event(
-                    false,
-                    root,
-                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                    event,
-                );
-            }
+        if let Ok(cookie) = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")
+            && let Ok(reply) = cookie.reply()
+        {
+            let data = xproto::ClientMessageData::from([1u32, x11rb::CURRENT_TIME, 0, 0, 0]);
+            let event = xproto::ClientMessageEvent::new(32, window, reply.atom, data);
+            let _ = conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                event,
+            );
         }
         // override-redirect 的 PopUp 不会吃 _NET_ACTIVE_WINDOW；必须 SetInputFocus，
         // 否则 Map 后马上失焦，SearchView::on_deactivated 会再次 Unmap。
@@ -261,20 +257,18 @@ pub fn set_window_title(hwnd: isize, title: &str) {
             xproto::AtomEnum::STRING,
             title.as_bytes(),
         );
-        if let Ok(cookie) = conn.intern_atom(false, b"_NET_WM_NAME") {
-            if let Ok(reply) = cookie.reply() {
-                if let Ok(utf8) = conn.intern_atom(false, b"UTF8_STRING") {
-                    if let Ok(utf8_reply) = utf8.reply() {
-                        let _ = conn.change_property8(
-                            xproto::PropMode::REPLACE,
-                            window,
-                            reply.atom,
-                            utf8_reply.atom,
-                            title.as_bytes(),
-                        );
-                    }
-                }
-            }
+        if let Ok(cookie) = conn.intern_atom(false, b"_NET_WM_NAME")
+            && let Ok(reply) = cookie.reply()
+            && let Ok(utf8) = conn.intern_atom(false, b"UTF8_STRING")
+            && let Ok(utf8_reply) = utf8.reply()
+        {
+            let _ = conn.change_property8(
+                xproto::PropMode::REPLACE,
+                window,
+                reply.atom,
+                utf8_reply.atom,
+                title.as_bytes(),
+            );
         }
         let _ = conn.flush();
         Some(())
@@ -414,34 +408,32 @@ pub fn monitor_info() -> Vec<MonitorInfo> {
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some()
-        {
-            if let Some(res) = conn
+            && let Some(res) = conn
                 .randr_get_screen_resources_current(root)
                 .ok()
                 .and_then(|c| c.reply().ok())
-            {
-                let mut out = Vec::new();
-                for crtc in res.crtcs {
-                    if let Some(info) = conn
-                        .randr_get_crtc_info(crtc, 0)
-                        .ok()
-                        .and_then(|c| c.reply().ok())
-                    {
-                        if info.mode == 0 || info.width == 0 || info.height == 0 {
-                            continue;
-                        }
-                        out.push(MonitorInfo {
-                            x: info.x as i32,
-                            y: info.y as i32,
-                            width: info.width as u32,
-                            height: info.height as u32,
-                            scale_factor: 1.0,
-                        });
+        {
+            let mut out = Vec::new();
+            for crtc in res.crtcs {
+                if let Some(info) = conn
+                    .randr_get_crtc_info(crtc, 0)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                {
+                    if info.mode == 0 || info.width == 0 || info.height == 0 {
+                        continue;
                     }
+                    out.push(MonitorInfo {
+                        x: info.x as i32,
+                        y: info.y as i32,
+                        width: info.width as u32,
+                        height: info.height as u32,
+                        scale_factor: 1.0,
+                    });
                 }
-                if !out.is_empty() {
-                    return Some(out);
-                }
+            }
+            if !out.is_empty() {
+                return Some(out);
             }
         }
         let screen = &conn.setup().roots[screen_num];

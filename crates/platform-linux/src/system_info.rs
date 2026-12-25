@@ -11,7 +11,6 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use hare_plugin_api::services::system::SystemInfoProvider;
-use once_cell::sync::Lazy;
 use tracing::{debug, warn};
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
@@ -20,7 +19,7 @@ const FC_LIST_TIMEOUT: Duration = Duration::from_secs(3);
 type FontCacheEntry = (Instant, HashSet<String>);
 type FontCache = Mutex<Option<FontCacheEntry>>;
 
-static FONT_CACHE: Lazy<FontCache> = Lazy::new(|| Mutex::new(None));
+static FONT_CACHE: FontCache = Mutex::new(None);
 
 /// Linux 系统信息提供器实现。
 ///
@@ -132,12 +131,11 @@ fn unquote_os_release_value(raw: &str) -> String {
 /// 参数：无。
 /// 返回：去重后的字体家族名称集合。
 fn get_fonts() -> HashSet<String> {
-    if let Ok(guard) = FONT_CACHE.lock() {
-        if let Some((at, fonts)) = guard.as_ref() {
-            if at.elapsed() < CACHE_TTL {
-                return fonts.clone();
-            }
-        }
+    if let Ok(guard) = FONT_CACHE.lock()
+        && let Some((at, fonts)) = guard.as_ref()
+        && at.elapsed() < CACHE_TTL
+    {
+        return fonts.clone();
     }
 
     let fonts = get_fonts_uncached();
@@ -151,11 +149,11 @@ fn get_fonts() -> HashSet<String> {
 /// 参数：无。
 /// 返回：去重后的字体家族名称集合。
 fn get_fonts_uncached() -> HashSet<String> {
-    if let Some(fonts) = run_fc_list_with_timeout() {
-        if !fonts.is_empty() {
-            debug!("fontconfig 枚举到 {} 个字体家族", fonts.len());
-            return fonts;
-        }
+    if let Some(fonts) = run_fc_list_with_timeout()
+        && !fonts.is_empty()
+    {
+        debug!("fontconfig 枚举到 {} 个字体家族", fonts.len());
+        return fonts;
     }
 
     let mut result = HashSet::new();

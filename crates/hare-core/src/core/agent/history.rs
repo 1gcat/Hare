@@ -561,10 +561,10 @@ fn unique_temp_path(path: &Path) -> Result<PathBuf, String> {
 /// 参数：`path` - 目标历史文件路径；`file` - 待落盘的历史文件快照。
 /// 返回：成功返回 `Ok(())`；任意阶段失败返回中文错误说明。
 fn write_atomic(path: &Path, file: &AssistantHistoryFile) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建问 AI 历史目录失败: {e}"))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建问 AI 历史目录失败: {e}"))?;
     }
     let content =
         serde_json::to_string_pretty(file).map_err(|e| format!("序列化问 AI 历史失败: {e}"))?;
@@ -869,9 +869,11 @@ mod tests {
     #[test]
     fn missing_target_operations_and_in_memory_fallback_behave_cleanly() {
         let store = AgentHistoryStore::in_memory();
-        assert!(!store
-            .rename("missing", "新名")
-            .expect("不存在 id 应返回 Ok(false)"));
+        assert!(
+            !store
+                .rename("missing", "新名")
+                .expect("不存在 id 应返回 Ok(false)")
+        );
         assert_eq!(
             store
                 .toggle_pin("missing")

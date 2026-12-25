@@ -3,8 +3,8 @@ use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
 };
 use hare_plugin_api::host::{OpenTarget, PluginHandle};
-use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::services::IconRequest;
+use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::{
     CandidateMatchOutcome, CandidateMatchPreview, CandidateMatchRequest, MatchRule, Plugin,
     PluginContext, PluginError, PluginKind, PluginMetadata, PluginMode, Query, QueryResponse,
@@ -134,10 +134,11 @@ pub(crate) fn looks_like_path(raw: &str) -> bool {
         return false;
     }
     // 盘符绝对路径：字母 + ':' + 分隔符
-    if let (Some(drive), Some(':')) = (first, second) {
-        if drive.is_ascii_alphabetic() && matches!(chars.next(), Some('\\') | Some('/')) {
-            return true;
-        }
+    if let (Some(drive), Some(':')) = (first, second)
+        && drive.is_ascii_alphabetic()
+        && matches!(chars.next(), Some('\\') | Some('/'))
+    {
+        return true;
     }
     // Unix 绝对路径与双斜杠 UNC：允许根 `/` 或 `/<非空白>...`，拒绝 `/ foo` 与 `// foo`
     if trimmed == "/" {
@@ -780,14 +781,6 @@ mod tests {
         };
         use std::sync::Arc;
 
-        /// 进程环境变量作用域守卫：测试结束后自动恢复/清理临时环境变量。
-        struct EnvGuard(&'static str);
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                std::env::remove_var(self.0);
-            }
-        }
-
         /// 测试桩：返回预设用户 Home 目录以验证 `KnownPath::UserHome` 解析与 `~` 展开。
         struct HomePathResolver(String);
         impl PathResolver for HomePathResolver {
@@ -799,10 +792,22 @@ mod tests {
             }
         }
 
-        const ENV_KEY: &str = "HARE_TEST_PATH_DETECT_ENV_DIR";
-        let env_value = "/tmp/hare-env-root";
-        std::env::set_var(ENV_KEY, env_value);
-        let _guard = EnvGuard(ENV_KEY);
+        // 复用进程启动期已存在的只读路径环境变量，避免并行单元测试中调用 unsafe set_var/remove_var 引发跨线程 UB。
+        let (env_key, env_value) = [
+            "CARGO_MANIFEST_DIR",
+            "HOME",
+            "USERPROFILE",
+            "TEMP",
+            "TMPDIR",
+        ]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .filter(|val| !val.is_empty())
+                .map(|val| (key, val))
+        })
+        .expect("test process must have an existing path environment variable");
 
         let home_dir = "/home/hare-tester";
         let storage: Arc<dyn StorageService> = Arc::new(StubStorageService);
@@ -830,9 +835,9 @@ mod tests {
         let ctx = PluginContext::new("trace-path-expand");
 
         let cases = [
-            (format!("%{ENV_KEY}%\\sub"), format!("{env_value}\\sub")),
-            (format!("${ENV_KEY}/sub"), format!("{env_value}/sub")),
-            (format!("${{{ENV_KEY}}}/sub"), format!("{env_value}/sub")),
+            (format!("%{env_key}%\\sub"), format!("{env_value}\\sub")),
+            (format!("${env_key}/sub"), format!("{env_value}/sub")),
+            (format!("${{{env_key}}}/sub"), format!("{env_value}/sub")),
             ("~/sub".to_string(), format!("{home_dir}/sub")),
             ("~".to_string(), home_dir.to_string()),
         ];

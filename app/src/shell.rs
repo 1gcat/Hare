@@ -23,8 +23,8 @@ use hare_core::plugin_framework::ConfirmRequest;
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
 use hare_core::utils::trace_id::generate_trace_id;
-use hare_plugin_api::plugin::QueryResponse;
 use hare_plugin_api::Query;
+use hare_plugin_api::plugin::QueryResponse;
 use serde_json::Value;
 
 use crate::host::GpuiHost;
@@ -1401,8 +1401,8 @@ settingsEntry = "panel.js"
 
     #[test]
     fn plugin_bridge_session_for_never_leaks_across_concurrent_switches() {
-        use std::sync::atomic::AtomicBool;
         use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
 
         let bridge = Arc::new(PluginBridge::default());
         let barrier = Arc::new(Barrier::new(4));

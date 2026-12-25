@@ -14,10 +14,10 @@ use tracing::{info, warn};
 
 use crate::state::app_state::AppState;
 
-use self::download::{default_update_dir, download_verified_installer, DownloadError};
+use self::download::{DownloadError, default_update_dir, download_verified_installer};
 use self::manifest::{
-    evaluate_manifest_with_url_policy, fetch_latest_manifest, ManifestCheckOutcome,
-    DEFAULT_MANIFEST_URL,
+    DEFAULT_MANIFEST_URL, ManifestCheckOutcome, evaluate_manifest_with_url_policy,
+    fetch_latest_manifest,
 };
 
 /// 当前程序的发行形态（编译期单一权威，不持久化）。
@@ -555,7 +555,7 @@ mod tests {
     use crate::core::session_state::SessionStateEvent;
     use crate::sdk::HostApi;
     use crate::state::app_state::AppState;
-    use axum::{body::Body, http::StatusCode, routing::get, Router};
+    use axum::{Router, body::Body, http::StatusCode, routing::get};
     use hare_plugin_api::mock::helpers::mock_platform_services;
     use hare_plugin_api::mock::{
         StubModelService, StubParameterResolver, StubShellExecutor, StubStorageService,
@@ -571,8 +571,8 @@ mod tests {
     use sha2::{Digest as _, Sha256};
     use std::collections::HashMap;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::net::TcpListener;
 

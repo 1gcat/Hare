@@ -18,17 +18,16 @@ use gpui_kit::{App, AppContext as _, Context, Entity, Focusable as _, Subscripti
 use hare_core::core::config::ConfigManager;
 use hare_core::core::host::Host as _;
 use hare_core::core::model::{
-    default_provider_id_base, find_endpoint, find_plan, find_vendor, generate_provider_id,
-    AnthropicAuthMode, ConnectionTestResult, DiscoveredModel, ModelConfigSettings,
+    AnthropicAuthMode, ConnectionTestResult, DiscoveredModel, MODEL_CONFIG_ID, ModelConfigSettings,
     ModelEntryConfig, PlanPreset, ProtocolEndpoint, ProviderConfig, ProviderProtocol, VendorPreset,
-    MODEL_CONFIG_ID,
+    default_provider_id_base, find_endpoint, find_plan, find_vendor, generate_provider_id,
 };
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
 
 use super::shell::{
-    resolve_post_flush_action, tr, FlushTarget, Page, PostFlushAction, SettingsShell,
-    SettingsSubView, SubViewEscapeEffect, SubViewGuardState,
+    FlushTarget, Page, PostFlushAction, SettingsShell, SettingsSubView, SubViewEscapeEffect,
+    SubViewGuardState, resolve_post_flush_action, tr,
 };
 
 /// 连接输入框（`base_url` / `api_key`）自动防抖保存延迟（毫秒）。
@@ -1572,10 +1571,10 @@ pub(super) fn should_expand_connection_by_default(
     provider: &ProviderConfig,
     test: Option<&ProviderConnectionTestState>,
 ) -> bool {
-    if let Some(state) = test.filter(|t| t.provider_id == provider.id) {
-        if matches!(state.status, ConnectionTestStatus::Failed(_)) {
-            return true;
-        }
+    if let Some(state) = test.filter(|t| t.provider_id == provider.id)
+        && matches!(state.status, ConnectionTestStatus::Failed(_))
+    {
+        return true;
     }
     if provider.base_url.trim().is_empty() {
         return true;
@@ -1786,25 +1785,25 @@ pub(super) fn apply_upsert_models(
             };
             match existing {
                 ModelEntryConfig::Chat { config, .. } => {
-                    if let Some(ctx) = meta.context_length.filter(|&v| v > 0) {
-                        if config.context_length != ctx {
-                            config.context_length = ctx;
-                            changed = true;
-                        }
+                    if let Some(ctx) = meta.context_length.filter(|&v| v > 0)
+                        && config.context_length != ctx
+                    {
+                        config.context_length = ctx;
+                        changed = true;
                     }
                 }
                 ModelEntryConfig::Embedding { config, .. } => {
-                    if let Some(ctx) = meta.context_length.filter(|&v| v > 0) {
-                        if config.context_length != ctx {
-                            config.context_length = ctx;
-                            changed = true;
-                        }
+                    if let Some(ctx) = meta.context_length.filter(|&v| v > 0)
+                        && config.context_length != ctx
+                    {
+                        config.context_length = ctx;
+                        changed = true;
                     }
-                    if let Some(dim) = meta.dimensions.filter(|&v| v > 0) {
-                        if config.dimensions != Some(dim) {
-                            config.dimensions = Some(dim);
-                            changed = true;
-                        }
+                    if let Some(dim) = meta.dimensions.filter(|&v| v > 0)
+                        && config.dimensions != Some(dim)
+                    {
+                        config.dimensions = Some(dim);
+                        changed = true;
                     }
                 }
             }
@@ -2344,9 +2343,11 @@ mod tests {
         let first = queue.enqueue(snap1, 1, None);
         assert!(first.is_some());
         assert!(queue.enqueue(snap2, 2, None).is_none());
-        assert!(queue
-            .enqueue(snap3, 3, Some(FlushTarget::CloseWindow))
-            .is_none());
+        assert!(
+            queue
+                .enqueue(snap3, 3, Some(FlushTarget::CloseWindow))
+                .is_none()
+        );
 
         match queue.on_finish(Ok(())) {
             PersistFinishAction::DispatchNext { next, prior_error } => {

@@ -16,13 +16,13 @@ use anyhow::{Context, Result};
 use hare_plugin_api::plugin::{
     PluginInfo, PluginKind, PluginMetadata, PluginMode, PluginRuntimeState,
 };
-use hare_plugin_protocol::package::validate_relative_package_path;
 use hare_plugin_protocol::Manifest;
+use hare_plugin_protocol::package::validate_relative_package_path;
 use notify::{RecursiveMode, Watcher};
 use parking_lot::RwLock;
 use tracing::{info, warn};
 
-use crate::icon::{mime_from_extension, to_data_url, MAX_ICON_BYTES};
+use crate::icon::{MAX_ICON_BYTES, mime_from_extension, to_data_url};
 use crate::manager::PluginHostManager;
 
 /// 已安装插件 —— 安装事实的唯一解析结果。

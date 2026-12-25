@@ -12,15 +12,15 @@ use tracing::{debug, error, info, warn};
 
 use super::super::candidate_filter::filter_candidates;
 use super::{SessionDispatcher, SessionDispatcherError};
-use crate::core::config::bias_settings::{bias_settings_to_rules, BiasSettings};
+use crate::core::config::bias_settings::{BiasSettings, bias_settings_to_rules};
 use crate::core::config::event::{PluginBundle, PluginLoadAck};
 use crate::core::config::exclusion_settings::{
-    exclusion_settings_to_rules, ExclusionKind, ExclusionRuleEntry, ExclusionSettings,
-    EXCLUSION_CONFIG_ID,
+    EXCLUSION_CONFIG_ID, ExclusionKind, ExclusionRuleEntry, ExclusionSettings,
+    exclusion_settings_to_rules,
 };
 use crate::core::config::{
-    ConfigEvent, SmartTriggerSettings, GENERAL_CONFIG_ID, HOTKEY_CONFIG_ID,
-    SMART_TRIGGER_CONFIG_ID, WINDOW_BEHAVIOR_CONFIG_ID,
+    ConfigEvent, GENERAL_CONFIG_ID, HOTKEY_CONFIG_ID, SMART_TRIGGER_CONFIG_ID,
+    SmartTriggerSettings, WINDOW_BEHAVIOR_CONFIG_ID,
 };
 
 /// 右键「不再显示」可用的隐藏方式取值 —— 宿主从候选项推导，供前端选择面板展示。
@@ -559,13 +559,12 @@ impl SessionDispatcher {
                         debug!("Core 启用状态变更，无需调度响应");
                     }
                 }
-                if !plugin_hook_handled {
-                    if let Some(comp) = self
+                if !plugin_hook_handled
+                    && let Some(comp) = self
                         .config_reader()
                         .and_then(|reader| reader.find_configurable(component_id))
-                    {
-                        comp.on_enabled_changed(*enabled).await;
-                    }
+                {
+                    comp.on_enabled_changed(*enabled).await;
                 }
             }
             ConfigEvent::Registered { component_id, .. } => {

@@ -3,15 +3,15 @@ use std::sync::{Arc, OnceLock};
 use hare_plugin_api::host::HostApiError;
 use hare_plugin_api::services::{Theme, ThemeProvider};
 use tracing::error;
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, KEY_NOTIFY,
-    REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME, REG_SAM_FLAGS,
+    HKEY, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME, REG_SAM_FLAGS,
+    RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW,
 };
-use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject, INFINITE};
-use winreg::enums::HKEY_CURRENT_USER;
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, ResetEvent, WaitForSingleObject};
+use windows::core::PCWSTR;
 use winreg::RegKey;
+use winreg::enums::HKEY_CURRENT_USER;
 
 /// Windows 系统主题提供器。
 ///

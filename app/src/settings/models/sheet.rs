@@ -13,11 +13,11 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    div, rems, AnyElement, App, AppContext as _, Context, Entity, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window, div, rems,
 };
 use hare_core::core::model::{
     ChatModelConfig, EmbeddingModelConfig, ModelEntryConfig, ProviderProtocol,
@@ -25,10 +25,10 @@ use hare_core::core::model::{
 use hare_core::state::app_state::AppState;
 use hare_plugin_api::services::model::{ChatCapability, EmbeddingCapability, ModelSimilarity};
 
-use super::super::shell::{tr, SettingsShell};
+use super::super::shell::{SettingsShell, tr};
 use super::dialogs::{
-    dialog_error_banner, dialog_field_block, parse_optional_f64_in_range,
-    parse_optional_positive_u32, DialogModelKind, StaticSelectOption,
+    DialogModelKind, StaticSelectOption, dialog_error_banner, dialog_field_block,
+    parse_optional_f64_in_range, parse_optional_positive_u32,
 };
 
 /// 模型配置右侧抽屉的内容视图实体。

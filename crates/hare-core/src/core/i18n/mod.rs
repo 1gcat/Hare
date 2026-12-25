@@ -81,17 +81,16 @@ impl I18nManager {
     /// 参数：lang - 语言码；key - 翻译键（内置如 "tray.showSettings"，插件如 "plugin.<id>.plugin.name"）。
     /// 返回：译文；内置与插件均未命中时返回 key 原文。
     pub fn t(&self, lang: &str, key: &str) -> String {
-        if let Some(catalog) = self.builtin.get(lang) {
-            if let Some(value) = catalog.get(key) {
-                return value.clone();
-            }
+        if let Some(catalog) = self.builtin.get(lang)
+            && let Some(value) = catalog.get(key)
+        {
+            return value.clone();
         }
-        if lang != "en" {
-            if let Some(catalog) = self.builtin.get("en") {
-                if let Some(value) = catalog.get(key) {
-                    return value.clone();
-                }
-            }
+        if lang != "en"
+            && let Some(catalog) = self.builtin.get("en")
+            && let Some(value) = catalog.get(key)
+        {
+            return value.clone();
         }
         if let Some(value) = self.plugin_translation(lang, key) {
             return value;

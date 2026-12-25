@@ -18,13 +18,13 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, img, rems, rgb, Anchor, AnyElement, Context, Hsla, ImageSource, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement, StatefulInteractiveElement as _, Styled,
-    TestSupportExt as _, Window,
+    Anchor, AnyElement, Context, Hsla, ImageSource, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement, StatefulInteractiveElement as _, Styled, TestSupportExt as _,
+    Window, div, img, rems, rgb,
 };
 use hare_plugin_api::config::{
     ComponentType, DataActionBinding, DetailActionDef, FieldAction, FieldUiMetadata,
@@ -38,9 +38,9 @@ use super::super::model_picker::ModelSelectionHealth;
 use super::super::schema::{self, Segment};
 use super::super::shell::{Category, SettingsShell};
 use super::{
+    ActionFeedback, ActionMode, DetailOverrideDialogInput, DetailOverrideTarget, SearchTarget,
     array_item_path_mode, find_detail_override, is_inline_row_widget,
     is_transient_effect_button_only, path_id, pipeline_type_key, text_kind, value_text,
-    ActionFeedback, ActionMode, DetailOverrideDialogInput, DetailOverrideTarget, SearchTarget,
 };
 
 /// 渲染时使用的字段副本，避免在可变借用视图时继续借用 schema（仅限 `settings::form::render` 使用）。
@@ -1245,10 +1245,8 @@ impl SettingsShell {
                     }),
             );
         }
-        if array_widget {
-            if let Some(button) = action_button.take() {
-                body = body.child(h_flex().child(button));
-            }
+        if array_widget && let Some(button) = action_button.take() {
+            body = body.child(h_flex().child(button));
         }
         if let Some(control) = control {
             body = body.child(control);
@@ -1265,10 +1263,8 @@ impl SettingsShell {
         if let Some(feedback) = self.action_feedback(path) {
             body = body.child(render_action_feedback(feedback, cx));
         }
-        if show_label {
-            if let Some(note) = note {
-                body = body.child(div().text_xs().text_color(muted).child(note));
-            }
+        if show_label && let Some(note) = note {
+            body = body.child(div().text_xs().text_color(muted).child(note));
         }
         body.into_any_element()
     }
@@ -1544,10 +1540,8 @@ impl SettingsShell {
                         .map(|(_, label)| Tab::new().label(self.tr(&label)).disabled(read_only)),
                 )
                 .on_click(cx.listener(move |this, ix: &usize, window, cx| {
-                    if !read_only {
-                        if let Some(value) = values.get(*ix) {
-                            this.set_value(&path, Value::String(value.clone()), window, cx);
-                        }
+                    if !read_only && let Some(value) = values.get(*ix) {
+                        this.set_value(&path, Value::String(value.clone()), window, cx);
                     }
                 }))
                 .into_any_element();
@@ -2640,10 +2634,10 @@ impl SettingsShell {
                 section = section.child(div().text_xs().text_color(cx.theme().danger).child(err));
             }
 
-            if !items.is_empty() {
-                if let Some(input) = search_input {
-                    section = section.child(Input::new(&input).w_full().small());
-                }
+            if !items.is_empty()
+                && let Some(input) = search_input
+            {
+                section = section.child(Input::new(&input).w_full().small());
             }
 
             if items.is_empty() {

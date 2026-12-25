@@ -103,42 +103,44 @@ impl Configurable for CommandSource {
     }
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
-        vec![SchemaBuilder::array(
-            "commands",
-            t_key!("command-source", "fields.commands.label"),
-            t_key!("command-source", "fields.commands.desc"),
-        )
-        .note(t_key!("command-source", "fields.commands.note"))
-        .group(t_key!("command-source", "groups.commandConfig"))
-        .order(1)
-        .object_items(vec![
-            SchemaBuilder::text(
-                "name",
-                t_key!("command-source", "fields.name.label"),
-                t_key!("command-source", "fields.name.desc"),
+        vec![
+            SchemaBuilder::array(
+                "commands",
+                t_key!("command-source", "fields.commands.label"),
+                t_key!("command-source", "fields.commands.desc"),
             )
-            .default("")
-            .build_field(),
-            SchemaBuilder::text(
-                "command",
-                t_key!("command-source", "fields.command.label"),
-                t_key!("command-source", "fields.command.desc"),
-            )
-            .note(t_key!("command-source", "fields.command.note"))
-            .default("")
-            .build_field(),
-            SchemaBuilder::text(
-                "triggerKeywords",
-                t_key!("command-source", "fields.triggerKeywords.label"),
-                t_key!("command-source", "fields.triggerKeywords.desc"),
-            )
-            .note(t_key!("command-source", "fields.triggerKeywords.note"))
-            .default("")
-            .build_field(),
-        ])
-        .table_ui()
-        .default(serde_json::json!([]))
-        .build()]
+            .note(t_key!("command-source", "fields.commands.note"))
+            .group(t_key!("command-source", "groups.commandConfig"))
+            .order(1)
+            .object_items(vec![
+                SchemaBuilder::text(
+                    "name",
+                    t_key!("command-source", "fields.name.label"),
+                    t_key!("command-source", "fields.name.desc"),
+                )
+                .default("")
+                .build_field(),
+                SchemaBuilder::text(
+                    "command",
+                    t_key!("command-source", "fields.command.label"),
+                    t_key!("command-source", "fields.command.desc"),
+                )
+                .note(t_key!("command-source", "fields.command.note"))
+                .default("")
+                .build_field(),
+                SchemaBuilder::text(
+                    "triggerKeywords",
+                    t_key!("command-source", "fields.triggerKeywords.label"),
+                    t_key!("command-source", "fields.triggerKeywords.desc"),
+                )
+                .note(t_key!("command-source", "fields.triggerKeywords.note"))
+                .default("")
+                .build_field(),
+            ])
+            .table_ui()
+            .default(serde_json::json!([]))
+            .build(),
+        ]
     }
 
     fn get_settings(&self) -> serde_json::Value {

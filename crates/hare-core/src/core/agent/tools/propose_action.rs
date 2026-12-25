@@ -4,11 +4,11 @@
 //! 不直接执行任何状态变更。
 
 use super::AgentTool;
+use crate::core::agent::AgentStreamEvent;
 use crate::core::agent::actions::{
     AgentActionProposal, AgentAppAction, AgentPluginSummary, AgentUiAction,
 };
 use crate::core::agent::manual::SettingsManual;
-use crate::core::agent::AgentStreamEvent;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;

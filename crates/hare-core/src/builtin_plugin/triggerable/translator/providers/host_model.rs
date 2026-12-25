@@ -563,6 +563,7 @@ mod tests {
     #[tokio::test]
     async fn translator_requires_explicit_model_id_and_routes_to_selected_model() {
         use crate::sdk::HostApi;
+        use hare_plugin_api::HostApiError;
         use hare_plugin_api::mock::helpers::mock_platform_services;
         use hare_plugin_api::mock::{StubParameterResolver, StubStorageService};
         use hare_plugin_api::services::model::{
@@ -572,7 +573,6 @@ mod tests {
         use hare_plugin_api::services::resource::AppResourceService;
         use hare_plugin_api::services::theme::{Theme, ThemeProvider};
         use hare_plugin_api::services::timer::TokioTimerManager;
-        use hare_plugin_api::HostApiError;
 
         struct StubThemeProvider;
         impl ThemeProvider for StubThemeProvider {

@@ -1,7 +1,7 @@
 use hare_plugin_api::KeywordInputSource;
 use hare_plugin_protocol::jsonrpc::{Message, Notification, Request, RequestId, Response};
 use hare_plugin_protocol::messages::*;
-use hare_plugin_protocol::{codes, JsonRpcError, PROTOCOL_VERSION};
+use hare_plugin_protocol::{JsonRpcError, PROTOCOL_VERSION, codes};
 
 #[test]
 fn test_initialize_params_roundtrip() {
@@ -163,12 +163,12 @@ fn test_keyword_optimizer_info_roundtrip() {
 #[test]
 fn test_new_host_payload_serde_keys() {
     use hare_plugin_api::host::{CacheLevel, PluginSdkConfig};
+    use hare_plugin_api::services::IconRequest;
     use hare_plugin_api::services::focus_monitor::FocusEvent;
     use hare_plugin_api::services::hotkey::types::{Hotkey, HotkeyEvent, HotkeyEventFilter};
     use hare_plugin_api::services::installation_monitor::types::{
         InstallationEvent, InstallationEventKind,
     };
-    use hare_plugin_api::services::IconRequest;
 
     let sdk_config = serde_json::to_value(SdkConfigUpdateParams {
         config: PluginSdkConfig {
@@ -301,10 +301,10 @@ fn test_new_host_payload_serde_keys() {
 
 #[test]
 fn protocol_3_manifest_permissions_and_component_only_defaults() {
+    use hare_plugin_api::PluginMode;
     use hare_plugin_api::host::OpenTarget;
     use hare_plugin_api::services::parameter::types::ParameterSnapshot;
     use hare_plugin_api::services::path::KnownPath;
-    use hare_plugin_api::PluginMode;
     use hare_plugin_protocol::manifest::{Manifest, PluginPermission};
     use hare_plugin_protocol::methods::{notify, plugin};
 
