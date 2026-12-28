@@ -1973,6 +1973,7 @@ mod tests {
         use hare_plugin_api::services::storage::storage_service::StorageService;
         use hare_plugin_api::services::timer::TokioTimerManager;
 
+        use crate::builtin_icons::BuiltinPluginIcon;
         use crate::host::GpuiHost;
         use crate::search::model::{FileSearchIcon, Mode, SearchItem, SearchItemIcon};
         use crate::search::view::SearchView;
@@ -2091,6 +2092,61 @@ mod tests {
                         source_badge: None,
                         plugin_trigger: None,
                     },
+                    SearchItem {
+                        id: 4,
+                        title: "= 2025".into(),
+                        subtitle: "1920 * 1080 / 1024".into(),
+                        icon: Some(SearchItemIcon::BuiltinPlugin(BuiltinPluginIcon::Calculator)),
+                        actions: Vec::new(),
+                        target_type: "Plugin".into(),
+                        user_arg_count: 0,
+                        source_badge: Some("计算器".into()),
+                        plugin_trigger: None,
+                    },
+                    SearchItem {
+                        id: 5,
+                        title: "翻译文本".into(),
+                        subtitle: "将输入文本发送到翻译面板".into(),
+                        icon: Some(SearchItemIcon::BuiltinPlugin(BuiltinPluginIcon::Translator)),
+                        actions: Vec::new(),
+                        target_type: "Plugin".into(),
+                        user_arg_count: 0,
+                        source_badge: Some("翻译".into()),
+                        plugin_trigger: None,
+                    },
+                    SearchItem {
+                        id: 6,
+                        title: "打开网址".into(),
+                        subtitle: "https://github.com/1gcat/Hare".into(),
+                        icon: Some(SearchItemIcon::BuiltinPlugin(BuiltinPluginIcon::UrlDetect)),
+                        actions: Vec::new(),
+                        target_type: "Plugin".into(),
+                        user_arg_count: 0,
+                        source_badge: Some("网址检测".into()),
+                        plugin_trigger: None,
+                    },
+                    SearchItem {
+                        id: 7,
+                        title: "打开路径".into(),
+                        subtitle: "C:\\Workspace\\hare".into(),
+                        icon: Some(SearchItemIcon::BuiltinPlugin(BuiltinPluginIcon::PathDetect)),
+                        actions: Vec::new(),
+                        target_type: "Plugin".into(),
+                        user_arg_count: 0,
+                        source_badge: Some("路径检测".into()),
+                        plugin_trigger: None,
+                    },
+                    SearchItem {
+                        id: 8,
+                        title: "ipconfig".into(),
+                        subtitle: "在命令提示符中运行".into(),
+                        icon: Some(SearchItemIcon::BuiltinPlugin(BuiltinPluginIcon::CmdRun)),
+                        actions: Vec::new(),
+                        target_type: "Command".into(),
+                        user_arg_count: 0,
+                        source_badge: None,
+                        plugin_trigger: None,
+                    },
                 ];
                 search.is_dark = false;
                 search.palette = SearchPalette::from_settings(&appearance, false);
@@ -2137,6 +2193,7 @@ mod tests {
         use hare_plugin_api::services::storage::storage_service::StorageService;
         use hare_plugin_api::services::timer::TokioTimerManager;
 
+        use crate::builtin_icons::BuiltinPluginIcon;
         use crate::host::{GpuiHost, HostEvent};
         use crate::search::model::{FileSearchIcon, Mode, SearchItem, SearchItemIcon};
         use crate::search::view::SearchView;
@@ -2249,6 +2306,17 @@ mod tests {
                         source_badge: None,
                         plugin_trigger: None,
                     },
+                    SearchItem {
+                        id: 3,
+                        title: "= 42".into(),
+                        subtitle: "6 * 7".into(),
+                        icon: Some(SearchItemIcon::BuiltinPlugin(BuiltinPluginIcon::Calculator)),
+                        actions: Vec::new(),
+                        target_type: "Plugin".into(),
+                        user_arg_count: 0,
+                        source_badge: Some("计算器".into()),
+                        plugin_trigger: None,
+                    },
                 ];
 
                 // 1. 同 candidate_generation 的宿主静态补图事件在插件列表下必须忽略（避免 id 碰撞覆盖文件搜索行）。
@@ -2282,10 +2350,14 @@ mod tests {
                 search.apply_query_icon_batch(11, vec![(2, decoded_png.clone())], cx);
                 assert!(search.results[1].icon.is_none());
 
-                // 3. 当前 query_seq 的补图批次可正常回填位图行，但依然不得覆盖语义矢量图标行。
+                // 3. 当前 query_seq 的补图批次可正常回填位图行，但依然不得覆盖语义矢量图标与内置插件矢量图标。
                 search.apply_query_icon_batch(
                     12,
-                    vec![(1, decoded_png.clone()), (2, decoded_png)],
+                    vec![
+                        (1, decoded_png.clone()),
+                        (2, decoded_png.clone()),
+                        (3, decoded_png),
+                    ],
                     cx,
                 );
                 assert!(matches!(
@@ -2296,8 +2368,12 @@ mod tests {
                     search.results[1].icon,
                     Some(SearchItemIcon::Raster(_))
                 ));
+                assert!(matches!(
+                    search.results[2].icon,
+                    Some(SearchItemIcon::BuiltinPlugin(BuiltinPluginIcon::Calculator))
+                ));
 
-                // 4. 即使处于默认搜索（list_plugin_id == None），HostEvent::IconUpdated 也不得覆盖语义矢量图标。
+                // 4. 即使处于默认搜索（list_plugin_id == None），HostEvent::IconUpdated 也不得覆盖语义矢量图标与内置插件矢量图标。
                 search.list_plugin_id = None;
                 search.on_host_event(
                     HostEvent::IconUpdated {
@@ -2308,9 +2384,22 @@ mod tests {
                     window,
                     cx,
                 );
+                search.on_host_event(
+                    HostEvent::IconUpdated {
+                        candidate_generation: 7,
+                        id: 3,
+                        icon: TINY_PNG_DATA_URL.to_string(),
+                    },
+                    window,
+                    cx,
+                );
                 assert!(matches!(
                     search.results[0].icon,
                     Some(SearchItemIcon::FileSearch(FileSearchIcon::Status))
+                ));
+                assert!(matches!(
+                    search.results[2].icon,
+                    Some(SearchItemIcon::BuiltinPlugin(BuiltinPluginIcon::Calculator))
                 ));
             });
         })

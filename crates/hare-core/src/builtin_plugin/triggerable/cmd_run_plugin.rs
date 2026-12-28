@@ -16,6 +16,9 @@ use std::sync::Arc;
 use crate::core::config::setting_builders::SchemaBuilder;
 use crate::plugin_framework::builtin_registry::{BuiltinPluginSpec, InventoryContext, PluginEntry};
 
+/// 内置命令运行插件唯一 ID（组件、元数据与前端图标映射共用）。
+pub const CMD_RUN_PLUGIN_ID: &str = "cmd-run";
+
 /// 触发词：声明（metadata.trigger_keywords）与命令剥离（execute_action）共用同一常量，
 /// 避免两处字面量漂移。
 const TRIGGER: &str = ">";
@@ -61,14 +64,14 @@ impl CmdRunPlugin {
     pub fn new() -> Self {
         Self {
             core: ComponentCore::new(
-                "cmd-run".to_string(),
+                CMD_RUN_PLUGIN_ID.to_string(),
                 t_key!("cmd-run", "name").to_string(),
                 t_key!("cmd-run", "description").to_string(),
                 ComponentType::Plugin,
                 30,
             ),
             metadata: PluginMetadata {
-                id: "cmd-run".to_string(),
+                id: CMD_RUN_PLUGIN_ID.to_string(),
                 name: t_key!("cmd-run", "name").to_string(),
                 version: String::new(),
                 description: t_key!("cmd-run", "description").to_string(),
@@ -255,7 +258,7 @@ fn build_cmd_run_plugin(_ctx: &InventoryContext) -> BuiltinPluginSpec {
 
 ::inventory::submit! {
     PluginEntry {
-        component_id: "cmd-run",
+        component_id: CMD_RUN_PLUGIN_ID,
         priority: 30,
         factory: build_cmd_run_plugin
     }

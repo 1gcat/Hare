@@ -17,6 +17,9 @@ use std::sync::Arc;
 use crate::plugin_framework::builtin_registry::{BuiltinPluginSpec, InventoryContext, PluginEntry};
 use crate::plugin_framework::session_dispatcher::panel_policy::BuiltinPanelPolicy;
 
+/// 内置计算器插件唯一 ID（组件、元数据与前端图标映射共用）。
+pub const CALCULATOR_PLUGIN_ID: &str = "calculator";
+
 /// 第一候选项匹配规则 ID：数学算式实时求值。
 const RULE_ID_EXPR: &str = "expr";
 
@@ -52,14 +55,14 @@ impl CalculatorPlugin {
     pub fn new() -> Self {
         Self {
             core: ComponentCore::new(
-                "calculator".to_string(),
+                CALCULATOR_PLUGIN_ID.to_string(),
                 t_key!("calculator", "name").to_string(),
                 t_key!("calculator", "description").to_string(),
                 ComponentType::Plugin,
                 0,
             ),
             metadata: PluginMetadata {
-                id: "calculator".to_string(),
+                id: CALCULATOR_PLUGIN_ID.to_string(),
                 // name/description 与 ComponentCore 同用 i18n key（key-or-literal），
                 // 消除插件级与组件级元数据的双源硬编码
                 name: t_key!("calculator", "name").to_string(),
@@ -618,7 +621,7 @@ fn build_calculator_plugin(_ctx: &InventoryContext) -> BuiltinPluginSpec {
 
 ::inventory::submit! {
     PluginEntry {
-        component_id: "calculator",
+        component_id: CALCULATOR_PLUGIN_ID,
         priority: 0,
         factory: build_calculator_plugin,
     }

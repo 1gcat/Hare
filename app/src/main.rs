@@ -5,6 +5,7 @@
 //! 复用 `hare-core` 的内核装配，但窗口与输入链路完全走 GPUI：
 //! 启动时安装 `GpuiHost`，初始化内核，再打开无边框搜索窗口。
 
+mod builtin_icons;
 mod deeplink;
 mod host;
 mod hotkey;

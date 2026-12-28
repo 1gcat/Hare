@@ -25,6 +25,9 @@ use super::provider::{
 use super::providers::HostModelProvider;
 use super::query_parser::{LangCatalog, ParseError, ParsedQuery, parse_search_term};
 
+/// 内置翻译插件唯一 ID（组件、元数据与前端图标映射共用）。
+pub const TRANSLATOR_PLUGIN_ID: &str = "translator";
+
 /// 翻译插件 — 解析带 `@语言码` 前缀的查询并调用已启用翻译引擎，将结果渲染为面板。
 ///
 /// 仅在 triggerable 插件管道中使用，由 builtin_registry 注册；
@@ -140,14 +143,14 @@ impl TranslatorPlugin {
 
         Self {
             core: ComponentCore::new(
-                "translator".to_string(),
+                TRANSLATOR_PLUGIN_ID.to_string(),
                 t_key!("translator", "name").to_string(),
                 t_key!("translator", "description").to_string(),
                 ComponentType::Plugin,
                 0,
             ),
             metadata: PluginMetadata {
-                id: "translator".to_string(),
+                id: TRANSLATOR_PLUGIN_ID.to_string(),
                 // name/description 与 ComponentCore 同用 i18n key（key-or-literal），
                 // 消除插件级与组件级元数据的双源硬编码
                 name: t_key!("translator", "name").to_string(),
@@ -693,7 +696,7 @@ fn build_translator_plugin(_ctx: &InventoryContext) -> BuiltinPluginSpec {
 
 ::inventory::submit! {
     PluginEntry {
-        component_id: "translator",
+        component_id: TRANSLATOR_PLUGIN_ID,
         priority: 10,
         factory: build_translator_plugin,
     }

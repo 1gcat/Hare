@@ -6,6 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{Entity, Image, ImageFormat, Subscription};
+use hare_core::builtin_plugin::triggerable::cmd_run_plugin::CMD_RUN_PLUGIN_ID;
 use hare_core::builtin_plugin::triggerable::file_search::{
     FILE_SEARCH_TARGET_STATUS, FILE_SEARCH_TARGET_SYNTAX, FILE_SEARCH_TARGET_WARNING,
 };
@@ -17,6 +18,8 @@ use hare_plugin_api::keyword_trigger_match;
 use hare_plugin_api::plugin::{ListItem, PluginTriggerRef, ResultAction};
 use hare_plugin_api::services::IconRequest;
 use serde_json::Value;
+
+use crate::builtin_icons::BuiltinPluginIcon;
 
 /// 当前会话形态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,9 +82,6 @@ impl From<ResultActionDto> for ActionInfo {
     }
 }
 
-/// 文件搜索主图标矢量 SVG（24×24 Lucide 线性风格：折角文档 + 放大镜，`currentColor` 自动适配浅/深色主题）。
-pub(crate) const FILE_SEARCH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 22H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8l6 6v2"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><circle cx="15.5" cy="15.5" r="3.5"/><path d="m18 18 3 3"/></svg>"#;
-
 /// 文件搜索语法提示图标矢量 SVG（24×24 Lucide `sliders-horizontal` 线性风格，`currentColor` 自动适配浅/深色主题）。
 pub(crate) const SYNTAX_FILTER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>"#;
 
@@ -101,8 +101,19 @@ pub enum FileSearchIcon {
 pub enum SearchItemIcon {
     /// 已解码位图图标（应用程序、文件类型、网站 favicon、第三方插件图标）。
     Raster(Arc<Image>),
+    /// 内置插件主题自适应矢量徽章（智能触发条目、`cmd-run` 命令结果行，随搜索窗浅/深色与自定义强调色实时着色）。
+    BuiltinPlugin(BuiltinPluginIcon),
     /// 文件搜索非文件行的主题自适应矢量图标（随搜索窗浅/深色与自定义色板实时着色，不经磁盘缓存）。
     FileSearch(FileSearchIcon),
+}
+
+impl SearchItemIcon {
+    /// 判断是否为主题自适应矢量图标（由搜索窗实时着色，禁止被异步位图覆写）。
+    /// 参数：无。
+    /// 返回：命中内置插件图标或文件搜索语义图标时返回 `true`，位图返回 `false`。
+    pub fn is_theme_adaptive(&self) -> bool {
+        matches!(self, Self::BuiltinPlugin(_) | Self::FileSearch(_))
+    }
 }
 
 /// 根据后端列表项的语义 `target_type` 解析对应的文件搜索内置矢量图标；非语义行返回 `None`。
@@ -115,6 +126,29 @@ pub fn resolve_file_search_icon(target_type: &str) -> Option<FileSearchIcon> {
         FILE_SEARCH_TARGET_WARNING => Some(FileSearchIcon::Warning),
         _ => None,
     }
+}
+
+/// 为内置插件的智能触发条目或 `cmd-run` 命令结果行解析主题自适应矢量图标。
+///
+/// 智能触发条目仅在未提供非空动态图标覆盖时映射到内置插件矢量图标（保留插件自定义覆写优先权）；
+/// `cmd-run` 会话列表中的命令结果行固定映射为终端矢量图标，避免深色主题下退化为低对比位图。
+/// 参数：`plugin_trigger` - 条目智能触发引用；`owner_plugin_id` - 当前列表归属插件 ID；`item_icon` - 条目原始图标请求。
+/// 返回：命中内置插件语义图标返回 `Some(BuiltinPluginIcon)`，否则返回 `None`。
+pub(crate) fn resolve_builtin_plugin_icon(
+    plugin_trigger: Option<&PluginTriggerRef>,
+    owner_plugin_id: Option<&str>,
+    item_icon: &IconRequest,
+) -> Option<BuiltinPluginIcon> {
+    if let Some(trigger) = plugin_trigger {
+        if item_icon.is_empty() {
+            return BuiltinPluginIcon::from_plugin_id(&trigger.plugin_id);
+        }
+        return None;
+    }
+    if owner_plugin_id == Some(CMD_RUN_PLUGIN_ID) {
+        return Some(BuiltinPluginIcon::CmdRun);
+    }
+    None
 }
 
 /// 一条候选结果。
@@ -408,14 +442,22 @@ pub fn decode_image_bytes(bytes: Vec<u8>) -> Option<Arc<Image>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FILE_SEARCH_SVG, FileSearchIcon, PanelInputMatch, SYNTAX_FILTER_SVG, decode_image_bytes,
-        resolve_file_search_icon,
+        FileSearchIcon, PanelInputMatch, SYNTAX_FILTER_SVG, SearchItemIcon, decode_image_bytes,
+        resolve_builtin_plugin_icon, resolve_file_search_icon,
     };
+    use crate::builtin_icons::{BuiltinPluginIcon, FILE_SEARCH_SVG};
     use gpui_kit::ImageFormat;
+    use hare_core::builtin_plugin::detector::path_detect::PATH_DETECT_PLUGIN_ID;
+    use hare_core::builtin_plugin::detector::url_detect::URL_DETECT_PLUGIN_ID;
+    use hare_core::builtin_plugin::triggerable::calculator_plugin::CALCULATOR_PLUGIN_ID;
+    use hare_core::builtin_plugin::triggerable::cmd_run_plugin::CMD_RUN_PLUGIN_ID;
     use hare_core::builtin_plugin::triggerable::file_search::{
         FILE_SEARCH_TARGET_STATUS, FILE_SEARCH_TARGET_SYNTAX, FILE_SEARCH_TARGET_WARNING,
     };
+    use hare_core::builtin_plugin::triggerable::translator::TRANSLATOR_PLUGIN_ID;
     use hare_core::core::session_state::InputMatch;
+    use hare_plugin_api::plugin::PluginTriggerRef;
+    use hare_plugin_api::services::IconRequest;
 
     #[test]
     fn resolve_file_search_icon_maps_semantic_targets_and_keeps_svgs_theme_adaptive() {
@@ -441,6 +483,56 @@ mod tests {
         assert!(syntax_svg.contains("currentColor"));
         assert!(!file_search_svg.contains("#000"));
         assert!(!syntax_svg.contains("#000"));
+    }
+
+    #[test]
+    fn resolve_builtin_plugin_icon_handles_smart_triggers_overrides_and_cmd_run() {
+        let empty = IconRequest::Data(String::new());
+        for (plugin_id, expected) in [
+            (CALCULATOR_PLUGIN_ID, BuiltinPluginIcon::Calculator),
+            (TRANSLATOR_PLUGIN_ID, BuiltinPluginIcon::Translator),
+            (URL_DETECT_PLUGIN_ID, BuiltinPluginIcon::UrlDetect),
+            (PATH_DETECT_PLUGIN_ID, BuiltinPluginIcon::PathDetect),
+        ] {
+            let trigger = PluginTriggerRef {
+                plugin_id: plugin_id.to_string(),
+                rule_id: "rule".to_string(),
+            };
+            assert_eq!(
+                resolve_builtin_plugin_icon(Some(&trigger), None, &empty),
+                Some(expected)
+            );
+            // 显式动态图标覆盖优先于默认内置矢量图标。
+            let explicit = IconRequest::Url("https://example.com".to_string());
+            assert_eq!(
+                resolve_builtin_plugin_icon(Some(&trigger), None, &explicit),
+                None
+            );
+        }
+
+        // 第三方智能触发插件不走内置矢量映射。
+        let third_party = PluginTriggerRef {
+            plugin_id: "com.example.smart".to_string(),
+            rule_id: "r1".to_string(),
+        };
+        assert_eq!(
+            resolve_builtin_plugin_icon(Some(&third_party), None, &empty),
+            None
+        );
+
+        // cmd-run 行内命令结果行使用主题自适应终端图标，普通搜索行不命中。
+        assert_eq!(
+            resolve_builtin_plugin_icon(
+                None,
+                Some(CMD_RUN_PLUGIN_ID),
+                &IconRequest::Path("terminal.png".to_string()),
+            ),
+            Some(BuiltinPluginIcon::CmdRun)
+        );
+        assert_eq!(resolve_builtin_plugin_icon(None, None, &empty), None);
+
+        assert!(SearchItemIcon::BuiltinPlugin(BuiltinPluginIcon::Calculator).is_theme_adaptive());
+        assert!(SearchItemIcon::FileSearch(FileSearchIcon::Status).is_theme_adaptive());
     }
 
     #[test]

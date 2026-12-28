@@ -508,7 +508,10 @@ impl SearchView {
         let mut changed = false;
         for (id, image) in batch {
             if let Some(item) = self.results.iter_mut().find(|item| item.id == id)
-                && !matches!(item.icon, Some(SearchItemIcon::FileSearch(_)))
+                && !item
+                    .icon
+                    .as_ref()
+                    .is_some_and(SearchItemIcon::is_theme_adaptive)
             {
                 item.icon = Some(SearchItemIcon::Raster(image));
                 changed = true;
@@ -523,7 +526,10 @@ impl SearchView {
     /// 参数：`id` - 列表项 ID；`icon` - 图标 data URL；`cx` - 视图上下文。
     fn apply_raster_icon_to_item(&mut self, id: u64, icon: &str, cx: &mut Context<Self>) {
         if let Some(item) = self.results.iter_mut().find(|item| item.id == id)
-            && !matches!(item.icon, Some(SearchItemIcon::FileSearch(_)))
+            && !item
+                .icon
+                .as_ref()
+                .is_some_and(SearchItemIcon::is_theme_adaptive)
         {
             item.icon = decode_icon(icon).map(SearchItemIcon::Raster);
             cx.notify();

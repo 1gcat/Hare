@@ -3,7 +3,6 @@ use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
 };
 use hare_plugin_api::host::{OpenTarget, PluginHandle};
-use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::{
     CandidateMatchOutcome, CandidateMatchPreview, CandidateMatchRequest, MatchRule, Plugin,
@@ -18,6 +17,9 @@ use super::normalize_detector_input;
 use crate::core::action_ids::{ACTION_EXECUTE, ACTION_OPEN_FOLDER};
 use crate::core::config::hotkey_settings::DEFAULT_OPEN_FOLDER_KEY;
 use crate::plugin_framework::builtin_registry::{BuiltinPluginSpec, InventoryContext, PluginEntry};
+
+/// 内置路径检测插件唯一 ID（组件、元数据与前端图标映射共用）。
+pub const PATH_DETECT_PLUGIN_ID: &str = "path-detect";
 
 /// 第一候选项匹配规则 ID：路径检测。
 const RULE_ID_PATH: &str = "path";
@@ -72,14 +74,14 @@ impl PathDetectPlugin {
     fn with_handle_opt(handle: Option<Arc<PluginHandle>>) -> Self {
         Self {
             core: ComponentCore::new(
-                "path-detect".to_string(),
+                PATH_DETECT_PLUGIN_ID.to_string(),
                 t_key!("path-detect", "name").to_string(),
                 t_key!("path-detect", "description").to_string(),
                 ComponentType::Plugin,
                 10,
             ),
             metadata: PluginMetadata {
-                id: "path-detect".to_string(),
+                id: PATH_DETECT_PLUGIN_ID.to_string(),
                 name: t_key!("path-detect", "name").to_string(),
                 // 内置插件无独立版本/作者（随应用分发），UI 按内置标识展示
                 version: String::new(),
@@ -446,7 +448,7 @@ impl Plugin for PathDetectPlugin {
         CandidateMatchOutcome::Matched(CandidateMatchPreview {
             title: t_key!("path-detect", "trigger.label").to_string(),
             subtitle: target,
-            icon: Some(IconRequest::Extension("folder".to_string())),
+            icon: None,
             tier_override: None,
             actions: vec![
                 TriggerAction {
@@ -529,7 +531,7 @@ fn build_path_detect_plugin(ctx: &InventoryContext) -> BuiltinPluginSpec {
 
 ::inventory::submit! {
     PluginEntry {
-        component_id: "path-detect",
+        component_id: PATH_DETECT_PLUGIN_ID,
         priority: 10,
         factory: build_path_detect_plugin
     }

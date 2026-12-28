@@ -16,6 +16,9 @@ use super::normalize_detector_input;
 use crate::core::config::setting_builders::SchemaBuilder;
 use crate::plugin_framework::builtin_registry::{BuiltinPluginSpec, InventoryContext, PluginEntry};
 
+/// 内置网址检测插件唯一 ID（组件、元数据与前端图标映射共用）。
+pub const URL_DETECT_PLUGIN_ID: &str = "url-detect";
+
 /// 第一候选项匹配规则 ID：网址检测。
 const RULE_ID_URL: &str = "url";
 
@@ -78,14 +81,14 @@ impl UrlDetectPlugin {
     pub fn new() -> Self {
         Self {
             core: ComponentCore::new(
-                "url-detect".to_string(),
+                URL_DETECT_PLUGIN_ID.to_string(),
                 t_key!("url-detect", "name").to_string(),
                 t_key!("url-detect", "description").to_string(),
                 ComponentType::Plugin,
                 11,
             ),
             metadata: PluginMetadata {
-                id: "url-detect".to_string(),
+                id: URL_DETECT_PLUGIN_ID.to_string(),
                 name: t_key!("url-detect", "name").to_string(),
                 // 内置插件无独立版本/作者（随应用分发），UI 按内置标识展示
                 version: String::new(),
@@ -361,7 +364,7 @@ fn build_url_detect_plugin(_ctx: &InventoryContext) -> BuiltinPluginSpec {
 
 ::inventory::submit! {
     PluginEntry {
-        component_id: "url-detect",
+        component_id: URL_DETECT_PLUGIN_ID,
         priority: 11,
         factory: build_url_detect_plugin
     }

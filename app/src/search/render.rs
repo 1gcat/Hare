@@ -5,15 +5,16 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Bounds, DispatchPhase, FontWeight, ImageSource, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
-    Render, StatefulInteractiveElement as _, Styled, StyledImage as _, Window, WindowControlArea,
-    canvas, div, img, point, px, size, uniform_list,
+    AnyElement, Bounds, DispatchPhase, FontWeight, Hsla, ImageSource, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement, Pixels, Render, StatefulInteractiveElement as _, Styled, StyledImage as _,
+    Window, WindowControlArea, canvas, div, img, point, px, size, uniform_list,
 };
 
 use hare_core::core::config::exclusion_settings::ExclusionKind;
 use hare_core::state::app_state::AppState;
 
+use crate::builtin_icons::{BuiltinPluginIcon, FILE_SEARCH_SVG, tinted_badge_alphas};
 use crate::platform;
 use crate::squircle::{self, DEFAULT_SMOOTHING};
 
@@ -21,8 +22,8 @@ use super::Mode;
 use super::drag::should_arm_input_slot_drag;
 use super::input::format_shortcut_for_display;
 use super::model::{
-    ActionInfo, FILE_SEARCH_SVG, FileSearchIcon, PanelInputMatch, ParamState, SYNTAX_FILTER_SVG,
-    SearchItem, SearchItemIcon,
+    ActionInfo, FileSearchIcon, PanelInputMatch, ParamState, SYNTAX_FILTER_SVG, SearchItem,
+    SearchItemIcon,
 };
 use super::translator::render_translator_panel;
 use super::view::{SearchView, tr};
@@ -524,6 +525,9 @@ impl SearchView {
                 .rounded(px(5.0))
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
+            Some(SearchItemIcon::BuiltinPlugin(builtin)) => {
+                self.render_builtin_plugin_icon(builtin, icon_size)
+            }
             Some(SearchItemIcon::FileSearch(kind)) => self.render_file_search_icon(kind, icon_size),
             None => {
                 let letter = item.title.chars().next().unwrap_or('?').to_string();
@@ -661,18 +665,60 @@ impl SearchView {
             .into_any_element()
     }
 
+    /// 渲染主题自适应矢量徽章容器（供内置插件图标与文件搜索语义图标共用，确保圆角与字形比例一致）。
+    ///
+    /// 参数：`icon_size` - 外框边长；`bg` - 背景色；`border` - 边框色；`fg` - 图标前景色；`glyph` - 矢量图标元素。
+    /// 返回：带圆角底座、细描边与居中矢量字形的 GPUI 元素。
+    fn render_vector_badge(
+        &self,
+        icon_size: Pixels,
+        bg: Hsla,
+        border: Hsla,
+        fg: Hsla,
+        glyph: Icon,
+    ) -> AnyElement {
+        let glyph_size = px((self.metrics.icon_size * 0.56).clamp(14.0, 22.0));
+        div()
+            .size(icon_size)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .child(glyph.size(glyph_size).text_color(fg))
+            .into_any_element()
+    }
+
+    /// 渲染内置插件的主题自适应强调色矢量徽章（随浅/深色主题与自定义 `accent` 实时着色）。
+    ///
+    /// 参数：`builtin` - 内置插件图标类型；`icon_size` - 当前行图标外框尺寸。
+    /// 返回：带圆角底座、细描边与居中矢量字形的 GPUI 元素。
+    fn render_builtin_plugin_icon(
+        &self,
+        builtin: BuiltinPluginIcon,
+        icon_size: Pixels,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let (tint_bg_alpha, tint_border_alpha) = tinted_badge_alphas(self.is_dark);
+        self.render_vector_badge(
+            icon_size,
+            palette.accent.opacity(tint_bg_alpha),
+            palette.accent.opacity(tint_border_alpha),
+            palette.accent,
+            Icon::empty().data(builtin.svg()),
+        )
+    }
+
     /// 渲染文件搜索非文件行的主题自适应矢量图标徽章（按当前 `SearchPalette` 与明暗模式实时着色）。
     ///
     /// 参数：`kind` - 文件搜索行图标语义类型；`icon_size` - 当前行图标外框尺寸。
     /// 返回：带圆角底座、细描边与居中矢量字形的 GPUI 元素。
     fn render_file_search_icon(&self, kind: FileSearchIcon, icon_size: Pixels) -> AnyElement {
         let palette = self.palette;
-        let glyph_size = px((self.metrics.icon_size * 0.56).clamp(14.0, 22.0));
-        let (tint_bg_alpha, tint_border_alpha) = if self.is_dark {
-            (0.18, 0.34)
-        } else {
-            (0.11, 0.24)
-        };
+        let (tint_bg_alpha, tint_border_alpha) = tinted_badge_alphas(self.is_dark);
         let (bg, border, fg, glyph) = match kind {
             FileSearchIcon::Status => (
                 palette.accent.opacity(tint_bg_alpha),
@@ -694,18 +740,7 @@ impl SearchView {
             ),
         };
 
-        div()
-            .size(icon_size)
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .child(glyph.size(glyph_size).text_color(fg))
-            .into_any_element()
+        self.render_vector_badge(icon_size, bg, border, fg, glyph)
     }
 
     /// 参数面板：逐字段输入与提交提示。

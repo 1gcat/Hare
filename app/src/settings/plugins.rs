@@ -26,7 +26,6 @@ use gpui_kit::{
     ObjectFit, ParentElement, SharedString, StatefulInteractiveElement as _, Styled,
     StyledImage as _, WeakEntity, Window, div, img, rems,
 };
-use hare_core::builtin_plugin::triggerable::file_search::FILE_SEARCH_PLUGIN_ID;
 use hare_core::core::config::{ConfigManager, SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
 use hare_core::core::host::Host;
 use hare_core::plugin_framework::panel_hotkey::{
@@ -38,7 +37,8 @@ use hare_plugin_api::host::OpenTarget;
 use hare_plugin_api::plugin::{MatchRule, PluginInfo, PluginKind, PluginMode, PluginRuntimeState};
 use hare_plugin_protocol::PluginPermission;
 
-use crate::search::{FILE_SEARCH_SVG, decode_icon};
+use crate::builtin_icons::{BuiltinPluginIcon, tinted_badge_alphas};
+use crate::search::decode_icon;
 use crate::shell::{PluginUiHost, PluginView, Surface};
 
 use super::form::PluginComponentScope;
@@ -2073,11 +2073,14 @@ impl SettingsShell {
                     );
             }
 
-            let is_file_search_icon = cached_icon.is_none() && id == FILE_SEARCH_PLUGIN_ID;
+            let builtin_icon = cached_icon
+                .is_none()
+                .then(|| BuiltinPluginIcon::from_plugin_id(id))
+                .flatten();
             let primary = cx.theme().primary;
             let is_dark = cx.theme().is_dark();
-            let (icon_bg, icon_border) = if is_file_search_icon {
-                let (bg_alpha, border_alpha) = if is_dark { (0.18, 0.34) } else { (0.11, 0.24) };
+            let (icon_bg, icon_border) = if builtin_icon.is_some() {
+                let (bg_alpha, border_alpha) = tinted_badge_alphas(is_dark);
                 (primary.opacity(bg_alpha), primary.opacity(border_alpha))
             } else {
                 (secondary, border)
@@ -2098,15 +2101,17 @@ impl SettingsShell {
                         .h_5()
                         .object_fit(ObjectFit::Contain)
                         .into_any_element(),
-                    None if is_file_search_icon => Icon::empty()
-                        .data(FILE_SEARCH_SVG)
-                        .size_4()
-                        .text_color(primary)
-                        .into_any_element(),
-                    None => Icon::new(IconName::LayoutDashboard)
-                        .small()
-                        .text_color(muted)
-                        .into_any_element(),
+                    None => match builtin_icon {
+                        Some(builtin) => Icon::empty()
+                            .data(builtin.svg())
+                            .size_4()
+                            .text_color(primary)
+                            .into_any_element(),
+                        None => Icon::new(IconName::LayoutDashboard)
+                            .small()
+                            .text_color(muted)
+                            .into_any_element(),
+                    },
                 });
 
             let status_cell = div()

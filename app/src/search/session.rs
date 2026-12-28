@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::model::{
     ActionInfo, InlineState, Mode, PanelInputMatch, PanelState, ParamField, ParamState,
     QueryOutcome, SearchItem, SearchItemIcon, decode_image_bytes, parse_inline_args,
-    resolve_file_search_icon,
+    resolve_builtin_plugin_icon, resolve_file_search_icon,
 };
 use super::view::{SearchView, tr};
 
@@ -1147,6 +1147,12 @@ async fn query_backend(
                 let view_id = resolve_view_item_id(item.id, item.plugin_trigger.is_some(), index);
                 let icon = if let Some(kind) = resolve_file_search_icon(&item.target_type) {
                     Some(SearchItemIcon::FileSearch(kind))
+                } else if let Some(builtin) = resolve_builtin_plugin_icon(
+                    item.plugin_trigger.as_ref(),
+                    list_owner.as_deref(),
+                    &item.icon,
+                ) {
+                    Some(SearchItemIcon::BuiltinPlugin(builtin))
                 } else {
                     match host_api.get_icon(&item.icon, CacheLevel::CacheOnly).await {
                         Ok(data) => decode_image_bytes(data).map(SearchItemIcon::Raster),
