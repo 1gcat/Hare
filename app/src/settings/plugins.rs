@@ -43,6 +43,7 @@ use crate::corner::border_inner_radius;
 use crate::search::decode_icon;
 use crate::shell::{PluginUiHost, PluginView, Surface};
 
+use super::chrome;
 use super::form::PluginComponentScope;
 use super::shell::{
     Category, FlushTarget, Page, PendingNavigation, SettingsShell, SettingsSubView,
@@ -1640,45 +1641,37 @@ impl SettingsShell {
         let radius_lg = cx.theme().radius_lg;
         let mono = cx.theme().mono_font_family.clone();
 
-        let mut page = v_flex().w_full().px_6().pt_5().pb_6().gap_4().child(
-            h_flex()
-                .pb_3()
-                .border_b_1()
-                .border_color(border)
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_semibold()
-                        .child(self.tr("settings.thirdPartyPlugins.title")),
-                )
-                .child(div().flex_1())
-                .child(
-                    Button::new("settings-plugin-install")
-                        .label(self.tr("settings.thirdPartyPlugins.installPackageBtn"))
-                        .tooltip(self.tr("settings.thirdPartyPlugins.installPackageTip"))
-                        .outline()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.pick_plugin_zip(window, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("settings-plugin-install-dir")
-                        .label(self.tr("settings.thirdPartyPlugins.installDirBtn"))
-                        .tooltip(self.tr("settings.thirdPartyPlugins.installDirTip"))
-                        .outline()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.pick_plugin_dir(window, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("settings-plugin-refresh")
-                        .label(self.tr("settings.refresh"))
-                        .outline()
-                        .on_click(cx.listener(|this, _, _, cx| this.reload_plugins(cx))),
-                ),
+        let header_actions = h_flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("settings-plugin-install")
+                    .label(self.tr("settings.thirdPartyPlugins.installPackageBtn"))
+                    .tooltip(self.tr("settings.thirdPartyPlugins.installPackageTip"))
+                    .outline()
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_plugin_zip(window, cx))),
+            )
+            .child(
+                Button::new("settings-plugin-install-dir")
+                    .label(self.tr("settings.thirdPartyPlugins.installDirBtn"))
+                    .tooltip(self.tr("settings.thirdPartyPlugins.installDirTip"))
+                    .outline()
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_plugin_dir(window, cx))),
+            )
+            .child(
+                Button::new("settings-plugin-refresh")
+                    .label(self.tr("settings.refresh"))
+                    .outline()
+                    .on_click(cx.listener(|this, _, _, cx| this.reload_plugins(cx))),
+            )
+            .into_any_element();
+        let header = chrome::render_page_header(
+            self.tr("settings.thirdPartyPlugins.title").into(),
+            None,
+            Some(header_actions),
+            cx,
         );
+        let mut page = v_flex().w_full().px_6().pt_4().pb_6().gap_4();
 
         if let Some((plugin_id, text)) = self.plugin_logs() {
             let log_plugin_id = plugin_id.clone();
@@ -2358,13 +2351,17 @@ impl SettingsShell {
             table = table.child(row_wrap);
         }
 
-        page.child(table).into_any_element()
+        v_flex()
+            .w_full()
+            .child(header)
+            .child(page.child(table))
+            .into_any_element()
     }
 
     /// 第三方插件脚本设置页。
     pub(super) fn render_plugin_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
         let mono = cx.theme().mono_font_family.clone();
         let Some(state) = self.plugin_settings() else {
             return div()
@@ -2374,30 +2371,44 @@ impl SettingsShell {
                 .child(self.tr("settings.thirdPartyPlugins.noSettings"))
                 .into_any_element();
         };
-        let header = h_flex()
-            .flex_shrink_0()
-            .px_6()
-            .py_3p5()
-            .gap_3()
-            .items_center()
-            .border_b_1()
-            .border_color(border)
-            .child(
-                Button::new("plugin-settings-back")
-                    .icon(IconName::ArrowLeft)
-                    .tooltip(self.tr("common.back"))
-                    .outline()
-                    .small()
-                    .on_click(cx.listener(|this, _, _, cx| this.close_plugin_settings(cx))),
-            )
-            .child(div().text_lg().font_semibold().child(state.name.clone()))
+        let back_btn = Button::new("plugin-settings-back")
+            .icon(IconName::ArrowLeft)
+            .tooltip(self.tr("common.back"))
+            .outline()
+            .small()
+            .on_click(cx.listener(|this, _, _, cx| this.close_plugin_settings(cx)))
+            .into_any_element();
+        let title_content = h_flex()
+            .min_w_0()
+            .items_baseline()
+            .gap_2p5()
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
+                    .text_lg()
+                    .font_semibold()
+                    .text_color(fg)
+                    .child(state.name.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
                     .font_family(mono)
                     .text_xs()
                     .text_color(muted)
                     .child(state.plugin_id.clone()),
-            );
+            )
+            .into_any_element();
+        let header = chrome::render_page_header_with(
+            Some(back_btn),
+            title_content,
+            None,
+            None,
+            None,
+            true,
+            cx,
+        );
 
         if let Some(view) = &state.view {
             return v_flex()

@@ -12,6 +12,7 @@ use hare_plugin_api::plugin::PluginKind;
 
 use crate::corner::border_inner_radius;
 
+use super::chrome;
 use super::plugins::{plugin_state_label, plugin_state_tag};
 use super::shell::{
     FlushTarget, SettingsShell, SettingsSubView, SubViewEscapeEffect, SubViewGuardState,
@@ -101,51 +102,50 @@ impl SettingsShell {
         let radius_lg = cx.theme().radius_lg;
         let mono = cx.theme().mono_font_family.clone();
 
-        let mut page = v_flex().w_full().px_6().pt_5().pb_6().gap_4().child(
-            h_flex()
-                .pb_3()
-                .border_b_1()
-                .border_color(border)
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_semibold()
-                        .child(self.tr("inspector.title")),
-                )
-                .child(div().flex_1())
-                .child(
-                    Button::new("inspector-refresh")
-                        .label(self.tr("inspector.refresh"))
-                        .outline()
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_inspector(cx))),
-                ),
+        let refresh_btn = Button::new("inspector-refresh")
+            .label(self.tr("inspector.refresh"))
+            .outline()
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_inspector(cx)))
+            .into_any_element();
+        let header = chrome::render_page_header(
+            self.tr("inspector.title").into(),
+            None,
+            Some(refresh_btn),
+            cx,
         );
+        let mut page = v_flex().w_full().px_6().pt_4().pb_6().gap_4();
 
         if !self.debug_enabled() {
-            return page
+            return v_flex()
+                .w_full()
+                .child(header)
                 .child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(self.tr("inspector.disabledTag")),
+                    page.child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(self.tr("inspector.disabledTag")),
+                    ),
                 )
                 .into_any_element();
         }
         let Some(inspector) = self.inspector() else {
-            return page
+            return v_flex()
+                .w_full()
+                .child(header)
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(Spinner::new().small())
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(muted)
-                                .child(self.tr("settings.loading")),
-                        ),
+                    page.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Spinner::new().small())
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(self.tr("settings.loading")),
+                            ),
+                    ),
                 )
                 .into_any_element();
         };
@@ -480,6 +480,10 @@ impl SettingsShell {
             }
             page = page.child(query_table);
         }
-        page.into_any_element()
+        v_flex()
+            .w_full()
+            .child(header)
+            .child(page)
+            .into_any_element()
     }
 }

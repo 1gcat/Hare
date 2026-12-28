@@ -42,6 +42,7 @@ use hare_plugin_api::services::model::ModelService as _;
 use std::sync::Arc;
 use tokio::sync::watch;
 
+use super::chrome;
 use super::form::pipeline_type_label_key;
 use super::model_picker::{
     ModelPickerItem, ModelPickerLabels, ModelSelectionHealth, build_model_picker_items,
@@ -1973,9 +1974,8 @@ impl SettingsShell {
                 .id("assistant-active-title")
                 .min_w_0()
                 .px_2()
-                .py_1()
+                .py_0p5()
                 .rounded(radius)
-                .cursor_pointer()
                 .hover(move |style| style.bg(list_hover))
                 .tooltip(move |window, cx| Tooltip::new(rename_tooltip.clone()).build(window, cx))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1984,8 +1984,9 @@ impl SettingsShell {
                 .child(
                     div()
                         .truncate()
-                        .text_sm()
+                        .text_lg()
                         .font_semibold()
+                        .text_color(cx.theme().foreground)
                         .child(header_title),
                 )
                 .into_any_element()
@@ -1993,109 +1994,90 @@ impl SettingsShell {
             div()
                 .min_w_0()
                 .truncate()
-                .px_1()
-                .text_sm()
+                .text_lg()
                 .font_semibold()
+                .text_color(cx.theme().foreground)
                 .child(header_title)
                 .into_any_element()
         };
+
+        let sidebar_toggle = Button::new("assistant-toggle-sidebar")
+            .icon(if sidebar_open {
+                IconName::PanelLeftClose
+            } else {
+                IconName::PanelLeftOpen
+            })
+            .ghost()
+            .small()
+            .tooltip(self.tr(if sidebar_open {
+                "settings.assistant.collapseSidebar"
+            } else {
+                "settings.assistant.expandSidebar"
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.assistant_toggle_sidebar(cx);
+            }))
+            .into_any_element();
+
+        let header_trailing = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div().w(rems(14.)).child(
+                    Select::new(&self.assistant.model_select)
+                        .id("assistant-quick-model-select")
+                        .placeholder(self.tr(
+                            if self.assistant.model_health == ModelSelectionHealth::EmptyPool {
+                                "settings.models.picker.emptyPool"
+                            } else {
+                                "settings.assistant.modelUnset"
+                            },
+                        ))
+                        .accessibility_label(self.tr("settings.assistant.modelLabel"))
+                        .small()
+                        .cleanable(true)
+                        .w_full()
+                        .disabled(self.assistant.model_health == ModelSelectionHealth::EmptyPool),
+                ),
+            )
+            .child(
+                Button::new("assistant-open-settings")
+                    .icon(IconName::Settings)
+                    .ghost()
+                    .small()
+                    .accessibility_label(self.tr("settings.assistant.settingsButton"))
+                    .tooltip(self.tr("settings.assistant.settingsButton"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_assistant_settings_sheet(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("assistant-top-new-chat")
+                    .icon(IconName::Plus)
+                    .label(self.tr("settings.assistant.newChat"))
+                    .outline()
+                    .small()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.assistant_new_chat(window, cx);
+                    })),
+            )
+            .into_any_element();
 
         let right_pane = v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .min_h_0()
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .h_12()
-                    .px_5()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                Button::new("assistant-toggle-sidebar")
-                                    .icon(if sidebar_open {
-                                        IconName::PanelLeftClose
-                                    } else {
-                                        IconName::PanelLeftOpen
-                                    })
-                                    .ghost()
-                                    .small()
-                                    .tooltip(self.tr(if sidebar_open {
-                                        "settings.assistant.collapseSidebar"
-                                    } else {
-                                        "settings.assistant.expandSidebar"
-                                    }))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.assistant_toggle_sidebar(cx);
-                                    })),
-                            )
-                            .child(title_widget),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div().w(rems(14.)).child(
-                                    Select::new(&self.assistant.model_select)
-                                        .id("assistant-quick-model-select")
-                                        .placeholder(self.tr(
-                                            if self.assistant.model_health
-                                                == ModelSelectionHealth::EmptyPool
-                                            {
-                                                "settings.models.picker.emptyPool"
-                                            } else {
-                                                "settings.assistant.modelUnset"
-                                            },
-                                        ))
-                                        .accessibility_label(
-                                            self.tr("settings.assistant.modelLabel"),
-                                        )
-                                        .small()
-                                        .cleanable(true)
-                                        .w_full()
-                                        .disabled(
-                                            self.assistant.model_health
-                                                == ModelSelectionHealth::EmptyPool,
-                                        ),
-                                ),
-                            )
-                            .child(
-                                Button::new("assistant-open-settings")
-                                    .icon(IconName::Settings)
-                                    .ghost()
-                                    .small()
-                                    .accessibility_label(
-                                        self.tr("settings.assistant.settingsButton"),
-                                    )
-                                    .tooltip(self.tr("settings.assistant.settingsButton"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_assistant_settings_sheet(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("assistant-top-new-chat")
-                                    .icon(IconName::Plus)
-                                    .label(self.tr("settings.assistant.newChat"))
-                                    .outline()
-                                    .small()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.assistant_new_chat(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
+            .child(chrome::render_page_header_with(
+                Some(sidebar_toggle),
+                title_widget,
+                None,
+                None,
+                Some(header_trailing),
+                true,
+                cx,
+            ))
             .when(!model_ready, |this| {
                 let (banner_icon, banner_color, banner_text) = match self.assistant.model_health {
                     ModelSelectionHealth::Unavailable => (

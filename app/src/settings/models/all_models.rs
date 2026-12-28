@@ -17,6 +17,7 @@ use gpui_kit::{
 };
 use hare_core::core::model::{ModelEntryConfig, ProviderConfig};
 
+use super::super::chrome;
 use super::super::shell::SettingsShell;
 use super::render::{MODEL_KIND_FILTERS, ModelRowLabels};
 use super::{ModelKindFilter, find_plan_for_provider};
@@ -56,47 +57,40 @@ impl SettingsShell {
             &[("count", &enabled_models.to_string())],
         );
 
-        let header = v_flex()
-            .flex_shrink_0()
-            .px_6()
-            .pt_5()
-            .pb_4()
-            .gap_1()
-            .border_b_1()
-            .border_color(border)
+        let title_content = h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_baseline()
+            .gap_2p5()
             .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_baseline()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono)
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(summary_text),
-                            ),
-                    )
-                    .when_some(self.render_models_save_indicator(cx), |this, indicator| {
-                        this.child(indicator)
-                    }),
+                div()
+                    .text_lg()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .child(title),
             )
-            .child(div().text_xs().text_color(muted).child(subtitle));
+            .child(
+                div()
+                    .font_family(mono)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(summary_text),
+            )
+            .into_any_element();
+        let subtitle_el = div()
+            .text_xs()
+            .text_color(muted)
+            .child(subtitle)
+            .into_any_element();
+        let header = chrome::render_page_header_with(
+            None,
+            title_content,
+            Some(subtitle_el),
+            self.render_models_save_indicator(cx),
+            None,
+            true,
+            cx,
+        );
 
         let selected_kind_ix = MODEL_KIND_FILTERS
             .iter()

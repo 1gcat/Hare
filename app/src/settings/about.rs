@@ -25,6 +25,7 @@ use hare_core::updater::{
 };
 use hare_plugin_api::host::OpenTarget;
 
+use super::chrome;
 use super::shell::{
     FlushTarget, SettingsShell, SettingsSubView, SettingsToastTag, SubViewEscapeEffect,
     SubViewGuardState,
@@ -291,11 +292,13 @@ impl SettingsShell {
             );
         }
 
-        v_flex()
+        let header =
+            chrome::render_page_header(self.tr("settings.sidebar.about").into(), None, None, cx);
+        let body = v_flex()
             .w_full()
-            .max_w(rems(52.))
+            .max_w(rems(50.))
             .px_6()
-            .pt_6()
+            .pt_5()
             .pb_6()
             .gap_5()
             .child(
@@ -366,7 +369,12 @@ impl SettingsShell {
                     .text_xs()
                     .text_color(muted)
                     .child(self.tr("settings.aboutPage.copyright")),
-            )
+            );
+
+        v_flex()
+            .w_full()
+            .child(header)
+            .child(body)
             .into_any_element()
     }
 

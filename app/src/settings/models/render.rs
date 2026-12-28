@@ -700,136 +700,131 @@ impl SettingsShell {
         let menu_provider_id = provider_id.clone();
         let menu_enabled = provider.enabled;
 
+        let title_content = h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_lg()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .child(provider.name.clone()),
+            )
+            .when_some(plan_badge, |this, badge| {
+                this.child(Tag::secondary().outline().xsmall().child(badge))
+            })
+            .child(Tag::secondary().outline().xsmall().child(protocol_label))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(muted)
+                    .child(provider.id.clone()),
+            )
+            .into_any_element();
+
+        let trailing = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .child(
+                h_flex()
+                    .id("models-provider-status-group")
+                    .aria_label(status_label.clone())
+                    .items_center()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(radius)
+                    .bg(secondary.opacity(0.6))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(if provider.enabled {
+                                cx.theme().foreground
+                            } else {
+                                muted
+                            })
+                            .child(status_label),
+                    )
+                    .child(
+                        Switch::new(format!("model-provider-switch-{provider_id}"))
+                            .checked(provider.enabled)
+                            .small()
+                            .accessibility_label(toggle_label)
+                            .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                                this.models_toggle_provider(&toggle_id, *checked, window, cx);
+                            })),
+                    )
+                    .test_support(),
+            )
+            .child(
+                Button::new(format!("model-provider-more-{provider_id}"))
+                    .icon(IconName::Ellipsis)
+                    .ghost()
+                    .small()
+                    .accessibility_label(more_label.clone())
+                    .tooltip(more_label)
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        build_provider_menu(
+                            menu,
+                            menu_view.clone(),
+                            menu_provider_id.clone(),
+                            menu_enabled,
+                            reset_url.clone(),
+                            menu_labels.clone(),
+                            false,
+                        )
+                    }),
+            )
+            .into_any_element();
+
         let header = v_flex()
             .id("models-provider-header")
             .flex_shrink_0()
-            .px_6()
-            .pt_5()
-            .pb_4()
-            .gap_2p5()
+            .w_full()
             .border_b_1()
             .border_color(border)
             .child(
-                h_flex()
+                div()
                     .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_base()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child(provider.name.clone()),
-                            )
-                            .when_some(plan_badge, |this, badge| {
-                                this.child(Tag::secondary().outline().xsmall().child(badge))
-                            })
-                            .child(Tag::secondary().outline().xsmall().child(protocol_label))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(provider.id.clone()),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_2()
-                            .when_some(self.render_models_save_indicator(cx), |this, indicator| {
-                                this.child(indicator)
-                            })
-                            .child(
-                                h_flex()
-                                    .id("models-provider-status-group")
-                                    .aria_label(status_label.clone())
-                                    .items_center()
-                                    .gap_2()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(radius)
-                                    .bg(secondary.opacity(0.6))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(if provider.enabled {
-                                                cx.theme().foreground
-                                            } else {
-                                                muted
-                                            })
-                                            .child(status_label),
-                                    )
-                                    .child(
-                                        Switch::new(format!("model-provider-switch-{provider_id}"))
-                                            .checked(provider.enabled)
-                                            .small()
-                                            .accessibility_label(toggle_label)
-                                            .on_change(cx.listener(
-                                                move |this, checked: &bool, window, cx| {
-                                                    this.models_toggle_provider(
-                                                        &toggle_id, *checked, window, cx,
-                                                    );
-                                                },
-                                            )),
-                                    )
-                                    .test_support(),
-                            )
-                            .child(
-                                Button::new(format!("model-provider-more-{provider_id}"))
-                                    .icon(IconName::Ellipsis)
-                                    .ghost()
-                                    .small()
-                                    .accessibility_label(more_label.clone())
-                                    .tooltip(more_label)
-                                    .dropdown_menu_with_anchor(
-                                        Anchor::TopRight,
-                                        move |menu, _, _| {
-                                            build_provider_menu(
-                                                menu,
-                                                menu_view.clone(),
-                                                menu_provider_id.clone(),
-                                                menu_enabled,
-                                                reset_url.clone(),
-                                                menu_labels.clone(),
-                                                false,
-                                            )
-                                        },
-                                    ),
-                            ),
-                    ),
+                    .when(provider.enabled, |this| this.pb_1p5())
+                    .child(chrome::render_page_header_with(
+                        None,
+                        title_content,
+                        None,
+                        self.render_models_save_indicator(cx),
+                        Some(trailing),
+                        false,
+                        cx,
+                    )),
             )
             .when(!provider.enabled, |this| {
                 let disabled_banner: SharedString =
                     self.tr("settings.models.detail.disabledBanner").into();
                 this.child(
-                    h_flex()
-                        .id("models-provider-disabled-banner")
-                        .aria_label(disabled_banner.clone())
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .rounded(radius)
-                        .bg(secondary)
-                        .text_color(muted)
-                        .child(Icon::new(IconName::Info).small().flex_shrink_0())
-                        .child(div().flex_1().min_w_0().text_xs().child(disabled_banner))
-                        .test_support(),
+                    div().px_6().pb_3p5().child(
+                        h_flex()
+                            .id("models-provider-disabled-banner")
+                            .aria_label(disabled_banner.clone())
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded(radius)
+                            .bg(secondary)
+                            .text_color(muted)
+                            .child(Icon::new(IconName::Info).small().flex_shrink_0())
+                            .child(div().flex_1().min_w_0().text_xs().child(disabled_banner))
+                            .test_support(),
+                    ),
                 )
             })
             .test_support();
