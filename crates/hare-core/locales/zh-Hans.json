@@ -516,7 +516,6 @@
         }
       }
     },
-    "filterPlaceholder": "筛选设置…",
     "unsavedIndicator": "有未保存的更改",
     "themeShort": {
       "system": "系统",
@@ -590,7 +589,21 @@
     "saved": "已保存",
     "invalidInputBar": "存在无效输入，修改尚未保存",
     "restoreLastValid": "恢复上次有效值",
-    "searchPlaceholder": "搜索设置项",
+    "searchPlaceholder": "搜索设置…",
+    "globalSearch": {
+      "title": "搜索结果",
+      "resultCount": "{count} 项结果",
+      "emptyTitle": "未找到匹配项",
+      "emptyDesc": "没有找到与「{query}」相关的设置或插件。",
+      "clear": "清空搜索",
+      "askAi": "交给「问 AI」处理",
+      "staticModelsDesc": "管理模型提供商、API 密钥与可用模型",
+      "staticPluginsDesc": "管理内置与第三方插件、权限与触发规则",
+      "staticAssistantDesc": "向 AI 助手询问设置用法与排查问题",
+      "staticDebugDesc": "查看检索管道诊断与内部状态",
+      "staticAboutDesc": "版本信息、软件更新与运行日志"
+    },
+    "fieldHiddenByCondition": "「{field}」当前受条件隐藏，已为你定位到控制项",
     "searchNoResults": "没有匹配的设置项",
     "discard": "丢弃修改",
     "loading": "加载中…",
@@ -615,8 +628,6 @@
     "actionExecutor": "执行器",
     "noComponents": "无可用组件",
     "noConfigurableFields": "该组件暂无可配置的设置项",
-    "fieldFilterBanner": "已定位设置项：{field}",
-    "showAllFields": "显示全部设置项",
     "selectComponent": "从左侧选择一个组件查看配置",
     "core": "核心",
     "saveSuccess": "配置已保存",

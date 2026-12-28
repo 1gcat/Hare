@@ -150,16 +150,18 @@ impl SettingsShell {
         let radius_lg = cx.theme().radius_lg;
         let mono = cx.theme().mono_font_family.clone();
 
-        let detail = if selected_in_group {
-            self.render_component_page_with_chrome(window, cx, false)
+        let detail_children = if selected_in_group {
+            self.render_component_scroll_children(window, cx, false)
         } else {
-            v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .child(div().text_sm().text_color(muted).child(empty_text))
-                .into_any_element()
+            vec![
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .child(div().text_sm().text_color(muted).child(empty_text))
+                    .into_any_element(),
+            ]
         };
 
         let inner_radius_lg = border_inner_radius(radius_lg);
@@ -366,8 +368,11 @@ impl SettingsShell {
                             .min_w_0()
                             .min_h_0()
                             .h_full()
-                            .overflow_y_scrollbar()
-                            .child(detail),
+                            .id("pipeline-detail-scroll")
+                            .overflow_y_scroll()
+                            .track_scroll(&self.form.scroll_handle)
+                            .vertical_scrollbar(&self.form.scroll_handle)
+                            .children(detail_children),
                     ),
             )
             .into_any_element()
@@ -379,25 +384,6 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_component_page_with_chrome(window, cx, true)
-    }
-
-    /// 组件设置页；`with_chrome` 为 false 时用于管道详情，不渲染页签与启用开关；
-    /// `ComponentType::Core` 组件的启用状态不被后端消费，同样不渲染启用开关。
-    pub(super) fn render_component_page_with_chrome(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        with_chrome: bool,
-    ) -> AnyElement {
-        let Some(schema) = self.component_schema() else {
-            return div()
-                .p_6()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(self.tr("settings.selectComponent"))
-                .into_any_element();
-        };
         let Some(component) = self.component_info().cloned() else {
             return div()
                 .p_6()
@@ -406,7 +392,47 @@ impl SettingsShell {
                 .child(self.tr("settings.selectComponent"))
                 .into_any_element();
         };
+        if self.component_schema().is_none() {
+            return div()
+                .p_6()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(self.tr("settings.selectComponent"))
+                .into_any_element();
+        }
+        let (plugin_back_bar, header) = self.render_component_page_header(cx, true);
+        let scroll_children = self.render_component_scroll_children(window, cx, true);
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .when_some(plugin_back_bar, |this, bar| this.child(bar))
+            .child(header)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .id(format!(
+                        "settings-component-scroll-{}",
+                        component.component_id
+                    ))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.form.scroll_handle)
+                    .vertical_scrollbar(&self.form.scroll_handle)
+                    .children(scroll_children),
+            )
+            .into_any_element()
+    }
 
+    /// 渲染组件设置页顶部栏（可选插件多页签返回条 + 标题/页签栏）。
+    fn render_component_page_header(
+        &mut self,
+        cx: &mut Context<Self>,
+        with_chrome: bool,
+    ) -> (Option<AnyElement>, AnyElement) {
+        let Some(component) = self.component_info().cloned() else {
+            return (None, div().into_any_element());
+        };
         let in_plugin_scope = with_chrome && self.category() == Category::Plugins;
         let plugin_scope = in_plugin_scope
             .then(|| self.plugin_component_scope().cloned())
@@ -419,11 +445,9 @@ impl SettingsShell {
             self.category_components(self.category())
         };
         let title = self.tr(&component.component_name);
-        let description = self.tr(&component.component_description);
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let mono = cx.theme().mono_font_family.clone();
-        let show_enable_toggle = with_chrome && component.component_type != ComponentType::Core;
 
         let save_indicator = chrome::render_save_indicator(
             self.form.save_state,
@@ -548,7 +572,7 @@ impl SettingsShell {
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(div().text_lg().font_semibold().child(title.clone()))
+                .child(div().text_lg().font_semibold().child(title))
                 .when_some(save_indicator, |this, indicator| this.child(indicator))
                 .into_any_element()
         } else {
@@ -560,12 +584,83 @@ impl SettingsShell {
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(div().text_lg().font_semibold().child(title.clone()))
+                .child(div().text_lg().font_semibold().child(title))
                 .when_some(save_indicator, |this, indicator| this.child(indicator))
                 .into_any_element()
         };
+        (plugin_back_bar, header)
+    }
 
-        let enable_bar = show_enable_toggle.then(|| {
+    /// 渲染组件设置页滚动容器的扁平直属子元素列表。
+    ///
+    /// 将分组小标与各个顶层字段行平铺为 `track_scroll(&self.form.scroll_handle)` 的直接子项，
+    /// 使 `ScrollHandle::scroll_to_item` 可在单帧内精确定位任意高亮字段。
+    pub(super) fn render_component_scroll_children(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        with_chrome: bool,
+    ) -> Vec<AnyElement> {
+        let (fields, has_configurable_fields) = {
+            let Some(schema) = self.component_schema() else {
+                return vec![
+                    div()
+                        .p_6()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(self.tr("settings.selectComponent"))
+                        .into_any_element(),
+                ];
+            };
+            let fields: Vec<OwnedField> =
+                schema::object_fields(&schema.contribution.properties, &schema.contribution.ui)
+                    .into_iter()
+                    .map(|field| OwnedField {
+                        key: field.key.to_string(),
+                        schema: field.schema.clone(),
+                        ui: field.ui.clone(),
+                    })
+                    .collect();
+            (fields, !schema.contribution.properties.is_empty())
+        };
+        let Some(component) = self.component_info().cloned() else {
+            return vec![
+                div()
+                    .p_6()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.tr("settings.selectComponent"))
+                    .into_any_element(),
+            ];
+        };
+
+        let title = self.tr(&component.component_name);
+        let description = self.tr(&component.component_description);
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let show_enable_toggle = with_chrome && component.component_type != ComponentType::Core;
+        let wrap_row = |el: AnyElement, top_pad: bool| -> AnyElement {
+            div()
+                .w_full()
+                .max_w(rems(52.))
+                .flex_shrink_0()
+                .when(with_chrome, |this| this.px_6())
+                .when(!with_chrome, |this| this.px_5())
+                .when(top_pad, |this| {
+                    this.when(with_chrome, |this| this.pt_4())
+                        .when(!with_chrome, |this| this.pt_5())
+                })
+                .child(el)
+                .into_any_element()
+        };
+
+        let mut children: Vec<AnyElement> = Vec::new();
+        if !with_chrome {
+            let (_, header) = self.render_component_page_header(cx, false);
+            children.push(wrap_row(header, true));
+        }
+
+        if show_enable_toggle {
             let enable_label = self
                 .tr("settings.enableComponent")
                 .replace("{name}", &title);
@@ -585,7 +680,7 @@ impl SettingsShell {
             } else {
                 self.tr("settings.enableComponentHint")
             };
-            h_flex()
+            let bar = h_flex()
                 .w_full()
                 .px_4()
                 .py_3()
@@ -623,11 +718,92 @@ impl SettingsShell {
                         }
                     })),
                 )
-        });
+                .into_any_element();
+            children.push(wrap_row(
+                div().w_full().pb_3().child(bar).into_any_element(),
+                children.is_empty(),
+            ));
+        } else if !description.is_empty() {
+            let desc_el = div()
+                .w_full()
+                .when(!with_chrome, |this| this.pt_3())
+                .pb_3()
+                .text_sm()
+                .text_color(muted)
+                .child(description)
+                .into_any_element();
+            children.push(wrap_row(desc_el, children.is_empty()));
+        }
 
-        let has_configurable_fields = !schema.contribution.properties.is_empty();
-        let reset_footer = has_configurable_fields.then(|| {
-            h_flex()
+        let mut groups: Vec<(String, Vec<OwnedField>)> = Vec::new();
+        for field in fields {
+            if !self.field_visible(&field.ui, &[]) {
+                continue;
+            }
+            let group = field.ui.group.clone().unwrap_or_default();
+            if let Some((_, items)) = groups.iter_mut().find(|(name, _)| *name == group) {
+                items.push(field);
+            } else {
+                groups.push((group, vec![field]));
+            }
+        }
+
+        let reveal_top_key = self
+            .form
+            .revealed_field
+            .as_deref()
+            .map(|target| target.split('.').next().unwrap_or(target).to_string());
+        let mut reveal_scroll_index: Option<usize> = None;
+
+        if groups.is_empty() {
+            let empty_el = div()
+                .py_6()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(self.tr("settings.noConfigurableFields"))
+                .into_any_element();
+            children.push(wrap_row(empty_el, children.is_empty()));
+        } else {
+            for (group_index, (group, group_fields)) in groups.into_iter().enumerate() {
+                if !group.is_empty() {
+                    let group_label = self.tr(&group);
+                    let header_el = div()
+                        .w_full()
+                        .when(group_index == 0, |this| this.pt_2())
+                        .when(group_index > 0, |this| this.pt_6())
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(border)
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(muted)
+                        .child(group_label)
+                        .into_any_element();
+                    children.push(wrap_row(header_el, children.is_empty()));
+                }
+                let total = group_fields.len();
+                for (index, field) in group_fields.into_iter().enumerate() {
+                    let path = vec![Segment::Key(field.key.clone())];
+                    let draw_divider = index + 1 < total;
+                    let is_top = children.is_empty();
+                    if reveal_top_key.as_deref() == Some(field.key.as_str()) {
+                        reveal_scroll_index = Some(children.len());
+                    }
+                    let row = self.render_field(&field, &path, &[], true, draw_divider, window, cx);
+                    children.push(wrap_row(row, is_top));
+                }
+            }
+        }
+
+        if self.form.pending_reveal_scroll {
+            if let Some(ix) = reveal_scroll_index {
+                self.form.scroll_handle.scroll_to_item(ix);
+            }
+            self.form.pending_reveal_scroll = false;
+        }
+
+        if has_configurable_fields {
+            let footer = h_flex()
                 .w_full()
                 .mt_4()
                 .pt_4()
@@ -664,176 +840,14 @@ impl SettingsShell {
                             this.confirm_reset_component(window, cx)
                         })),
                 )
-        });
-
-        let field_filter_bar = self.field_filter().map(|filter| {
-            let label = self
-                .component_schema()
-                .and_then(|schema| {
-                    let top = filter.split('.').next().unwrap_or(filter);
-                    schema
-                        .contribution
-                        .ui
-                        .iter()
-                        .find(|entry| {
-                            let key = entry.pointer.rsplit('/').next().unwrap_or(&entry.pointer);
-                            key == filter || key == top
-                        })
-                        .map(|entry| self.tr(&entry.label))
-                })
-                .filter(|text| !text.is_empty())
-                .unwrap_or_else(|| filter.to_string());
-            let banner_text = self
-                .tr("settings.fieldFilterBanner")
-                .replace("{field}", &label);
-            h_flex()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(cx.theme().radius)
-                .border_1()
-                .border_color(border)
-                .bg(cx.theme().secondary)
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(div().text_xs().text_color(muted).child(banner_text))
-                .child(
-                    Button::new("settings-clear-field-filter")
-                        .label(self.tr("settings.showAllFields"))
-                        .outline()
-                        .xsmall()
-                        .on_click(cx.listener(|this, _, _, cx| this.clear_field_filter(cx))),
-                )
-        });
-
-        if with_chrome {
-            return v_flex()
-                .size_full()
-                .min_h_0()
-                .when_some(plugin_back_bar, |this, bar| this.child(bar))
-                .child(header)
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .id(format!(
-                            "settings-component-scroll-{}",
-                            component.component_id
-                        ))
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .max_w(rems(52.))
-                                .flex_shrink_0()
-                                .px_6()
-                                .pt_4()
-                                .pb_6()
-                                .gap_3()
-                                .when_some(enable_bar, |this, bar| this.child(bar))
-                                .when(!show_enable_toggle && !description.is_empty(), |this| {
-                                    this.child(div().text_sm().text_color(muted).child(description))
-                                })
-                                .when_some(field_filter_bar, |this, bar| this.child(bar))
-                                .child(self.render_form(window, cx))
-                                .when_some(reset_footer, |this, footer| this.child(footer)),
-                        ),
-                )
                 .into_any_element();
+            children.push(wrap_row(footer, false));
         }
 
-        v_flex()
-            .w_full()
-            .max_w(rems(52.))
-            .flex_shrink_0()
-            .px_5()
-            .pt_5()
-            .pb_6()
-            .gap_3()
-            .child(header)
-            .when_some(enable_bar, |this, bar| this.child(bar))
-            .when(!show_enable_toggle && !description.is_empty(), |this| {
-                this.child(div().text_sm().text_color(muted).child(description))
-            })
-            .when_some(field_filter_bar, |this, bar| this.child(bar))
-            .child(self.render_form(window, cx))
-            .when_some(reset_footer, |this, footer| this.child(footer))
-            .into_any_element()
-    }
-
-    /// schema 表单主体：无卡片套娃，采用分组小标 + 水平细线清单。
-    fn render_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(schema) = self.component_schema() else {
-            return div().into_any_element();
-        };
-        let fields: Vec<OwnedField> =
-            schema::object_fields(&schema.contribution.properties, &schema.contribution.ui)
-                .into_iter()
-                .map(|field| OwnedField {
-                    key: field.key.to_string(),
-                    schema: field.schema.clone(),
-                    ui: field.ui.clone(),
-                })
-                .collect();
-
-        let mut groups: Vec<(String, Vec<OwnedField>)> = Vec::new();
-        for field in fields {
-            if !self.field_visible(&field.ui, &[]) {
-                continue;
-            }
-            let group = field.ui.group.clone().unwrap_or_default();
-            if let Some((_, items)) = groups.iter_mut().find(|(name, _)| *name == group) {
-                items.push(field);
-            } else {
-                groups.push((group, vec![field]));
-            }
+        if let Some(last) = children.pop() {
+            children.push(div().w_full().pb_6().child(last).into_any_element());
         }
-
-        if groups.is_empty() {
-            let empty_key = if !self.filter_query().trim().is_empty() {
-                "settings.searchNoResults"
-            } else {
-                "settings.noConfigurableFields"
-            };
-            return div()
-                .py_6()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(self.tr(empty_key))
-                .into_any_element();
-        }
-
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-        let mut form = v_flex().w_full();
-        for (group_index, (group, fields)) in groups.into_iter().enumerate() {
-            let group_label = (!group.is_empty()).then(|| self.tr(&group));
-            let rendered = self.render_object_fields(fields, &[], window, cx);
-            if let Some(group_label) = group_label {
-                form = form.child(
-                    v_flex()
-                        .w_full()
-                        .when(group_index == 0, |this| this.pt_2())
-                        .when(group_index > 0, |this| this.pt_6())
-                        .child(
-                            div()
-                                .pb_2()
-                                .border_b_1()
-                                .border_color(border)
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(muted)
-                                .child(group_label),
-                        )
-                        .child(rendered),
-                );
-            } else {
-                form = form.child(rendered);
-            }
-        }
-        form.into_any_element()
+        children
     }
 
     /// 渲染一个对象作用域的字段列表。
@@ -1178,6 +1192,14 @@ impl SettingsShell {
 
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let reveal_bg = primary.opacity(0.10);
+        let radius = cx.theme().radius;
+        let is_revealed = scope.is_empty()
+            && self.form.revealed_field.as_deref().is_some_and(|target| {
+                let top = target.split('.').next().unwrap_or(target);
+                top == field.key
+            });
         let inline_hint = self
             .field_validation_error(path)
             .map(|key| (self.tr(key), cx.theme().danger))
@@ -1213,25 +1235,47 @@ impl SettingsShell {
                 .when_some(control, |this, control| {
                     this.child(div().flex_shrink_0().child(control))
                 });
-            return v_flex()
+            let inner = v_flex()
                 .w_full()
                 .py_3()
+                .pl_2()
+                .pr_2()
                 .gap_1p5()
-                .when(draw_divider, |this| this.border_b_1().border_color(border))
+                .border_l_2()
+                .border_color(if is_revealed {
+                    primary
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .when(is_revealed, |this| this.bg(reveal_bg).rounded(radius))
                 .child(row)
                 .when_some(model_status_row, |this, status| this.child(status))
                 .when_some(inline_hint, |this, (text, color)| {
                     this.child(render_inline_field_hint(text, color))
+                });
+            return div()
+                .w_full()
+                .when(draw_divider && !is_revealed, |this| {
+                    this.border_b_1().border_color(border)
                 })
+                .child(inner)
                 .into_any_element();
         }
 
         let mut body = v_flex()
             .w_full()
             .gap_2()
-            .when(show_label, |this| this.py_3p5())
+            .when(show_label, |this| this.py_3p5().pl_2().pr_2())
             .when(!show_label, |this| this.py_0p5())
-            .when(draw_divider, |this| this.border_b_1().border_color(border));
+            .when(scope.is_empty(), |this| {
+                this.border_l_2()
+                    .border_color(if is_revealed {
+                        primary
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .when(is_revealed, |this| this.bg(reveal_bg).rounded(radius))
+            });
         if show_label {
             body = body.child(
                 v_flex()
@@ -1263,7 +1307,14 @@ impl SettingsShell {
         if show_label && let Some(note) = note {
             body = body.child(div().text_xs().text_color(muted).child(note));
         }
-        body.into_any_element()
+        div()
+            .w_full()
+            .when(
+                draw_divider && (!scope.is_empty() || !is_revealed),
+                |this| this.border_b_1().border_color(border),
+            )
+            .child(body)
+            .into_any_element()
     }
 
     /// 渲染字段动作按钮（内容自适应宽度，使用内置加载态指示器）。

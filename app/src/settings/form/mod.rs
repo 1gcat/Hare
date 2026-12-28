@@ -17,8 +17,8 @@ use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectItem, Select
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, Hsla, Image, IntoElement, KeyDownEvent,
-    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
-    div,
+    ParentElement as _, PathPromptOptions, Render, ScrollHandle, SharedString, Styled as _,
+    Subscription, Window, div,
 };
 use hare_core::core::config::WINDOW_BEHAVIOR_CONFIG_ID;
 use hare_core::core::config::models::{ComponentInfo, ComponentSchema};
@@ -509,6 +509,23 @@ impl FormPersistQueue {
     }
 }
 
+/// 字段定位跳转目标解析结果（仅限 `settings` 模块内部使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RevealTarget {
+    /// 目标字段当前可见，直接定位并高亮该字段。
+    Direct {
+        /// 目标字段键（顶层键或 `父key.子key`）。
+        field_key: String,
+    },
+    /// 目标字段当前受 `visible_when` 条件隐藏，改为定位到控制字段并提示原因。
+    Controller {
+        /// 控制可见性的同级字段键。
+        field_key: String,
+        /// 被隐藏的目标字段标签（原始 i18n key 或显示文本）。
+        hidden_label: String,
+    },
+}
+
 /// 通用 Schema 表单编辑器状态与搜索管道主从外壳状态（仅限 `settings` 模块使用）。
 pub(in crate::settings) struct ComponentForm {
     /// 内核状态引用（供加载配置、动作执行、即时保存落盘与弃稿重载使用）。
@@ -525,8 +542,14 @@ pub(in crate::settings) struct ComponentForm {
     pub(in crate::settings) draft: Value,
     /// 最近一次已保存或加载的配置快照 JSON。
     pub(in crate::settings) saved: Value,
-    /// 字段 key 精确过滤（来自 AI 助手引用跳转）。
-    pub(in crate::settings) field_filter: Option<String>,
+    /// 当前通过全局搜索或 AI 引用跳转定位高亮的字段键（顶层键或 `父key.子key`）。
+    pub(in crate::settings) revealed_field: Option<String>,
+    /// 字段定位高光自动消隐定时器修订号（防止旧定时器误清除新一轮高亮）。
+    pub(in crate::settings) reveal_revision: u64,
+    /// 是否需要在下次渲染时将 `revealed_field` 滚入视口。
+    pub(super) pending_reveal_scroll: bool,
+    /// 表单滚动容器句柄（用于定位滚动到目标字段）。
+    pub(in crate::settings) scroll_handle: ScrollHandle,
     /// 从插件管理页进入原生 schema 设置时的所属插件上下文。
     pub(in crate::settings) plugin_component_scope: Option<PluginComponentScope>,
     /// 字段文本输入框缓存（按字段路径键索引）。
@@ -627,7 +650,10 @@ impl ComponentForm {
             schema: None,
             draft: json!({}),
             saved: json!({}),
-            field_filter: None,
+            revealed_field: None,
+            reveal_revision: 0,
+            pending_reveal_scroll: false,
+            scroll_handle: ScrollHandle::new(),
             plugin_component_scope: None,
             inputs: HashMap::new(),
             color_pickers: HashMap::new(),
@@ -776,6 +802,9 @@ impl ComponentForm {
         self.saved_fade_revision = self.saved_fade_revision.wrapping_add(1);
         self.last_edited_path = None;
         self.last_backend_error = None;
+        self.revealed_field = None;
+        self.reveal_revision = self.reveal_revision.wrapping_add(1);
+        self.pending_reveal_scroll = false;
     }
 
     /// 清空插件原生 schema 子页上下文与表单编辑态。
@@ -807,7 +836,6 @@ impl ComponentForm {
             .get_settings(&component_id)
             .unwrap_or_else(|| json!({}));
         self.saved = self.draft.clone();
-        self.field_filter = None;
         self.prepare_inputs(window, cx);
         cx.notify();
     }
@@ -1618,21 +1646,6 @@ impl SettingsShell {
 
     /// 字段是否应显示。
     pub(super) fn field_visible(&self, ui: &FieldUiMetadata, scope: &[Segment]) -> bool {
-        if scope.is_empty() {
-            let key = ui.pointer.rsplit('/').next().unwrap_or(&ui.pointer);
-            if let Some(filter) = &self.form.field_filter
-                && !matches_top_level_field_filter(key, filter)
-            {
-                return false;
-            }
-            if !self.filter_query.trim().is_empty() {
-                let label = self.tr(&ui.label);
-                let description = self.tr(&ui.description);
-                if !matches_field_filter(&self.filter_query, key, &label, &description) {
-                    return false;
-                }
-            }
-        }
         schema::is_visible(ui, &self.form.draft, scope)
     }
 
@@ -4895,13 +4908,59 @@ pub(super) fn path_id(path: &[Segment]) -> String {
     id
 }
 
-/// 判断顶层字段键是否匹配单字段定位过滤条件（支持 `父key.子key` 嵌套路径落位到其顶层父字段）。
+/// 解析字段定位跳转目标；若目标顶层字段受 `visible_when` 隐藏，则回溯至其可见控制字段。
 ///
-/// 参数：`top_key` - 当前表单顶层字段键；`filter` - 跳转传入的字段过滤键。
-/// 返回：完全相等或 `filter` 的首段等于 `top_key` 时返回 `true`。
-pub(in crate::settings) fn matches_top_level_field_filter(top_key: &str, filter: &str) -> bool {
-    let target_top = filter.split('.').next().unwrap_or(filter);
-    top_key == filter || top_key == target_top
+/// 参数：`schema` - 目标组件 schema；`draft` - 当前草稿 JSON；`field_key` - 顶层键或 `父key.子key`。
+/// 返回：字段存在且未永久隐藏时返回 `Some(RevealTarget)`，否则返回 `None`。
+pub(super) fn resolve_reveal_target_field(
+    schema: &ComponentSchema,
+    draft: &Value,
+    field_key: &str,
+) -> Option<RevealTarget> {
+    let top_key = field_key.split('.').next().unwrap_or(field_key);
+    let find_entry = |key: &str| {
+        if !schema.contribution.properties.contains_key(key) {
+            return None;
+        }
+        schema
+            .contribution
+            .ui
+            .iter()
+            .find(|entry| schema::key_from_pointer(&entry.pointer) == key)
+    };
+    let target_entry = find_entry(top_key)?;
+    if !target_entry.visible {
+        return None;
+    }
+    if schema::is_visible(target_entry, draft, &[]) {
+        return Some(RevealTarget::Direct {
+            field_key: field_key.to_string(),
+        });
+    }
+    let hidden_label = target_entry.label.clone();
+    let mut visited = HashSet::new();
+    visited.insert(top_key.to_string());
+    let mut current = target_entry;
+    while let Some(condition) = current.visible_when.as_ref() {
+        let controller_key = condition.field.as_str();
+        if !visited.insert(controller_key.to_string()) {
+            break;
+        }
+        let Some(controller_entry) = find_entry(controller_key) else {
+            break;
+        };
+        if !controller_entry.visible {
+            break;
+        }
+        if schema::is_visible(controller_entry, draft, &[]) {
+            return Some(RevealTarget::Controller {
+                field_key: controller_key.to_string(),
+                hidden_label,
+            });
+        }
+        current = controller_entry;
+    }
+    None
 }
 
 /// 搜索管道分组使用的组件类型键。
@@ -4965,17 +5024,6 @@ pub(super) fn text_kind(schema: &SchemaNode) -> TextKind {
         },
         _ => TextKind::Text,
     }
-}
-
-/// 字段过滤匹配：按字段 key、本地化标签、说明做大小写不敏感子串匹配。
-pub(super) fn matches_field_filter(query: &str, key: &str, label: &str, description: &str) -> bool {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return true;
-    }
-    key.to_lowercase().contains(&needle)
-        || label.to_lowercase().contains(&needle)
-        || description.to_lowercase().contains(&needle)
 }
 
 /// 判断字段控件是否适合左右水平对齐行（紧凑控件走左文右控，复杂/宽幅控件走上下堆叠）。
@@ -5066,10 +5114,9 @@ mod tests {
     use super::{
         Page, Segment, apply_color_edit, apply_numeric_edit, array_item_path_mode,
         build_select_items, font_source_key, has_pending_component_edits, is_inline_row_widget,
-        is_transient_effect_button_only, matches_field_filter, parse_action_feedback,
-        parse_color_edit, should_schedule_immediate_save, should_show_dirty_bar,
-        should_write_effect_field, sort_category_components, sync_window_position_in_buffers,
-        validate_can_save,
+        is_transient_effect_button_only, parse_action_feedback, parse_color_edit,
+        should_schedule_immediate_save, should_show_dirty_bar, should_write_effect_field,
+        sort_category_components, sync_window_position_in_buffers, validate_can_save,
     };
 
     /// 同组件多个字体字段未显式指定组件时应落到同一个来源键，避免重复枚举系统字体。
@@ -5091,30 +5138,6 @@ mod tests {
         assert_eq!(search_bar, result_item);
         assert_eq!(search_bar, explicit_same);
         assert_ne!(search_bar, other_component);
-    }
-
-    #[test]
-    fn matches_field_filter_matches_key_label_and_description_case_insensitively() {
-        assert!(matches_field_filter("", "theme", "主题", "选择浅色或深色"));
-        assert!(matches_field_filter(
-            "THEME",
-            "theme",
-            "主题",
-            "选择浅色或深色"
-        ));
-        assert!(matches_field_filter(
-            "外观",
-            "bg_primary",
-            "外观背景",
-            "窗口主色"
-        ));
-        assert!(matches_field_filter(
-            "windows",
-            "theme",
-            "主题",
-            "跟随 Windows 系统主题"
-        ));
-        assert!(!matches_field_filter("hotkey", "theme", "主题", "颜色"));
     }
 
     #[test]
@@ -5768,20 +5791,80 @@ mod tests {
     }
 
     #[test]
-    fn top_level_field_filter_matches_exact_and_nested_dot_paths() {
-        use super::matches_top_level_field_filter;
+    fn global_search_jump_to_hidden_visible_when_field_targets_controller() {
+        use super::{RevealTarget, resolve_reveal_target_field};
+        use hare_core::core::config::models::ComponentSchema;
+        use hare_plugin_api::config::{
+            ComponentType, FieldUiMetadata, SchemaNode, SettingsContribution, VisibleWhen,
+        };
+        use serde_json::json;
 
-        assert!(matches_top_level_field_filter("theme", "theme"));
-        assert!(matches_top_level_field_filter(
-            "models",
-            "models.chat_capabilities"
-        ));
-        assert!(matches_top_level_field_filter("rules", "rules.target"));
-        assert!(!matches_top_level_field_filter(
-            "theme",
-            "models.chat_capabilities"
-        ));
-        assert!(!matches_top_level_field_filter("model", "models.name"));
+        let mut contribution = SettingsContribution::empty();
+        contribution
+            .properties
+            .insert("mode".to_string(), SchemaNode::string());
+        contribution
+            .properties
+            .insert("field_b".to_string(), SchemaNode::string());
+        contribution.ui.push(FieldUiMetadata {
+            pointer: "/mode".to_string(),
+            label: "触发模式".to_string(),
+            description: String::new(),
+            note: None,
+            group: None,
+            order: 0,
+            visible: true,
+            read_only: false,
+            sensitive: false,
+            visible_when: None,
+            widget: None,
+            action: None,
+            detail_action: None,
+            drop: None,
+        });
+        contribution.ui.push(FieldUiMetadata {
+            pointer: "/field_b".to_string(),
+            label: "实时选项".to_string(),
+            description: String::new(),
+            note: None,
+            group: None,
+            order: 1,
+            visible: true,
+            read_only: false,
+            sensitive: false,
+            visible_when: Some(VisibleWhen {
+                field: "mode".to_string(),
+                value: json!("live"),
+            }),
+            widget: None,
+            action: None,
+            detail_action: None,
+            drop: None,
+        });
+        let schema = ComponentSchema {
+            component_id: "demo".to_string(),
+            component_name: "演示".to_string(),
+            component_description: String::new(),
+            component_type: ComponentType::Core,
+            contribution,
+        };
+
+        let hidden_draft = json!({ "mode": "on_enter", "field_b": "" });
+        assert_eq!(
+            resolve_reveal_target_field(&schema, &hidden_draft, "field_b"),
+            Some(RevealTarget::Controller {
+                field_key: "mode".to_string(),
+                hidden_label: "实时选项".to_string(),
+            })
+        );
+
+        let visible_draft = json!({ "mode": "live", "field_b": "" });
+        assert_eq!(
+            resolve_reveal_target_field(&schema, &visible_draft, "field_b"),
+            Some(RevealTarget::Direct {
+                field_key: "field_b".to_string(),
+            })
+        );
     }
 
     #[test]

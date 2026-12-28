@@ -12,6 +12,7 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{
     AnyInputState, Escape, Input, InputEvent, InputState, TextareaState,
 };
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -22,10 +23,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, ParentElement, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
+    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement, Pixels,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    Task, Window, div, rems,
 };
-use hare_core::core::agent::{AgentReference, HELP_AGENT_CONFIG_ID};
+use hare_core::core::agent::{AgentReference, HELP_AGENT_CONFIG_ID, ManualHit};
 use hare_core::core::config::appearance_settings::{
     APPEARANCE_CONFIG_ID, DEFAULT_THEME, THEME_OPTIONS,
 };
@@ -50,15 +52,22 @@ use super::about::AboutPage;
 use super::assistant::AssistantPage;
 use super::debug::DebugPage;
 use super::form::{
-    ComponentForm, PluginComponentScope, pipeline_type_key, sort_category_components,
-    sync_window_position_in_buffers, value_text,
+    ComponentForm, PluginComponentScope, RevealTarget, pipeline_type_key, pipeline_type_label_key,
+    resolve_reveal_target_field, sort_category_components, sync_window_position_in_buffers,
+    value_text,
 };
 use super::models::ModelsPage;
 use super::plugins::PluginsPage;
-use super::{CloseSettings, CloseSettingsWindow, SETTINGS_KEY_CONTEXT};
+use super::{CloseSettings, CloseSettingsWindow, FocusSettingsSearch, SETTINGS_KEY_CONTEXT};
 
 /// 「问 AI」提问框输入触发说明书直达检索的防抖延迟（毫秒）。
 const ASSISTANT_MANUAL_SEARCH_DEBOUNCE_MS: u64 = 80;
+/// 侧栏全局跨页搜索的防抖延迟（毫秒）。
+const GLOBAL_SEARCH_DEBOUNCE_MS: u64 = 80;
+/// 侧栏全局跨页搜索最大返回条数。
+const GLOBAL_SEARCH_LIMIT: usize = 50;
+/// 字段定位高光自动消隐延迟（毫秒）。
+const REVEAL_FIELD_HIGHLIGHT_MS: u64 = 1500;
 
 /// 侧栏「快捷键」分类使用的 Lucide 24×24 键盘图标 SVG（`gpui-kit-assets` 默认图标集未收录 `keyboard.svg`）。
 const KEYBOARD_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01" /><path d="M12 12h.01" /><path d="M14 8h.01" /><path d="M16 12h.01" /><path d="M18 8h.01" /><path d="M6 8h.01" /><path d="M7 16h10" /><path d="M8 12h.01" /><rect width="20" height="16" x="2" y="4" rx="2" /></svg>"#;
@@ -199,6 +208,74 @@ pub(super) enum Category {
     Debug,
 }
 
+/// 全局跨页搜索命中后的跳转目标（仅限 `settings` 模块内部使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GlobalSearchTarget {
+    /// 跳转到指定组件的特定字段并滚动高亮定位。
+    Field {
+        /// 目标组件 ID。
+        component_id: String,
+        /// 目标字段键（顶层键或 `父key.子key`）。
+        field_key: String,
+    },
+    /// 跳转到指定可配置组件（例如无字段的管道组件）。
+    Component(String),
+    /// 跳转到左侧一级静态分类页。
+    Category(Category),
+    /// 跳转到已安装插件的设置页。
+    Plugin(String),
+}
+
+/// 全局跨页搜索的单条展示结果（仅限 `settings` 模块内部使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GlobalSearchHit {
+    /// 主标题（字段标签、页面名、组件名或插件名）。
+    pub(super) title: String,
+    /// 次要说明文案（空串表示无说明）。
+    pub(super) description: String,
+    /// 层级面包屑路径（如 `外观 › 外观设置 › 配色` 或 `插件 › 翻译`）。
+    pub(super) breadcrumb: String,
+    /// 命中跳转目标。
+    pub(super) target: GlobalSearchTarget,
+    /// 相关性得分（越大越靠前）。
+    pub(super) score: u32,
+}
+
+/// 全局跨页搜索的静态顶层页面索引项（仅限 `settings::shell` 内部与单元测试使用）。
+#[derive(Debug, Clone)]
+pub(super) struct GlobalSearchStaticPage {
+    /// 目标分类。
+    pub(super) category: Category,
+    /// 页面显示标题（已按当前语言翻译）。
+    pub(super) title: String,
+    /// 页面简介（已按当前语言翻译）。
+    pub(super) description: String,
+}
+
+/// 全局跨页搜索的无字段组件索引项（仅限 `settings::shell` 内部与单元测试使用）。
+#[derive(Debug, Clone)]
+pub(super) struct GlobalSearchComponentItem {
+    /// 组件 ID。
+    pub(super) component_id: String,
+    /// 组件显示名（已按当前语言翻译）。
+    pub(super) name: String,
+    /// 组件说明（已按当前语言翻译）。
+    pub(super) description: String,
+    /// 层级面包屑。
+    pub(super) breadcrumb: String,
+}
+
+/// 全局跨页搜索的插件索引项（仅限 `settings::shell` 内部与单元测试使用）。
+#[derive(Debug, Clone)]
+pub(super) struct GlobalSearchPluginItem {
+    /// 插件 ID。
+    pub(super) plugin_id: String,
+    /// 插件显示名（已按当前语言翻译）。
+    pub(super) name: String,
+    /// 插件说明（已按当前语言翻译）。
+    pub(super) description: String,
+}
+
 /// 各个子域向外壳协调器上报的统一守卫状态快照（仅限 `settings` 模块内部使用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct SubViewGuardState {
@@ -332,7 +409,7 @@ pub(super) enum SettingsEscapeOutcome {
     DismissColorPicker,
     /// 正在行内重命名「问 AI」会话标题：取消重命名并恢复原标题。
     CancelAssistantRename,
-    /// 侧栏筛选框聚焦且有筛选词：先清空筛选词，不关闭设置窗。
+    /// 侧栏筛选框存在非空文本（无论是否聚焦）：清空搜索并返回当前页。
     ClearFilter,
     /// 插件日志抽屉处于打开态：先关闭日志抽屉。
     ClosePluginLogs,
@@ -436,10 +513,22 @@ pub struct SettingsShell {
     pub(super) category: Category,
     /// 当前右侧展示页面。
     pub(super) page: Page,
-    /// 侧栏实时筛选输入框。
+    /// 侧栏全局搜索输入框。
     filter_input: Entity<InputState>,
-    /// 侧栏实时筛选关键词。
+    /// 侧栏全局搜索关键词。
     pub(super) filter_query: String,
+    /// 全局跨页搜索当前结果列表。
+    global_search_hits: Vec<GlobalSearchHit>,
+    /// 全局跨页搜索键盘高亮下标。
+    global_search_selected: usize,
+    /// 全局跨页搜索单调递增修订号（用于丢弃过时防抖任务）。
+    global_search_revision: u64,
+    /// 全局跨页搜索是否处于 80ms 防抖等待中（避免首帧闪烁空态）。
+    global_search_pending: bool,
+    /// 全局跨页搜索防抖前台任务句柄（覆写或清空时自动取消前序定时器）。
+    global_search_task: Option<Task<()>>,
+    /// 全局跨页搜索结果列表滚动句柄（用于键盘上下导航滚动跟随）。
+    global_search_scroll: ScrollHandle,
     /// 当前缓存的主题模式（`system` / `light` / `dark`），避免 `render_theme_switcher` 每帧反序列化外观配置。
     cached_theme_mode: String,
     /// 侧栏主题快捷切换串行持久化队列（单在途 + 最新目标合并槽 + 单调序号）。
@@ -488,7 +577,7 @@ impl SettingsShell {
                 .placeholder(tr(&state, "settings.assistant.searchPlaceholder"))
         });
         let filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(&state, "settings.filterPlaceholder"))
+            InputState::new(window, cx).placeholder(tr(&state, "settings.searchPlaceholder"))
         });
         let assistant = AssistantPage::new(
             &state,
@@ -548,6 +637,12 @@ impl SettingsShell {
             },
             filter_input,
             filter_query: String::new(),
+            global_search_hits: Vec::new(),
+            global_search_selected: 0,
+            global_search_revision: 0,
+            global_search_pending: false,
+            global_search_task: None,
+            global_search_scroll: ScrollHandle::new(),
             cached_theme_mode,
             theme_save_queue: ThemeModeSaveQueue::default(),
             assistant_manual_search_task: None,
@@ -639,14 +734,51 @@ impl SettingsShell {
         let filter_subscription = cx.subscribe_in(
             &view.filter_input,
             window,
-            |this, input, event, _window, cx| {
-                if matches!(event, InputEvent::Change) {
+            |this, input, event, window, cx| match event {
+                InputEvent::Change => {
                     this.filter_query = input.read(cx).value().to_string();
-                    if !this.filter_query.trim().is_empty() {
-                        this.form.field_filter = None;
+                    this.global_search_revision = this.global_search_revision.wrapping_add(1);
+                    this.global_search_selected = 0;
+                    if this.filter_query.trim().is_empty() {
+                        this.global_search_task = None;
+                        this.global_search_pending = false;
+                        this.global_search_hits.clear();
+                        cx.notify();
+                        return;
                     }
+                    let query = this.filter_query.clone();
+                    let rev = this.global_search_revision;
+                    this.global_search_pending = true;
+                    this.global_search_task = Some(cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(GLOBAL_SEARCH_DEBOUNCE_MS))
+                            .await;
+                        let _ = this.update_in(cx, |this, _window, cx| {
+                            if this.global_search_revision != rev || this.filter_query != query {
+                                return;
+                            }
+                            this.recompute_global_search_hits();
+                            cx.notify();
+                        });
+                    }));
                     cx.notify();
                 }
+                InputEvent::PressEnter { .. } => {
+                    if this.filter_query.trim().is_empty() {
+                        return;
+                    }
+                    if this.global_search_pending {
+                        this.recompute_global_search_hits();
+                    }
+                    if let Some(hit) = this
+                        .global_search_hits
+                        .get(this.global_search_selected)
+                        .cloned()
+                    {
+                        this.jump_to_global_search_hit(hit, window, cx);
+                    }
+                }
+                _ => {}
             },
         );
         view.subscriptions.push(filter_subscription);
@@ -733,14 +865,9 @@ impl SettingsShell {
         self.category
     }
 
-    /// 侧栏筛选输入框。
+    /// 侧栏搜索输入框。
     pub(super) fn filter_input(&self) -> &Entity<InputState> {
         &self.filter_input
-    }
-
-    /// 当前侧栏筛选关键词。
-    pub(super) fn filter_query(&self) -> &str {
-        &self.filter_query
     }
 
     /// 向窗口右上角推送持久化错误通知气泡（不自动隐藏，按 `key` 去重并附带「复制详情」按钮）。
@@ -1064,12 +1191,287 @@ impl SettingsShell {
             || self.assistant.has_composing_input(window, cx)
     }
 
-    /// 按 `Esc` 清空侧栏筛选框并保持筛选框原有聚焦状态。
+    /// 响应 `FocusSettingsSearch` 动作（`Ctrl+K`/`Ctrl+F` 或 macOS `Cmd+K`/`Cmd+F`）：聚焦搜索框并全选已有文本。
+    pub(super) fn handle_focus_settings_search(
+        &mut self,
+        _: &FocusSettingsSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.form.is_hotkey_recording() || window.has_active_dialog(cx) {
+            return;
+        }
+        let has_text = !self.filter_query.is_empty();
+        self.filter_input.update(cx, |state, cx| {
+            state.focus(window, cx);
+            if has_text {
+                state.select_all(window, cx);
+            }
+        });
+    }
+
+    /// 处理全局搜索激活态下的方向键与回车导航，避免在未打开搜索时劫持输入光标移动。
+    fn handle_global_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.filter_query.trim().is_empty()
+            || self.form.is_hotkey_recording()
+            || self.has_active_overlay(window, cx)
+            || self.has_composing_input(window, cx)
+            || event.keystroke.modifiers.modified()
+        {
+            return;
+        }
+        let search_focused = self.filter_input.focus_handle(cx).is_focused(window);
+        let shell_focused = self.focus_handle.is_focused(window);
+        if !search_focused && !shell_focused {
+            return;
+        }
+        if self.global_search_hits.is_empty() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "down" => {
+                let last = self.global_search_hits.len().saturating_sub(1);
+                if self.global_search_selected < last {
+                    self.global_search_selected += 1;
+                }
+                self.global_search_scroll
+                    .scroll_to_item(self.global_search_selected);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "up" => {
+                self.global_search_selected = self.global_search_selected.saturating_sub(1);
+                self.global_search_scroll
+                    .scroll_to_item(self.global_search_selected);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" if shell_focused => {
+                if let Some(hit) = self
+                    .global_search_hits
+                    .get(self.global_search_selected)
+                    .cloned()
+                {
+                    self.jump_to_global_search_hit(hit, window, cx);
+                    cx.stop_propagation();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 按 `Esc` 清空侧栏全局搜索框与结果列表，返回当前页面。
     fn clear_filter_on_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_global_search(window, cx);
+    }
+
+    /// 清空全局搜索查询、防抖任务与结果缓存。
+    fn clear_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.global_search_revision = self.global_search_revision.wrapping_add(1);
+        self.global_search_task = None;
+        self.global_search_pending = false;
+        self.global_search_hits.clear();
+        self.global_search_selected = 0;
+        self.filter_query.clear();
         self.filter_input
             .update(cx, |state, cx| state.clean(window, cx));
-        self.filter_query.clear();
         cx.notify();
+    }
+
+    /// 若当前正处于全局搜索状态，立即重算结果以反映最新配置、插件或语言变化。
+    fn refresh_global_search_if_active(&mut self) {
+        if !self.filter_query.trim().is_empty() && !self.global_search_pending {
+            self.recompute_global_search_hits();
+        }
+    }
+
+    /// 基于后端 `SettingsManual`、静态页面、无字段组件与插件清单重算全局搜索结果。
+    fn recompute_global_search_hits(&mut self) {
+        let query = self.filter_query.clone();
+        self.global_search_pending = false;
+        if query.trim().is_empty() {
+            self.global_search_hits.clear();
+            self.global_search_selected = 0;
+            return;
+        }
+        let manual_hits = self
+            .state
+            .agent_service()
+            .search_manual(&query, GLOBAL_SEARCH_LIMIT);
+        let static_pages = vec![
+            GlobalSearchStaticPage {
+                category: Category::Models,
+                title: self.category_label(Category::Models),
+                description: self.tr("settings.globalSearch.staticModelsDesc"),
+            },
+            GlobalSearchStaticPage {
+                category: Category::Plugins,
+                title: self.category_label(Category::Plugins),
+                description: self.tr("settings.globalSearch.staticPluginsDesc"),
+            },
+            GlobalSearchStaticPage {
+                category: Category::Assistant,
+                title: self.category_label(Category::Assistant),
+                description: self.tr("settings.globalSearch.staticAssistantDesc"),
+            },
+            GlobalSearchStaticPage {
+                category: Category::Debug,
+                title: self.category_label(Category::Debug),
+                description: self.tr("settings.globalSearch.staticDebugDesc"),
+            },
+            GlobalSearchStaticPage {
+                category: Category::About,
+                title: self.category_label(Category::About),
+                description: self.tr("settings.globalSearch.staticAboutDesc"),
+            },
+        ];
+        let config = self.state.get_config_manager();
+        let plugins_raw = self
+            .state
+            .get_plugin_manager()
+            .list_plugins(config.as_ref(), self.state.get_session_dispatcher());
+        let plugins_category_label = self.category_label(Category::Plugins);
+        let component_breadcrumb = |component_id: &str, component_name: &str, group: &str| {
+            let category = self.category_for_component(component_id);
+            let category_label = self.category_label(category);
+            let mut parts = vec![category_label.clone()];
+            if category == Category::Pipeline
+                && let Some(info) = self
+                    .components
+                    .iter()
+                    .find(|item| item.component_id == component_id)
+                && let Some(group_key) = pipeline_type_label_key(&info.component_type)
+            {
+                parts.push(self.tr(group_key));
+            } else if category == Category::Plugins
+                && let Some(plugin) = plugins_raw.iter().find(|plugin| {
+                    plugin.plugin_id == component_id
+                        || plugin.component_ids.iter().any(|cid| cid == component_id)
+                })
+            {
+                let plugin_name = self.tr(&plugin.name);
+                if !plugin_name.is_empty() && plugin_name != category_label {
+                    parts.push(plugin_name);
+                }
+            }
+            if category != Category::Hotkeys
+                && !component_name.is_empty()
+                && parts.last().map(String::as_str) != Some(component_name)
+            {
+                parts.push(component_name.to_string());
+            }
+            if !group.is_empty() && parts.last().map(String::as_str) != Some(group) {
+                parts.push(group.to_string());
+            }
+            parts.join(" › ")
+        };
+        let zero_field_components: Vec<GlobalSearchComponentItem> = self
+            .components
+            .iter()
+            .filter(|component| {
+                !is_internal_core_component(&config, component)
+                    && component.component_type != ComponentType::Plugin
+                    && !matches!(
+                        component.component_id.as_str(),
+                        MODEL_CONFIG_ID | HELP_AGENT_CONFIG_ID | SMART_TRIGGER_CONFIG_ID
+                    )
+                    && config
+                        .get_component_schema(&component.component_id)
+                        .is_some_and(|schema| schema.contribution.properties.is_empty())
+            })
+            .map(|component| {
+                let name = self.tr(&component.component_name);
+                let description = self.tr(&component.component_description);
+                let breadcrumb = component_breadcrumb(&component.component_id, &name, "");
+                GlobalSearchComponentItem {
+                    component_id: component.component_id.clone(),
+                    name,
+                    description,
+                    breadcrumb,
+                }
+            })
+            .collect();
+        let plugins: Vec<GlobalSearchPluginItem> = plugins_raw
+            .iter()
+            .map(|plugin| GlobalSearchPluginItem {
+                plugin_id: plugin.plugin_id.clone(),
+                name: self.tr(&plugin.name),
+                description: self.tr(&plugin.description),
+            })
+            .collect();
+        self.global_search_hits = build_global_search_hits(
+            &query,
+            manual_hits,
+            &static_pages,
+            &zero_field_components,
+            &plugins,
+            self.debug_enabled(),
+            &plugins_category_label,
+            component_breadcrumb,
+        );
+        self.global_search_selected = self
+            .global_search_selected
+            .min(self.global_search_hits.len().saturating_sub(1));
+    }
+
+    /// 跳转到全局搜索命中条目；若底层当前页存在未保存确认弹窗则保留搜索上下文直至用户确认或取消。
+    fn jump_to_global_search_hit(
+        &mut self,
+        hit: GlobalSearchHit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match hit.target {
+            GlobalSearchTarget::Category(category) => {
+                self.select_category(category, window, cx);
+            }
+            GlobalSearchTarget::Component(component_id) => {
+                self.reveal_component_field(&component_id, None, window, cx);
+            }
+            GlobalSearchTarget::Field {
+                component_id,
+                field_key,
+            } => {
+                self.reveal_component_field(&component_id, Some(field_key), window, cx);
+            }
+            GlobalSearchTarget::Plugin(plugin_id) => {
+                let config = self.state.get_config_manager();
+                let plugin = self
+                    .state
+                    .get_plugin_manager()
+                    .list_plugins(config.as_ref(), self.state.get_session_dispatcher())
+                    .into_iter()
+                    .find(|item| item.plugin_id == plugin_id);
+                if let Some(plugin) = plugin {
+                    self.open_plugin_settings(plugin, window, cx);
+                } else {
+                    self.select_category(Category::Plugins, window, cx);
+                }
+            }
+        }
+        if !window.has_active_dialog(cx) {
+            self.clear_global_search(window, cx);
+        }
+    }
+
+    /// 从全局搜索空态把查询词移交给「问 AI」页面并聚焦提问输入框。
+    fn ask_ai_from_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.filter_query.trim().to_string();
+        self.select_category(Category::Assistant, window, cx);
+        if !window.has_active_dialog(cx) && self.category == Category::Assistant {
+            self.clear_global_search(window, cx);
+            self.assistant.input.update(cx, |input, cx| {
+                input.set_value(query.clone(), window, cx);
+                input.focus(window, cx);
+            });
+            self.assistant.ui.input_has_text = !query.is_empty();
+            cx.notify();
+        }
     }
 
     /// 弹出三端统一的未保存更改确认对话框，确认后放弃草稿并按目标执行关闭或退出子页。
@@ -1212,12 +1614,13 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_global_search(window, cx);
         match pending {
             PendingNavigation::Category(category) => self.select_category(category, window, cx),
             PendingNavigation::Component {
                 component_id,
                 field,
-            } => self.select_component(&component_id, field, window, cx),
+            } => self.reveal_component_field(&component_id, field, window, cx),
             PendingNavigation::PipelineGroup(group) => {
                 self.set_pipeline_group(&group, window, cx);
             }
@@ -1231,18 +1634,6 @@ impl SettingsShell {
                 self.close_plugin_component_settings(window, cx);
             }
         }
-    }
-
-    /// 清除当前单字段定位过滤，恢复显示组件全部设置项。
-    pub(super) fn clear_field_filter(&mut self, cx: &mut Context<Self>) {
-        if self.form.field_filter.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    /// 返回当前生效的单字段定位过滤键。
-    pub(super) fn field_filter(&self) -> Option<&str> {
-        self.form.field_filter.as_deref()
     }
 
     /// 供 AI 助手主动跳转非组件类顶层页面（`"models"` / `"plugins"` / `"about"` / `"debug"`）。
@@ -1273,9 +1664,6 @@ impl SettingsShell {
         cx: &mut Context<Self>,
     ) {
         if category == self.category && category != Category::Plugins {
-            if self.form.field_filter.take().is_some() {
-                cx.notify();
-            }
             return;
         }
         if !self.confirm_navigation_or_run(PendingNavigation::Category(category), window, cx) {
@@ -1286,7 +1674,6 @@ impl SettingsShell {
         self.form.cancel_hotkey_recording();
         self.assistant.renaming = None;
         self.category = category;
-        self.form.field_filter = None;
         match category {
             Category::Models => {
                 self.page = Page::Models;
@@ -1336,11 +1723,8 @@ impl SettingsShell {
             && self.page == Page::Component
         {
             if field.is_some() && !self.filter_query.is_empty() {
-                self.filter_query.clear();
-                self.filter_input
-                    .update(cx, |state, cx| state.clean(window, cx));
+                self.clear_global_search(window, cx);
             }
-            self.form.field_filter = field;
             cx.notify();
             return;
         }
@@ -1423,9 +1807,7 @@ impl SettingsShell {
                     return;
                 }
                 if field.is_some() && !self.filter_query.is_empty() {
-                    self.filter_query.clear();
-                    self.filter_input
-                        .update(cx, |state, cx| state.clean(window, cx));
+                    self.clear_global_search(window, cx);
                 }
                 self.release_plugin_settings_view();
                 self.form.cancel_hotkey_recording();
@@ -1453,7 +1835,6 @@ impl SettingsShell {
                 self.form.selected_component = Some(component_id.to_string());
                 self.page = Page::Component;
                 self.load_component(window, cx);
-                self.form.field_filter = field;
                 cx.notify();
                 return;
             }
@@ -1469,9 +1850,7 @@ impl SettingsShell {
             return;
         }
         if field.is_some() && !self.filter_query.is_empty() {
-            self.filter_query.clear();
-            self.filter_input
-                .update(cx, |state, cx| state.clean(window, cx));
+            self.clear_global_search(window, cx);
         }
         self.release_plugin_settings_view();
         self.form.plugin_component_scope = None;
@@ -1502,7 +1881,70 @@ impl SettingsShell {
         }
         self.page = Page::Component;
         self.load_component(window, cx);
-        self.form.field_filter = field;
+        cx.notify();
+    }
+
+    /// 跳转到指定组件并原地滚动高亮目标字段；若字段被 `visible_when` 隐藏则定位至其控制项并提示。
+    ///
+    /// 参数：`component_id` - 目标组件 ID；`field_key` - 可选字段键（顶层键或 `父key.子key`）；
+    /// `window`/`cx` - GPUI 窗口与视图上下文。
+    pub(super) fn reveal_component_field(
+        &mut self,
+        component_id: &str,
+        field_key: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_component(component_id, field_key.clone(), window, cx);
+        if self.page != Page::Component
+            || self.form.selected_component.as_deref() != Some(component_id)
+        {
+            return;
+        }
+        let Some(field_key) = field_key else {
+            return;
+        };
+        let Some(schema) = self.form.schema.as_ref() else {
+            return;
+        };
+        let target_key = match resolve_reveal_target_field(schema, &self.form.draft, &field_key) {
+            Some(RevealTarget::Direct { field_key }) => field_key,
+            Some(RevealTarget::Controller {
+                field_key,
+                hidden_label,
+            }) => {
+                let label = self.tr(&hidden_label);
+                let message = self
+                    .tr("settings.fieldHiddenByCondition")
+                    .replace("{field}", &label);
+                self.push_settings_notice_toast(
+                    "field-hidden-by-condition",
+                    false,
+                    message,
+                    window,
+                    cx,
+                );
+                field_key
+            }
+            None => return,
+        };
+        self.form.revealed_field = Some(target_key);
+        self.form.pending_reveal_scroll = true;
+        self.form.reveal_revision = self.form.reveal_revision.wrapping_add(1);
+        let rev = self.form.reveal_revision;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(REVEAL_FIELD_HIGHLIGHT_MS))
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.form.reveal_revision == rev {
+                    this.form.revealed_field = None;
+                    this.form.pending_reveal_scroll = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1516,7 +1958,7 @@ impl SettingsShell {
         cx: &mut Context<Self>,
     ) {
         let field = (!reference.field_key.is_empty()).then(|| reference.field_key.clone());
-        self.select_component(&reference.component_id, field, window, cx);
+        self.reveal_component_field(&reference.component_id, field, window, cx);
     }
 
     /// 复制文本到系统剪贴板并通过成功气泡反馈；写入失败时弹常驻错误通知。
@@ -1738,6 +2180,7 @@ impl SettingsShell {
                 }
                 if component_id == GENERAL_CONFIG_ID {
                     self.sync_language_placeholders(window, cx);
+                    self.refresh_global_search_if_active();
                     cx.notify();
                 }
                 if matches!(
@@ -1834,6 +2277,7 @@ impl SettingsShell {
                 if self.page == Page::Plugins {
                     self.reload_plugins(cx);
                 }
+                self.refresh_global_search_if_active();
             }
             HostEvent::PluginUninstalled { plugin_id } => {
                 if self
@@ -1861,6 +2305,7 @@ impl SettingsShell {
                 if self.page == Page::Plugins {
                     self.reload_plugins(cx);
                 }
+                self.refresh_global_search_if_active();
             }
             HostEvent::PluginStateChanged {
                 plugin_id,
@@ -1982,7 +2427,7 @@ impl SettingsShell {
     /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
     /// 返回：无。
     fn sync_language_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let filter_ph = self.tr("settings.filterPlaceholder");
+        let filter_ph = self.tr("settings.searchPlaceholder");
         self.filter_input
             .update(cx, |state, cx| state.set_placeholder(filter_ph, window, cx));
 
@@ -2023,8 +2468,20 @@ impl SettingsShell {
             .into_any_element()
     }
 
-    /// 左侧分类栏（14rem）：内置清空的实时筛选框、三组导航与底部三态主题分段切换。
-    fn render_sidebar(&self, bottom_left_radius: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    /// 左侧分类栏（14rem）：内置清空与快捷键提示的全局搜索框、三组导航与底部三态主题分段切换。
+    fn render_sidebar(
+        &self,
+        bottom_left_radius: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let show_shortcut_hint =
+            self.filter_query.is_empty() && !self.filter_input.focus_handle(cx).is_focused(window);
+        let shortcut_label = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl+K"
+        };
         v_flex()
             .w_56()
             .flex_shrink_0()
@@ -2043,6 +2500,9 @@ impl SettingsShell {
                                 .small()
                                 .text_color(cx.theme().muted_foreground),
                         )
+                        .when(show_shortcut_hint, |this| {
+                            this.suffix(Kbd::label(shortcut_label))
+                        })
                         .w_full(),
                 ),
             )
@@ -2195,19 +2655,21 @@ impl SettingsShell {
             .into_any_element()
     }
 
-    /// 右侧内容区（含底部脏状态吸附操作条）。
+    /// 右侧内容区（含全局跨页搜索视图与底部脏状态吸附操作条）。
     fn render_content(
         &mut self,
         bottom_right_radius: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let show_global_search = !self.filter_query.trim().is_empty();
         let pipeline = self.page() == Page::Component && self.category() == Category::Pipeline;
-        let full_height_page = matches!(
-            self.page(),
-            Page::Component | Page::Models | Page::Assistant | Page::PluginSettings
-        );
-        let show_dirty_bar = self.should_show_dirty_bar();
+        let full_height_page = show_global_search
+            || matches!(
+                self.page(),
+                Page::Component | Page::Models | Page::Assistant | Page::PluginSettings
+            );
+        let show_dirty_bar = !show_global_search && self.should_show_dirty_bar();
 
         let scroll_key = match self.page() {
             Page::Component => format!("component-{}", self.selected_component().unwrap_or("none")),
@@ -2218,15 +2680,19 @@ impl SettingsShell {
             Page::Assistant => "assistant".to_string(),
             Page::Debug => "debug".to_string(),
         };
-        let page_body = match self.page() {
-            Page::Component if pipeline => self.render_pipeline(window, cx),
-            Page::Component => self.render_component_page(window, cx),
-            Page::Models => self.render_models(window, cx),
-            Page::Plugins => self.render_plugins(cx),
-            Page::PluginSettings => self.render_plugin_settings(cx),
-            Page::About => self.render_about(cx),
-            Page::Assistant => self.render_assistant(cx),
-            Page::Debug => self.render_debug(cx),
+        let page_body = if show_global_search {
+            self.render_global_search_results(cx)
+        } else {
+            match self.page() {
+                Page::Component if pipeline => self.render_pipeline(window, cx),
+                Page::Component => self.render_component_page(window, cx),
+                Page::Models => self.render_models(window, cx),
+                Page::Plugins => self.render_plugins(cx),
+                Page::PluginSettings => self.render_plugin_settings(cx),
+                Page::About => self.render_about(cx),
+                Page::Assistant => self.render_assistant(cx),
+                Page::Debug => self.render_debug(cx),
+            }
         };
         let body_container: AnyElement = if full_height_page {
             v_flex()
@@ -2258,6 +2724,167 @@ impl SettingsShell {
             .when(show_dirty_bar, |this| {
                 this.child(self.render_dirty_bar(bottom_right_radius, cx))
             })
+            .into_any_element()
+    }
+
+    /// 渲染右侧全局跨页搜索结果视图与零结果「问 AI」移交空态。
+    fn render_global_search_results(&self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let list_active = cx.theme().list_active;
+        let list_hover = cx.theme().list_hover;
+        let radius = cx.theme().radius;
+        let title = self.tr("settings.globalSearch.title");
+        let count_text = (!self.global_search_pending).then(|| {
+            self.tr("settings.globalSearch.resultCount")
+                .replace("{count}", &self.global_search_hits.len().to_string())
+        });
+
+        let header = h_flex()
+            .flex_shrink_0()
+            .w_full()
+            .px_6()
+            .py_3p5()
+            .border_b_1()
+            .border_color(border)
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(div().text_lg().font_semibold().child(title))
+            .when_some(count_text, |this, count| {
+                this.child(div().text_xs().text_color(muted).child(count))
+            });
+
+        if !self.global_search_pending && self.global_search_hits.is_empty() {
+            let query = self.filter_query.trim().to_string();
+            let empty_title = self.tr("settings.globalSearch.emptyTitle");
+            let empty_desc = self
+                .tr("settings.globalSearch.emptyDesc")
+                .replace("{query}", &query);
+            return v_flex()
+                .size_full()
+                .min_h_0()
+                .child(header)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .px_6()
+                        .py_10()
+                        .gap_3()
+                        .child(Icon::new(IconName::Search).large().text_color(muted))
+                        .child(div().text_base().font_semibold().child(empty_title))
+                        .child(
+                            div()
+                                .max_w(rems(28.))
+                                .text_sm()
+                                .text_color(muted)
+                                .child(empty_desc),
+                        )
+                        .child(
+                            h_flex()
+                                .pt_2()
+                                .gap_2p5()
+                                .items_center()
+                                .child(
+                                    Button::new("global-search-clear")
+                                        .label(self.tr("settings.globalSearch.clear"))
+                                        .outline()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_global_search(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("global-search-ask-ai")
+                                        .icon(IconName::Bot)
+                                        .label(self.tr("settings.globalSearch.askAi"))
+                                        .primary()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.ask_ai_from_global_search(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let selected_ix = self.global_search_selected;
+        let rows: Vec<AnyElement> = self
+            .global_search_hits
+            .iter()
+            .enumerate()
+            .map(|(index, hit)| {
+                let selected = index == selected_ix;
+                let hit_for_click = hit.clone();
+                h_flex()
+                    .id(("global-search-hit", index))
+                    .w_full()
+                    .max_w(rems(52.))
+                    .px_3()
+                    .py_2p5()
+                    .gap_4()
+                    .items_center()
+                    .justify_between()
+                    .rounded(radius)
+                    .when(selected, |this| this.bg(list_active))
+                    .when(!selected, |this| {
+                        this.hover(move |style| style.bg(list_hover))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.jump_to_global_search_hit(hit_for_click.clone(), window, cx);
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .truncate()
+                                    .child(hit.title.clone()),
+                            )
+                            .when(!hit.description.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(hit.description.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(hit.breadcrumb.clone()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(header)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .px_4()
+                    .py_3()
+                    .gap_0p5()
+                    .id("settings-global-search-scroll")
+                    .overflow_y_scroll()
+                    .track_scroll(&self.global_search_scroll)
+                    .vertical_scrollbar(&self.global_search_scroll)
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -2333,7 +2960,9 @@ impl Render for SettingsShell {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .capture_key_down(cx.listener(Self::handle_hotkey_key))
+            .capture_key_down(cx.listener(Self::handle_global_search_key))
             .capture_action(cx.listener(Self::capture_input_escape))
+            .on_action(cx.listener(Self::handle_focus_settings_search))
             .on_action(cx.listener(Self::handle_close_settings))
             .on_action(cx.listener(Self::handle_close_settings_window))
             .child(self.render_titlebar(cx))
@@ -2342,7 +2971,7 @@ impl Render for SettingsShell {
                     .flex_1()
                     .min_h_0()
                     .items_stretch()
-                    .child(self.render_sidebar(win_radii.bottom_left, cx))
+                    .child(self.render_sidebar(win_radii.bottom_left, window, cx))
                     .child(self.render_content(win_radii.bottom_right, window, cx)),
             )
     }
@@ -2511,7 +3140,7 @@ pub(super) fn resolve_post_flush_action(
 /// 1. 快捷键录制中（无模态弹窗覆盖时）→ `ConsumeRecording`
 /// 2. 输入法 IME 预编辑态 → `ConsumeIme`；活跃框架浮层（模态框/抽屉、`ColorPicker`、`Select` / `DropdownMenu`）→ 阻塞或先收起游离调色盘
 /// 3. 「问 AI」行内重命名中 → `CancelAssistantRename`
-/// 4. 侧栏筛选框聚焦且有文本 → `ClearFilter`
+/// 4. 侧栏全局搜索框有文本（无论是否聚焦）→ `ClearFilter`
 /// 5. 插件日志面板打开 → `ClosePluginLogs`
 /// 6. 插件脚本子页 / 插件原生 schema 子页（干净或即时保存直接退回，手动保存脏态/非法颜色触发保护）
 /// 7. `Page::Component` 即时保存脏态（无非法颜色）→ `FlushImmediateAndClose`；手动保存脏态或非法颜色 → `ConfirmDiscardBeforeClose`；其余干净态 → `CloseNow`。
@@ -2537,7 +3166,7 @@ pub(super) fn resolve_settings_escape_action(ctx: SettingsEscapeContext) -> Sett
     if ctx.renaming_assistant {
         return SettingsEscapeOutcome::CancelAssistantRename;
     }
-    if ctx.filter_focused && ctx.filter_has_text {
+    if ctx.filter_has_text {
         return SettingsEscapeOutcome::ClearFilter;
     }
     if ctx.plugin_logs_open {
@@ -2701,15 +3330,157 @@ pub(super) fn sync_theme_field_in_buffers(
     Some(draft != saved)
 }
 
+/// 计算静态页面、无字段组件或插件条目的查询匹配得分。
+///
+/// 参数：`needle` - 已去空白并转小写的查询词；`title` - 显示标题；`description` - 说明文案；`id` - 可选标识。
+/// 返回：命中时返回正得分（标题精确 > ID 精确 > 标题前缀 > 标题包含 > ID 包含 > 说明包含），否则返回 `None`。
+fn match_entry_score(needle: &str, title: &str, description: &str, id: &str) -> Option<u32> {
+    let title_lower = title.to_lowercase();
+    if title_lower == needle {
+        return Some(95);
+    }
+    if !id.is_empty() && id.to_lowercase() == needle {
+        return Some(90);
+    }
+    if title_lower.starts_with(needle) {
+        return Some(80);
+    }
+    if title_lower.contains(needle) {
+        return Some(60);
+    }
+    if !id.is_empty() && id.to_lowercase().contains(needle) {
+        return Some(55);
+    }
+    if description.to_lowercase().contains(needle) {
+        return Some(35);
+    }
+    None
+}
+
+/// 聚合说明书字段命中、静态页面、无字段组件与插件列表，生成全局跨页搜索结果。
+///
+/// 排除已有独立工作台的原始配置字段（`MODEL_CONFIG_ID`、`HELP_AGENT_CONFIG_ID`、`SMART_TRIGGER_CONFIG_ID`），
+/// 并仅在 `debug_enabled` 为 `true` 时纳入调试页。
+///
+/// 参数：`query` - 搜索词；`manual_hits` - 后端 `SettingsManual` 检索结果（唯一字段索引权威）；
+/// `static_pages` - 静态一级页面列表；`zero_field_components` - 无配置字段但仍可启停的组件列表；
+/// `plugins` - 插件列表；`debug_enabled` - 是否开启调试模式；`plugins_category_label` - 插件分类标题；
+/// `component_breadcrumb` - 根据 `(component_id, component_name, group)` 生成层级面包屑的回调。
+/// 返回：按相关性降序排列的 `GlobalSearchHit` 列表（空查询返回空列表）。
+// 仅此处保持纯函数参数扁平，避免为单次聚合引入一次性上下文包装结构。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_global_search_hits(
+    query: &str,
+    manual_hits: Vec<ManualHit>,
+    static_pages: &[GlobalSearchStaticPage],
+    zero_field_components: &[GlobalSearchComponentItem],
+    plugins: &[GlobalSearchPluginItem],
+    debug_enabled: bool,
+    plugins_category_label: &str,
+    component_breadcrumb: impl Fn(&str, &str, &str) -> String,
+) -> Vec<GlobalSearchHit> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for hit in manual_hits {
+        if matches!(
+            hit.component_id.as_str(),
+            MODEL_CONFIG_ID | HELP_AGENT_CONFIG_ID | SMART_TRIGGER_CONFIG_ID
+        ) {
+            continue;
+        }
+        let title = if hit.label.is_empty() {
+            hit.field_key.clone()
+        } else {
+            hit.label
+        };
+        let breadcrumb = component_breadcrumb(&hit.component_id, &hit.component_name, &hit.group);
+        results.push(GlobalSearchHit {
+            title,
+            description: hit.description,
+            breadcrumb,
+            target: GlobalSearchTarget::Field {
+                component_id: hit.component_id,
+                field_key: hit.field_key,
+            },
+            score: hit.score,
+        });
+    }
+    for page in static_pages {
+        if page.category == Category::Debug && !debug_enabled {
+            continue;
+        }
+        if let Some(score) = match_entry_score(&needle, &page.title, &page.description, "") {
+            results.push(GlobalSearchHit {
+                title: page.title.clone(),
+                description: page.description.clone(),
+                breadcrumb: page.title.clone(),
+                target: GlobalSearchTarget::Category(page.category),
+                score,
+            });
+        }
+    }
+    for component in zero_field_components {
+        if matches!(
+            component.component_id.as_str(),
+            MODEL_CONFIG_ID | HELP_AGENT_CONFIG_ID | SMART_TRIGGER_CONFIG_ID
+        ) {
+            continue;
+        }
+        if let Some(score) = match_entry_score(
+            &needle,
+            &component.name,
+            &component.description,
+            &component.component_id,
+        ) {
+            results.push(GlobalSearchHit {
+                title: component.name.clone(),
+                description: component.description.clone(),
+                breadcrumb: component.breadcrumb.clone(),
+                target: GlobalSearchTarget::Component(component.component_id.clone()),
+                score,
+            });
+        }
+    }
+    for plugin in plugins {
+        if let Some(score) = match_entry_score(
+            &needle,
+            &plugin.name,
+            &plugin.description,
+            &plugin.plugin_id,
+        ) {
+            results.push(GlobalSearchHit {
+                title: plugin.name.clone(),
+                description: plugin.description.clone(),
+                breadcrumb: format!("{plugins_category_label} › {}", plugin.name),
+                target: GlobalSearchTarget::Plugin(plugin.plugin_id.clone()),
+                score,
+            });
+        }
+    }
+    results.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.breadcrumb.cmp(&b.breadcrumb))
+    });
+    results.truncate(GLOBAL_SEARCH_LIMIT);
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use hare_core::builtin_plugin::config::appearance_config::AppearanceConfigComponent;
-    use hare_core::core::config::ConfigManager;
+    use hare_core::core::agent::{HELP_AGENT_CONFIG_ID, ManualHit};
     use hare_core::core::config::appearance_settings::{
         APPEARANCE_CONFIG_ID, AppearanceSettings, DEFAULT_THEME,
     };
+    use hare_core::core::config::{ConfigManager, SMART_TRIGGER_CONFIG_ID};
+    use hare_core::core::model::MODEL_CONFIG_ID;
     use hare_core::sdk::HostApi;
     use hare_plugin_api::mock::helpers::mock_platform_services;
     use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
@@ -2718,12 +3489,13 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CloseGuardAction, EscapeWindowInputs, FlushTarget, NavigationGuardKind, Page,
-        PostFlushAction, SettingsEscapeContext, SettingsEscapeOutcome, SettingsSubView,
-        SubViewGuardState, escape_context_from_guards, has_any_active_overlay, persist_theme_mode,
-        read_theme_mode, resolve_close_guard, resolve_navigation_guard, resolve_post_flush_action,
-        resolve_settings_escape_action, should_handle_unfocused_escape,
-        sync_theme_field_in_buffers,
+        Category, CloseGuardAction, EscapeWindowInputs, FlushTarget, GlobalSearchComponentItem,
+        GlobalSearchPluginItem, GlobalSearchStaticPage, GlobalSearchTarget, NavigationGuardKind,
+        Page, PostFlushAction, SettingsEscapeContext, SettingsEscapeOutcome, SettingsSubView,
+        SubViewGuardState, build_global_search_hits, escape_context_from_guards,
+        has_any_active_overlay, persist_theme_mode, read_theme_mode, resolve_close_guard,
+        resolve_navigation_guard, resolve_post_flush_action, resolve_settings_escape_action,
+        should_handle_unfocused_escape, sync_theme_field_in_buffers,
     };
     use crate::settings::about::AboutPage;
     use crate::settings::debug::DebugPage;
@@ -2903,7 +3675,7 @@ mod tests {
             SettingsEscapeOutcome::CancelAssistantRename
         );
 
-        // 4. 筛选框聚焦且有文本 -> ClearFilter；聚焦但为空或未聚焦有文本均跳过此层
+        // 4. 筛选框有文本 -> ClearFilter（无论是否聚焦）；聚焦但为空跳过此层
         assert_eq!(
             resolve_settings_escape_action(SettingsEscapeContext {
                 filter_focused: true,
@@ -2922,7 +3694,7 @@ mod tests {
                 page: Page::About,
                 ..Default::default()
             }),
-            SettingsEscapeOutcome::CloseNow
+            SettingsEscapeOutcome::ClearFilter
         );
         assert_eq!(
             resolve_settings_escape_action(SettingsEscapeContext {
@@ -3969,5 +4741,176 @@ mod tests {
         .expect("verify hotkey category routing");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_search_merges_manual_hits_static_pages_zero_field_components_and_plugins_and_excludes_dedicated_raw_fields()
+     {
+        let manual_hits = vec![
+            ManualHit {
+                component_id: APPEARANCE_CONFIG_ID.to_string(),
+                component_name: "外观".to_string(),
+                field_key: "theme".to_string(),
+                label: "调试配色".to_string(),
+                group: "配色".to_string(),
+                description: "切换界面主题".to_string(),
+                score: 50,
+            },
+            ManualHit {
+                component_id: MODEL_CONFIG_ID.to_string(),
+                component_name: "模型".to_string(),
+                field_key: "providers".to_string(),
+                label: "调试模型字段".to_string(),
+                group: String::new(),
+                description: "原始模型配置".to_string(),
+                score: 100,
+            },
+            ManualHit {
+                component_id: HELP_AGENT_CONFIG_ID.to_string(),
+                component_name: "问 AI".to_string(),
+                field_key: "chat_model".to_string(),
+                label: "调试助手字段".to_string(),
+                group: String::new(),
+                description: "原始助手配置".to_string(),
+                score: 95,
+            },
+            ManualHit {
+                component_id: SMART_TRIGGER_CONFIG_ID.to_string(),
+                component_name: "智能触发".to_string(),
+                field_key: "enabled".to_string(),
+                label: "调试触发字段".to_string(),
+                group: String::new(),
+                description: "原始触发配置".to_string(),
+                score: 90,
+            },
+        ];
+        let static_pages = vec![
+            GlobalSearchStaticPage {
+                category: Category::Models,
+                title: "模型".to_string(),
+                description: "管理模型与密钥".to_string(),
+            },
+            GlobalSearchStaticPage {
+                category: Category::Plugins,
+                title: "插件".to_string(),
+                description: "管理扩展插件".to_string(),
+            },
+            GlobalSearchStaticPage {
+                category: Category::Assistant,
+                title: "问 AI".to_string(),
+                description: "提问助手".to_string(),
+            },
+            GlobalSearchStaticPage {
+                category: Category::About,
+                title: "关于".to_string(),
+                description: "版本与日志".to_string(),
+            },
+            GlobalSearchStaticPage {
+                category: Category::Debug,
+                title: "调试".to_string(),
+                description: "检查检索管道诊断".to_string(),
+            },
+        ];
+        let zero_field_components = vec![GlobalSearchComponentItem {
+            component_id: "path-executor".to_string(),
+            name: "路径执行器".to_string(),
+            description: "用于调试的管道执行器".to_string(),
+            breadcrumb: "搜索管道 › 执行器".to_string(),
+        }];
+        let plugins = vec![GlobalSearchPluginItem {
+            plugin_id: "demo-translate".to_string(),
+            name: "翻译".to_string(),
+            description: "快捷调试翻译工具".to_string(),
+        }];
+
+        let hits_without_debug = build_global_search_hits(
+            "调试",
+            manual_hits.clone(),
+            &static_pages,
+            &zero_field_components,
+            &plugins,
+            false,
+            "插件",
+            |_cid, cname, group| {
+                if group.is_empty() {
+                    format!("外观 › {cname}")
+                } else {
+                    format!("外观 › {cname} › {group}")
+                }
+            },
+        );
+        assert!(hits_without_debug.iter().any(|hit| matches!(
+            &hit.target,
+            GlobalSearchTarget::Field { component_id, field_key }
+                if component_id == APPEARANCE_CONFIG_ID && field_key == "theme"
+        )));
+        assert!(!hits_without_debug.iter().any(|hit| matches!(
+            &hit.target,
+            GlobalSearchTarget::Field { component_id, .. }
+                if component_id == MODEL_CONFIG_ID
+                    || component_id == HELP_AGENT_CONFIG_ID
+                    || component_id == SMART_TRIGGER_CONFIG_ID
+        )));
+        assert!(
+            !hits_without_debug
+                .iter()
+                .any(|hit| matches!(&hit.target, GlobalSearchTarget::Category(Category::Debug)))
+        );
+        assert!(hits_without_debug.iter().any(|hit| matches!(
+            &hit.target,
+            GlobalSearchTarget::Component(cid) if cid == "path-executor"
+        )));
+        assert!(hits_without_debug.iter().any(|hit| matches!(
+            &hit.target,
+            GlobalSearchTarget::Plugin(pid) if pid == "demo-translate"
+        )));
+
+        let hits_with_debug = build_global_search_hits(
+            "调试",
+            manual_hits,
+            &static_pages,
+            &zero_field_components,
+            &plugins,
+            true,
+            "插件",
+            |_cid, cname, group| format!("{cname} › {group}"),
+        );
+        assert!(
+            hits_with_debug
+                .iter()
+                .any(|hit| matches!(&hit.target, GlobalSearchTarget::Category(Category::Debug)))
+        );
+
+        let hits_by_plugin_id = build_global_search_hits(
+            "demo-trans",
+            Vec::new(),
+            &static_pages,
+            &zero_field_components,
+            &plugins,
+            false,
+            "插件",
+            |_cid, cname, _| cname.to_string(),
+        );
+        assert_eq!(hits_by_plugin_id.len(), 1);
+        assert_eq!(
+            hits_by_plugin_id[0].target,
+            GlobalSearchTarget::Plugin("demo-translate".to_string())
+        );
+
+        let static_models = build_global_search_hits(
+            "密钥",
+            Vec::new(),
+            &static_pages,
+            &zero_field_components,
+            &plugins,
+            false,
+            "插件",
+            |_cid, cname, _| cname.to_string(),
+        );
+        assert_eq!(static_models.len(), 1);
+        assert_eq!(
+            static_models[0].target,
+            GlobalSearchTarget::Category(Category::Models)
+        );
     }
 }

@@ -516,7 +516,6 @@
         }
       }
     },
-    "filterPlaceholder": "Filter settings…",
     "unsavedIndicator": "Unsaved changes",
     "themeShort": {
       "system": "System",
@@ -590,7 +589,21 @@
     "saved": "Saved",
     "invalidInputBar": "Invalid input — changes are not saved",
     "restoreLastValid": "Restore last valid value",
-    "searchPlaceholder": "Search settings",
+    "searchPlaceholder": "Search settings…",
+    "globalSearch": {
+      "title": "Search results",
+      "resultCount": "{count} results",
+      "emptyTitle": "No matching settings",
+      "emptyDesc": "Nothing matched “{query}” across settings or plugins.",
+      "clear": "Clear search",
+      "askAi": "Ask AI instead",
+      "staticModelsDesc": "Manage model providers, API keys, and available models",
+      "staticPluginsDesc": "Manage built-in and third-party plugins, permissions, and triggers",
+      "staticAssistantDesc": "Ask the AI assistant about settings and troubleshooting",
+      "staticDebugDesc": "Inspect pipeline diagnostics and internal state",
+      "staticAboutDesc": "Version info, software updates, and logs"
+    },
+    "fieldHiddenByCondition": "“{field}” is currently hidden by a condition; jumped to its controlling setting",
     "searchNoResults": "No matching settings",
     "discard": "Discard changes",
     "loading": "Loading…",
@@ -615,8 +628,6 @@
     "actionExecutor": "Action Executors",
     "noComponents": "No available components",
     "noConfigurableFields": "This component has no configurable settings",
-    "fieldFilterBanner": "Focused setting: {field}",
-    "showAllFields": "Show all settings",
     "selectComponent": "Select a component from the left to view settings",
     "core": "Core",
     "saveSuccess": "Settings saved",

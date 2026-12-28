@@ -516,7 +516,6 @@
         }
       }
     },
-    "filterPlaceholder": "篩選設定…",
     "unsavedIndicator": "有未儲存的變更",
     "themeShort": {
       "system": "系統",
@@ -590,7 +589,21 @@
     "saved": "已儲存",
     "invalidInputBar": "存在無效輸入，修改尚未儲存",
     "restoreLastValid": "恢復上次有效值",
-    "searchPlaceholder": "搜尋設定項",
+    "searchPlaceholder": "搜尋設定…",
+    "globalSearch": {
+      "title": "搜尋結果",
+      "resultCount": "{count} 項結果",
+      "emptyTitle": "找不到符合項目",
+      "emptyDesc": "沒有找到與「{query}」相關的設定或插件。",
+      "clear": "清空搜尋",
+      "askAi": "交給「問 AI」處理",
+      "staticModelsDesc": "管理模型提供者、API 金鑰與可用模型",
+      "staticPluginsDesc": "管理內建與第三方插件、權限與觸發規則",
+      "staticAssistantDesc": "向 AI 助手詢問設定用法與排查問題",
+      "staticDebugDesc": "檢視檢索管道診斷與內部狀態",
+      "staticAboutDesc": "版本資訊、軟體更新與執行日誌"
+    },
+    "fieldHiddenByCondition": "「{field}」目前受條件隱藏，已為你定位到控制項",
     "searchNoResults": "沒有符合的設定項",
     "discard": "丟棄修改",
     "loading": "載入中…",
@@ -615,8 +628,6 @@
     "actionExecutor": "執行器",
     "noComponents": "無可用元件",
     "noConfigurableFields": "該元件暫無設定項",
-    "fieldFilterBanner": "已定位設定項：{field}",
-    "showAllFields": "顯示全部設定項",
     "selectComponent": "從左側選擇一個元件檢視設定",
     "core": "核心",
     "saveSuccess": "設定已儲存",

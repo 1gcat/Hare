@@ -75,7 +75,7 @@ pub struct ManualField {
     pub sensitive: bool,
 }
 
-/// 说明书关键词即时检索命中条目（供「问 AI」输入框直接跳转芯片展示）。
+/// 说明书关键词即时检索命中条目（供「问 AI」输入框直接跳转芯片与设置窗全局跨页搜索共用）。
 ///
 /// 仅在宿主进程内由 `SettingsManual::search` / `AgentService::search_manual` 产出并由设置页消费。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +88,10 @@ pub struct ManualHit {
     pub field_key: String,
     /// 已按当前界面语言翻译的字段标签。
     pub label: String,
+    /// 命中的字段所在分组显示名（已按当前界面语言翻译；空表示未分组）。
+    pub group: String,
+    /// 已按当前界面语言翻译的字段说明（空表示无说明）。
+    pub description: String,
     /// 匹配相关性得分（越大越靠前）。
     pub score: u32,
 }
@@ -269,6 +273,8 @@ impl SettingsManual {
                     component_name: entry.field.component_name.clone(),
                     field_key: entry.field.key.clone(),
                     label: entry.field.label.clone(),
+                    group: entry.field.group.clone(),
+                    description: entry.field.description.clone(),
                     score,
                 })
             })
@@ -970,16 +976,22 @@ mod tests {
     fn search_ranks_label_over_description_skips_hidden_and_ignores_blank() {
         let mut hidden = field("theme_hidden", "主题隐藏项", "不可见");
         hidden.hidden_in_settings = true;
+        let mut grouped = field("other", "主题颜色", "配色说明");
+        grouped.group = "外观分组".to_string();
         let manual = manual(vec![
             field("theme", "外观模式", "界面主题深浅"),
-            field("other", "主题颜色", "无关说明"),
+            grouped,
             field("bm25_k1", "K1", "BM25 参数"),
             hidden,
         ]);
         let hits = manual.search("主题", 10);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].field_key, "other");
+        assert_eq!(hits[0].group, "外观分组");
+        assert_eq!(hits[0].description, "配色说明");
         assert_eq!(hits[1].field_key, "theme");
+        assert_eq!(hits[1].group, "");
+        assert_eq!(hits[1].description, "界面主题深浅");
         assert!(hits[0].score > hits[1].score);
         assert_eq!(manual.search("BM25_", 10)[0].field_key, "bm25_k1");
         assert!(manual.search("   ", 10).is_empty());

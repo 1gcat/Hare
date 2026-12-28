@@ -1839,9 +1839,7 @@ impl SettingsShell {
                         && this.form.selected_component.as_deref() == Some(cid)
                         && !this.form.dirty
                     {
-                        let saved_filter = this.form.field_filter.clone();
                         this.load_component(window, cx);
-                        this.form.field_filter = saved_filter;
                     }
                     if touches_plugins {
                         this.reload_plugins(cx);
@@ -2209,7 +2207,7 @@ impl SettingsShell {
                                 .xsmall()
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
-                                        this.select_component(
+                                        this.reveal_component_field(
                                             &comp_id,
                                             Some(field_key.clone()),
                                             window,
