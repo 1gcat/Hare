@@ -285,18 +285,26 @@ pub fn resolve_is_dark(mode: &str, system_is_dark: impl FnOnce() -> bool) -> boo
     }
 }
 
-/// 从配置与宿主读取当前应生效的深浅模式（`system` 时经 `HostApi::system_theme()` 查询系统主题）。
-/// 参数：`config` - 配置管理器；`host_api` - 宿主执行节点。
+/// 按指定主题模式字符串与宿主系统主题解析当前应生效的深浅模式。
+///
+/// 参数：`mode` - 主题模式字符串（`"dark"` / `"light"` / `"system"`）；`host_api` - 宿主执行节点。
 /// 返回：深色模式返回 `true`，浅色模式或查询系统主题失败时返回 `false`。
-pub fn resolve_current_is_dark(config: &ConfigManager, host_api: &HostApi) -> bool {
-    let settings = load_appearance_settings(config);
-    resolve_is_dark(&settings.theme, || match host_api.system_theme() {
+pub(crate) fn resolve_mode_is_dark(mode: &str, host_api: &HostApi) -> bool {
+    resolve_is_dark(mode, || match host_api.system_theme() {
         Ok(theme) => matches!(theme, SystemTheme::Dark),
         Err(error) => {
             tracing::warn!(error = %error, "查询系统主题失败，回退浅色模式");
             false
         }
     })
+}
+
+/// 从配置与宿主读取当前应生效的深浅模式（`system` 时经 `HostApi::system_theme()` 查询系统主题）。
+/// 参数：`config` - 配置管理器；`host_api` - 宿主执行节点。
+/// 返回：深色模式返回 `true`，浅色模式或查询系统主题失败时返回 `false`。
+pub fn resolve_current_is_dark(config: &ConfigManager, host_api: &HostApi) -> bool {
+    let settings = load_appearance_settings(config);
+    resolve_mode_is_dark(&settings.theme, host_api)
 }
 
 /// 为全局 GPUI `Theme` 写入 Hare「纯墨灰阶 × 朱砂红」语义色板。

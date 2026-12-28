@@ -795,7 +795,9 @@ impl SettingsShell {
                     .timer(Duration::from_millis(80))
                     .await;
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.load_component(window, cx);
+                    if this.page == Page::Component && this.form.schema.is_none() {
+                        this.load_component(window, cx);
+                    }
                 });
             })
             .detach();
@@ -2264,10 +2266,16 @@ impl SettingsShell {
         match event {
             HostEvent::ConfigChanged { component_id, .. } => {
                 if component_id == APPEARANCE_CONFIG_ID {
+                    let prev_theme_mode = self.cached_theme_mode.clone();
                     if !self.theme_save_queue.is_busy() {
                         self.cached_theme_mode = read_theme_mode(&self.state.get_config_manager());
                     }
-                    theme::apply_global_theme(&self.state, &self.host, cx);
+                    let is_dark = theme::apply_global_theme(&self.state, &self.host, cx);
+                    if self.form.selected_component.as_deref() == Some(APPEARANCE_CONFIG_ID)
+                        && self.cached_theme_mode != prev_theme_mode
+                    {
+                        self.form.appearance_preview_dark = is_dark;
+                    }
                     cx.notify();
                 }
                 if component_id == GENERAL_CONFIG_ID {
@@ -2346,7 +2354,17 @@ impl SettingsShell {
                 self.form.apply_optimistic_enabled(&mut self.components);
             }
             HostEvent::SystemThemeChanged => {
-                theme::apply_global_theme(&self.state, &self.host, cx);
+                let is_dark = theme::apply_global_theme(&self.state, &self.host, cx);
+                if self.form.selected_component.as_deref() == Some(APPEARANCE_CONFIG_ID)
+                    && self
+                        .form
+                        .draft
+                        .get("theme")
+                        .and_then(Value::as_str)
+                        .is_none_or(|mode| mode == "system")
+                {
+                    self.form.appearance_preview_dark = is_dark;
+                }
                 cx.notify();
             }
             HostEvent::ApplySettingsWindowVisibility(true) => {
@@ -5484,6 +5502,207 @@ mod tests {
         })
         .expect("verify appearance preview mode sync on reveal_component_field");
 
+        // 校验首屏 eager load 之后，80ms 启动延迟定时器不会重复触发 load_component 重建输入实体。
+        let initial_input_id = cx
+            .update_window(window, |_, _, cx| {
+                view.read(cx)
+                    .form
+                    .inputs
+                    .get("bg_primary")
+                    .expect("bg_primary input loaded")
+                    .entity_id()
+            })
+            .expect("capture input entity id");
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(120));
+        cx.executor().run_until_parked();
+        cx.update_window(window, |_, _, cx| {
+            let shell = view.read(cx);
+            assert_eq!(
+                shell
+                    .form
+                    .inputs
+                    .get("bg_primary")
+                    .expect("bg_primary input still present")
+                    .entity_id(),
+                initial_input_id,
+                "80ms 延迟启动定时器不得在 schema 已加载后重复重建输入实体"
+            );
+            assert_eq!(shell.form.revealed_field.as_deref(), Some("bg_primary"));
+        })
+        .expect("verify deferred timer skips duplicate load_component");
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn switching_theme_field_to_system_uses_real_system_theme(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::config::appearance_config::AppearanceConfigComponent;
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::APPEARANCE_CONFIG_ID;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::runtime;
+        use hare_core::sdk::HostApiError;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::services::theme::{Theme as ApiTheme, ThemeProvider};
+
+        /// 固定返回指定系统主题的测试桩。
+        struct FixedThemeProvider {
+            /// 预设系统主题。
+            theme: ApiTheme,
+        }
+
+        impl ThemeProvider for FixedThemeProvider {
+            fn current_system_theme(&self) -> Result<ApiTheme, HostApiError> {
+                Ok(self.theme)
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        for (system_theme, forced_mode, expected_forced_dark, expected_system_dark) in [
+            (ApiTheme::Light, "dark", true, false),
+            (ApiTheme::Dark, "light", false, true),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "hare-appearance-theme-system-test-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+
+            cx.executor().allow_parking();
+
+            let state = Arc::new(AppState::new());
+            let mut platform = mock_platform_services();
+            platform.theme_provider = Arc::new(FixedThemeProvider {
+                theme: system_theme,
+            });
+            let caps = platform.capabilities.clone();
+            let host_api = Arc::new(
+                HostApi::builder("mock_icons".to_string())
+                    .platform(platform)
+                    .parameter_resolver(Arc::new(StubParameterResolver))
+                    .timer_manager(Arc::new(TokioTimerManager::new()))
+                    .storage_service(Arc::new(StubStorageService))
+                    .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                    .model_service(Arc::new(StubModelService))
+                    .notify_callback(|_, _| {})
+                    .hide_window_callback(|| {})
+                    .show_window_callback(|| {})
+                    .is_window_visible_callback(|| false)
+                    .set_window_position_callback(|_, _| {})
+                    .build()
+                    .expect("build host api"),
+            );
+            let core_handle = Arc::new(PluginHandle::new(
+                "__test-core__".to_string(),
+                Default::default(),
+                caps,
+                host_api.clone(),
+            ));
+            state.set_host_api(host_api.clone());
+            state.set_core_handle(core_handle);
+            let locales_dir =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+            let i18n = I18nManager::load(locales_dir);
+            i18n.set_language("zh-Hans");
+            state.set_i18n_manager(i18n);
+            state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+
+            let cm = Arc::new(ConfigManager::new(dir.clone()));
+            runtime::block_on(async {
+                cm.register(Arc::new(AppearanceConfigComponent::new(host_api)))
+                    .await
+                    .expect("register appearance-config");
+            });
+            state.set_plugin_manager(Arc::new(PluginManager::new()));
+            state.set_config_manager(cm);
+
+            let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+            let host = Arc::new(crate::host::GpuiHost::new(
+                command_tx,
+                cx.foreground_executor().to_send(),
+            ));
+            state.set_host(host.clone());
+
+            let state_for_init = state.clone();
+            let host_for_init = host.clone();
+            cx.update(move |cx| {
+                gpui_kit::init(cx);
+                crate::settings::register_keybindings(cx);
+                crate::theme::apply_global_theme(&state_for_init, &host_for_init, cx);
+            });
+
+            let state_for_win = state.clone();
+            let host_for_win = host;
+            let open_task = cx.update(|cx| {
+                let bounds = Bounds {
+                    origin: Point::default(),
+                    size: size(px(960.), px(680.)),
+                };
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        cx.new(|cx| {
+                            super::SettingsShell::new(state_for_win, host_for_win, None, window, cx)
+                        })
+                    },
+                )
+            });
+            let (window, view) = cx
+                .foreground_executor()
+                .block_test(open_task)
+                .expect("open settings window");
+
+            cx.update_window(window, |_, window, cx| {
+                // 先强制将全局主题设为与真实系统主题相反的一侧，模拟切换前残留的旧主题态。
+                Theme::change(
+                    if expected_forced_dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    },
+                    None,
+                    cx,
+                );
+                view.update(cx, |shell, cx| {
+                    shell.reveal_component_field(APPEARANCE_CONFIG_ID, None, window, cx);
+                    shell.load_component(window, cx);
+                    shell.set_value(
+                        &[super::super::schema::Segment::Key("theme".to_string())],
+                        serde_json::Value::String(forced_mode.to_string()),
+                        window,
+                        cx,
+                    );
+                    assert_eq!(shell.form.appearance_preview_dark, expected_forced_dark);
+
+                    // 切回 "system" 时必须立即读取真实系统主题，而非停留在刚才强制的主题模式。
+                    shell.set_value(
+                        &[super::super::schema::Segment::Key("theme".to_string())],
+                        serde_json::Value::String("system".to_string()),
+                        window,
+                        cx,
+                    );
+                    assert_eq!(shell.form.appearance_preview_dark, expected_system_dark);
+                });
+            })
+            .expect("verify theme=system resolves real system theme");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

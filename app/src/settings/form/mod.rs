@@ -3861,11 +3861,8 @@ impl SettingsShell {
             && matches!(path, [Segment::Key(key)] if key == "theme")
             && let Some(mode) = value.as_str()
         {
-            self.form.appearance_preview_dark = match mode {
-                "dark" => true,
-                "light" => false,
-                _ => cx.theme().mode.is_dark(),
-            };
+            let host_api = self.state.get_host_api();
+            self.form.appearance_preview_dark = theme::resolve_mode_is_dark(mode, &host_api);
         }
         schema::set_value(&mut self.form.draft, path, value);
         self.mark_draft_changed(cadence, window, cx);
