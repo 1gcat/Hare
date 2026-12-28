@@ -14,6 +14,7 @@ use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, Hsla, Image, IntoElement, KeyDownEvent,
@@ -231,6 +232,44 @@ pub(super) enum TextKind {
     },
     /// CSS 颜色文本（手工输入与调色盘双向同步）。
     Color,
+}
+
+/// 数值字段按 Schema 元数据自动分派的控件形态（仅限 `settings::form` 使用）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum NumericControlKind {
+    /// 非空、有界且步数不超过 200 的数值字段，渲染为 `Slider` + 右侧等宽读数。
+    Slider {
+        /// 最小值。
+        min: f64,
+        /// 最大值。
+        max: f64,
+        /// 步长（正有限值）。
+        step: f64,
+        /// 是否为整数 Schema 字段。
+        is_integer: bool,
+    },
+    /// 无界、可空或跨度过宽的数值字段，渲染为原生 `NumberInput` 步进输入框。
+    Stepper {
+        /// 可选最小值。
+        min: Option<f64>,
+        /// 可选最大值。
+        max: Option<f64>,
+        /// 步长（正有限值）。
+        step: f64,
+        /// 是否为整数 Schema 字段。
+        is_integer: bool,
+    },
+}
+
+/// 传递给原生 `NumberInput` 底层 `InputState` 的可选数值约束参数。
+#[derive(Debug, Clone, Copy)]
+struct NumericInputBounds {
+    /// 可选最小值。
+    min: Option<f64>,
+    /// 可选最大值。
+    max: Option<f64>,
+    /// 步进值。
+    step: f64,
 }
 
 /// 单组件启用状态切换串行槽位（单在途写盘 + 最新目标值合并）。
@@ -554,6 +593,8 @@ pub(in crate::settings) struct ComponentForm {
     pub(in crate::settings) plugin_component_scope: Option<PluginComponentScope>,
     /// 字段文本输入框缓存（按字段路径键索引）。
     pub(in crate::settings) inputs: HashMap<String, Entity<InputState>>,
+    /// 有界数值字段滑块状态缓存（按字段路径键索引）。
+    pub(super) sliders: HashMap<String, Entity<SliderState>>,
     /// 颜色字段调色盘状态缓存。
     pub(super) color_pickers: HashMap<String, Entity<ColorPickerState>>,
     /// 手工输入处于非法格式状态的字段路径键及其内联错误文案 i18n key（覆盖颜色、浮点数与整数）。
@@ -656,6 +697,7 @@ impl ComponentForm {
             scroll_handle: ScrollHandle::new(),
             plugin_component_scope: None,
             inputs: HashMap::new(),
+            sliders: HashMap::new(),
             color_pickers: HashMap::new(),
             invalid_fields: HashMap::new(),
             search_inputs: HashMap::new(),
@@ -761,6 +803,7 @@ impl ComponentForm {
     /// 在切换组件、增删数组条目或重置编辑态时统一调用，防止清理订阅后残留失去事件监听的孤儿控件。
     pub(super) fn clear_subscribed_widgets(&mut self) {
         self.inputs.clear();
+        self.sliders.clear();
         self.color_pickers.clear();
         self.invalid_fields.clear();
         self.detail_search_inputs.clear();
@@ -939,8 +982,37 @@ impl ComponentForm {
                 }
                 _ => {
                     let current = self.value(&path).cloned().unwrap_or(Value::Null);
-                    let text = value_text(&current);
                     let is_color = matches!(widget, WidgetHint::Color);
+                    if !is_color && matches!(widget, WidgetHint::Number) {
+                        match classify_numeric_control(&node) {
+                            NumericControlKind::Slider {
+                                min,
+                                max,
+                                step,
+                                is_integer,
+                            } => {
+                                let numeric = current.as_f64().unwrap_or(min).clamp(min, max);
+                                self.ensure_slider(
+                                    &path, numeric, min, max, step, is_integer, window, cx,
+                                );
+                                continue;
+                            }
+                            NumericControlKind::Stepper { min, max, step, .. } => {
+                                let text = value_text(&current);
+                                let kind = text_kind(&node);
+                                self.ensure_input_with_bounds(
+                                    &path,
+                                    &text,
+                                    kind,
+                                    Some(NumericInputBounds { min, max, step }),
+                                    window,
+                                    cx,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    let text = value_text(&current);
                     let kind = if is_color {
                         TextKind::Color
                     } else {
@@ -964,11 +1036,39 @@ impl ComponentForm {
         window: &mut Window,
         cx: &mut Context<SettingsShell>,
     ) {
+        self.ensure_input_with_bounds(path, value, kind, None, window, cx);
+    }
+
+    /// 确保字段输入框存在，并在给定数值约束时配置 `InputState` 的 `step`/`min`/`max`。
+    ///
+    /// 参数：`path` - 字段路径；`value` - 初始文本；`kind` - 文本校验种类；
+    /// `bounds` - 原生 `NumberInput` 步进与边界约束（非步进数值字段传 `None`）。
+    fn ensure_input_with_bounds(
+        &mut self,
+        path: &[Segment],
+        value: &str,
+        kind: TextKind,
+        bounds: Option<NumericInputBounds>,
+        window: &mut Window,
+        cx: &mut Context<SettingsShell>,
+    ) {
         let key = path_id(path);
         if self.inputs.contains_key(&key) {
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+        let input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).default_value(value);
+            if let Some(bounds) = bounds {
+                state = state.step(bounds.step);
+                if let Some(min) = bounds.min {
+                    state = state.min(min);
+                }
+                if let Some(max) = bounds.max {
+                    state = state.max(max);
+                }
+            }
+            state
+        });
         let path = path.to_vec();
         let subscription = cx.subscribe_in(
             &input,
@@ -989,6 +1089,55 @@ impl ComponentForm {
         );
         self.field_subscriptions.push(subscription);
         self.inputs.insert(key, input);
+    }
+
+    /// 为有界数值字段创建或复用 `SliderState`，拖拽过程仅更新内存草稿，释放或键盘步进时立即提交。
+    ///
+    /// 参数：`path` - 字段路径；`current` - 已钳制到 `[min, max]` 的初始数值；
+    /// `min`/`max`/`step` - 滑块范围与步长；`is_integer` - 是否写回 JSON 整数。
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_slider(
+        &mut self,
+        path: &[Segment],
+        current: f64,
+        min: f64,
+        max: f64,
+        step: f64,
+        is_integer: bool,
+        window: &mut Window,
+        cx: &mut Context<SettingsShell>,
+    ) {
+        let key = path_id(path);
+        if self.sliders.contains_key(&key) {
+            return;
+        }
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(min as f32)
+                .max(max as f32)
+                .step(step as f32)
+                .default_value(current as f32)
+        });
+        let path_for_event = path.to_vec();
+        let subscription = cx.subscribe_in(
+            &slider,
+            window,
+            move |this: &mut SettingsShell, _slider, event: &SliderEvent, window, cx| match event {
+                SliderEvent::Change(val) => {
+                    let (_, json_val) =
+                        snap_slider_value(val.end() as f64, min, max, step, is_integer);
+                    schema::set_value(&mut this.form.draft, &path_for_event, json_val);
+                    cx.notify();
+                }
+                SliderEvent::Release(val) => {
+                    let (_, json_val) =
+                        snap_slider_value(val.end() as f64, min, max, step, is_integer);
+                    this.set_value(&path_for_event, json_val, window, cx);
+                }
+            },
+        );
+        self.field_subscriptions.push(subscription);
+        self.sliders.insert(key, slider);
     }
 
     /// 为颜色字段创建或复用 `ColorPickerState`，并订阅调色盘选色事件实现双向同步。
@@ -2186,6 +2335,11 @@ impl SettingsShell {
     /// 取已创建的字段输入框。
     pub(super) fn input(&self, path: &[Segment]) -> Option<Entity<InputState>> {
         self.form.inputs.get(&path_id(path)).cloned()
+    }
+
+    /// 取已创建的有界数值字段滑块状态。
+    pub(super) fn slider(&self, path: &[Segment]) -> Option<Entity<SliderState>> {
+        self.form.sliders.get(&path_id(path)).cloned()
     }
 
     /// 取已创建的颜色字段调色盘状态。
@@ -3710,6 +3864,26 @@ impl SettingsShell {
                 });
             }
         }
+        let sliders: Vec<(String, Entity<SliderState>)> = self
+            .form
+            .sliders
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (key, slider) in sliders {
+            if self.form.invalid_fields.contains_key(&key) {
+                continue;
+            }
+            let next_val = resolve_value_at_path_id(&self.form.draft, &key)
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| slider.read(cx).min_value() as f64);
+            slider.update(cx, |state, cx| {
+                let target = next_val as f32;
+                if (state.value().end() - target).abs() > f32::EPSILON {
+                    state.set_value(target, window, cx);
+                }
+            });
+        }
         let pickers: Vec<(String, Entity<ColorPickerState>)> = self
             .form
             .color_pickers
@@ -3814,8 +3988,14 @@ impl SettingsShell {
                 self.form.invalid_fields.remove(&key);
             }
         }
-        self.set_value(path, value, window, cx);
         let key = path_id(path);
+        if let (Some(num), Some(slider)) = (value.as_f64(), self.form.sliders.get(&key).cloned()) {
+            slider.update(cx, |state, cx| {
+                let target = num.clamp(state.min_value() as f64, state.max_value() as f64) as f32;
+                state.set_value(target, window, cx);
+            });
+        }
+        self.set_value(path, value, window, cx);
         if self.form.model_selects.contains_key(&key) {
             self.sync_single_model_select(&key, window, cx);
         }
@@ -5026,6 +5206,153 @@ pub(super) fn text_kind(schema: &SchemaNode) -> TextKind {
     }
 }
 
+/// 纯粹依据 `SchemaNode` 元数据判断数值字段应渲染为 `Slider` 还是原生 `NumberInput`。
+///
+/// 非空、上下界齐全且 `(max - min) / step <= 200` 时选择 `Slider`，其余情况选择 `Stepper`。
+/// 参数：`node` - 字段 JSON Schema 节点。
+/// 返回：对应的 `NumericControlKind`。
+pub(super) fn classify_numeric_control(node: &SchemaNode) -> NumericControlKind {
+    let (min, max, multiple_of, is_integer) = match &node.kind {
+        SchemaKind::Integer {
+            minimum,
+            maximum,
+            multiple_of,
+        } => (
+            minimum.map(|v| v as f64),
+            maximum.map(|v| v as f64),
+            multiple_of.map(|v| v as f64),
+            true,
+        ),
+        SchemaKind::Number {
+            minimum,
+            maximum,
+            multiple_of,
+        } => (*minimum, *maximum, *multiple_of, false),
+        _ => (None, None, None, false),
+    };
+    let step = multiple_of
+        .filter(|s| *s > 0.0 && s.is_finite())
+        .unwrap_or(1.0);
+    if !node.nullable
+        && let (Some(min), Some(max)) = (min, max)
+        && min.is_finite()
+        && max.is_finite()
+        && max > min
+        && ((max - min) / step) <= 200.0
+    {
+        return NumericControlKind::Slider {
+            min,
+            max,
+            step,
+            is_integer,
+        };
+    }
+    NumericControlKind::Stepper {
+        min,
+        max,
+        step,
+        is_integer,
+    }
+}
+
+/// 计算有限正数在十进制表示下的有效小数位数（最多保留 6 位）。
+///
+/// 参数：`value` - 待分析的步长或下界数值。
+/// 返回：去除尾随零后的小数位数。
+fn decimal_places(value: f64) -> usize {
+    if !value.is_finite() {
+        return 0;
+    }
+    let formatted = format!("{value:.6}");
+    let trimmed = formatted.trim_end_matches('0');
+    trimmed
+        .split_once('.')
+        .map(|(_, frac)| frac.len())
+        .unwrap_or(0)
+}
+
+/// 将滑块 `f32` 回传的原始值按 `min` 与 `step` 网格对齐并消除浮点尾差，生成规范 JSON 数值。
+///
+/// 参数：`raw` - 滑块当前原始值；`min`/`max`/`step` - 范围与步长；`is_integer` - 是否写回整数 JSON。
+/// 返回：`(对齐后的 f64 数值, 对应 JSON Value)`。
+fn snap_slider_value(raw: f64, min: f64, max: f64, step: f64, is_integer: bool) -> (f64, Value) {
+    let clamped = if raw.is_finite() {
+        raw.clamp(min, max)
+    } else {
+        min
+    };
+    let steps = ((clamped - min) / step).round();
+    let grid = (min + steps * step).clamp(min, max);
+    if is_integer {
+        let rounded = grid.round() as i64;
+        return (rounded as f64, json!(rounded));
+    }
+    let decimals = decimal_places(step).max(decimal_places(min));
+    let mut snapped = if decimals == 0 {
+        grid.round()
+    } else {
+        let factor = 10_f64.powi(decimals as i32);
+        (grid * factor).round() / factor
+    };
+    if snapped == 0.0 {
+        snapped = 0.0;
+    }
+    (snapped, json!(snapped))
+}
+
+/// 按步长小数精度格式化滑块右侧等宽数值读数（消除 `-0` 负零显示）。
+///
+/// 参数：`value` - 当前数值；`step` - 滑块步长；`is_integer` - 是否为整数字段。
+/// 返回：适合右对齐等宽列展示的格式化字符串。
+pub(super) fn format_slider_readout(value: f64, step: f64, is_integer: bool) -> String {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    if is_integer {
+        return format!("{}", normalized.round() as i64);
+    }
+    let decimals = decimal_places(step);
+    if decimals == 0 {
+        let rounded = normalized.round();
+        let clean = if rounded == 0.0 { 0.0 } else { rounded };
+        format!("{}", clean as i64)
+    } else {
+        format!("{normalized:.decimals$}")
+    }
+}
+
+/// 将快捷键规格串拆分为键帽 token 列表，正确保留 `Ctrl++` 与 `+` 等含加号主键的组合。
+///
+/// 参数：`combo` - 形如 `"Alt+Space"` 或 `"Ctrl++"` 的快捷键字符串。
+/// 返回：去除首尾空白后的键名切片列表；空串或纯空白返回空向量。
+pub(super) fn split_hotkey_tokens(combo: &str) -> Vec<&str> {
+    let trimmed = combo.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    let bytes = trimmed.as_bytes();
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == b'+' {
+            if i > start {
+                let piece = trimmed[start..i].trim();
+                if !piece.is_empty() {
+                    tokens.push(piece);
+                }
+            } else {
+                tokens.push(&trimmed[i..=i]);
+            }
+            start = i + 1;
+        }
+    }
+    if start < trimmed.len() {
+        let piece = trimmed[start..].trim();
+        if !piece.is_empty() {
+            tokens.push(piece);
+        }
+    }
+    tokens
+}
+
 /// 判断字段控件是否适合左右水平对齐行（紧凑控件走左文右控，复杂/宽幅控件走上下堆叠）。
 pub(super) fn is_inline_row_widget(widget: &WidgetHint, option_count: usize) -> bool {
     match widget {
@@ -5112,11 +5439,13 @@ mod tests {
     };
 
     use super::{
-        Page, Segment, apply_color_edit, apply_numeric_edit, array_item_path_mode,
-        build_select_items, font_source_key, has_pending_component_edits, is_inline_row_widget,
+        NumericControlKind, Page, Segment, apply_color_edit, apply_numeric_edit,
+        array_item_path_mode, build_select_items, classify_numeric_control, font_source_key,
+        format_slider_readout, has_pending_component_edits, is_inline_row_widget,
         is_transient_effect_button_only, parse_action_feedback, parse_color_edit,
         should_schedule_immediate_save, should_show_dirty_bar, should_write_effect_field,
-        sort_category_components, sync_window_position_in_buffers, validate_can_save,
+        snap_slider_value, sort_category_components, split_hotkey_tokens,
+        sync_window_position_in_buffers, validate_can_save,
     };
 
     /// 同组件多个字体字段未显式指定组件时应落到同一个来源键，避免重复枚举系统字体。
@@ -5183,6 +5512,161 @@ mod tests {
         assert!(!is_inline_row_widget(&WidgetHint::Cards, 0));
         assert!(!is_inline_row_widget(&WidgetHint::MasterDetail, 0));
         assert!(!is_inline_row_widget(&WidgetHint::SearchTable, 0));
+    }
+
+    #[test]
+    fn classify_numeric_control_selects_slider_for_bounded_visual_and_ratio_fields() {
+        let num_node = |min, max, step, nullable| SchemaNode {
+            kind: SchemaKind::Number {
+                minimum: min,
+                maximum: max,
+                multiple_of: step,
+            },
+            default: None,
+            nullable,
+        };
+        let int_node = |min, max, step, nullable| SchemaNode {
+            kind: SchemaKind::Integer {
+                minimum: min,
+                maximum: max,
+                multiple_of: step,
+            },
+            default: None,
+            nullable,
+        };
+
+        // 有界比例与视觉尺寸字段（bg_opacity / window_corner_radius / search_bar_height / window_width / max_visible_results）
+        assert_eq!(
+            classify_numeric_control(&num_node(Some(0.0), Some(1.0), Some(0.01), false)),
+            NumericControlKind::Slider {
+                min: 0.0,
+                max: 1.0,
+                step: 0.01,
+                is_integer: false,
+            }
+        );
+        assert_eq!(
+            classify_numeric_control(&num_node(Some(0.0), Some(24.0), Some(1.0), false)),
+            NumericControlKind::Slider {
+                min: 0.0,
+                max: 24.0,
+                step: 1.0,
+                is_integer: false,
+            }
+        );
+        assert_eq!(
+            classify_numeric_control(&num_node(Some(40.0), Some(120.0), Some(1.0), false)),
+            NumericControlKind::Slider {
+                min: 40.0,
+                max: 120.0,
+                step: 1.0,
+                is_integer: false,
+            }
+        );
+        assert_eq!(
+            classify_numeric_control(&num_node(Some(480.0), Some(1200.0), Some(10.0), false)),
+            NumericControlKind::Slider {
+                min: 480.0,
+                max: 1200.0,
+                step: 10.0,
+                is_integer: false,
+            }
+        );
+        assert_eq!(
+            classify_numeric_control(&int_node(Some(3), Some(15), Some(1), false)),
+            NumericControlKind::Slider {
+                min: 3.0,
+                max: 15.0,
+                step: 1.0,
+                is_integer: true,
+            }
+        );
+
+        // 无界、可空或跨度过宽（>200 步）的字段回退到 Stepper（原生 NumberInput）
+        assert_eq!(
+            classify_numeric_control(&num_node(None, None, None, false)),
+            NumericControlKind::Stepper {
+                min: None,
+                max: None,
+                step: 1.0,
+                is_integer: false,
+            }
+        );
+        assert_eq!(
+            classify_numeric_control(&num_node(Some(0.0), Some(1.0), Some(0.01), true)),
+            NumericControlKind::Stepper {
+                min: Some(0.0),
+                max: Some(1.0),
+                step: 0.01,
+                is_integer: false,
+            }
+        );
+        assert_eq!(
+            classify_numeric_control(&int_node(Some(0), Some(60000), Some(1), false)),
+            NumericControlKind::Stepper {
+                min: Some(0.0),
+                max: Some(60000.0),
+                step: 1.0,
+                is_integer: true,
+            }
+        );
+        assert_eq!(
+            classify_numeric_control(&int_node(Some(1), Some(1440), Some(1), false)),
+            NumericControlKind::Stepper {
+                min: Some(1.0),
+                max: Some(1440.0),
+                step: 1.0,
+                is_integer: true,
+            }
+        );
+    }
+
+    #[test]
+    fn split_hotkey_tokens_handles_standard_and_empty_combos() {
+        assert_eq!(split_hotkey_tokens("Alt+Space"), vec!["Alt", "Space"]);
+        assert_eq!(
+            split_hotkey_tokens("Ctrl+Shift+C"),
+            vec!["Ctrl", "Shift", "C"]
+        );
+        assert_eq!(split_hotkey_tokens("Ctrl++"), vec!["Ctrl", "+"]);
+        assert_eq!(
+            split_hotkey_tokens("Ctrl+Shift++"),
+            vec!["Ctrl", "Shift", "+"]
+        );
+        assert_eq!(split_hotkey_tokens("+"), vec!["+"]);
+        assert_eq!(split_hotkey_tokens(""), Vec::<&str>::new());
+        assert_eq!(split_hotkey_tokens("   "), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn format_slider_readout_respects_step_precision() {
+        assert_eq!(format_slider_readout(680.0, 10.0, false), "680");
+        assert_eq!(format_slider_readout(680.0, 1.0, false), "680");
+        assert_eq!(format_slider_readout(12.0, 1.0, true), "12");
+        assert_eq!(format_slider_readout(0.85, 0.01, false), "0.85");
+        assert_eq!(format_slider_readout(1.0, 0.01, false), "1.00");
+        assert_eq!(format_slider_readout(0.5, 0.1, false), "0.5");
+        assert_eq!(format_slider_readout(-0.0, 1.0, false), "0");
+    }
+
+    #[test]
+    fn snap_slider_value_eliminates_f32_noise_and_respects_grid() {
+        let (f_val, f_json) = snap_slider_value(0.85_f32 as f64, 0.0, 1.0, 0.01, false);
+        assert_eq!(f_val, 0.85);
+        assert_eq!(f_json, serde_json::json!(0.85));
+
+        let (i_val, i_json) = snap_slider_value(12.4_f32 as f64, 3.0, 15.0, 1.0, true);
+        assert_eq!(i_val, 12.0);
+        assert_eq!(i_json, serde_json::json!(12));
+        assert!(i_json.is_i64());
+
+        let (offset_val, offset_json) = snap_slider_value(1.4, 0.5, 5.5, 1.0, false);
+        assert_eq!(offset_val, 1.5);
+        assert_eq!(offset_json, serde_json::json!(1.5));
+
+        let (clamped_val, clamped_json) = snap_slider_value(f64::NAN, 0.2, 1.0, 0.1, false);
+        assert_eq!(clamped_val, 0.2);
+        assert_eq!(clamped_json, serde_json::json!(0.2));
     }
 
     #[test]
@@ -7389,11 +7873,33 @@ mod tests {
                 opt_font.update(cx, |s, cx| {
                     s.set_selected_value(&"Inter".to_string(), window, cx);
                 });
+                let opacity_slider = cx.new(|_| {
+                    gpui_kit::component::slider::SliderState::new()
+                        .min(0.0)
+                        .max(1.0)
+                        .step(0.01)
+                        .default_value(0.9)
+                });
+                let missing_slider = cx.new(|_| {
+                    gpui_kit::component::slider::SliderState::new()
+                        .min(0.2)
+                        .max(1.0)
+                        .step(0.1)
+                        .default_value(0.8)
+                });
 
                 shell
                     .form
                     .inputs
                     .insert("opt_text".into(), opt_input.clone());
+                shell
+                    .form
+                    .sliders
+                    .insert("bg_opacity".into(), opacity_slider.clone());
+                shell
+                    .form
+                    .sliders
+                    .insert("opt_slider".into(), missing_slider.clone());
                 shell
                     .form
                     .inputs
@@ -7415,11 +7921,13 @@ mod tests {
                     .font_selects
                     .insert("opt_font".into(), opt_font.clone());
 
-                // 模拟回滚后可选字段在 draft 中缺失，仅保留合法的 invalid_num 基准值
-                shell.form.draft = json!({ "invalid_num": 42 });
+                // 模拟回滚后可选字段在 draft 中缺失，仅保留合法的 invalid_num 基准值与 bg_opacity 回滚值
+                shell.form.draft = json!({ "invalid_num": 42, "bg_opacity": 0.5 });
                 shell.sync_widgets_to_draft_in_place(window, cx);
 
                 assert_eq!(opt_input.read(cx).value().as_ref(), "");
+                assert!((opacity_slider.read(cx).value().end() - 0.5).abs() < 1e-5);
+                assert!((missing_slider.read(cx).value().end() - 0.2).abs() < 1e-5);
                 assert_eq!(opt_color.read(cx).value(), None);
                 assert_eq!(opt_select.read(cx).selected_value(), None);
                 assert_eq!(opt_font.read(cx).selected_value(), None);

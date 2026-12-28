@@ -9,9 +9,11 @@ use gpui_kit::base::{Disableable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::ColorPicker;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, NumberInput};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::Select;
+use gpui_kit::component::slider::Slider;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -40,10 +42,11 @@ use super::super::model_picker::ModelSelectionHealth;
 use super::super::schema::{self, Segment};
 use super::super::shell::{Category, SettingsShell};
 use super::{
-    ActionFeedback, ActionMode, DetailOverrideDialogInput, DetailOverrideTarget, SearchTarget,
-    array_item_path_mode, build_detail_override_index, is_inline_row_widget,
+    ActionFeedback, ActionMode, DetailOverrideDialogInput, DetailOverrideTarget,
+    NumericControlKind, SearchTarget, array_item_path_mode, build_detail_override_index,
+    classify_numeric_control, format_slider_readout, is_inline_row_widget,
     is_transient_effect_button_only, normalize_detail_match_key, path_id, pipeline_type_key,
-    text_kind, value_text,
+    split_hotkey_tokens, text_kind, value_text,
 };
 
 /// 模型选择器在水平行中的下拉框宽度（`rem`），相对常规 `w_64`（16rem）更宽以容纳「提供商 · 模型名」。
@@ -1222,52 +1225,106 @@ impl SettingsShell {
                 let mono = cx.theme().mono_font_family.clone();
                 let field_invalid = self.field_validation_error(&path).is_some();
                 let danger = cx.theme().danger;
-                let input = self
-                    .input(&path)
-                    .map(|input| {
-                        Input::new(&input)
-                            .when(compact, |this| this.small())
-                            .when(field_invalid, |this| this.border_color(danger))
-                            .w_full()
-                            .disabled(read_only)
-                            .into_any_element()
-                    })
-                    .unwrap_or_else(|| {
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(value.clone())
-                            .into_any_element()
-                    });
-                let input_box = if inline_row {
-                    if is_number {
-                        div().w(rems(7.5)).font_family(mono).child(input)
-                    } else if is_color {
-                        div().w(rems(10.)).font_family(mono).child(input)
-                    } else {
-                        div().w_64().child(input)
+                if is_number {
+                    match classify_numeric_control(&field.schema) {
+                        NumericControlKind::Slider {
+                            min,
+                            max,
+                            step,
+                            is_integer,
+                        } => {
+                            let display_val = current.as_f64().unwrap_or(min).clamp(min, max);
+                            let readout = format_slider_readout(display_val, step, is_integer);
+                            if let Some(slider) = self.slider(&path) {
+                                h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .when(inline_row, |this| this.w(rems(15.)))
+                                    .when(!inline_row, |this| this.w_full())
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Slider::new(&slider)
+                                                .horizontal()
+                                                .disabled(read_only)
+                                                .accessibility_label(label.clone()),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(rems(3.5))
+                                            .flex_shrink_0()
+                                            .text_right()
+                                            .text_xs()
+                                            .font_family(mono)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(readout),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_xs()
+                                    .font_family(mono)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(readout)
+                                    .into_any_element()
+                            }
+                        }
+                        NumericControlKind::Stepper { .. } => {
+                            let number_control = self
+                                .input(&path)
+                                .map(|input| {
+                                    NumberInput::new(&input)
+                                        .when(inline_row || compact, |this| this.small())
+                                        .when(field_invalid, |this| this.border_color(danger))
+                                        .disabled(read_only)
+                                        .accessibility_label(label.clone())
+                                        .when(inline_row, |this| this.w(rems(8.5)))
+                                        .when(!inline_row, |this| this.w_full())
+                                        .into_any_element()
+                                })
+                                .unwrap_or_else(|| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(value.clone())
+                                        .into_any_element()
+                                });
+                            div()
+                                .when(!inline_row, |this| this.flex_1().min_w_0())
+                                .font_family(mono)
+                                .child(number_control)
+                                .into_any_element()
+                        }
                     }
                 } else {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .when(is_number || is_color, |this| this.font_family(mono))
-                        .child(input)
-                };
-                let mut row = h_flex().gap_2().items_center().child(input_box);
-                if is_color {
-                    let picker = (!read_only).then(|| self.color_picker(&path)).flatten();
-                    if let Some(picker) = picker {
-                        row = row.child(
+                    let input = self
+                        .input(&path)
+                        .map(|input| {
+                            Input::new(&input)
+                                .when(compact, |this| this.small())
+                                .when(field_invalid, |this| this.border_color(danger))
+                                .w_full()
+                                .disabled(read_only)
+                                .into_any_element()
+                        })
+                        .unwrap_or_else(|| {
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(value.clone())
+                                .into_any_element()
+                        });
+                    if is_color {
+                        let picker = (!read_only).then(|| self.color_picker(&path)).flatten();
+                        let swatch_el = if let Some(picker) = picker {
                             ColorPicker::new(&picker)
                                 .anchor(Anchor::TopRight)
                                 .featured_colors(hare_featured_colors())
                                 .accessibility_label(label.clone())
-                                .when(compact, |this| this.small()),
-                        );
-                    } else {
-                        let swatch = theme::parse_css_color(&value);
-                        row = row.child(
+                                .when(compact, |this| this.small())
+                                .into_any_element()
+                        } else {
+                            let swatch = theme::parse_css_color(&value);
                             div()
                                 .when(compact, |this| this.size_6())
                                 .when(!compact, |this| this.size_8())
@@ -1275,11 +1332,33 @@ impl SettingsShell {
                                 .rounded(cx.theme().radius)
                                 .border_1()
                                 .border_color(cx.theme().input)
-                                .when_some(swatch, |this, color| this.bg(color)),
-                        );
+                                .when_some(swatch, |this, color| this.bg(color))
+                                .into_any_element()
+                        };
+                        let input_box = if inline_row {
+                            div().w(rems(7.5)).font_family(mono).child(input)
+                        } else {
+                            div().flex_1().min_w_0().font_family(mono).child(input)
+                        };
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(swatch_el)
+                            .child(input_box)
+                            .into_any_element()
+                    } else {
+                        let input_box = if inline_row {
+                            div().w_64().child(input)
+                        } else {
+                            div().flex_1().min_w_0().child(input)
+                        };
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(input_box)
+                            .into_any_element()
                     }
                 }
-                row.into_any_element()
             }
             WidgetHint::List
             | WidgetHint::Tags
@@ -1591,7 +1670,7 @@ impl SettingsShell {
         row.into_any_element()
     }
 
-    /// 渲染快捷键录制控件（与同行按钮共享高度，录制态朱砂红边框提示）。
+    /// 渲染快捷键录制控件（与同行按钮共享高度，已设快捷键以 `Kbd` 键帽展示，录制态朱砂红边框提示）。
     #[allow(clippy::too_many_arguments)]
     fn render_hotkey(
         &mut self,
@@ -1607,12 +1686,13 @@ impl SettingsShell {
         let value = value_text(current);
         let recording = self.hotkey_recording(&path);
         let need_modifier_hint = self.hotkey_need_modifier_hint(&path);
-        let display = if recording {
+        let tokens = (!recording)
+            .then(|| split_hotkey_tokens(&value))
+            .filter(|items| !items.is_empty());
+        let placeholder_text = if recording {
             self.tr("settings.hotkeyPressToRecord")
-        } else if value.is_empty() {
-            self.tr("settings.hotkeyPlaceholder")
         } else {
-            value.clone()
+            self.tr("settings.hotkeyPlaceholder")
         };
         let path_for_click = path.clone();
         let border = if need_modifier_hint {
@@ -1631,13 +1711,25 @@ impl SettingsShell {
         } else {
             cx.theme().foreground
         };
-        let recorder = div()
+        let recorder_content = if let Some(tokens) = tokens {
+            h_flex()
+                .items_center()
+                .gap_1()
+                .children(
+                    tokens
+                        .into_iter()
+                        .map(|token| Kbd::label(token.to_string())),
+                )
+                .into_any_element()
+        } else {
+            div().child(placeholder_text).into_any_element()
+        };
+        let recorder = h_flex()
             .id(format!("settings-hotkey-{}", path_id(&path)))
             .when(compact, |this| this.h_6().px_2().text_xs())
             .when(!compact, |this| this.h_8().px_3().text_sm())
             .when(inline_row, |this| this.min_w_40())
             .when(!inline_row, |this| this.flex_1().min_w_0())
-            .flex()
             .items_center()
             .justify_center()
             .rounded(cx.theme().radius)
@@ -1657,7 +1749,7 @@ impl SettingsShell {
                     );
                 }
             }))
-            .child(display);
+            .child(recorder_content);
 
         let mut row = h_flex().gap_2().items_center().child(recorder);
         if !value.is_empty() && !read_only {
