@@ -542,9 +542,16 @@ impl PluginProcess {
                 }
             };
 
-            // 子进程已由 wait() 回收：立刻标记 reaped 并解除 Unix PGID 登记，
-            // 防止后续 terminate_job() / Drop 向被 OS 复用的 PID 发送 SIGKILL。
+            // 子进程已由 wait() 回收：
+            // 1. 立即标记 reaped，阻止后续再对已回收的裸 PID 发起强杀；
+            // 2. Unix 下在子进程刚退出时立即向独立进程组 `-pgid` 执行一次 `job.terminate()`，
+            //    级联清理可能残留的孤儿孙进程（只要孙进程存活，POSIX 保证该 PGID 不可被复用），
+            //    并立刻排空 `pgids`，杜绝后续延迟的 shutdown/handle_crash/Drop 误杀复用 PGID。
             reaped.store(true, Ordering::Release);
+            #[cfg(unix)]
+            if let Some(ref job) = job {
+                let _ = job.terminate();
+            }
             if let (Some(job), Some(pid)) = (&job, pid) {
                 job.disarm_reaped(pid);
             }

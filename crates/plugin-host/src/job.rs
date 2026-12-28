@@ -172,8 +172,8 @@ impl ProcessJob {
             let pgids: Vec<libc::pid_t> = self.pgids.lock().drain(..).collect();
             for pgid in &pgids {
                 if *pgid > 0 {
-                    // SAFETY: 仅在子进程被 `wait()` 回收前（`disarm_reaped` 之前）向独立进程组 `-pgid`
-                    // 发送 SIGKILL 回收子孙进程树，绝不在回收后按 PID 发信号，杜绝 PID 复用误杀。
+                    // SAFETY: 仅在子进程刚退出或回收前（`pgids` 排空/`disarm_reaped` 之前）向独立进程组
+                    // `-pgid` 发送 SIGKILL 回收子孙进程树，绝不向裸 `+pid` 发信号，且排空后不再复用该 PGID。
                     unsafe {
                         let _ = libc::kill(-(*pgid), libc::SIGKILL);
                     }
