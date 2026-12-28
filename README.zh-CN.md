@@ -43,7 +43,7 @@
 
 <br />
 
-<img src="docs/images/hare-demo.gif" alt="Hare 演示" width="840" />
+<img src="docs/images/hare-demo-zh.gif" alt="Hare 演示" width="840" />
 
 </div>
 
