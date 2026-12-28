@@ -3,16 +3,118 @@
 //! 直接消费 `ModelManager::list_models()` 产出的实时模型池，按 `ModelPickerFilter` 过滤并稳定排序，
 //! 为已停用/已删除的失效引用生成保底回显项并输出健康状态（`EmptyPool` / `Unset` / `Valid` / `Unavailable`）。
 
+use gpui_kit::base::{StyledExt as _, TestSupportExt as _};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::select::SelectItem;
-use gpui_kit::{App, IntoElement, ParentElement as _, SharedString, Styled as _, Window, div};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
+    RenderOnce, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled, StyledText,
+    Window, div, rems,
+};
 use hare_core::core::model::format_model_option_label;
 use hare_core::state::app_state::AppState;
 use hare_plugin_api::config::ModelPickerFilter;
 use hare_plugin_api::services::model::{ChatCapability, EmbeddingCapability, ModelInfo, ModelKind};
 
 use super::shell::tr;
+
+/// 模型名称省略态悬浮气泡的最大宽度（`rem`），防止超长模型名溢出窗口边界。
+const MODEL_TOOLTIP_MAX_WIDTH_REMS: f32 = 36.;
+/// 带自定义别名时下拉项右侧等宽原始模型 ID 的最大宽度（`rem`）。
+const MODEL_DETAIL_MAX_WIDTH_REMS: f32 = 10.;
+
+/// 单行截断提示文本：仅当 GPUI 实际排版发生省略（`layout.text() != 原始文本`）时，
+/// 才在指针悬浮时挂载完整内容气泡，避免对完整显示的短名称造成冗余干扰。
+#[derive(IntoElement)]
+struct TruncatedTooltipText {
+    /// 稳定的领域节点标识（用于 `ElementId` 与 keyed state 隔离）。
+    id: SharedString,
+    /// 单行展示的原始文本。
+    text: SharedString,
+    /// 文本实际省略时悬浮气泡展示的完整内容。
+    tooltip: SharedString,
+    /// 外层容器的可选样式细化（如颜色、字体、flex 占比与最大宽度）。
+    style: StyleRefinement,
+}
+
+impl TruncatedTooltipText {
+    /// 构造单行截断提示文本元素。
+    ///
+    /// 参数：`id` - 稳定领域节点标识；`text` - 单行展示文本；`tooltip` - 省略时悬浮气泡完整文案。
+    /// 返回：`TruncatedTooltipText`。
+    fn new(
+        id: impl Into<SharedString>,
+        text: impl Into<SharedString>,
+        tooltip: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            tooltip: tooltip.into(),
+            style: StyleRefinement::default(),
+        }
+    }
+}
+
+impl Styled for TruncatedTooltipText {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl RenderOnce for TruncatedTooltipText {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state_id = ElementId::Name(format!("{}-truncated-state", self.id).into());
+        let truncated_state = window.use_keyed_state(state_id, cx, |_, _| false);
+        let is_truncated = *truncated_state.read(cx);
+
+        let styled = StyledText::new(self.text.clone());
+        let text_layout = styled.layout().clone();
+        let original_text = self.text;
+        let state_for_prepaint = truncated_state.clone();
+        let tooltip_text = self.tooltip;
+
+        div()
+            .min_w_0()
+            .truncate()
+            .refine_style(&self.style)
+            .on_children_prepainted(move |_, window, cx| {
+                let now_truncated = text_layout.text() != original_text.as_ref();
+                if *state_for_prepaint.read(cx) != now_truncated {
+                    let state = state_for_prepaint.clone();
+                    window.defer(cx, move |_, cx| {
+                        state.update(cx, |flag, cx| {
+                            if *flag != now_truncated {
+                                *flag = now_truncated;
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            })
+            .id(ElementId::Name(self.id))
+            .test_support()
+            .when(is_truncated, |this| {
+                this.tooltip(move |window, cx| {
+                    let tip = tooltip_text.clone();
+                    Tooltip::element(move |_, _| {
+                        div()
+                            .id("model-picker-tooltip-content")
+                            .min_w_0()
+                            .aria_label(tip.clone())
+                            .test_support()
+                            .child(tip.clone())
+                    })
+                    .max_w(rems(MODEL_TOOLTIP_MAX_WIDTH_REMS))
+                    .build(window, cx)
+                })
+            })
+            .child(styled)
+    }
+}
 
 /// 共享模型池下拉选择器的单条选项。
 ///
@@ -29,11 +131,35 @@ pub(super) struct ModelPickerItem {
     pub(super) unavailable: bool,
 }
 
+impl ModelPickerItem {
+    /// 构造省略态悬浮气泡展示的完整文案：带自定义别名时同时附带原始模型 ID。
+    ///
+    /// 返回：完整模型展示文本。
+    fn tooltip_text(&self) -> SharedString {
+        match &self.detail {
+            Some(detail) => format!("{} ({detail})", self.label).into(),
+            None => self.label.clone().into(),
+        }
+    }
+}
+
 impl SelectItem for ModelPickerItem {
     type Value = String;
 
     fn title(&self) -> SharedString {
         self.label.clone().into()
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(
+            TruncatedTooltipText::new(
+                format!("model-picker-trigger-{}", self.value),
+                self.label.clone(),
+                self.tooltip_text(),
+            )
+            .w_full()
+            .into_any_element(),
+        )
     }
 
     fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -42,12 +168,16 @@ impl SelectItem for ModelPickerItem {
         } else {
             cx.theme().foreground
         };
+        let tooltip = self.tooltip_text();
         let Some(detail) = &self.detail else {
-            return div()
-                .truncate()
-                .text_color(label_color)
-                .child(self.label.clone())
-                .into_any_element();
+            return TruncatedTooltipText::new(
+                format!("model-picker-row-{}", self.value),
+                self.label.clone(),
+                tooltip,
+            )
+            .w_full()
+            .text_color(label_color)
+            .into_any_element();
         };
         h_flex()
             .w_full()
@@ -56,20 +186,25 @@ impl SelectItem for ModelPickerItem {
             .justify_between()
             .gap_2()
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(label_color)
-                    .child(self.label.clone()),
+                TruncatedTooltipText::new(
+                    format!("model-picker-row-label-{}", self.value),
+                    self.label.clone(),
+                    tooltip.clone(),
+                )
+                .flex_1()
+                .text_color(label_color),
             )
             .child(
-                div()
-                    .flex_shrink_0()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(detail.clone()),
+                TruncatedTooltipText::new(
+                    format!("model-picker-row-detail-{}", self.value),
+                    detail.clone(),
+                    tooltip,
+                )
+                .flex_shrink_0()
+                .max_w(rems(MODEL_DETAIL_MAX_WIDTH_REMS))
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .text_color(cx.theme().muted_foreground),
             )
             .into_any_element()
     }
@@ -454,5 +589,238 @@ mod tests {
         assert_eq!(items[0].value, "openai/gpt-4o");
         assert!(!items[1].unavailable);
         assert_eq!(items[1].value, "deepseek/deepseek-chat");
+    }
+
+    #[gpui_kit::test]
+    fn model_picker_truncation_tooltip_only_shows_for_overflowed_trigger_and_rows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::time::Duration;
+
+        use gpui_kit::component::select::{SearchableVec, Select, SelectState};
+        use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+        use gpui_kit::{
+            AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _, Point,
+            Render, Styled as _, Window, WindowBounds, WindowOptions, div, point, px, rems, size,
+        };
+
+        use super::ModelPickerItem;
+
+        struct PickerHost {
+            select: Entity<SelectState<SearchableVec<ModelPickerItem>>>,
+        }
+
+        impl Render for PickerHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().p_4().child(
+                    div().w(rems(22.)).child(
+                        Select::new(&self.select)
+                            .id("test-model-picker")
+                            .cleanable(true)
+                            .w_full(),
+                    ),
+                )
+            }
+        }
+
+        let short_id = "openai/gpt-4o";
+        let short_label = "OpenAI · gpt-4o";
+        let long_id = "bilibili-index/Index-Translate-1.5B-Instruct-Preview-Long-Model-Name-2026";
+        let long_label =
+            "bilibili-index · Index-Translate-1.5B-Instruct-Preview-Long-Model-Name-2026";
+        let alias_id = "openrouter/anthropic/claude-3.7-sonnet-20250219-thinking";
+        let alias_label = "OpenRouter · 超长自定义翻译模型显示名称用于验证省略与悬浮气泡完整展示";
+        let alias_detail = "anthropic/claude-3.7-sonnet-20250219-thinking";
+        let alias_tooltip = format!("{alias_label} ({alias_detail})");
+
+        let items = vec![
+            ModelPickerItem {
+                value: short_id.to_string(),
+                label: short_label.to_string(),
+                detail: None,
+                unavailable: false,
+            },
+            ModelPickerItem {
+                value: long_id.to_string(),
+                label: long_label.to_string(),
+                detail: None,
+                unavailable: false,
+            },
+            ModelPickerItem {
+                value: alias_id.to_string(),
+                label: alias_label.to_string(),
+                detail: Some(alias_detail.to_string()),
+                unavailable: false,
+            },
+        ];
+
+        cx.update(gpui_kit::init);
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Point::default(),
+                        size(px(800.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let select = cx.new(|cx| {
+                        SelectState::new(SearchableVec::new(items), None, window, cx)
+                            .searchable(true)
+                    });
+                    select.update(cx, |s, cx| {
+                        s.set_selected_value(&short_id.to_string(), window, cx);
+                    });
+                    cx.new(|_| PickerHost { select })
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open picker test window");
+        let select = view.read_with(cx, |v, _| v.select.clone());
+
+        let settle_frames = |cx: &mut gpui_kit::TestAppContext| {
+            for _ in 0..3 {
+                cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                    .expect("render frame");
+                cx.run_until_parked();
+            }
+        };
+        let wait_tooltip = |cx: &mut gpui_kit::TestAppContext| {
+            cx.executor().advance_clock(Duration::from_millis(650));
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("render tooltip frame");
+        };
+
+        // 1. 短模型名未发生截断：悬浮触发框不应出现气泡
+        settle_frames(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.hover(format!("model-picker-trigger-{short_id}"), cx);
+        })
+        .expect("hover short trigger");
+        wait_tooltip(cx);
+        cx.update_window(window, |_, window, _| {
+            assert!(
+                window.try_find("model-picker-tooltip-content").is_none(),
+                "短模型名完整显示时不应弹出冗余气泡"
+            );
+        })
+        .expect("assert no tooltip for short trigger");
+
+        // 2. 切换为超长模型名：触发框发生截断，悬浮后应展示完整名称气泡
+        cx.update_window(window, |_, window, cx| {
+            select.update(cx, |s, cx| {
+                s.set_selected_value(&long_id.to_string(), window, cx);
+            });
+        })
+        .expect("select long model");
+        settle_frames(cx);
+        cx.update_window(window, |_, window, cx| {
+            // 先移出再移入以触发新节点的悬浮计时器
+            window.pointer_move(point(px(700.), px(500.)), None, cx);
+            window.hover(format!("model-picker-trigger-{long_id}"), cx);
+        })
+        .expect("hover long trigger");
+        wait_tooltip(cx);
+        cx.update_window(window, |_, window, _| {
+            let tip = window
+                .try_find("model-picker-tooltip-content")
+                .expect("超长模型名在触发框省略时悬浮应展示完整气泡");
+            assert_eq!(tip.label(), Some(long_label));
+            assert!(tip.bounds().size.width > px(0.));
+        })
+        .expect("assert full tooltip for truncated trigger");
+
+        // 3. 点击触发框打开下拉列表：气泡关闭且列表项可见
+        cx.update_window(window, |_, window, cx| {
+            window.click(format!("model-picker-trigger-{long_id}"), cx);
+        })
+        .expect("open dropdown by clicking trigger text");
+        settle_frames(cx);
+        cx.update_window(window, |_, window, _| {
+            assert!(
+                window
+                    .try_find(format!("model-picker-row-{long_id}"))
+                    .is_some(),
+                "点击省略态触发框文本区域应正常展开下拉列表"
+            );
+            assert!(
+                window.try_find("model-picker-tooltip-content").is_none(),
+                "点击展开下拉列表后原触发框气泡应立即消失"
+            );
+        })
+        .expect("assert dropdown opened and trigger tooltip dismissed");
+
+        // 4. 下拉列表项：短项悬浮无气泡，超长项与别名项悬浮显示完整气泡
+        cx.update_window(window, |_, window, cx| {
+            window.hover(format!("model-picker-row-{short_id}"), cx);
+        })
+        .expect("hover short dropdown row");
+        wait_tooltip(cx);
+        cx.update_window(window, |_, window, _| {
+            assert!(
+                window.try_find("model-picker-tooltip-content").is_none(),
+                "下拉列表中未省略的短模型名不应弹出气泡"
+            );
+        })
+        .expect("assert no tooltip for short row");
+
+        cx.update_window(window, |_, window, cx| {
+            window.hover(format!("model-picker-row-{long_id}"), cx);
+        })
+        .expect("hover long dropdown row");
+        wait_tooltip(cx);
+        cx.update_window(window, |_, window, _| {
+            let tip = window
+                .try_find("model-picker-tooltip-content")
+                .expect("下拉列表中超长模型名省略时悬浮应展示完整气泡");
+            assert_eq!(tip.label(), Some(long_label));
+        })
+        .expect("assert tooltip for long row");
+
+        cx.update_window(window, |_, window, cx| {
+            window.hover(format!("model-picker-row-label-{alias_id}"), cx);
+        })
+        .expect("hover aliased long dropdown row");
+        wait_tooltip(cx);
+        cx.update_window(window, |_, window, _| {
+            let tip = window
+                .try_find("model-picker-tooltip-content")
+                .expect("带自定义别名的超长模型名省略时悬浮应展示完整别名与原始模型 ID");
+            assert_eq!(tip.label(), Some(alias_tooltip.as_str()));
+        })
+        .expect("assert tooltip for aliased row");
+
+        cx.update_window(window, |_, window, cx| {
+            window.hover(format!("model-picker-row-detail-{alias_id}"), cx);
+        })
+        .expect("hover aliased long detail");
+        wait_tooltip(cx);
+        cx.update_window(window, |_, window, _| {
+            let tip = window
+                .try_find("model-picker-tooltip-content")
+                .expect("带自定义别名的超长原始模型 ID 省略时悬浮应展示完整内容");
+            assert_eq!(tip.label(), Some(alias_tooltip.as_str()));
+        })
+        .expect("assert tooltip for aliased detail");
+
+        // 5. 点击列表项确认选择：确保截断提示包装不拦截选项点击
+        cx.update_window(window, |_, window, cx| {
+            window.click(format!("model-picker-row-{short_id}"), cx);
+        })
+        .expect("click short row to select");
+        settle_frames(cx);
+        cx.update(|cx| {
+            assert_eq!(
+                select.read(cx).selected_value().map(String::as_str),
+                Some(short_id),
+                "点击带截断提示包装的选项应正常提交选择"
+            );
+        });
     }
 }
