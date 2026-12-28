@@ -190,6 +190,7 @@ pub fn acquire_single_instance(
 
     match OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lk_path)
