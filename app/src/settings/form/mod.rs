@@ -875,7 +875,7 @@ impl ComponentForm {
         self.clear_editor_state();
     }
 
-    /// 选择组件后重新加载 schema、配置值并预创建所有输入控件。
+    /// 选择组件后重新加载 schema、配置值并预创建所有输入控件；切换至不同组件时将滚动位置归零。
     ///
     /// 参数：`window`/`cx` - GPUI 窗口与 `SettingsShell` 视图上下文。
     pub(in crate::settings) fn load_component(
@@ -888,6 +888,11 @@ impl ComponentForm {
         let Some(component_id) = self.selected_component.clone() else {
             return;
         };
+        let switching_component = self
+            .schema
+            .as_ref()
+            .map(|schema| schema.component_id.as_str())
+            != Some(component_id.as_str());
         if component_id == APPEARANCE_CONFIG_ID {
             let reloading_same_appearance = self
                 .schema
@@ -898,6 +903,9 @@ impl ComponentForm {
             }
         }
         self.clear_editor_state();
+        if switching_component {
+            self.scroll_handle.set_offset(gpui_kit::Point::default());
+        }
         let config = self.state.get_config_manager();
         self.schema = config.get_component_schema(&component_id);
         self.draft = config
@@ -1412,7 +1420,6 @@ impl SettingsSubView for ComponentForm {
         SubViewGuardState {
             hotkey_recording: self.hotkey_recording.is_some(),
             inline_editing: false,
-            auxiliary_panel_open: false,
             in_subpage: self.plugin_component_scope.is_some(),
             dirty: self.dirty,
             is_immediate: self.is_current_component_immediate(),
@@ -1512,7 +1519,38 @@ impl SettingsShell {
         cx.notify();
     }
 
+    /// 推送组件表单保存失败的常驻错误通知；按组件去重，并在跨组件后台失败时附带组件显示名。
+    ///
+    /// 参数：`component_id` - 失败保存所属组件 ID；`same_component` - 当前是否仍停留在该组件；
+    /// `error` - 后端错误信息；`window`/`cx` - GPUI 上下文。
+    fn push_form_save_error_toast(
+        &self,
+        component_id: &str,
+        same_component: bool,
+        error: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let component_name = (!same_component)
+            .then(|| {
+                self.components
+                    .iter()
+                    .find(|item| item.component_id == component_id)
+                    .map(|item| self.tr(&item.component_name))
+            })
+            .flatten();
+        let (toast_key, detail) = format_form_save_error_notification(
+            component_id,
+            component_name.as_deref(),
+            same_component,
+            error,
+        );
+        let title = self.tr("settings.saveFailed");
+        self.push_settings_error_toast(toast_key, &title, &detail, window, cx);
+    }
+
     /// 推进组件表单串行保存队列的完成回调：有排队快照时立即串行派发，空闲且组件与修订号一致时更新 `saved`/`dirty` 并执行冲刷收尾。
+    /// 失败通知始终按组件去重弹出（跨组件失败时附带组件显示名），就地状态回滚与控件同步仅在当前组件与修订号一致时执行。
     ///
     /// 参数：`component_id` - 完成保存的组件 ID；`result` - 后台 `apply_settings` 执行结果；`window`/`cx` - GPUI 上下文。
     fn handle_form_save_finished(
@@ -1528,17 +1566,20 @@ impl SettingsShell {
                 next,
                 prior_error,
             } => {
-                let still_active = self.form.selected_component.as_deref()
-                    == Some(completed.component_id.as_str())
-                    && self.form.load_epoch == completed.load_epoch;
-                if still_active {
-                    if let Some(error) = prior_error {
-                        let title = self.tr("settings.saveFailed");
-                        self.push_settings_error_toast("form-save", &title, &error, window, cx);
-                    }
-                    if next.is_immediate {
-                        self.form.save_state = SaveIndicator::Saving;
-                    }
+                let same_component = self.form.selected_component.as_deref()
+                    == Some(completed.component_id.as_str());
+                let still_active = same_component && self.form.load_epoch == completed.load_epoch;
+                if let Some(error) = prior_error {
+                    self.push_form_save_error_toast(
+                        &completed.component_id,
+                        same_component,
+                        &error,
+                        window,
+                        cx,
+                    );
+                }
+                if still_active && next.is_immediate {
+                    self.form.save_state = SaveIndicator::Saving;
                 }
                 self.form.dispatch_save_request(next, window, cx);
                 cx.notify();
@@ -1632,6 +1673,13 @@ impl SettingsShell {
                 let same_component = self.form.selected_component.as_deref()
                     == Some(completed.component_id.as_str());
                 let same_epoch = self.form.load_epoch == completed.load_epoch;
+                self.push_form_save_error_toast(
+                    &completed.component_id,
+                    same_component,
+                    &error,
+                    window,
+                    cx,
+                );
                 if !same_component || !same_epoch {
                     return;
                 }
@@ -1668,8 +1716,6 @@ impl SettingsShell {
                             ))
                             != self.form.saved;
                 }
-                let title = self.tr("settings.saveFailed");
-                self.push_settings_error_toast("form-save", &title, &error, window, cx);
                 cx.notify();
             }
             FormPersistFinishAction::Unexpected => {}
@@ -3873,7 +3919,7 @@ impl SettingsShell {
         cx.notify();
     }
 
-    /// 在即时保存失败回滚后，就地把现存输入/颜色/下拉/字体/模型控件同步回 `self.form.draft`，
+    /// 在即时保存失败回滚后，就地把现存输入/滑块/颜色/下拉/字体/模型控件同步回 `self.form.draft`，
     /// 不重建实体以保留当前输入焦点与事件订阅。
     ///
     /// 若某个可选字段在回滚后的 `draft` 中已不存在，则将对应输入框置空、清空颜色选择器或取消下拉选中；
@@ -3990,7 +4036,7 @@ impl SettingsShell {
         self.refresh_form_model_pickers(window, cx);
     }
 
-    /// 写入动作结果并同步已创建的文本输入框。
+    /// 写入动作结果并同步已创建的文本输入框、滑块、颜色选择器与模型下拉控件。
     fn write_action_value(
         &mut self,
         path: &[Segment],
@@ -4074,6 +4120,9 @@ impl SettingsShell {
                 let _ = self.form.submit_save_with_flush(None, window, cx);
             }
             EditCommitCadence::Debounced(delay_ms) => {
+                if self.form.save_state == SaveIndicator::Saved {
+                    self.form.save_state = SaveIndicator::Idle;
+                }
                 let revision = self.form.immediate_revision;
                 cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
@@ -4089,6 +4138,34 @@ impl SettingsShell {
             }
         }
     }
+}
+
+/// 计算组件表单保存失败通知的去重键与正文；跨组件后台失败时附带组件显示名。
+///
+/// 参数：`component_id` - 失败保存所属组件 ID；`component_name` - 跨组件时解析出的本地化显示名；
+/// `same_component` - 当前视图是否仍停留在同一组件；`error` - 后端错误信息。
+/// 返回：`(toast_key, detail)` 二元组，其中 `toast_key` 按组件 ID 唯一去重。
+fn format_form_save_error_notification(
+    component_id: &str,
+    component_name: Option<&str>,
+    same_component: bool,
+    error: &str,
+) -> (String, String) {
+    let key = format!("form-save-{component_id}");
+    let detail = if same_component {
+        error.to_string()
+    } else {
+        let label = component_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(component_id);
+        if error.is_empty() {
+            label.to_string()
+        } else {
+            format!("{label}: {error}")
+        }
+    };
+    (key, detail)
 }
 
 /// 将 `(value, label)` 候选列表构造成下拉选项条目，并在当前已保存值缺失时保留保底条目。
@@ -8459,5 +8536,441 @@ mod tests {
             0,
             Some(1)
         ));
+    }
+
+    #[test]
+    fn format_form_save_error_notification_keys_per_component_and_prefixes_name() {
+        use super::format_form_save_error_notification;
+
+        assert_eq!(
+            format_form_save_error_notification("comp-a", Some("常规"), true, "disk full"),
+            ("form-save-comp-a".to_string(), "disk full".to_string())
+        );
+        assert_eq!(
+            format_form_save_error_notification("comp-a", Some("常规"), false, "disk full"),
+            (
+                "form-save-comp-a".to_string(),
+                "常规: disk full".to_string()
+            )
+        );
+        assert_eq!(
+            format_form_save_error_notification("comp-a", None, false, "disk full"),
+            (
+                "form-save-comp-a".to_string(),
+                "comp-a: disk full".to_string()
+            )
+        );
+        assert_eq!(
+            format_form_save_error_notification("comp-a", Some("  "), false, "disk full"),
+            (
+                "form-save-comp-a".to_string(),
+                "comp-a: disk full".to_string()
+            )
+        );
+        assert_eq!(
+            format_form_save_error_notification("comp-a", Some("常规"), false, ""),
+            ("form-save-comp-a".to_string(), "常规".to_string())
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn flushed_on_navigate_save_failure_notifies_without_rolling_back_current_component(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::component::{Root, WindowExt as _};
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::config::appearance_config::AppearanceConfigComponent;
+        use hare_core::builtin_plugin::config::general_config::GeneralConfigComponent;
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::{APPEARANCE_CONFIG_ID, ConfigManager, GENERAL_CONFIG_ID};
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::runtime;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::config::SettingsContribution;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use super::{QueuedFormSaveRequest, SaveIndicator};
+        use crate::host::GpuiHost;
+        use crate::settings::shell::SettingsShell;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-form-nav-save-fail-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        cx.executor().allow_parking();
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        state.set_core_handle(Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        )));
+        state.set_host_api(host_api.clone());
+        let locales_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/hare-core/locales");
+        let i18n = I18nManager::load(locales_dir);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        let cm = Arc::new(ConfigManager::new(dir.clone()));
+        runtime::block_on(async {
+            cm.register(Arc::new(GeneralConfigComponent::new(host_api.clone())))
+                .await
+                .expect("register general-config");
+            cm.register(Arc::new(AppearanceConfigComponent::new(host_api)))
+                .await
+                .expect("register appearance-config");
+        });
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(cm);
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let shell_slot: Rc<RefCell<Option<gpui_kit::Entity<SettingsShell>>>> =
+            Rc::new(RefCell::new(None));
+        let shell_capture = shell_slot.clone();
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(960.), px(680.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let shell = cx.new(|cx| {
+                        SettingsShell::new(state.clone(), host.clone(), None, window, cx)
+                    });
+                    *shell_capture.borrow_mut() = Some(shell.clone());
+                    cx.new(|cx| Root::new(shell, window, cx))
+                },
+            )
+        });
+        let (window, _root) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+        let view = shell_slot.borrow().clone().expect("captured shell view");
+
+        let empty_contrib =
+            SettingsContribution::from_entries(Vec::new()).expect("empty contribution");
+        cx.update_window(window, |_, window, cx| {
+            // (a) IdleFailed 在已切换组件后仍弹常驻错误通知并带组件显示名，且不回滚当前组件状态。
+            view.update(cx, |shell, cx| {
+                shell.form.selected_component = Some(APPEARANCE_CONFIG_ID.to_string());
+                shell.form.load_epoch = 11;
+                shell.form.draft = json!({ "window_width": 999 });
+                shell.form.saved = json!({ "window_width": 800 });
+                shell.form.save_state = SaveIndicator::Saving;
+                let dispatched = shell.form.persist_queue.enqueue(QueuedFormSaveRequest {
+                    component_id: GENERAL_CONFIG_ID.to_string(),
+                    values: json!({ "language": "en-US" }),
+                    contribution: empty_contrib.clone(),
+                    is_immediate: true,
+                    save_revision: 1,
+                    load_epoch: 10,
+                    edited_path: None,
+                    flush: None,
+                });
+                assert!(dispatched.is_some());
+                shell.handle_form_save_finished(
+                    GENERAL_CONFIG_ID,
+                    Err("boom-idle".to_string()),
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.form.draft, json!({ "window_width": 999 }));
+                assert_eq!(shell.form.saved, json!({ "window_width": 800 }));
+                assert_eq!(shell.form.save_state, SaveIndicator::Saving);
+            });
+            window.render_frame(cx);
+            assert_eq!(window.notifications(cx).len(), 1);
+            assert!(
+                window
+                    .try_find(format!("settings-toast-copy-form-save-{GENERAL_CONFIG_ID}"))
+                    .is_some(),
+                "expected per-component IdleFailed toast action button"
+            );
+
+            // (b) DispatchNext（跨组件/过期修订号）：另一组件失败仍会推送独立通知，且不回滚当前组件状态。
+            view.update(cx, |shell, cx| {
+                shell.form.selected_component = Some("other-component".to_string());
+                shell.form.load_epoch = 12;
+                let first = shell.form.persist_queue.enqueue(QueuedFormSaveRequest {
+                    component_id: APPEARANCE_CONFIG_ID.to_string(),
+                    values: json!({ "window_width": 700 }),
+                    contribution: empty_contrib.clone(),
+                    is_immediate: true,
+                    save_revision: 2,
+                    load_epoch: 10,
+                    edited_path: None,
+                    flush: None,
+                });
+                let second = shell.form.persist_queue.enqueue(QueuedFormSaveRequest {
+                    component_id: APPEARANCE_CONFIG_ID.to_string(),
+                    values: json!({ "window_width": 720 }),
+                    contribution: empty_contrib.clone(),
+                    is_immediate: true,
+                    save_revision: 3,
+                    load_epoch: 10,
+                    edited_path: None,
+                    flush: None,
+                });
+                assert!(first.is_some());
+                assert!(second.is_none());
+                shell.handle_form_save_finished(
+                    APPEARANCE_CONFIG_ID,
+                    Err("boom-queued".to_string()),
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.form.draft, json!({ "window_width": 999 }));
+                assert_eq!(shell.form.saved, json!({ "window_width": 800 }));
+                assert_eq!(shell.form.save_state, SaveIndicator::Saving);
+            });
+            window.render_frame(cx);
+            assert_eq!(window.notifications(cx).len(), 2);
+            assert!(
+                window
+                    .try_find(format!(
+                        "settings-toast-copy-form-save-{APPEARANCE_CONFIG_ID}"
+                    ))
+                    .is_some(),
+                "expected separate DispatchNext notification keyed by appearance component"
+            );
+
+            // (c) 同一组件再次失败按 `form-save-{component_id}` 去重替换，不堆叠重复通知。
+            view.update(cx, |shell, cx| {
+                let again = shell.form.persist_queue.enqueue(QueuedFormSaveRequest {
+                    component_id: GENERAL_CONFIG_ID.to_string(),
+                    values: json!({ "language": "zh-Hant" }),
+                    contribution: empty_contrib.clone(),
+                    is_immediate: true,
+                    save_revision: 4,
+                    load_epoch: 10,
+                    edited_path: None,
+                    flush: None,
+                });
+                assert!(again.is_some());
+                shell.handle_form_save_finished(
+                    GENERAL_CONFIG_ID,
+                    Err("boom-repeat".to_string()),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_eq!(window.notifications(cx).len(), 2);
+        })
+        .expect("verify flushed-on-navigate save failure notifications");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn load_component_resets_scroll_offset_only_on_component_switch(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::{
+            AppContext as _, Bounds, Point, WindowBounds, WindowOptions, point, px, size,
+        };
+        use hare_core::builtin_plugin::config::appearance_config::AppearanceConfigComponent;
+        use hare_core::builtin_plugin::config::general_config::GeneralConfigComponent;
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::{APPEARANCE_CONFIG_ID, ConfigManager, GENERAL_CONFIG_ID};
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::runtime;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::host::GpuiHost;
+        use crate::settings::shell::SettingsShell;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-form-scroll-reset-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        cx.executor().allow_parking();
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        state.set_core_handle(Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        )));
+        state.set_host_api(host_api.clone());
+        let locales_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/hare-core/locales");
+        let i18n = I18nManager::load(locales_dir);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        let cm = Arc::new(ConfigManager::new(dir.clone()));
+        runtime::block_on(async {
+            cm.register(Arc::new(GeneralConfigComponent::new(host_api.clone())))
+                .await
+                .expect("register general-config");
+            cm.register(Arc::new(AppearanceConfigComponent::new(host_api)))
+                .await
+                .expect("register appearance-config");
+        });
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(cm);
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(960.), px(680.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| SettingsShell::new(state.clone(), host.clone(), None, window, cx))
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                shell.form.selected_component = Some(GENERAL_CONFIG_ID.to_string());
+                shell.load_component(window, cx);
+                shell
+                    .form
+                    .scroll_handle
+                    .set_offset(point(px(0.), px(-240.)));
+
+                // 重载同一组件保留当前滚动偏移。
+                shell.load_component(window, cx);
+                assert_eq!(shell.form.scroll_handle.offset(), point(px(0.), px(-240.)));
+
+                // 切换到不同组件时重置滚动偏移至顶部。
+                shell.form.selected_component = Some(APPEARANCE_CONFIG_ID.to_string());
+                shell.load_component(window, cx);
+                assert_eq!(shell.form.scroll_handle.offset(), Point::default());
+
+                // 跨组件 reveal 字段后，偏移仍归零且 `pending_reveal_scroll` 被置位以驱动滚动定位。
+                shell
+                    .form
+                    .scroll_handle
+                    .set_offset(point(px(0.), px(-180.)));
+                shell.reveal_component_field(
+                    GENERAL_CONFIG_ID,
+                    Some("language".to_string()),
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.form.scroll_handle.offset(), Point::default());
+                assert!(shell.form.pending_reveal_scroll);
+            });
+        })
+        .expect("verify scroll reset on component switch");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

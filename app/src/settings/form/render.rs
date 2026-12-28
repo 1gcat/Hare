@@ -340,12 +340,23 @@ impl SettingsShell {
             );
         }
 
+        let save_indicator = selected_in_group
+            .then(|| {
+                chrome::render_save_indicator(
+                    self.form.save_state,
+                    self.tr("settings.saving").into(),
+                    self.tr("settings.saved").into(),
+                    cx,
+                )
+            })
+            .flatten();
+
         v_flex()
             .size_full()
             .min_h_0()
             .child(chrome::render_page_header(
                 title.into(),
-                None,
+                save_indicator,
                 Some(flow_popover),
                 cx,
             ))
@@ -461,12 +472,14 @@ impl SettingsShell {
                 window.viewport_size().height,
                 window.rem_size(),
             );
-            let bg_image = if self.form.appearance_preview_dark {
-                self.form
-                    .images
-                    .get("bg_image_dark")
-                    .or_else(|| self.form.images.get("bg_image"))
-                    .cloned()
+            let has_dark_bg_image = self
+                .form
+                .draft
+                .get("bg_image_dark")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let bg_image = if self.form.appearance_preview_dark && has_dark_bg_image {
+                self.form.images.get("bg_image_dark").cloned()
             } else {
                 self.form.images.get("bg_image").cloned()
             };
@@ -568,12 +581,16 @@ impl SettingsShell {
         let fg = cx.theme().foreground;
         let mono = cx.theme().mono_font_family.clone();
 
-        let save_indicator = chrome::render_save_indicator(
-            self.form.save_state,
-            self.tr("settings.saving").into(),
-            self.tr("settings.saved").into(),
-            cx,
-        );
+        let save_indicator = with_chrome
+            .then(|| {
+                chrome::render_save_indicator(
+                    self.form.save_state,
+                    self.tr("settings.saving").into(),
+                    self.tr("settings.saved").into(),
+                    cx,
+                )
+            })
+            .flatten();
 
         let scope_name = plugin_scope
             .as_ref()
@@ -1071,7 +1088,14 @@ impl SettingsShell {
         }
 
         if let Some(last) = children.pop() {
-            children.push(div().w_full().pb_6().child(last).into_any_element());
+            children.push(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .pb_6()
+                    .child(last)
+                    .into_any_element(),
+            );
         }
         children
     }

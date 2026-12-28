@@ -37,7 +37,9 @@ use hare_core::core::host::Host;
 use hare_core::plugin_framework::panel_hotkey::{
     canonicalize_window_hotkey, resolve_hotkey_conflict_winner,
 };
-use hare_core::plugin_framework::plugin_manager::{PackageInspection, PluginManagerError};
+use hare_core::plugin_framework::plugin_manager::{
+    PackageInspection, PluginManager, PluginManagerError,
+};
 use hare_core::runtime;
 use hare_plugin_api::host::OpenTarget;
 use hare_plugin_api::plugin::{MatchRule, PluginInfo, PluginKind, PluginMode, PluginRuntimeState};
@@ -104,9 +106,82 @@ pub(super) fn matches_plugin_filter(
         || plugin.plugin_id.to_lowercase().contains(&needle)
 }
 
+/// 直接从 `PluginManager` 与 `ConfigManager` 判断插件是否具备可打开的设置入口
+/// （第三方 `[ui].settingsEntry` 非空，或任一所属组件 schema 包含至少一个属性）。
+///
+/// 参数：`plugin` - 插件条目；`manager` - 插件管理器；`config` - 配置管理器。
+/// 返回：存在可打开设置页时返回 `true`。
+pub(super) fn plugin_has_openable_settings(
+    plugin: &PluginInfo,
+    manager: &PluginManager,
+    config: &ConfigManager,
+) -> bool {
+    let has_settings_entry = plugin.kind == PluginKind::ThirdParty
+        && manager
+            .get_manifest(&plugin.plugin_id)
+            .and_then(|manifest| manifest.ui)
+            .and_then(|ui| ui.settings_entry)
+            .is_some_and(|entry| !entry.trim().is_empty());
+    if has_settings_entry {
+        return true;
+    }
+    plugin.component_ids.iter().any(|component_id| {
+        config
+            .get_component_schema(component_id)
+            .is_some_and(|schema| !schema.contribution.properties.is_empty())
+    })
+}
+
+/// 插件行操作菜单项描述符，便于纯单元测试校验内置与第三方插件菜单可见项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PluginRowMenuEntry {
+    /// 打开插件设置（仅用于具备设置入口的内置插件右键菜单）。
+    Configure,
+    /// 打开右侧「日志与诊断」抽屉（仅第三方插件）。
+    LogsAndDiag,
+    /// 重载插件（仅第三方插件，禁用态置灰）。
+    Reload { disabled: bool },
+    /// 分隔线。
+    Separator,
+    /// 卸载插件（仅第三方插件，危险态）。
+    Uninstall,
+}
+
+/// 按插件类型与设置可用性计算插件行操作菜单的展示条目。
+///
+/// 参数：
+/// - `is_third_party` - 是否为第三方插件；
+/// - `has_settings` - 插件是否提供可打开的设置界面；
+/// - `reload_disabled` - 插件处于禁用态时是否禁用重载项。
+///
+/// 返回：按展示顺序排列的菜单项列表；第三方插件固定包含日志与诊断、重载与卸载，
+/// 内置插件仅在具备设置入口时返回单个「配置」项，否则返回空列表。
+fn plugin_row_menu_entries(
+    is_third_party: bool,
+    has_settings: bool,
+    reload_disabled: bool,
+) -> Vec<PluginRowMenuEntry> {
+    if is_third_party {
+        vec![
+            PluginRowMenuEntry::LogsAndDiag,
+            PluginRowMenuEntry::Reload {
+                disabled: reload_disabled,
+            },
+            PluginRowMenuEntry::Separator,
+            PluginRowMenuEntry::Uninstall,
+        ]
+    } else if has_settings {
+        vec![PluginRowMenuEntry::Configure]
+    } else {
+        Vec::new()
+    }
+}
+
 /// 插件行操作菜单（行尾 `⋯` 下拉菜单与行右键菜单共用）的本地化文案集合。
 #[derive(Clone)]
 struct PluginRowMenuLabels {
+    /// 「配置」文案。
+    configure: SharedString,
     /// 「日志与诊断…」文案。
     logs_and_diag: SharedString,
     /// 「重载插件」文案。
@@ -115,58 +190,99 @@ struct PluginRowMenuLabels {
     uninstall: SharedString,
 }
 
-/// 组装插件行操作菜单（供行尾 `⋯` 下拉菜单与行右键菜单共用）。
+/// 组装插件行操作菜单（供第三方行尾 `⋯` 下拉菜单与行右键菜单共用）。
+///
+/// 参数：
+/// - `menu` - 待填充的 `PopupMenu` 构建器；
+/// - `view` - 设置窗根视图弱引用，用于派发打开设置、日志抽屉、重载与卸载操作；
+/// - `plugin_id` - 目标插件 ID；
+/// - `plugin_name` - 目标插件本地化显示名（供卸载确认框展示）；
+/// - `entries` - 由 `plugin_row_menu_entries` 产出的待展示菜单项列表；
+/// - `labels` - 本地化菜单文案集合。
+///
+/// 返回：填充完成的 `PopupMenu`。
 fn build_plugin_row_menu(
     mut menu: PopupMenu,
     view: WeakEntity<SettingsShell>,
     plugin_id: String,
     plugin_name: String,
-    is_third_party: bool,
-    reload_disabled: bool,
+    entries: &[PluginRowMenuEntry],
     labels: PluginRowMenuLabels,
 ) -> PopupMenu {
-    let logs_view = view.clone();
-    let logs_id = plugin_id.clone();
-    menu = menu.item(
-        PopupMenuItem::new(labels.logs_and_diag)
-            .icon(IconName::Info)
-            .on_click(move |_, window, cx| {
-                let _ = logs_view.update(cx, |this, cx| {
-                    this.open_plugin_logs_sheet(&logs_id, window, cx);
-                });
-            }),
-    );
-
-    if is_third_party {
-        let reload_view = view.clone();
-        let reload_id = plugin_id.clone();
-        menu = menu
-            .item(
-                PopupMenuItem::new(labels.reload)
-                    .icon(IconName::RotateCw)
-                    .disabled(reload_disabled)
-                    .on_click(move |_, window, cx| {
-                        let _ = reload_view.update(cx, |this, cx| {
-                            this.reload_plugin(reload_id.clone(), window, cx);
-                        });
-                    }),
-            )
-            .separator()
-            .item(
-                PopupMenuItem::new(labels.uninstall)
-                    .icon(Icon::empty().data(TRASH_SVG))
-                    .danger()
-                    .on_click(move |_, window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.confirm_uninstall_plugin(
-                                plugin_id.clone(),
-                                plugin_name.clone(),
-                                window,
-                                cx,
-                            );
-                        });
-                    }),
-            );
+    for entry in entries {
+        match *entry {
+            PluginRowMenuEntry::Configure => {
+                let config_view = view.clone();
+                let config_id = plugin_id.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(labels.configure.clone())
+                        .icon(IconName::Settings)
+                        .on_click(move |_, window, cx| {
+                            let _ = config_view.update(cx, |this, cx| {
+                                if let Some(target) = this
+                                    .plugins
+                                    .plugins
+                                    .iter()
+                                    .find(|p| p.plugin_id == config_id)
+                                    .cloned()
+                                {
+                                    this.open_plugin_settings(target, window, cx);
+                                }
+                            });
+                        }),
+                );
+            }
+            PluginRowMenuEntry::LogsAndDiag => {
+                let logs_view = view.clone();
+                let logs_id = plugin_id.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(labels.logs_and_diag.clone())
+                        .icon(IconName::Info)
+                        .on_click(move |_, window, cx| {
+                            let _ = logs_view.update(cx, |this, cx| {
+                                this.open_plugin_logs_sheet(&logs_id, window, cx);
+                            });
+                        }),
+                );
+            }
+            PluginRowMenuEntry::Reload { disabled } => {
+                let reload_view = view.clone();
+                let reload_id = plugin_id.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(labels.reload.clone())
+                        .icon(IconName::RotateCw)
+                        .disabled(disabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = reload_view.update(cx, |this, cx| {
+                                this.reload_plugin(reload_id.clone(), window, cx);
+                            });
+                        }),
+                );
+            }
+            PluginRowMenuEntry::Separator => {
+                menu = menu.separator();
+            }
+            PluginRowMenuEntry::Uninstall => {
+                let uninstall_view = view.clone();
+                let uninstall_id = plugin_id.clone();
+                let uninstall_name = plugin_name.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(labels.uninstall.clone())
+                        .icon(Icon::empty().data(TRASH_SVG))
+                        .danger()
+                        .on_click(move |_, window, cx| {
+                            let _ = uninstall_view.update(cx, |this, cx| {
+                                this.confirm_uninstall_plugin(
+                                    uninstall_id.clone(),
+                                    uninstall_name.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                );
+            }
+        }
     }
 
     menu
@@ -215,6 +331,7 @@ impl Render for PluginLogsSheetView {
 
         let (
             plugin_id,
+            is_builtin,
             log_text,
             logs_loading,
             state_label,
@@ -238,6 +355,7 @@ impl Render for PluginLogsSheetView {
                 .cloned()
                 .unwrap_or_else(|| (String::new(), String::new()));
             let plugin = shell.plugins().iter().find(|p| p.plugin_id == pid);
+            let is_builtin = plugin.is_some_and(|p| p.kind == PluginKind::Builtin);
             let state_label = plugin
                 .map(|p| {
                     if p.kind == PluginKind::ThirdParty {
@@ -252,16 +370,20 @@ impl Render for PluginLogsSheetView {
                 })
                 .unwrap_or_else(|| shell.tr("settings.thirdPartyPlugins.stateUnknown"));
             let diag = plugin.and_then(|p| p.diagnostics.as_ref());
-            let pid_text = diag
-                .and_then(|d| d.pid)
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| shell.tr("settings.pluginsPage.pidNone"));
+            let pid_text = if is_builtin {
+                String::new()
+            } else {
+                diag.and_then(|d| d.pid)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| shell.tr("settings.pluginsPage.pidNone"))
+            };
             let restarts_text = diag
                 .map(|d| d.restart_count.to_string())
                 .unwrap_or_else(|| "0".to_string());
             let last_error = diag.and_then(|d| d.last_error.clone());
             (
                 pid,
+                is_builtin,
                 text,
                 shell.plugins.plugin_logs_loading,
                 state_label,
@@ -284,9 +406,11 @@ impl Render for PluginLogsSheetView {
         let mut diag_copy_lines = vec![
             format!("{label_plugin_id}: {plugin_id}"),
             format!("{label_state}: {state_label}"),
-            format!("{label_pid}: {pid_text}"),
-            format!("{label_restarts}: {restarts_text}"),
         ];
+        if !is_builtin {
+            diag_copy_lines.push(format!("{label_pid}: {pid_text}"));
+        }
+        diag_copy_lines.push(format!("{label_restarts}: {restarts_text}"));
         if let Some(err) = &last_error {
             diag_copy_lines.push(format!("{label_last_error}: {err}"));
         }
@@ -351,16 +475,18 @@ impl Render for PluginLogsSheetView {
                     .into_any_element(),
                 muted,
             ))
-            .child(render_confirm_meta_row(
-                &label_pid,
-                div()
-                    .font_family(mono.clone())
-                    .text_xs()
-                    .text_color(fg)
-                    .child(pid_text)
-                    .into_any_element(),
-                muted,
-            ))
+            .when(!is_builtin, |this| {
+                this.child(render_confirm_meta_row(
+                    &label_pid,
+                    div()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .text_color(fg)
+                        .child(pid_text)
+                        .into_any_element(),
+                    muted,
+                ))
+            })
             .child(render_confirm_meta_row(
                 &label_restarts,
                 div()
@@ -611,7 +737,6 @@ impl PluginsPage {
 impl SettingsSubView for PluginsPage {
     fn guard_state(&self) -> SubViewGuardState {
         SubViewGuardState {
-            auxiliary_panel_open: false,
             in_subpage: self.plugin_settings.is_some(),
             ..SubViewGuardState::default()
         }
@@ -809,6 +934,23 @@ impl SettingsShell {
             self.plugins.kind_filter = filter;
             cx.notify();
         }
+    }
+
+    /// 重置插件类别筛选为 `All` 并预填筛选词（同步 `filter_input` 与 `filter_query`）。
+    ///
+    /// 参数：`query` - 预填到筛选框的文本；`window`/`cx` - GPUI 窗口与视图上下文。
+    pub(super) fn apply_plugin_filter(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.plugins.kind_filter = PluginKindFilter::All;
+        self.plugins.filter_query = query.clone();
+        if let Some(input) = self.plugins.filter_input.clone() {
+            input.update(cx, |state, cx| state.set_value(query, window, cx));
+        }
+        cx.notify();
     }
 
     /// 插件列表。
@@ -2420,7 +2562,7 @@ impl SettingsShell {
                     )
                     .child(
                         div()
-                            .w(rems(6.5))
+                            .w(rems(7.5))
                             .flex_shrink_0()
                             .text_right()
                             .truncate()
@@ -2428,14 +2570,15 @@ impl SettingsShell {
                     ),
             );
 
+        let config_label = self.tr("settings.thirdPartyPlugins.config");
         let menu_labels = PluginRowMenuLabels {
+            configure: config_label.clone().into(),
             logs_and_diag: self.tr("settings.pluginsPage.logsAndDiag").into(),
             reload: self.tr("settings.pluginsPage.reloadPlugin").into(),
             uninstall: self.tr("settings.pluginsPage.uninstallPlugin").into(),
         };
         let more_label: SharedString = self.tr("settings.pluginsPage.moreActions").into();
         let conflict_badge_label = self.tr("settings.pluginsPage.hotkeyConflictBadge");
-        let config_label = self.tr("settings.thirdPartyPlugins.config");
         let shell_weak = cx.entity().downgrade();
         let total = filtered.len();
 
@@ -2524,23 +2667,19 @@ impl SettingsShell {
             );
             let reload_disabled = plugin.state == PluginRuntimeState::Disabled;
 
-            let dropdown_view = shell_weak.clone();
-            let dropdown_id = id.to_string();
-            let dropdown_name = name.clone();
-            let dropdown_labels = menu_labels.clone();
-
+            let has_settings = self.plugin_has_settings(plugin);
             let ctx_view = shell_weak.clone();
             let ctx_id = id.to_string();
             let ctx_name = name.clone();
             let ctx_labels = menu_labels.clone();
 
             let mut actions = h_flex()
-                .w(rems(6.5))
+                .w(rems(7.5))
                 .flex_shrink_0()
                 .gap_1()
                 .items_center()
                 .justify_end();
-            if self.plugin_has_settings(plugin) {
+            if has_settings {
                 actions = actions.child(
                     Button::new(format!("plugin-settings-{id}"))
                         .label(config_label.clone())
@@ -2563,25 +2702,31 @@ impl SettingsShell {
                         })),
                 );
             }
-            actions = actions.child(
-                Button::new(format!("plugin-more-{id}"))
-                    .icon(IconName::Ellipsis)
-                    .ghost()
-                    .small()
-                    .accessibility_label(more_label.clone())
-                    .tooltip(more_label.clone())
-                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                        build_plugin_row_menu(
-                            menu,
-                            dropdown_view.clone(),
-                            dropdown_id.clone(),
-                            dropdown_name.clone(),
-                            is_third_party,
-                            reload_disabled,
-                            dropdown_labels.clone(),
-                        )
-                    }),
-            );
+            if is_third_party {
+                let dropdown_view = shell_weak.clone();
+                let dropdown_id = id.to_string();
+                let dropdown_name = name.clone();
+                let dropdown_labels = menu_labels.clone();
+                let dropdown_entries = plugin_row_menu_entries(true, false, reload_disabled);
+                actions = actions.child(
+                    Button::new(format!("plugin-more-{id}"))
+                        .icon(IconName::Ellipsis)
+                        .ghost()
+                        .small()
+                        .accessibility_label(more_label.clone())
+                        .tooltip(more_label.clone())
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                            build_plugin_row_menu(
+                                menu,
+                                dropdown_view.clone(),
+                                dropdown_id.clone(),
+                                dropdown_name.clone(),
+                                &dropdown_entries,
+                                dropdown_labels.clone(),
+                            )
+                        }),
+                );
+            }
 
             let builtin_icon = cached_icon
                 .is_none()
@@ -2756,18 +2901,24 @@ impl SettingsShell {
                             })),
                     ),
                 )
-                .child(actions)
-                .context_menu(move |menu, _, _| {
+                .child(actions);
+            let ctx_entries =
+                plugin_row_menu_entries(is_third_party, has_settings, reload_disabled);
+            let row = if !ctx_entries.is_empty() {
+                row.context_menu(move |menu, _, _| {
                     build_plugin_row_menu(
                         menu,
                         ctx_view.clone(),
                         ctx_id.clone(),
                         ctx_name.clone(),
-                        is_third_party,
-                        reload_disabled,
+                        &ctx_entries,
                         ctx_labels.clone(),
                     )
-                });
+                })
+                .into_any_element()
+            } else {
+                row.into_any_element()
+            };
 
             table = table.child(row);
         }
@@ -3670,13 +3821,11 @@ mod tests {
         );
 
         let guard = page.guard_state();
-        assert!(!guard.auxiliary_panel_open);
         assert_eq!(
             resolve_settings_escape_action(escape_context_from_guards(
                 Page::Plugins,
                 guard,
                 false,
-                guard.auxiliary_panel_open,
                 EscapeWindowInputs {
                     has_dialog_or_sheet: true,
                     ..Default::default()
@@ -3829,5 +3978,40 @@ mod tests {
             "翻译",
             "快速翻译"
         ));
+    }
+
+    #[test]
+    fn plugin_row_menu_entries_restrict_diagnostics_and_lifecycle_to_third_party() {
+        use super::{PluginRowMenuEntry, plugin_row_menu_entries};
+
+        // 内置插件无设置时无任何行菜单项（也不展示日志/诊断、重载、卸载）。
+        assert!(plugin_row_menu_entries(false, false, false).is_empty());
+        assert!(plugin_row_menu_entries(false, false, true).is_empty());
+
+        // 内置插件有设置时右键菜单仅包含单个「配置」项。
+        assert_eq!(
+            plugin_row_menu_entries(false, true, false),
+            vec![PluginRowMenuEntry::Configure]
+        );
+
+        // 第三方插件保留日志与诊断、重载（按禁用态置灰）与卸载，不包含重复的「配置」项。
+        assert_eq!(
+            plugin_row_menu_entries(true, true, false),
+            vec![
+                PluginRowMenuEntry::LogsAndDiag,
+                PluginRowMenuEntry::Reload { disabled: false },
+                PluginRowMenuEntry::Separator,
+                PluginRowMenuEntry::Uninstall,
+            ]
+        );
+        assert_eq!(
+            plugin_row_menu_entries(true, false, true),
+            vec![
+                PluginRowMenuEntry::LogsAndDiag,
+                PluginRowMenuEntry::Reload { disabled: true },
+                PluginRowMenuEntry::Separator,
+                PluginRowMenuEntry::Uninstall,
+            ]
+        );
     }
 }

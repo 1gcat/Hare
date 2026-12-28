@@ -48,6 +48,8 @@ use crate::host::{GpuiHost, HostEvent};
 use crate::shell::{PluginUiHost, Surface};
 use crate::theme;
 
+use super::chrome;
+
 use super::about::AboutPage;
 use super::appearance_preview;
 use super::assistant::AssistantPage;
@@ -284,8 +286,6 @@ pub(super) struct SubViewGuardState {
     pub(super) hotkey_recording: bool,
     /// 是否正在子页面内进行行内文本编辑（如「问 AI」会话标题重命名）。
     pub(super) inline_editing: bool,
-    /// 子页面是否展开了需优先按 `Esc` 收起的附属面板（如插件日志抽屉）。
-    pub(super) auxiliary_panel_open: bool,
     /// 当前是否处于需按 `Esc` 退回插件列表的二级子页（脚本设置页或原生 schema 子页）。
     pub(super) in_subpage: bool,
     /// 当前子页面是否存在未持久化修改。
@@ -301,7 +301,7 @@ pub(super) struct SubViewGuardState {
 pub(super) enum SubViewEscapeEffect {
     /// 子页面未消费该动作，交由外壳执行下一层兜底（如直接关窗或弹确认框）。
     Unhandled,
-    /// 子页面已自行完成局部消解（如取消快捷键录制、收起调色盘、关闭日志抽屉或发起异步即时冲刷）。
+    /// 子页面已自行完成局部消解（如取消快捷键录制、收起调色盘或发起异步即时冲刷）。
     Consumed,
     /// 子页面已取消行内重命名态，需把键盘焦点回收至设置窗口根视图以防失焦误提交。
     ConsumedFocusShell,
@@ -381,8 +381,6 @@ pub(super) struct SettingsEscapeContext {
     pub(super) filter_focused: bool,
     /// 侧栏筛选输入框当前是否包含非空文本。
     pub(super) filter_has_text: bool,
-    /// 插件管理页的插件日志抽屉当前是否展开。
-    pub(super) plugin_logs_open: bool,
     /// 当前激活的设置页面。
     pub(super) page: Page,
     /// 是否处于从插件管理页进入的原生 schema 设置子页（`plugin_component_scope.is_some()`）。
@@ -412,8 +410,6 @@ pub(super) enum SettingsEscapeOutcome {
     CancelAssistantRename,
     /// 侧栏筛选框存在非空文本（无论是否聚焦）：清空搜索并返回当前页。
     ClearFilter,
-    /// 插件日志抽屉处于打开态：先关闭日志抽屉。
-    ClosePluginLogs,
     /// 处于插件脚本设置页或可安全退出的插件原生 schema 子页：返回插件管理列表。
     ExitPluginSubpage,
     /// `Page::Component` 即时保存组件在防抖窗口内且无非法颜色：立即冲刷保存，待落盘成功后关闭设置窗。
@@ -489,6 +485,8 @@ pub(super) enum PendingNavigation {
     PipelineGroup(String),
     /// 打开插件管理页中的插件设置（脚本设置页或原生 schema 子页）。
     PluginSettings(Box<PluginInfo>),
+    /// 跳转到插件管理页并按查询词预填插件筛选框。
+    PluginsWithFilter(String),
     /// 在插件原生 schema 子页内切换所属组件页签。
     PluginScopeComponent(String),
     /// 退出插件原生 schema 子页并返回插件管理列表。
@@ -1048,7 +1046,7 @@ impl SettingsShell {
         cx.propagate();
     }
 
-    /// 响应 `CloseSettings` 动作（绑定 `Esc`），通过 `SettingsSubView` 守卫契约与 7 级优先级栈执行最顶层回退或关闭。
+    /// 响应 `CloseSettings` 动作（绑定 `Esc`），通过 `SettingsSubView` 守卫契约与 6 级优先级栈执行最顶层回退或关闭。
     pub(super) fn handle_close_settings(
         &mut self,
         _: &CloseSettings,
@@ -1059,7 +1057,6 @@ impl SettingsShell {
         let ime_composing = ime_from_escape || self.has_composing_input(window, cx);
         let active_guard = self.active_subview().guard_state();
         let active_has_open_overlay = self.active_subview().has_open_overlay(cx);
-        let plugin_logs_open = self.plugins.guard_state().auxiliary_panel_open;
         let window_inputs = EscapeWindowInputs {
             has_dialog_or_sheet: window.has_active_dialog(cx) || window.has_active_sheet(cx),
             in_deferred_overlay: Self::is_in_deferred_overlay(cx),
@@ -1072,13 +1069,9 @@ impl SettingsShell {
             self.page,
             active_guard,
             active_has_open_overlay,
-            plugin_logs_open,
             window_inputs,
         );
         match resolve_settings_escape_action(ctx) {
-            SettingsEscapeOutcome::ClosePluginLogs => {
-                let _ = self.plugins.try_handle_escape(window, cx);
-            }
             SettingsEscapeOutcome::ConsumeRecording
             | SettingsEscapeOutcome::DismissColorPicker
             | SettingsEscapeOutcome::CancelAssistantRename
@@ -1204,7 +1197,7 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.form.is_hotkey_recording() || window.has_active_dialog(cx) {
+        if self.form.is_hotkey_recording() || self.has_active_overlay(window, cx) {
             return;
         }
         let has_text = !self.filter_query.is_empty();
@@ -1489,14 +1482,27 @@ impl SettingsShell {
             }
             GlobalSearchTarget::Plugin(plugin_id) => {
                 let config = self.state.get_config_manager();
-                let plugin = self
-                    .state
-                    .get_plugin_manager()
+                let manager = self.state.get_plugin_manager();
+                let plugin = manager
                     .list_plugins(config.as_ref(), self.state.get_session_dispatcher())
                     .into_iter()
                     .find(|item| item.plugin_id == plugin_id);
                 if let Some(plugin) = plugin {
-                    self.open_plugin_settings(plugin, window, cx);
+                    if super::plugins::plugin_has_openable_settings(
+                        &plugin,
+                        manager.as_ref(),
+                        config.as_ref(),
+                    ) {
+                        self.open_plugin_settings(plugin, window, cx);
+                    } else {
+                        let display_name = self.tr(&plugin.name);
+                        let filter_text = if display_name.trim().is_empty() {
+                            plugin.plugin_id.clone()
+                        } else {
+                            display_name
+                        };
+                        self.navigate_to_plugins_with_filter(filter_text, window, cx);
+                    }
                 } else {
                     self.select_category(Category::Plugins, window, cx);
                 }
@@ -1699,6 +1705,9 @@ impl SettingsShell {
             PendingNavigation::PluginSettings(plugin) => {
                 self.open_plugin_settings(*plugin, window, cx);
             }
+            PendingNavigation::PluginsWithFilter(query) => {
+                self.navigate_to_plugins_with_filter(query, window, cx);
+            }
             PendingNavigation::PluginScopeComponent(component_id) => {
                 self.select_plugin_scope_component(&component_id, window, cx);
             }
@@ -1726,6 +1735,26 @@ impl SettingsShell {
             _ => return,
         };
         self.select_category(category, window, cx);
+    }
+
+    /// 跳转到插件管理页并预填插件筛选词（切换类别筛选为 `All`，受未保存更改守卫保护）。
+    ///
+    /// 参数：`query` - 预填到插件筛选框的文本；`window`/`cx` - GPUI 窗口与视图上下文。
+    pub(super) fn navigate_to_plugins_with_filter(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.confirm_navigation_or_run(
+            PendingNavigation::PluginsWithFilter(query.clone()),
+            window,
+            cx,
+        ) {
+            return;
+        }
+        self.navigate_to_category_unchecked(Category::Plugins, window, cx);
+        self.apply_plugin_filter(query, window, cx);
     }
 
     /// 切换左侧分类导航。
@@ -2522,6 +2551,7 @@ impl SettingsShell {
         self.refresh_form_model_pickers(window, cx);
         self.models_on_external_config_changed(window, cx);
         self.assistant_sync_model_picker(window, cx);
+        self.refresh_global_search_if_active();
         let should_reload_form =
             self.form.selected_component.as_deref().is_some_and(|id| {
                 !self.form.has_pending_edits() && !self.form.is_save_in_flight(id)
@@ -2551,6 +2581,13 @@ impl SettingsShell {
         self.assistant.search_input.update(cx, |state, cx| {
             state.set_placeholder(assistant_search_ph, window, cx)
         });
+
+        let plugins_filter_ph = self.tr("settings.pluginsPage.searchPlaceholder");
+        if let Some(input) = &self.plugins.filter_input {
+            input.update(cx, |state, cx| {
+                state.set_placeholder(plugins_filter_ph, window, cx)
+            });
+        }
 
         self.models_sync_language_placeholders(window, cx);
         self.form.sync_language_placeholders(window, cx);
@@ -2839,31 +2876,22 @@ impl SettingsShell {
 
     /// 渲染右侧全局跨页搜索结果视图与零结果「问 AI」移交空态。
     fn render_global_search_results(&self, cx: &mut Context<Self>) -> AnyElement {
-        let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let list_active = cx.theme().list_active;
         let list_hover = cx.theme().list_hover;
         let radius = cx.theme().radius;
         let title = self.tr("settings.globalSearch.title");
-        let count_text = (!self.global_search_pending).then(|| {
-            self.tr("settings.globalSearch.resultCount")
-                .replace("{count}", &self.global_search_hits.len().to_string())
+        let trailing = (!self.global_search_pending).then(|| {
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(
+                    self.tr("settings.globalSearch.resultCount")
+                        .replace("{count}", &self.global_search_hits.len().to_string()),
+                )
+                .into_any_element()
         });
-
-        let header = h_flex()
-            .flex_shrink_0()
-            .w_full()
-            .px_6()
-            .py_3p5()
-            .border_b_1()
-            .border_color(border)
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(div().text_lg().font_semibold().child(title))
-            .when_some(count_text, |this, count| {
-                this.child(div().text_xs().text_color(muted).child(count))
-            });
+        let header = chrome::render_page_header(title.into(), None, trailing, cx);
 
         if !self.global_search_pending && self.global_search_hits.is_empty() {
             let query = self.filter_query.trim().to_string();
@@ -2929,8 +2957,9 @@ impl SettingsShell {
                 let hit_for_click = hit.clone();
                 h_flex()
                     .id(("global-search-hit", index))
+                    .flex_shrink_0()
                     .w_full()
-                    .max_w(rems(52.))
+                    .max_w(rems(50.))
                     .px_3()
                     .py_2p5()
                     .gap_4()
@@ -3117,13 +3146,11 @@ fn category_icon(category: Category) -> Icon {
 /// - `page` - 当前页面路由；
 /// - `active_guard` - 当前激活子视图上报的守卫状态；
 /// - `active_has_open_overlay` - 当前激活子视图是否持有展开弹层；
-/// - `plugin_logs_open` - 插件日志抽屉是否打开；
 /// - `window` - 窗口级弹窗、延迟栈、IME 与侧栏筛选状态。
 pub(super) fn escape_context_from_guards(
     page: Page,
     active_guard: SubViewGuardState,
     active_has_open_overlay: bool,
-    plugin_logs_open: bool,
     window: EscapeWindowInputs,
 ) -> SettingsEscapeContext {
     SettingsEscapeContext {
@@ -3135,7 +3162,6 @@ pub(super) fn escape_context_from_guards(
         renaming_assistant: active_guard.inline_editing,
         filter_focused: window.filter_focused,
         filter_has_text: window.filter_has_text,
-        plugin_logs_open: active_guard.auxiliary_panel_open || plugin_logs_open,
         page,
         in_plugin_schema_subpage: active_guard.in_subpage,
         dirty: active_guard.dirty,
@@ -3247,16 +3273,15 @@ pub(super) fn resolve_post_flush_action(
     }
 }
 
-/// 根据当前设置页表面状态按 7 级优先级栈裁决 `Esc` 应触发的唯一动作。
+/// 根据当前设置页表面状态按 6 级优先级栈裁决 `Esc` 应触发的唯一动作。
 ///
 /// 优先级从高到低依次为：
 /// 1. 快捷键录制中（无模态弹窗覆盖时）→ `ConsumeRecording`
 /// 2. 输入法 IME 预编辑态 → `ConsumeIme`；活跃框架浮层（模态框/抽屉、`ColorPicker`、`Select` / `DropdownMenu`）→ 阻塞或先收起游离调色盘
 /// 3. 「问 AI」行内重命名中 → `CancelAssistantRename`
 /// 4. 侧栏全局搜索框有文本（无论是否聚焦）→ `ClearFilter`
-/// 5. 插件日志面板打开 → `ClosePluginLogs`
-/// 6. 插件脚本子页 / 插件原生 schema 子页（干净或即时保存直接退回，手动保存脏态/非法颜色触发保护）
-/// 7. `Page::Component` 即时保存脏态（无非法颜色）→ `FlushImmediateAndClose`；手动保存脏态或非法颜色 → `ConfirmDiscardBeforeClose`；其余干净态 → `CloseNow`。
+/// 5. 插件脚本子页 / 插件原生 schema 子页（干净或即时保存直接退回，手动保存脏态/非法颜色触发保护）
+/// 6. `Page::Component` / `Page::Models` 即时保存脏态（无非法颜色）→ `FlushImmediateAndClose`；手动保存脏态或非法颜色 → `ConfirmDiscardBeforeClose`；其余干净态 → `CloseNow`。
 ///
 /// 参数：`ctx` - 当前设置的纯状态快照。
 /// 返回：应当执行的唯一 `SettingsEscapeOutcome`。
@@ -3281,9 +3306,6 @@ pub(super) fn resolve_settings_escape_action(ctx: SettingsEscapeContext) -> Sett
     }
     if ctx.filter_has_text {
         return SettingsEscapeOutcome::ClearFilter;
-    }
-    if ctx.plugin_logs_open {
-        return SettingsEscapeOutcome::ClosePluginLogs;
     }
     if ctx.page == Page::PluginSettings {
         return SettingsEscapeOutcome::ExitPluginSubpage;
@@ -3714,7 +3736,6 @@ mod tests {
                 renaming_assistant: true,
                 filter_focused: true,
                 filter_has_text: true,
-                plugin_logs_open: true,
                 page: Page::Component,
                 in_plugin_schema_subpage: true,
                 dirty: true,
@@ -3733,7 +3754,6 @@ mod tests {
                 renaming_assistant: true,
                 filter_focused: true,
                 filter_has_text: true,
-                plugin_logs_open: true,
                 page: Page::Component,
                 dirty: true,
                 ..Default::default()
@@ -3793,7 +3813,6 @@ mod tests {
             resolve_settings_escape_action(SettingsEscapeContext {
                 filter_focused: true,
                 filter_has_text: true,
-                plugin_logs_open: true,
                 page: Page::Component,
                 dirty: true,
                 ..Default::default()
@@ -3819,17 +3838,7 @@ mod tests {
             SettingsEscapeOutcome::CloseNow
         );
 
-        // 5. 插件日志面板打开 -> ClosePluginLogs
-        assert_eq!(
-            resolve_settings_escape_action(SettingsEscapeContext {
-                plugin_logs_open: true,
-                page: Page::Plugins,
-                ..Default::default()
-            }),
-            SettingsEscapeOutcome::ClosePluginLogs
-        );
-
-        // 6. 插件脚本子页 / 插件 schema 子页
+        // 5. 插件脚本子页 / 插件 schema 子页
         assert_eq!(
             resolve_settings_escape_action(SettingsEscapeContext {
                 page: Page::PluginSettings,
@@ -4116,7 +4125,6 @@ mod tests {
                 Page::Component,
                 form_clean,
                 false,
-                false,
                 clean_window
             )),
             SettingsEscapeOutcome::CloseNow
@@ -4132,7 +4140,6 @@ mod tests {
                 Page::Component,
                 form_recording,
                 true,
-                false,
                 EscapeWindowInputs {
                     ime_composing: true,
                     filter_focused: true,
@@ -4161,7 +4168,6 @@ mod tests {
                 Page::Component,
                 form_staged_dirty,
                 false,
-                false,
                 clean_window
             )),
             SettingsEscapeOutcome::ConfirmDiscardBeforeClose
@@ -4186,7 +4192,6 @@ mod tests {
                 Page::Component,
                 form_invalid_color,
                 true,
-                false,
                 clean_window
             )),
             SettingsEscapeOutcome::DismissColorPicker
@@ -4211,7 +4216,6 @@ mod tests {
                 Page::Component,
                 pipeline_immediate_dirty,
                 false,
-                false,
                 clean_window
             )),
             SettingsEscapeOutcome::FlushImmediateAndClose
@@ -4229,20 +4233,17 @@ mod tests {
                 Page::Plugins,
                 plugins_page.guard_state(),
                 false,
-                false,
                 clean_window
             )),
             SettingsEscapeOutcome::CloseNow
         );
 
         plugins_page.plugin_logs = Some(("demo-plugin".to_string(), "log line".to_string()));
-        assert!(!plugins_page.guard_state().auxiliary_panel_open);
         assert_eq!(
             resolve_settings_escape_action(escape_context_from_guards(
                 Page::Plugins,
                 plugins_page.guard_state(),
                 false,
-                plugins_page.guard_state().auxiliary_panel_open,
                 EscapeWindowInputs {
                     has_dialog_or_sheet: true,
                     ..Default::default()
@@ -4267,7 +4268,6 @@ mod tests {
                 Page::PluginSettings,
                 plugins_page.guard_state(),
                 false,
-                false,
                 clean_window
             )),
             SettingsEscapeOutcome::ExitPluginSubpage
@@ -4284,7 +4284,6 @@ mod tests {
                 Page::Assistant,
                 assistant_clean,
                 false,
-                false,
                 clean_window
             )),
             SettingsEscapeOutcome::CloseNow
@@ -4299,7 +4298,6 @@ mod tests {
                 Page::Assistant,
                 assistant_renaming,
                 false,
-                false,
                 clean_window
             )),
             SettingsEscapeOutcome::CancelAssistantRename
@@ -4308,7 +4306,6 @@ mod tests {
             resolve_settings_escape_action(escape_context_from_guards(
                 Page::Assistant,
                 assistant_renaming,
-                false,
                 false,
                 EscapeWindowInputs {
                     ime_composing: true,
@@ -4331,7 +4328,6 @@ mod tests {
                 Page::Debug,
                 debug_page.guard_state(),
                 false,
-                false,
                 EscapeWindowInputs {
                     filter_focused: true,
                     filter_has_text: true,
@@ -4353,7 +4349,6 @@ mod tests {
                 Page::About,
                 about_page.guard_state(),
                 false,
-                false,
                 EscapeWindowInputs {
                     has_dialog_or_sheet: true,
                     ..Default::default()
@@ -4366,19 +4361,15 @@ mod tests {
                 Page::About,
                 about_page.guard_state(),
                 false,
-                false,
                 clean_window
             )),
             SettingsEscapeOutcome::CloseNow
         );
 
-        // 7. 插件日志与诊断已迁移至框架右侧 `Sheet`（由 `has_dialog_or_sheet` 拦截 `Esc`）：
-        //    - `PluginsPage::guard_state().auxiliary_panel_open` 恒为 `false`；
-        //    - 当 `Sheet` 打开（`has_dialog_or_sheet = true`）时各页面统一裁决为 `BlockOverlay`。
+        // 7. 插件日志与诊断由框架右侧 `Sheet` 承载，打开态（`has_dialog_or_sheet = true`）下
+        //    各页面统一裁决为 `BlockOverlay`。
         plugins_page.plugin_settings = None;
         plugins_page.plugin_logs = Some(("demo-plugin".to_string(), "residual log".to_string()));
-        let residual_logs_open = plugins_page.guard_state().auxiliary_panel_open;
-        assert!(!residual_logs_open);
         let sheet_open_window = EscapeWindowInputs {
             has_dialog_or_sheet: true,
             ..Default::default()
@@ -4394,7 +4385,6 @@ mod tests {
                     page,
                     guard,
                     false,
-                    residual_logs_open,
                     sheet_open_window
                 )),
                 SettingsEscapeOutcome::BlockOverlay,
@@ -4406,7 +4396,6 @@ mod tests {
                 Page::Component,
                 form_recording,
                 false,
-                residual_logs_open,
                 clean_window
             )),
             SettingsEscapeOutcome::ConsumeRecording
@@ -4416,7 +4405,6 @@ mod tests {
                 Page::Component,
                 form_clean,
                 true,
-                residual_logs_open,
                 clean_window
             )),
             SettingsEscapeOutcome::DismissColorPicker
@@ -4463,7 +4451,6 @@ mod tests {
                 Page::Models,
                 dirty_models,
                 false,
-                false,
                 EscapeWindowInputs {
                     has_dialog_or_sheet: true,
                     ..Default::default()
@@ -4478,7 +4465,6 @@ mod tests {
                 Page::Models,
                 dirty_models,
                 false,
-                false,
                 clean_window,
             )),
             SettingsEscapeOutcome::FlushImmediateAndClose
@@ -4489,7 +4475,6 @@ mod tests {
             resolve_settings_escape_action(escape_context_from_guards(
                 Page::Models,
                 SubViewGuardState::default(),
-                false,
                 false,
                 clean_window,
             )),
@@ -5712,5 +5697,529 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[gpui_kit::test]
+    async fn global_search_zero_settings_plugin_routes_to_filtered_plugins_page(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::component::{Root, WindowExt as _};
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::config::general_config::GeneralConfigComponent;
+        use hare_core::builtin_plugin::triggerable::calculator_plugin::{
+            CALCULATOR_PLUGIN_ID, CalculatorPlugin,
+        };
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::runtime;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::plugin::{PluginKind, PluginMetadata, PluginMode};
+
+        use super::super::plugins::PluginKindFilter;
+        use super::{GlobalSearchHit, GlobalSearchTarget};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-global-search-plugin-zero-settings-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        cx.executor().allow_parking();
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        state.set_core_handle(Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        )));
+        state.set_host_api(host_api.clone());
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        let i18n = I18nManager::load(locales_dir);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+
+        let calc = Arc::new(CalculatorPlugin::new());
+        let cm = Arc::new(ConfigManager::new(dir.clone()));
+        runtime::block_on(async {
+            cm.register(Arc::new(GeneralConfigComponent::new(host_api)))
+                .await
+                .expect("register general-config");
+            cm.register(calc.clone())
+                .await
+                .expect("register calculator");
+        });
+        state.get_session_dispatcher().plugin_registry().register(
+            calc,
+            Arc::new(PluginMetadata {
+                id: CALCULATOR_PLUGIN_ID.to_string(),
+                name: "plugins.calculator.name".to_string(),
+                version: String::new(),
+                description: "plugins.calculator.description".to_string(),
+                author: String::new(),
+                trigger_keywords: vec!["=".to_string()],
+                trigger_description: None,
+                supported_os: vec!["windows".to_string(), "linux".to_string()],
+                priority: 100,
+                kind: PluginKind::Builtin,
+                hotkey: None,
+                icon: None,
+                mode: PluginMode::Inline,
+                match_rules: Vec::new(),
+            }),
+        );
+        let pm = Arc::new(PluginManager::new());
+        pm.init_host_manager(&dir, std::collections::HashSet::new());
+        state.set_plugin_manager(pm);
+        state.set_config_manager(cm);
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(crate::host::GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let shell_slot: Rc<RefCell<Option<gpui_kit::Entity<super::SettingsShell>>>> =
+            Rc::new(RefCell::new(None));
+        let shell_capture = shell_slot.clone();
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(960.), px(680.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let shell = cx.new(|cx| {
+                        super::SettingsShell::new(state.clone(), host.clone(), None, window, cx)
+                    });
+                    *shell_capture.borrow_mut() = Some(shell.clone());
+                    cx.new(|cx| Root::new(shell, window, cx))
+                },
+            )
+        });
+        let (window, _root) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+        let view = shell_slot.borrow().clone().expect("captured shell view");
+
+        cx.update_window(window, |_, window, cx| {
+            // (a) 干净状态下从未访问过插件页缓存，仍应直接路由到插件管理页并预填显示名、切至 All。
+            let expected_name = view.update(cx, |shell, cx| {
+                let expected = shell.tr("plugins.calculator.name");
+                shell.plugins.kind_filter = PluginKindFilter::ThirdParty;
+                shell.filter_query = "计算".to_string();
+                shell.jump_to_global_search_hit(
+                    GlobalSearchHit {
+                        title: expected.clone(),
+                        description: String::new(),
+                        breadcrumb: String::new(),
+                        target: GlobalSearchTarget::Plugin(CALCULATOR_PLUGIN_ID.to_string()),
+                        score: 0,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.category(), Category::Plugins);
+                assert_eq!(shell.page(), Page::Plugins);
+                assert_eq!(shell.plugins.kind_filter, PluginKindFilter::All);
+                assert_eq!(shell.plugins.filter_query, expected);
+                assert_eq!(
+                    shell
+                        .plugins
+                        .filter_input
+                        .as_ref()
+                        .expect("plugin filter input")
+                        .read(cx)
+                        .value()
+                        .as_ref(),
+                    expected.as_str()
+                );
+                assert!(shell.filter_query.is_empty());
+                expected
+            });
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("plugin-more-{CALCULATOR_PLUGIN_ID}"))
+                    .is_none(),
+                "built-in plugin row must not render third-party more button"
+            );
+
+            // (b) 离开脏态手动保存页时应先弹出丢弃确认框，不清空全局搜索上下文。
+            view.update(cx, |shell, cx| {
+                shell.page = Page::Component;
+                shell.category = Category::Core;
+                shell.form.dirty = true;
+                shell.form.schema = None;
+                shell.filter_query = "计算".to_string();
+                shell.jump_to_global_search_hit(
+                    GlobalSearchHit {
+                        title: expected_name,
+                        description: String::new(),
+                        breadcrumb: String::new(),
+                        target: GlobalSearchTarget::Plugin(CALCULATOR_PLUGIN_ID.to_string()),
+                        score: 0,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(window.has_active_dialog(cx));
+                assert_eq!(shell.category(), Category::Core);
+                assert_eq!(shell.filter_query, "计算");
+            });
+        })
+        .expect("verify zero-settings plugin global search routing");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn focus_settings_search_ignores_active_sheet_and_color_picker_overlay(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::component::color_picker::ColorPickerState;
+        use gpui_kit::component::{Root, WindowExt as _};
+        use gpui_kit::{
+            AppContext as _, Bounds, Focusable as _, Point, WindowBounds, WindowOptions, px, size,
+        };
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+
+        use super::FocusSettingsSearch;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-focus-search-overlay-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        cx.executor().allow_parking();
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        state.set_core_handle(Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        )));
+        state.set_host_api(host_api);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        let i18n = I18nManager::load(locales_dir);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(crate::host::GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let shell_slot: Rc<RefCell<Option<gpui_kit::Entity<super::SettingsShell>>>> =
+            Rc::new(RefCell::new(None));
+        let shell_capture = shell_slot.clone();
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(960.), px(680.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let shell = cx.new(|cx| {
+                        super::SettingsShell::new(state.clone(), host.clone(), None, window, cx)
+                    });
+                    *shell_capture.borrow_mut() = Some(shell.clone());
+                    cx.new(|cx| Root::new(shell, window, cx))
+                },
+            )
+        });
+        let (window, _root) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+        let view = shell_slot.borrow().clone().expect("captured shell view");
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                // 无浮层时正常聚焦全局搜索框。
+                shell.handle_focus_settings_search(&FocusSettingsSearch, window, cx);
+                assert!(shell.filter_input.focus_handle(cx).is_focused(window));
+
+                // 展开非模态 ColorPicker 弹层时不得抢走焦点。
+                shell.focus_handle.focus(window, cx);
+                let picker = cx.new(|cx| ColorPickerState::new(window, cx));
+                picker.update(cx, |state, cx| state.set_open(true, cx));
+                shell
+                    .form
+                    .color_pickers
+                    .insert("accent".to_string(), picker.clone());
+                shell.handle_focus_settings_search(&FocusSettingsSearch, window, cx);
+                assert!(!shell.filter_input.focus_handle(cx).is_focused(window));
+                picker.update(cx, |state, cx| state.set_open(false, cx));
+                shell.form.color_pickers.clear();
+
+                // 打开侧边 Sheet 时不得抢走焦点。
+                shell.focus_handle.focus(window, cx);
+                window.open_sheet(cx, |sheet, _, _| sheet.title("Test Sheet"));
+                assert!(window.has_active_sheet(cx));
+                shell.handle_focus_settings_search(&FocusSettingsSearch, window, cx);
+                assert!(!shell.filter_input.focus_handle(cx).is_focused(window));
+            });
+        })
+        .expect("verify focus settings search respects active overlays");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn sync_language_placeholders_refreshes_plugins_filter_input(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::triggerable::calculator_plugin::{
+            CALCULATOR_PLUGIN_ID, CalculatorPlugin,
+        };
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::plugin::{PluginKind, PluginMetadata, PluginMode};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-sync-lang-plugins-placeholder-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        cx.executor().allow_parking();
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        state.set_core_handle(Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        )));
+        state.set_host_api(host_api);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        let i18n = I18nManager::load(locales_dir);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n.clone());
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+
+        // 注册一个插件以确保插件页渲染筛选输入框（空插件列表会跳过筛选条）。
+        state.get_session_dispatcher().plugin_registry().register(
+            Arc::new(CalculatorPlugin::new()),
+            Arc::new(PluginMetadata {
+                id: CALCULATOR_PLUGIN_ID.to_string(),
+                name: "plugins.calculator.name".to_string(),
+                version: String::new(),
+                description: "plugins.calculator.description".to_string(),
+                author: String::new(),
+                trigger_keywords: vec!["=".to_string()],
+                trigger_description: None,
+                supported_os: vec!["windows".to_string(), "linux".to_string()],
+                priority: 100,
+                kind: PluginKind::Builtin,
+                hotkey: None,
+                icon: None,
+                mode: PluginMode::Inline,
+                match_rules: Vec::new(),
+            }),
+        );
+        let pm = Arc::new(PluginManager::new());
+        pm.init_host_manager(&dir, std::collections::HashSet::new());
+        state.set_plugin_manager(pm);
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(crate::host::GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let shell_slot: Rc<RefCell<Option<gpui_kit::Entity<super::SettingsShell>>>> =
+            Rc::new(RefCell::new(None));
+        let shell_capture = shell_slot.clone();
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(960.), px(680.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let shell = cx.new(|cx| {
+                        super::SettingsShell::new(state.clone(), host.clone(), None, window, cx)
+                    });
+                    *shell_capture.borrow_mut() = Some(shell.clone());
+                    cx.new(|cx| Root::new(shell, window, cx))
+                },
+            )
+        });
+        let (window, _root) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+        let view = shell_slot.borrow().clone().expect("captured shell view");
+
+        cx.update_window(window, |_, window, cx| {
+            let zh_ph = view.read(cx).tr("settings.pluginsPage.searchPlaceholder");
+            view.update(cx, |shell, cx| {
+                shell.select_category(Category::Plugins, window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("plugin-filter-input").placeholder(),
+                Some(zh_ph.as_str())
+            );
+
+            i18n.set_language("en");
+            let en_ph = view.read(cx).tr("settings.pluginsPage.searchPlaceholder");
+            assert_ne!(zh_ph, en_ph);
+            view.update(cx, |shell, cx| {
+                shell.sync_language_placeholders(window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("plugin-filter-input").placeholder(),
+                Some(en_ph.as_str())
+            );
+        })
+        .expect("verify sync_language_placeholders refreshes plugins filter input");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
