@@ -2003,7 +2003,13 @@ impl SettingsShell {
                                 .outline()
                                 .small()
                                 .disabled(
-                                    read_only || min_items.is_some_and(|min| values.len() <= min),
+                                    read_only
+                                        || !self.can_remove_array_item(
+                                            path,
+                                            values.len(),
+                                            index,
+                                            min_items,
+                                        ),
                                 )
                                 .on_click(cx.listener({
                                     let path = path.to_vec();
@@ -2100,7 +2106,15 @@ impl SettingsShell {
                             .icon(IconName::Close)
                             .ghost()
                             .xsmall()
-                            .disabled(read_only || min_items.is_some_and(|min| values.len() <= min))
+                            .disabled(
+                                read_only
+                                    || !self.can_remove_array_item(
+                                        path,
+                                        values.len(),
+                                        index,
+                                        min_items,
+                                    ),
+                            )
                             .accessibility_label(remove_label.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.remove_array_item(
@@ -2243,7 +2257,15 @@ impl SettingsShell {
                     Button::new(format!("array-remove-{}", path_id(&item_path)))
                         .label(self.tr("settings.delete"))
                         .outline()
-                        .disabled(read_only || min_items.is_some_and(|min| values.len() <= min))
+                        .disabled(
+                            read_only
+                                || !self.can_remove_array_item(
+                                    path,
+                                    values.len(),
+                                    index,
+                                    min_items,
+                                ),
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.remove_array_item(&path_for_remove, index, min_items, window, cx);
                         })),
@@ -2352,7 +2374,15 @@ impl SettingsShell {
                         .label(self.tr("settings.delete"))
                         .outline()
                         .small()
-                        .disabled(read_only || min_items.is_some_and(|min| values.len() <= min))
+                        .disabled(
+                            read_only
+                                || !self.can_remove_array_item(
+                                    path,
+                                    values.len(),
+                                    index,
+                                    min_items,
+                                ),
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.remove_array_item(&path_for_remove, index, min_items, window, cx);
                         })),
@@ -2445,7 +2475,15 @@ impl SettingsShell {
                             .label(self.tr("settings.delete"))
                             .ghost()
                             .xsmall()
-                            .disabled(read_only || min_items.is_some_and(|min| values.len() <= min))
+                            .disabled(
+                                read_only
+                                    || !self.can_remove_array_item(
+                                        path,
+                                        values.len(),
+                                        index,
+                                        min_items,
+                                    ),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.remove_array_item(
                                     &path_for_remove,

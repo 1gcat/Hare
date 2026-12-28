@@ -1440,6 +1440,7 @@ impl SettingsShell {
                         immediate_revision: &mut self.form.immediate_revision,
                         invalid_fields: &mut self.form.invalid_fields,
                         pending_new_array_items: &mut self.form.pending_new_array_items,
+                        last_deleted_array_item: &mut self.form.last_deleted_array_item,
                         last_backend_error: &mut self.form.last_backend_error,
                         last_edited_path: self.form.last_edited_path.as_ref(),
                     };
@@ -1450,12 +1451,6 @@ impl SettingsShell {
                         last_succeeded_values,
                         &error,
                     );
-                    if let Some(failed_path) = completed.edited_path.as_ref() {
-                        invalidate_deleted_item_if_touched(
-                            &mut self.form.last_deleted_array_item,
-                            failed_path,
-                        );
-                    }
                     self.form.saved_fade_revision = self.form.saved_fade_revision.wrapping_add(1);
                     self.sync_widgets_to_draft_in_place(window, cx);
                 } else if let Some(last_saved) = last_succeeded_values {
@@ -2063,8 +2058,25 @@ impl SettingsShell {
         }
     }
 
+    /// 判断指定数组条目是否允许删除（未编辑占位项始终可移除；其余条目按剔除占位项后的有效长度校验 `min_items`）。
+    pub(super) fn can_remove_array_item(
+        &self,
+        path: &[Segment],
+        total_len: usize,
+        index: usize,
+        min_items: Option<usize>,
+    ) -> bool {
+        can_remove_array_item(
+            &self.form.pending_new_array_items,
+            &path_id(path),
+            total_len,
+            index,
+            min_items,
+        )
+    }
+
     /// 删除数组元素；若移除的是尚未编辑的空白占位项则仅从草稿静默移除，
-    /// 否则立即提交删除并弹出可单步撤销的轻提示。
+    /// 否则按剔除占位项后的有效长度校验 `min_items`，立即提交删除并弹出可单步撤销的轻提示。
     pub(super) fn remove_array_item(
         &mut self,
         path: &[Segment],
@@ -2078,13 +2090,19 @@ impl SettingsShell {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        if min_items.is_some_and(|min| values.len() <= min) {
+        let key = path_id(path);
+        if !can_remove_array_item(
+            &self.form.pending_new_array_items,
+            &key,
+            values.len(),
+            index,
+            min_items,
+        ) {
             return;
         }
         let Some(removed) = values.try_remove(index) else {
             return;
         };
-        let key = path_id(path);
         let removed_pending_stub = self.form.pending_new_array_items.get(&key) == Some(&index);
         adjust_pending_on_array_remove(&mut self.form.pending_new_array_items, path, index);
         self.form.clear_subscribed_widgets();
@@ -4421,6 +4439,8 @@ struct ImmediateRollbackState<'a> {
     invalid_fields: &'a mut HashMap<String, &'static str>,
     /// 尚未填入非空内容的空白数组占位项索引（回滚时同步清理失效占位）。
     pending_new_array_items: &'a mut HashMap<String, usize>,
+    /// 最近一次被删除的数组条目单步撤销快照（全量回滚时清空，局部回滚仅在触及回滚路径时清空）。
+    last_deleted_array_item: &'a mut Option<DeletedArrayItem>,
     /// 最近一次即时保存失败时挂回对应字段的错误信息。
     last_backend_error: &'a mut Option<(FieldPath, String)>,
     /// 当前表单记录的最近一次用户编辑字段路径。
@@ -4480,9 +4500,11 @@ fn value_at_mut<'a>(root: &'a mut Value, path: &[Segment]) -> Option<&'a mut Val
 
 /// 在即时保存失败后执行纯状态回滚，并按需作废挂起的旧防抖定时器。
 ///
-/// 当在途写盘失败期间用户尚未编辑其他字段时，完整回滚 `draft` 至最新已确认 `saved`、清空 `invalid_fields`
-/// 并递增 `immediate_revision` 以作废旧防抖；若用户已在途期间编辑了其他字段 `B`，则仅局部回滚失败请求记录的
-/// `failed_edited_path`，保留 `B` 的未提交编辑与无关 `invalid_fields`，并将后端错误准确归因给
+/// 当在途写盘失败期间用户尚未编辑其他字段（或无单一失败字段路径）时，完整回滚 `draft` 至最新已确认 `saved`，
+/// 清空 `invalid_fields`、`pending_new_array_items` 与 `last_deleted_array_item`，并递增 `immediate_revision`
+/// 以作废旧防抖；若用户已在途期间编辑了其他字段 `B`，则仅局部回滚失败请求记录的 `failed_edited_path`，
+/// 保留 `B` 的未提交编辑与无关 `invalid_fields`，仅清理与实际回滚路径 `reverted` 匹配的
+/// `invalid_fields`、`pending_new_array_items` 及触及该路径的 `last_deleted_array_item`，并将后端错误准确归因给
 /// `failed_edited_path`。当局部回滚后仍有有效未提交修改（`dirty && invalid_fields.is_empty()`）时，
 /// 保留 `immediate_revision` 不变以免打断字段 `B` 已排队的防抖保存定时器；否则递增以作废陈旧回调。
 ///
@@ -4519,6 +4541,7 @@ fn apply_immediate_save_failure(
         state
             .pending_new_array_items
             .retain(|key, _| key != &reverted_id && !key.starts_with(&reverted_prefix));
+        invalidate_deleted_item_if_touched(state.last_deleted_array_item, reverted);
         *state.dirty = contribution.strip_transient(strip_pending_empty_stubs(
             state.draft,
             state.pending_new_array_items,
@@ -4528,6 +4551,7 @@ fn apply_immediate_save_failure(
         *state.dirty = false;
         state.invalid_fields.clear();
         state.pending_new_array_items.clear();
+        *state.last_deleted_array_item = None;
     }
 
     if !(preserved_newer_edit && *state.dirty && state.invalid_fields.is_empty()) {
@@ -4557,6 +4581,30 @@ fn clear_backend_error_on_save_success(
     if should_clear {
         *last_backend_error = None;
     }
+}
+
+/// 判断是否允许删除数组指定下标元素：未编辑占位项始终允许直接移除；
+/// 其余条目按剔除未编辑占位项后的有效长度校验 `min_items`。
+///
+/// 参数：`pending` - 未编辑占位项映射表；`array_key` - 数组 `path_id` 键；
+/// `total_len` - 草稿数组当前总长度；`index` - 待删除元素下标；`min_items` - schema 最小条目数约束。
+/// 返回：允许删除返回 `true`，受 `min_items` 限制禁止删除返回 `false`。
+pub(super) fn can_remove_array_item(
+    pending: &HashMap<String, usize>,
+    array_key: &str,
+    total_len: usize,
+    index: usize,
+    min_items: Option<usize>,
+) -> bool {
+    let pending_ix = pending.get(array_key).copied().filter(|&ix| ix < total_len);
+    if pending_ix == Some(index) {
+        return true;
+    }
+    let Some(min) = min_items else {
+        return true;
+    };
+    let effective_len = total_len - usize::from(pending_ix.is_some());
+    effective_len > min
 }
 
 /// 按 `path_id` 键（`/` 分隔的对象键或数组下标）在可变 JSON 配置树中定位目标节点。
@@ -6837,6 +6885,7 @@ mod tests {
         let mut immediate_revision = 10_u64;
         let mut invalid_fields = HashMap::new();
         let mut pending_new_array_items = HashMap::new();
+        let mut last_deleted_array_item = None;
         let mut last_backend_error: Option<(FieldPath, String)> = None;
 
         let mut rollback = ImmediateRollbackState {
@@ -6847,6 +6896,7 @@ mod tests {
             immediate_revision: &mut immediate_revision,
             invalid_fields: &mut invalid_fields,
             pending_new_array_items: &mut pending_new_array_items,
+            last_deleted_array_item: &mut last_deleted_array_item,
             last_backend_error: &mut last_backend_error,
             last_edited_path: Some(&edited_path),
         };
@@ -6879,6 +6929,7 @@ mod tests {
             immediate_revision: &mut immediate_revision,
             invalid_fields: &mut invalid_fields,
             pending_new_array_items: &mut pending_new_array_items,
+            last_deleted_array_item: &mut last_deleted_array_item,
             last_backend_error: &mut last_backend_error,
             last_edited_path: Some(&edited_path),
         };
@@ -6923,6 +6974,7 @@ mod tests {
         let mut invalid_fields =
             HashMap::from([("accent_color".to_string(), "settings.colorInvalid")]);
         let mut pending_new_array_items = HashMap::new();
+        let mut last_deleted_array_item = None;
         let mut last_backend_error: Option<(FieldPath, String)> = None;
 
         let mut rollback = ImmediateRollbackState {
@@ -6933,6 +6985,7 @@ mod tests {
             immediate_revision: &mut immediate_revision,
             invalid_fields: &mut invalid_fields,
             pending_new_array_items: &mut pending_new_array_items,
+            last_deleted_array_item: &mut last_deleted_array_item,
             last_backend_error: &mut last_backend_error,
             last_edited_path: Some(&path_b),
         };
@@ -6971,6 +7024,7 @@ mod tests {
         let mut rev_opt = 9_u64;
         let mut invalid_opt = HashMap::from([("optional_flag".to_string(), "settings.invalid")]);
         let mut pending_opt = HashMap::new();
+        let mut deleted_opt = None;
         let mut err_opt: Option<(FieldPath, String)> = None;
 
         let mut rollback_opt = ImmediateRollbackState {
@@ -6981,6 +7035,7 @@ mod tests {
             immediate_revision: &mut rev_opt,
             invalid_fields: &mut invalid_opt,
             pending_new_array_items: &mut pending_opt,
+            last_deleted_array_item: &mut deleted_opt,
             last_backend_error: &mut err_opt,
             last_edited_path: Some(&path_c),
         };
@@ -7029,6 +7084,7 @@ mod tests {
         let mut immediate_revision = 7_u64;
         let mut invalid_fields = HashMap::new();
         let mut pending_new_array_items = HashMap::new();
+        let mut last_deleted_array_item = None;
         let mut last_backend_error: Option<(FieldPath, String)> = None;
 
         let mut rollback = ImmediateRollbackState {
@@ -7039,6 +7095,7 @@ mod tests {
             immediate_revision: &mut immediate_revision,
             invalid_fields: &mut invalid_fields,
             pending_new_array_items: &mut pending_new_array_items,
+            last_deleted_array_item: &mut last_deleted_array_item,
             last_backend_error: &mut last_backend_error,
             last_edited_path: Some(&path_b),
         };
@@ -7065,6 +7122,7 @@ mod tests {
         let mut rev_clean = 15_u64;
         let mut invalid_clean = HashMap::new();
         let mut pending_clean = HashMap::new();
+        let mut deleted_clean = None;
         let mut err_clean: Option<(FieldPath, String)> = None;
 
         let mut rollback_clean = ImmediateRollbackState {
@@ -7075,6 +7133,7 @@ mod tests {
             immediate_revision: &mut rev_clean,
             invalid_fields: &mut invalid_clean,
             pending_new_array_items: &mut pending_clean,
+            last_deleted_array_item: &mut deleted_clean,
             last_backend_error: &mut err_clean,
             last_edited_path: Some(&path_b),
         };
@@ -7522,5 +7581,218 @@ mod tests {
             ],
         );
         assert!(same_array_deleted.is_none());
+    }
+
+    #[test]
+    fn rollback_invalidates_deleted_array_item_on_full_and_matching_partial_rollback() {
+        use hare_plugin_api::config::SettingsContribution;
+
+        use super::super::chrome::SaveIndicator;
+        use super::{
+            DeletedArrayItem, FieldPath, ImmediateRollbackState, Segment,
+            apply_immediate_save_failure,
+        };
+
+        let contrib = SettingsContribution::from_entries(Vec::new()).expect("empty contribution");
+        let sources_path: FieldPath = vec![Segment::Key("sources".to_string())];
+        let title_path: FieldPath = vec![Segment::Key("title".to_string())];
+        let toggle_path: FieldPath = vec![Segment::Key("toggle_a".to_string())];
+        let nested_missing_path: FieldPath = vec![
+            Segment::Key("sources".to_string()),
+            Segment::Index(9),
+            Segment::Key("name".to_string()),
+        ];
+        let deleted_a = || DeletedArrayItem {
+            component_id: "bookmark-source".to_string(),
+            path: sources_path.clone(),
+            index: 0,
+            value: json!({ "name": "A" }),
+        };
+
+        // 1. 全量回滚（失败路径为无关字段 title）必须清空 last_deleted_array_item，防止撤销重复插入 A。
+        let mut draft = json!({ "sources": [{ "name": "B" }], "title": "new" });
+        let mut saved = json!({ "sources": [{ "name": "A" }, { "name": "B" }], "title": "old" });
+        let mut dirty = true;
+        let mut save_state = SaveIndicator::Saving;
+        let mut rev = 1_u64;
+        let mut invalid = HashMap::new();
+        let mut pending = HashMap::from([("sources".to_string(), 1)]);
+        let mut last_deleted = Some(deleted_a());
+        let mut err: Option<(FieldPath, String)> = None;
+        let mut rollback = ImmediateRollbackState {
+            draft: &mut draft,
+            saved: &mut saved,
+            dirty: &mut dirty,
+            save_state: &mut save_state,
+            immediate_revision: &mut rev,
+            invalid_fields: &mut invalid,
+            pending_new_array_items: &mut pending,
+            last_deleted_array_item: &mut last_deleted,
+            last_backend_error: &mut err,
+            last_edited_path: Some(&title_path),
+        };
+        apply_immediate_save_failure(
+            &mut rollback,
+            &contrib,
+            Some(&title_path),
+            None,
+            "title rejected",
+        );
+        assert_eq!(draft, saved);
+        assert!(pending.is_empty());
+        assert!(
+            last_deleted.is_none(),
+            "全量回滚恢复了 sources，必须同步清空 last_deleted_array_item"
+        );
+
+        // 2. 全量回滚（failed_edited_path 为 None）同样必须清空 last_deleted_array_item。
+        let mut draft_none = json!({ "sources": [{ "name": "B" }], "title": "old" });
+        let mut saved_none =
+            json!({ "sources": [{ "name": "A" }, { "name": "B" }], "title": "old" });
+        let mut dirty_none = true;
+        let mut state_none = SaveIndicator::Saving;
+        let mut rev_none = 2_u64;
+        let mut invalid_none = HashMap::new();
+        let mut pending_none = HashMap::new();
+        let mut deleted_none = Some(deleted_a());
+        let mut err_none: Option<(FieldPath, String)> = None;
+        let mut rollback_none = ImmediateRollbackState {
+            draft: &mut draft_none,
+            saved: &mut saved_none,
+            dirty: &mut dirty_none,
+            save_state: &mut state_none,
+            immediate_revision: &mut rev_none,
+            invalid_fields: &mut invalid_none,
+            pending_new_array_items: &mut pending_none,
+            last_deleted_array_item: &mut deleted_none,
+            last_backend_error: &mut err_none,
+            last_edited_path: Some(&title_path),
+        };
+        apply_immediate_save_failure(&mut rollback_none, &contrib, None, None, "save rejected");
+        assert!(deleted_none.is_none());
+
+        // 3. 局部回滚无关字段 toggle_a 时，应保留针对 sources 的 last_deleted_array_item。
+        let mut draft_other =
+            json!({ "sources": [{ "name": "B" }], "toggle_a": true, "title": "n" });
+        let mut saved_other =
+            json!({ "sources": [{ "name": "B" }], "toggle_a": false, "title": "o" });
+        let mut dirty_other = true;
+        let mut state_other = SaveIndicator::Saving;
+        let mut rev_other = 3_u64;
+        let mut invalid_other = HashMap::new();
+        let mut pending_other = HashMap::new();
+        let mut deleted_other = Some(deleted_a());
+        let mut err_other: Option<(FieldPath, String)> = None;
+        let mut rollback_other = ImmediateRollbackState {
+            draft: &mut draft_other,
+            saved: &mut saved_other,
+            dirty: &mut dirty_other,
+            save_state: &mut state_other,
+            immediate_revision: &mut rev_other,
+            invalid_fields: &mut invalid_other,
+            pending_new_array_items: &mut pending_other,
+            last_deleted_array_item: &mut deleted_other,
+            last_backend_error: &mut err_other,
+            last_edited_path: Some(&title_path),
+        };
+        apply_immediate_save_failure(
+            &mut rollback_other,
+            &contrib,
+            Some(&toggle_path),
+            None,
+            "toggle rejected",
+        );
+        assert!(
+            deleted_other.is_some(),
+            "局部回滚未触及 sources 时应保留撤销槽"
+        );
+
+        // 4. 局部回滚缺失嵌套下标并上浮至顶层 sources 时，必须按 reverted 清空 last_deleted_array_item。
+        let mut draft_esc = json!({ "sources": [{ "name": "B" }], "title": "new" });
+        let mut saved_esc = json!({ "sources": [{ "name": "A" }, { "name": "B" }], "title": "o" });
+        let mut dirty_esc = true;
+        let mut state_esc = SaveIndicator::Saving;
+        let mut rev_esc = 4_u64;
+        let mut invalid_esc = HashMap::new();
+        let mut pending_esc = HashMap::from([("sources".to_string(), 0)]);
+        let mut deleted_esc = Some(deleted_a());
+        let mut err_esc: Option<(FieldPath, String)> = None;
+        let mut rollback_esc = ImmediateRollbackState {
+            draft: &mut draft_esc,
+            saved: &mut saved_esc,
+            dirty: &mut dirty_esc,
+            save_state: &mut state_esc,
+            immediate_revision: &mut rev_esc,
+            invalid_fields: &mut invalid_esc,
+            pending_new_array_items: &mut pending_esc,
+            last_deleted_array_item: &mut deleted_esc,
+            last_backend_error: &mut err_esc,
+            last_edited_path: Some(&title_path),
+        };
+        apply_immediate_save_failure(
+            &mut rollback_esc,
+            &contrib,
+            Some(&nested_missing_path),
+            None,
+            "nested rejected",
+        );
+        assert_eq!(draft_esc["sources"], saved_esc["sources"]);
+        assert!(pending_esc.is_empty());
+        assert!(
+            deleted_esc.is_none(),
+            "缺失嵌套下标上浮回滚 sources 后必须清空 last_deleted_array_item"
+        );
+    }
+
+    #[test]
+    fn min_items_blocks_deleting_last_persisted_item_when_pending_stub_exists() {
+        use super::can_remove_array_item;
+
+        let pending_one = HashMap::from([("sources".to_string(), 1)]);
+        // draft = [A, stub]，min_items = 1：禁止删除真实项 A，仍允许移除占位项 stub。
+        assert!(!can_remove_array_item(
+            &pending_one,
+            "sources",
+            2,
+            0,
+            Some(1)
+        ));
+        assert!(can_remove_array_item(
+            &pending_one,
+            "sources",
+            2,
+            1,
+            Some(1)
+        ));
+
+        // draft = [A, B, stub]，min_items = 1：有效长度 2 > 1，真实项和占位项均可删除。
+        let pending_two = HashMap::from([("sources".to_string(), 2)]);
+        assert!(can_remove_array_item(
+            &pending_two,
+            "sources",
+            3,
+            0,
+            Some(1)
+        ));
+        assert!(can_remove_array_item(
+            &pending_two,
+            "sources",
+            3,
+            2,
+            Some(1)
+        ));
+
+        // 无占位项且长度等于 min_items 时禁止删除；无 min_items 约束或过期越界占位下标不误伤。
+        let empty = HashMap::new();
+        assert!(!can_remove_array_item(&empty, "sources", 1, 0, Some(1)));
+        assert!(can_remove_array_item(&empty, "sources", 1, 0, None));
+        let stale_pending = HashMap::from([("sources".to_string(), 5)]);
+        assert!(can_remove_array_item(
+            &stale_pending,
+            "sources",
+            2,
+            0,
+            Some(1)
+        ));
     }
 }
