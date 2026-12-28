@@ -6,6 +6,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{Entity, Image, ImageFormat, Subscription};
+use hare_core::builtin_plugin::triggerable::file_search::{
+    FILE_SEARCH_TARGET_STATUS, FILE_SEARCH_TARGET_SYNTAX, FILE_SEARCH_TARGET_WARNING,
+};
 use hare_core::core::config::exclusion_settings::ExclusionKind;
 use hare_core::core::session_state::{InputMatch, ResultActionDto};
 use hare_core::plugin_framework::CandidateExcludeOptions;
@@ -76,6 +79,44 @@ impl From<ResultActionDto> for ActionInfo {
     }
 }
 
+/// 文件搜索主图标矢量 SVG（24×24 Lucide 线性风格：折角文档 + 放大镜，`currentColor` 自动适配浅/深色主题）。
+pub(crate) const FILE_SEARCH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 22H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8l6 6v2"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><circle cx="15.5" cy="15.5" r="3.5"/><path d="m18 18 3 3"/></svg>"#;
+
+/// 文件搜索语法提示图标矢量 SVG（24×24 Lucide `sliders-horizontal` 线性风格，`currentColor` 自动适配浅/深色主题）。
+pub(crate) const SYNTAX_FILTER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>"#;
+
+/// 文件搜索插件非文件行的主题自适应矢量图标类型（由搜索窗按当前 `SearchPalette` 实时着色渲染）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSearchIcon {
+    /// 索引就绪 / 同步中 / 本地目录就绪等正常状态行。
+    Status,
+    /// 搜索语法提示行。
+    Syntax,
+    /// 离线、协议不兼容、管道不可信、索引未完成或语法错误等告警行。
+    Warning,
+}
+
+/// 搜索列表行的图标载荷：区分静态位图与主题自适应矢量徽章。
+#[derive(Clone)]
+pub enum SearchItemIcon {
+    /// 已解码位图图标（应用程序、文件类型、网站 favicon、第三方插件图标）。
+    Raster(Arc<Image>),
+    /// 文件搜索非文件行的主题自适应矢量图标（随搜索窗浅/深色与自定义色板实时着色，不经磁盘缓存）。
+    FileSearch(FileSearchIcon),
+}
+
+/// 根据后端列表项的语义 `target_type` 解析对应的文件搜索内置矢量图标；非语义行返回 `None`。
+/// 参数：`target_type` - 列表项的 `target_type` 字段。
+/// 返回：命中文件搜索语义提示行时返回 `Some(FileSearchIcon)`，其余返回 `None`。
+pub fn resolve_file_search_icon(target_type: &str) -> Option<FileSearchIcon> {
+    match target_type {
+        FILE_SEARCH_TARGET_STATUS => Some(FileSearchIcon::Status),
+        FILE_SEARCH_TARGET_SYNTAX => Some(FileSearchIcon::Syntax),
+        FILE_SEARCH_TARGET_WARNING => Some(FileSearchIcon::Warning),
+        _ => None,
+    }
+}
+
 /// 一条候选结果。
 #[derive(Clone)]
 pub struct SearchItem {
@@ -85,8 +126,8 @@ pub struct SearchItem {
     pub title: String,
     /// 副标题（路径/URL/描述）。
     pub subtitle: String,
-    /// 已解析图标。
-    pub icon: Option<Arc<Image>>,
+    /// 已解析图标（位图或主题自适应语义矢量图标）。
+    pub icon: Option<SearchItemIcon>,
     /// 可执行动作。
     pub actions: Vec<ActionInfo>,
     /// 目标类型（Plugin 等）。
@@ -101,9 +142,9 @@ pub struct SearchItem {
 
 impl SearchItem {
     /// 从内核候选项构造展示数据。
-    /// 参数：item - 内核候选项；icon - 已解析图标。
+    /// 参数：item - 内核候选项；icon - 已解析图标（位图或语义矢量）。
     /// 返回：视图使用的候选项。
-    pub fn from_list_item(item: ListItem, icon: Option<Arc<Image>>) -> Self {
+    pub fn from_list_item(item: ListItem, icon: Option<SearchItemIcon>) -> Self {
         Self {
             id: item.id,
             title: item.title,
@@ -366,9 +407,41 @@ pub fn decode_image_bytes(bytes: Vec<u8>) -> Option<Arc<Image>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PanelInputMatch, decode_image_bytes};
+    use super::{
+        FILE_SEARCH_SVG, FileSearchIcon, PanelInputMatch, SYNTAX_FILTER_SVG, decode_image_bytes,
+        resolve_file_search_icon,
+    };
     use gpui_kit::ImageFormat;
+    use hare_core::builtin_plugin::triggerable::file_search::{
+        FILE_SEARCH_TARGET_STATUS, FILE_SEARCH_TARGET_SYNTAX, FILE_SEARCH_TARGET_WARNING,
+    };
     use hare_core::core::session_state::InputMatch;
+
+    #[test]
+    fn resolve_file_search_icon_maps_semantic_targets_and_keeps_svgs_theme_adaptive() {
+        assert_eq!(
+            resolve_file_search_icon(FILE_SEARCH_TARGET_STATUS),
+            Some(FileSearchIcon::Status)
+        );
+        assert_eq!(
+            resolve_file_search_icon(FILE_SEARCH_TARGET_SYNTAX),
+            Some(FileSearchIcon::Syntax)
+        );
+        assert_eq!(
+            resolve_file_search_icon(FILE_SEARCH_TARGET_WARNING),
+            Some(FileSearchIcon::Warning)
+        );
+        assert_eq!(resolve_file_search_icon("File"), None);
+        assert_eq!(resolve_file_search_icon("Plugin"), None);
+
+        // 内置矢量图标必须使用 currentColor 描边，确保 GPUI 按浅/深色主题动态染色。
+        let file_search_svg = std::str::from_utf8(FILE_SEARCH_SVG).expect("utf8 svg");
+        let syntax_svg = std::str::from_utf8(SYNTAX_FILTER_SVG).expect("utf8 svg");
+        assert!(file_search_svg.contains("currentColor"));
+        assert!(syntax_svg.contains("currentColor"));
+        assert!(!file_search_svg.contains("#000"));
+        assert!(!syntax_svg.contains("#000"));
+    }
 
     #[test]
     fn decode_image_bytes_detects_formats_and_rejects_invalid_bytes() {

@@ -26,6 +26,7 @@ use gpui_kit::{
     ObjectFit, ParentElement, SharedString, StatefulInteractiveElement as _, Styled,
     StyledImage as _, WeakEntity, Window, div, img, rems,
 };
+use hare_core::builtin_plugin::triggerable::file_search::FILE_SEARCH_PLUGIN_ID;
 use hare_core::core::config::{SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
 use hare_core::core::host::Host;
 use hare_core::plugin_framework::panel_hotkey::{
@@ -37,7 +38,7 @@ use hare_plugin_api::host::OpenTarget;
 use hare_plugin_api::plugin::{MatchRule, PluginInfo, PluginKind, PluginMode, PluginRuntimeState};
 use hare_plugin_protocol::PluginPermission;
 
-use crate::search::decode_icon;
+use crate::search::{FILE_SEARCH_SVG, decode_icon};
 use crate::shell::{PluginUiHost, PluginView, Surface};
 
 use super::form::PluginComponentScope;
@@ -1966,6 +1967,15 @@ impl SettingsShell {
                     );
             }
 
+            let is_file_search_icon = cached_icon.is_none() && id == FILE_SEARCH_PLUGIN_ID;
+            let primary = cx.theme().primary;
+            let is_dark = cx.theme().is_dark();
+            let (icon_bg, icon_border) = if is_file_search_icon {
+                let (bg_alpha, border_alpha) = if is_dark { (0.18, 0.34) } else { (0.11, 0.24) };
+                (primary.opacity(bg_alpha), primary.opacity(border_alpha))
+            } else {
+                (secondary, border)
+            };
             let icon_box = h_flex()
                 .w_8()
                 .h_8()
@@ -1973,14 +1983,19 @@ impl SettingsShell {
                 .items_center()
                 .justify_center()
                 .rounded(radius)
-                .bg(secondary)
+                .bg(icon_bg)
                 .border_1()
-                .border_color(border)
+                .border_color(icon_border)
                 .child(match cached_icon {
                     Some(image) => img(ImageSource::Image(image))
                         .w_5()
                         .h_5()
                         .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                    None if is_file_search_icon => Icon::empty()
+                        .data(FILE_SEARCH_SVG)
+                        .size_4()
+                        .text_color(primary)
                         .into_any_element(),
                     None => Icon::new(IconName::LayoutDashboard)
                         .small()

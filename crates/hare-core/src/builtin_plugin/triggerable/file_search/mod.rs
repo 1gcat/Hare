@@ -11,4 +11,7 @@ pub mod plugin;
 pub mod ranking;
 pub mod service_ops;
 
-pub use plugin::FileSearchPlugin;
+pub use plugin::{
+    FILE_SEARCH_PLUGIN_ID, FILE_SEARCH_TARGET_STATUS, FILE_SEARCH_TARGET_SYNTAX,
+    FILE_SEARCH_TARGET_WARNING, FileSearchPlugin,
+};

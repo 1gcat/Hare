@@ -7,9 +7,9 @@ use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Bounds, DispatchPhase, FontWeight, ImageSource, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render,
-    StatefulInteractiveElement as _, Styled, StyledImage as _, Window, WindowControlArea, canvas,
-    div, img, point, px, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
+    Render, StatefulInteractiveElement as _, Styled, StyledImage as _, Window, WindowControlArea,
+    canvas, div, img, point, px, size,
 };
 
 use hare_core::core::config::exclusion_settings::ExclusionKind;
@@ -21,7 +21,10 @@ use crate::squircle::{self, DEFAULT_SMOOTHING};
 use super::Mode;
 use super::drag::should_arm_input_slot_drag;
 use super::input::format_shortcut_for_display;
-use super::model::{ActionInfo, PanelInputMatch, ParamState, SearchItem};
+use super::model::{
+    ActionInfo, FILE_SEARCH_SVG, FileSearchIcon, PanelInputMatch, ParamState, SYNTAX_FILTER_SVG,
+    SearchItem, SearchItemIcon,
+};
 use super::translator::render_translator_panel;
 use super::view::{SearchView, tr};
 
@@ -509,17 +512,14 @@ impl SearchView {
         let item_font = self.metrics.result_item_font_family.clone();
         let show_subtitle = self.metrics.show_subtitle && !item.subtitle.is_empty();
 
-        let icon = item
-            .icon
-            .clone()
-            .map(|image| {
-                img(ImageSource::Image(image))
-                    .size(icon_size)
-                    .rounded(px(5.0))
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element()
-            })
-            .unwrap_or_else(|| {
+        let icon = match item.icon.clone() {
+            Some(SearchItemIcon::Raster(image)) => img(ImageSource::Image(image))
+                .size(icon_size)
+                .rounded(px(5.0))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            Some(SearchItemIcon::FileSearch(kind)) => self.render_file_search_icon(kind, icon_size),
+            None => {
                 let letter = item.title.chars().next().unwrap_or('?').to_string();
                 div()
                     .size(icon_size)
@@ -535,7 +535,8 @@ impl SearchView {
                     .font_weight(FontWeight::MEDIUM)
                     .child(letter)
                     .into_any_element()
-            });
+            }
+        };
 
         let source_badge = item
             .source_badge
@@ -650,6 +651,53 @@ impl SearchView {
                         .child(div().font_family("Consolas").child("Enter")),
                 )
             })
+            .into_any_element()
+    }
+
+    /// 渲染文件搜索非文件行的主题自适应矢量图标徽章（按当前 `SearchPalette` 与明暗模式实时着色）。
+    ///
+    /// 参数：`kind` - 文件搜索行图标语义类型；`icon_size` - 当前行图标外框尺寸。
+    /// 返回：带圆角底座、细描边与居中矢量字形的 GPUI 元素。
+    fn render_file_search_icon(&self, kind: FileSearchIcon, icon_size: Pixels) -> AnyElement {
+        let palette = self.palette;
+        let glyph_size = px((self.metrics.icon_size * 0.56).clamp(14.0, 22.0));
+        let (tint_bg_alpha, tint_border_alpha) = if self.is_dark {
+            (0.18, 0.34)
+        } else {
+            (0.11, 0.24)
+        };
+        let (bg, border, fg, glyph) = match kind {
+            FileSearchIcon::Status => (
+                palette.accent.opacity(tint_bg_alpha),
+                palette.accent.opacity(tint_border_alpha),
+                palette.accent,
+                Icon::empty().data(FILE_SEARCH_SVG),
+            ),
+            FileSearchIcon::Syntax => (
+                palette.bg_secondary,
+                palette.border,
+                palette.text_secondary,
+                Icon::empty().data(SYNTAX_FILTER_SVG),
+            ),
+            FileSearchIcon::Warning => (
+                palette.danger.opacity(tint_bg_alpha),
+                palette.danger.opacity(tint_border_alpha),
+                palette.danger,
+                Icon::new(IconName::TriangleAlert),
+            ),
+        };
+
+        div()
+            .size(icon_size)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .child(glyph.size(glyph_size).text_color(fg))
             .into_any_element()
     }
 

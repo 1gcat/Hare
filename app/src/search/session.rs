@@ -21,7 +21,8 @@ use tokio::sync::oneshot;
 
 use super::model::{
     ActionInfo, InlineState, Mode, PanelInputMatch, PanelState, ParamField, ParamState,
-    QueryOutcome, SearchItem, decode_icon, parse_inline_args,
+    QueryOutcome, SearchItem, SearchItemIcon, decode_icon, parse_inline_args,
+    resolve_file_search_icon,
 };
 use super::view::{SearchView, tr};
 
@@ -992,11 +993,17 @@ async fn query_backend(
             let mut pending = Vec::new();
             for (index, item) in results.into_iter().enumerate() {
                 let view_id = resolve_view_item_id(item.id, item.plugin_trigger.is_some(), index);
-                let icon = match host_api.get_icon(&item.icon, CacheLevel::CacheOnly).await {
-                    Ok(data) => decode_icon(&ImageUtils::to_data_url(&data)),
-                    Err(_) => {
-                        pending.push((view_id, item.icon.clone()));
-                        None
+                let icon = if let Some(kind) = resolve_file_search_icon(&item.target_type) {
+                    Some(SearchItemIcon::FileSearch(kind))
+                } else {
+                    match host_api.get_icon(&item.icon, CacheLevel::CacheOnly).await {
+                        Ok(data) => {
+                            decode_icon(&ImageUtils::to_data_url(&data)).map(SearchItemIcon::Raster)
+                        }
+                        Err(_) => {
+                            pending.push((view_id, item.icon.clone()));
+                            None
+                        }
                     }
                 };
                 let mut mapped = SearchItem::from_list_item(item, icon);

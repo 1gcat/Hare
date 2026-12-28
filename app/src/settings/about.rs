@@ -10,9 +10,12 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{AnyElement, App, Context, IntoElement, ParentElement, Styled, Window, div, rems};
+use gpui_kit::{
+    AnyElement, App, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, rems,
+};
 use hare_core::logging::export_log_archive;
 use hare_core::runtime;
 use hare_core::updater::{CheckTrigger, InstallKind, UpdateFailureStage, UpdateState};
@@ -366,6 +369,9 @@ impl SettingsShell {
                 let release_url_for_btn = release.release_url.clone();
                 let release_url_for_link = release.release_url.clone();
                 let notes = release.notes.clone();
+                let notes_id: SharedString =
+                    format!("about-update-release-notes-{}", release.version).into();
+                let notes_link_handle = self.state.get_core_handle();
 
                 let primary_action = if can_auto_install {
                     Button::new("about-update-install")
@@ -415,19 +421,42 @@ impl SettingsShell {
                             .child(primary_action),
                     )
                     .when(!notes.is_empty(), |this| {
+                        let notes_style = TextViewStyle::default().paragraph_gap(rems(0.5));
+                        let handle = notes_link_handle.clone();
                         this.child(
                             div()
                                 .w_full()
-                                .max_h(rems(10.))
-                                .p_3()
+                                .max_h(rems(14.))
                                 .rounded(cx.theme().radius)
                                 .border_1()
                                 .border_color(border)
                                 .bg(cx.theme().secondary)
                                 .overflow_y_scrollbar()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(notes),
+                                .child(
+                                    TextView::markdown(notes_id, notes)
+                                        .style(notes_style)
+                                        .w_full()
+                                        .p_3()
+                                        .text_xs()
+                                        .on_link_click(move |url, _, _, _| {
+                                            if !is_safe_release_note_url(url.as_ref()) {
+                                                tracing::warn!(
+                                                    url = %url,
+                                                    "忽略更新说明中的非 HTTP(S) 链接"
+                                                );
+                                                return;
+                                            }
+                                            let handle = handle.clone();
+                                            let target = url.to_string();
+                                            runtime::spawn(async move {
+                                                if let Err(error) =
+                                                    handle.shell_open(OpenTarget::Url(target)).await
+                                                {
+                                                    tracing::warn!("打开更新说明链接失败: {error}");
+                                                }
+                                            });
+                                        }),
+                                ),
                         )
                     })
                     .child(
@@ -647,6 +676,13 @@ impl SettingsShell {
     }
 }
 
+/// 校验更新说明 Markdown 内嵌链接是否允许通过系统浏览器打开。
+/// 参数：`url` - Markdown 链接目标地址。
+/// 返回：仅当 URL 合法且协议为 `http` 或 `https` 时返回 `true`。
+fn is_safe_release_note_url(url: &str) -> bool {
+    url::Url::parse(url.trim()).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+}
+
 /// 将字节数格式化为易读的单位字符串（B / KB / MB / GB）。
 /// 参数：`bytes` - 字节总数。
 /// 返回：用于下载进度展示的紧凑人类可读文本。
@@ -789,6 +825,79 @@ mod tests {
             assert_eq!(shell.category(), Category::About);
             assert_eq!(shell.page(), Page::About);
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_safe_release_note_url_allows_only_http_and_https() {
+        assert!(super::is_safe_release_note_url(
+            "https://github.com/1gcat/Hare/releases/tag/v0.2.0"
+        ));
+        assert!(super::is_safe_release_note_url(
+            "  http://example.com/notes  "
+        ));
+        assert!(!super::is_safe_release_note_url(
+            "file:///C:/Windows/System32/calc.exe"
+        ));
+        assert!(!super::is_safe_release_note_url("javascript:alert(1)"));
+        assert!(!super::is_safe_release_note_url("mailto:test@example.com"));
+        assert!(!super::is_safe_release_note_url("not a url"));
+    }
+
+    #[gpui_kit::test]
+    async fn about_page_renders_markdown_release_notes_in_light_and_dark_themes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::test::TestWindowExt as _;
+
+        cx.executor().allow_parking();
+        let release = ReleaseInfo {
+            version: "0.2.0".to_string(),
+            tag_name: "v0.2.0".to_string(),
+            release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.0".to_string(),
+            published_at: Some("2026-12-23T08:00:00Z".to_string()),
+            notes: "## 更新记录\n\n### 新功能\n- 渲染 `Markdown` 更新说明 (`1a2b3c4`)\n\n**Full Changelog**: https://github.com/1gcat/Hare/compare/v0.1.5...v0.2.0"
+                .to_string(),
+            installer_asset: None,
+        };
+        let updater = Arc::new(UpdateManager::with_initial_state(
+            InstallKind::WindowsInstaller,
+            UpdateState::Available(release),
+        ));
+        let (state, host, dir) = make_test_state(cx, updater);
+        host.show_settings_about();
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(960.), px(640.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| SettingsShell::new(state, host, None, window, cx)),
+            )
+        });
+        let (window, _view) = open_task.await.expect("open settings window");
+        cx.update_window(window, |_, window, cx| {
+            Theme::change(ThemeMode::Light, Some(window), cx);
+            window.render_frame(cx);
+            Theme::change(ThemeMode::Dark, Some(window), cx);
+            window.render_frame(cx);
+        })
+        .expect("render markdown release notes in both light and dark themes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

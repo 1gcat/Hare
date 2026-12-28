@@ -47,6 +47,18 @@ use crate::plugin_framework::builtin_registry::{BuiltinPluginSpec, InventoryCont
 use crate::plugin_framework::session_dispatcher::panel_policy::BuiltinPanelPolicy;
 use crate::utils::locale::get_default_app_language;
 
+/// 文件搜索插件 ID（内置注册与 UI 图标映射共享同一权威常量）。
+pub const FILE_SEARCH_PLUGIN_ID: &str = "file-search";
+
+/// 文件搜索非文件状态行目标类型：索引就绪、同步中或本地回退就绪等正常状态行。
+pub const FILE_SEARCH_TARGET_STATUS: &str = "FileSearchStatus";
+
+/// 文件搜索非文件提示行目标类型：搜索语法提示行。
+pub const FILE_SEARCH_TARGET_SYNTAX: &str = "FileSearchSyntax";
+
+/// 文件搜索非文件告警行目标类型：离线、协议不兼容、管道不受信任、索引未完成或语法错误行。
+pub const FILE_SEARCH_TARGET_WARNING: &str = "FileSearchWarning";
+
 /// 触发词常量：声明（`metadata.trigger_keywords`）共享同一权威值 `"f"`。
 pub const TRIGGER: &str = "f";
 
@@ -449,14 +461,14 @@ impl FileSearchPlugin {
         };
         Self {
             core: ComponentCore::new(
-                "file-search".to_string(),
+                FILE_SEARCH_PLUGIN_ID.to_string(),
                 t_key!("file-search", "name").to_string(),
                 t_key!("file-search", "description").to_string(),
                 ComponentType::Plugin,
                 40,
             ),
             metadata: PluginMetadata {
-                id: "file-search".to_string(),
+                id: FILE_SEARCH_PLUGIN_ID.to_string(),
                 name: t_key!("file-search", "name").to_string(),
                 version: String::new(),
                 description: t_key!("file-search", "description").to_string(),
@@ -506,27 +518,26 @@ impl FileSearchPlugin {
         }
     }
 
-    /// 取得状态/提示行使用的内置图标请求（优先使用宿主 `tips` 资源图标）。
-    fn info_icon_request(&self) -> IconRequest {
-        let icon_path = self
-            .handle
-            .read()
-            .clone()
-            .and_then(|handle| handle.get_app_icon_path("tips"))
-            .unwrap_or_default();
-        IconRequest::Path(icon_path)
-    }
-
-    /// 构造不可确认的非文件提示行（`actions: vec![]`）。
-    fn make_info_row(&self, title: String, subtitle: String, score: f64) -> ListItem {
+    /// 构造不可确认的非文件提示行（`actions: vec![]`），通过语义 `target_type` 交由视图层渲染主题自适应矢量图标。
+    ///
+    /// 参数：`target_type` - 语义目标类型（状态 / 语法提示 / 告警）；`title` - 主标题；
+    ///       `subtitle` - 副标题说明；`score` - 展示排序分值。
+    /// 返回：不含静态位图请求、动作列表为空的 [`ListItem`]。
+    fn make_info_row(
+        &self,
+        target_type: &str,
+        title: String,
+        subtitle: String,
+        score: f64,
+    ) -> ListItem {
         ListItem {
             id: self.alloc_item_id(),
             title,
             subtitle,
-            icon: self.info_icon_request(),
+            icon: IconRequest::Path(String::new()),
             score,
             actions: Vec::new(),
-            target_type: TargetType::File.as_str().to_string(),
+            target_type: target_type.to_string(),
             user_arg_count: 0,
             has_system_params: false,
             trigger_keywords: vec![TRIGGER.to_string()],
@@ -564,7 +575,7 @@ impl FileSearchPlugin {
         status: Option<&StatusResp>,
         fallback_status: &FallbackStatusSummary,
     ) -> Vec<ListItem> {
-        let (status_title, status_sub) = match (track, status) {
+        let (status_target, status_title, status_sub) = match (track, status) {
             (
                 BackendTrack::Daemon {
                     daemon_version,
@@ -582,6 +593,7 @@ impl FileSearchPlugin {
                 let entries_str = resp.total_entries.to_string();
                 if any_incomplete {
                     (
+                        FILE_SEARCH_TARGET_STATUS,
                         self.i18n.t_args(
                             lang,
                             "file-search.guidance.daemonSyncingTitle",
@@ -595,6 +607,7 @@ impl FileSearchPlugin {
                 } else {
                     let volumes_str = resp.volumes.len().to_string();
                     (
+                        FILE_SEARCH_TARGET_STATUS,
                         self.i18n.t_args(
                             lang,
                             "file-search.guidance.daemonReadyTitle",
@@ -618,6 +631,7 @@ impl FileSearchPlugin {
                 },
                 None,
             ) => (
+                FILE_SEARCH_TARGET_STATUS,
                 self.i18n.t_args(
                     lang,
                     "file-search.guidance.daemonConnectedTitle",
@@ -636,6 +650,7 @@ impl FileSearchPlugin {
                 },
                 _,
             ) => (
+                FILE_SEARCH_TARGET_WARNING,
                 self.i18n
                     .t(lang, "file-search.guidance.protocolMismatchTitle"),
                 reason.clone(),
@@ -647,6 +662,7 @@ impl FileSearchPlugin {
                 },
                 _,
             ) => (
+                FILE_SEARCH_TARGET_WARNING,
                 self.i18n.t(lang, "file-search.guidance.untrustedPipeTitle"),
                 reason.clone(),
             ),
@@ -664,6 +680,7 @@ impl FileSearchPlugin {
                 let entries_str = fallback_status.total_entries.to_string();
                 if fallback_status.incomplete {
                     (
+                        FILE_SEARCH_TARGET_STATUS,
                         self.i18n.t_args(
                             lang,
                             "file-search.guidance.fallbackSyncingTitle",
@@ -677,6 +694,7 @@ impl FileSearchPlugin {
                     )
                 } else {
                     (
+                        FILE_SEARCH_TARGET_STATUS,
                         self.i18n.t_args(
                             lang,
                             "file-search.guidance.fallbackReadyTitle",
@@ -691,6 +709,7 @@ impl FileSearchPlugin {
                 }
             }
             _ => (
+                FILE_SEARCH_TARGET_WARNING,
                 self.i18n.t(lang, "file-search.guidance.offlineTitle"),
                 self.i18n.t(lang, "file-search.guidance.offlineSubtitle"),
             ),
@@ -702,8 +721,8 @@ impl FileSearchPlugin {
                 .to_string();
 
         vec![
-            self.make_info_row(status_title, status_sub, 100.0),
-            self.make_info_row(syntax_title, syntax_sub, 90.0),
+            self.make_info_row(status_target, status_title, status_sub, 100.0),
+            self.make_info_row(FILE_SEARCH_TARGET_SYNTAX, syntax_title, syntax_sub, 90.0),
         ]
     }
 
@@ -731,7 +750,7 @@ impl FileSearchPlugin {
                 self.i18n.t(lang, "file-search.unavailable.offlineSubtitle"),
             ),
         };
-        self.make_info_row(title, subtitle, 100.0)
+        self.make_info_row(FILE_SEARCH_TARGET_WARNING, title, subtitle, 100.0)
     }
 
     /// 当守护进程响应 `incomplete = true` 时构造醒目但不夺焦点的警告行。
@@ -743,7 +762,7 @@ impl FileSearchPlugin {
             "file-search.incomplete.subtitle",
             &[("matched", matched_str.as_str())],
         );
-        self.make_info_row(title, subtitle, 0.0)
+        self.make_info_row(FILE_SEARCH_TARGET_WARNING, title, subtitle, 0.0)
     }
 
     /// 收集设置页「检查索引状态」的结构化诊断结果（SCM 状态 + Daemon 管道 + 卷摘要/Fallback）。
@@ -1374,6 +1393,7 @@ impl Plugin for FileSearchPlugin {
             }
             BackendQueryOutcome::InvalidQuery { message } => Ok(QueryResponse::List {
                 results: vec![self.make_info_row(
+                    FILE_SEARCH_TARGET_WARNING,
                     self.i18n.t(&lang, "file-search.query.invalidSyntaxTitle"),
                     message,
                     100.0,
@@ -3517,5 +3537,51 @@ mod tests {
         );
 
         host_api.unregister("file-search");
+    }
+
+    #[test]
+    fn info_rows_emit_semantic_target_types_without_tips_bitmap_request() {
+        let plugin = FileSearchPlugin::new();
+        let fallback_inactive = FallbackStatusSummary::default();
+        let fallback_ready = FallbackStatusSummary {
+            active: true,
+            watched_dirs: 2,
+            total_entries: 120,
+            incomplete: false,
+            note: String::new(),
+        };
+
+        // 守护进程已连接时：第 1 行为正常状态语义，第 2 行为语法提示语义，且均不请求 tips 位图。
+        let daemon_track = BackendTrack::Daemon {
+            server_name: "hare-fs-daemon".to_string(),
+            daemon_version: Some(CLIENT_VERSION.to_string()),
+            version_mismatch: false,
+        };
+        let ready_rows = plugin.build_empty_guidance("en", &daemon_track, None, &fallback_inactive);
+        assert_eq!(ready_rows.len(), 2);
+        assert_eq!(ready_rows[0].target_type, FILE_SEARCH_TARGET_STATUS);
+        assert_eq!(ready_rows[0].icon, IconRequest::Path(String::new()));
+        assert_eq!(ready_rows[1].target_type, FILE_SEARCH_TARGET_SYNTAX);
+        assert_eq!(ready_rows[1].icon, IconRequest::Path(String::new()));
+
+        // 本地回退激活时同样为正常状态语义。
+        let fallback_rows =
+            plugin.build_empty_guidance("en", &BackendTrack::Unprobed, None, &fallback_ready);
+        assert_eq!(fallback_rows[0].target_type, FILE_SEARCH_TARGET_STATUS);
+        assert_eq!(fallback_rows[1].target_type, FILE_SEARCH_TARGET_SYNTAX);
+
+        // 离线 / 不可用 / 索引未完成均标记为告警语义，避免误显示普通状态或黑色灯泡图标。
+        let offline_rows =
+            plugin.build_empty_guidance("en", &BackendTrack::Unprobed, None, &fallback_inactive);
+        assert_eq!(offline_rows[0].target_type, FILE_SEARCH_TARGET_WARNING);
+        assert_eq!(offline_rows[1].target_type, FILE_SEARCH_TARGET_SYNTAX);
+
+        let unavailable = plugin.build_unavailable_row("en", &BackendTrack::Unprobed);
+        assert_eq!(unavailable.target_type, FILE_SEARCH_TARGET_WARNING);
+        assert_eq!(unavailable.icon, IconRequest::Path(String::new()));
+
+        let incomplete = plugin.build_incomplete_warning_row("en", 42);
+        assert_eq!(incomplete.target_type, FILE_SEARCH_TARGET_WARNING);
+        assert_eq!(incomplete.icon, IconRequest::Path(String::new()));
     }
 }

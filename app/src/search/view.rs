@@ -36,7 +36,7 @@ use super::drag::{
 use super::metrics::{Metrics, compute_window_height};
 use super::model::{
     ExcludeState, InlineState, Mode, PanelInputMatch, PanelState, ParamState, SearchItem,
-    decode_icon, decode_image_bytes,
+    SearchItemIcon, decode_icon, decode_image_bytes,
 };
 
 /// 搜索主视图（负责搜索窗生命周期、状态持有、宿主事件与第三方脚本桥接）。
@@ -493,7 +493,7 @@ impl SearchView {
                     return;
                 }
                 if let Some(item) = self.results.iter_mut().find(|item| item.id == id) {
-                    item.icon = decode_icon(&icon);
+                    item.icon = decode_icon(&icon).map(SearchItemIcon::Raster);
                     cx.notify();
                 }
             }
