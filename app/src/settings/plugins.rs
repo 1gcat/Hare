@@ -319,6 +319,7 @@ impl Render for PluginLogsSheetView {
                             .label(copy_diag_label)
                             .outline()
                             .xsmall()
+                            .disabled(plugin_id.is_empty())
                             .on_click(move |_, window, cx| {
                                 let _ = copy_shell.update(cx, |this, cx| {
                                     this.copy_text_with_toast(
@@ -479,10 +480,25 @@ pub(super) struct PluginsPage {
     pub(super) plugin_logs_seq: u64,
     /// 当前插件日志是否正在后台阻塞线程池中加载。
     pub(super) plugin_logs_loading: bool,
+    /// 当前活跃的「日志与诊断」`Sheet` 会话令牌；未打开时为 `None`。
+    pub(super) plugin_logs_sheet_session: Option<u64>,
+    /// 单调递增的「日志与诊断」`Sheet` 会话计数器，用于防止旧 `Sheet::on_close` 误关新会话。
+    plugin_logs_sheet_next_session: u64,
     /// 第三方插件脚本设置页状态；未打开脚本设置页时为 `None`。
     pub(super) plugin_settings: Option<PluginSettingsState>,
     /// 插件脚本宿主实例。
     pub(super) plugin_ui: Option<Rc<RefCell<PluginUiHost>>>,
+}
+
+/// 尝试打开「日志与诊断」`Sheet` 时的门控裁决结果（仅限 `plugins.rs` 使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogsSheetOpenAction {
+    /// 存在活跃模态弹窗或其他非日志 `Sheet`，拒绝打开且不得改动 `plugin_logs`。
+    Blocked,
+    /// 当前活跃 `Sheet` 已是日志与诊断抽屉，原地切换目标插件并刷新在途加载。
+    ReuseOpenSheet,
+    /// 当前无活跃弹窗/抽屉，分配新会话令牌并打开右侧 `Sheet`。
+    OpenNewSheet(u64),
 }
 
 impl PluginsPage {
@@ -528,14 +544,53 @@ impl PluginsPage {
         true
     }
 
-    /// 关闭插件日志抽屉并递增序号以作废在途异步日志读取任务。
+    /// 关闭插件日志抽屉、清空会话令牌并递增序号以作废在途异步日志读取任务。
     ///
     /// 返回：关闭前抽屉处于打开态时返回 `true`，否则返回 `false`。
     pub(super) fn close_logs(&mut self) -> bool {
         let was_open = self.plugin_logs.take().is_some();
         self.plugin_logs_loading = false;
+        self.plugin_logs_sheet_session = None;
         self.plugin_logs_seq = self.plugin_logs_seq.wrapping_add(1);
         was_open
+    }
+
+    /// 结合当前窗口浮层状态裁决是否允许打开或原地复用「日志与诊断」`Sheet`。
+    ///
+    /// 参数：`has_active_dialog` - 窗口是否存在活跃 `Dialog`/`AlertDialog`；
+    /// `has_active_sheet` - 窗口是否存在活跃 `Sheet`。
+    /// 返回：对应的 `LogsSheetOpenAction`；仅 `OpenNewSheet(session)` 推进并记录活跃会话令牌。
+    fn prepare_logs_sheet_open(
+        &mut self,
+        has_active_dialog: bool,
+        has_active_sheet: bool,
+    ) -> LogsSheetOpenAction {
+        if has_active_dialog {
+            return LogsSheetOpenAction::Blocked;
+        }
+        if has_active_sheet {
+            return if self.plugin_logs_sheet_session.is_some() {
+                LogsSheetOpenAction::ReuseOpenSheet
+            } else {
+                LogsSheetOpenAction::Blocked
+            };
+        }
+        self.plugin_logs_sheet_next_session = self.plugin_logs_sheet_next_session.wrapping_add(1);
+        let session = self.plugin_logs_sheet_next_session;
+        self.plugin_logs_sheet_session = Some(session);
+        LogsSheetOpenAction::OpenNewSheet(session)
+    }
+
+    /// 仅当关闭回调携带的会话令牌仍匹配当前活跃日志抽屉时，清空会话并调用 `close_logs`。
+    ///
+    /// 参数：`session` - 触发关闭回调的 `Sheet` 创建时分配的会话令牌。
+    /// 返回：命中当前会话并完成清理返回 `true`，过期回调被忽略返回 `false`。
+    fn close_logs_for_session(&mut self, session: u64) -> bool {
+        if self.plugin_logs_sheet_session != Some(session) {
+            return false;
+        }
+        self.close_logs();
+        true
     }
 
     /// 释放当前第三方插件脚本设置视图、设置页桥接绑定及 `Surface::Settings` 运行时。
@@ -2029,13 +2084,17 @@ impl SettingsShell {
         .detach();
     }
 
-    /// 关闭日志抽屉并递增序号作废任何在途日志加载回调。
-    pub(super) fn close_plugin_logs(&mut self, cx: &mut Context<Self>) {
-        self.plugins.close_logs();
-        cx.notify();
+    /// 仅当关闭回调所属的 `Sheet` 会话仍为当前活跃会话时关闭日志抽屉并递增序号。
+    fn close_plugin_logs_for_session(&mut self, session: u64, cx: &mut Context<Self>) {
+        if self.plugins.close_logs_for_session(session) {
+            cx.notify();
+        }
     }
 
     /// 打开右侧「日志与诊断」`Sheet` 并触发目标插件日志的异步加载。
+    ///
+    /// 若窗口已有模态对话框或其他非日志 `Sheet`，直接返回避免覆盖用户当前编辑上下文；
+    /// 若当前活跃 `Sheet` 已是日志与诊断抽屉，则原地切换目标插件并刷新标题与内容。
     ///
     /// 参数：`plugin_id` - 目标插件 ID；`window`/`cx` - GPUI 窗口与 `SettingsShell` 视图上下文。
     pub(super) fn open_plugin_logs_sheet(
@@ -2044,21 +2103,24 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let session = match self
+            .plugins
+            .prepare_logs_sheet_open(window.has_active_dialog(cx), window.has_active_sheet(cx))
+        {
+            LogsSheetOpenAction::Blocked => return,
+            LogsSheetOpenAction::ReuseOpenSheet => {
+                self.show_plugin_logs(plugin_id, cx);
+                return;
+            }
+            LogsSheetOpenAction::OpenNewSheet(session) => session,
+        };
+
         self.show_plugin_logs(plugin_id, cx);
-        let plugin_name = self
-            .plugins
-            .plugins
-            .iter()
-            .find(|p| p.plugin_id == plugin_id)
-            .map(|p| self.tr(&p.name))
-            .unwrap_or_else(|| plugin_id.to_string());
-        let title = self
-            .tr("settings.pluginsPage.logsSheetTitle")
-            .replace("{name}", &plugin_name);
         let shell_entity = cx.entity();
         let sheet_view = cx.new(|cx| PluginLogsSheetView::new(shell_entity.clone(), cx));
         let close_shell = shell_entity.downgrade();
         let footer_shell = shell_entity.downgrade();
+        let title_shell = shell_entity.downgrade();
         let copy_label = self.tr("settings.thirdPartyPlugins.copyLogs");
         let refresh_label = self.tr("settings.thirdPartyPlugins.refreshLogs");
         let open_file_label = self.tr("settings.thirdPartyPlugins.openLogFile");
@@ -2066,17 +2128,26 @@ impl SettingsShell {
         window.open_sheet(cx, move |sheet, _, cx| {
             let body = sheet_view.clone();
             let close_shell = close_shell.clone();
-            let (log_plugin_id, log_copy_text, logs_loading) = footer_shell
+            let (title, log_plugin_id, log_copy_text, logs_loading) = title_shell
                 .upgrade()
                 .map(|entity| {
                     let guard = entity.read(cx);
-                    let (pid, text) = guard
-                        .plugin_logs()
-                        .cloned()
-                        .unwrap_or_else(|| (String::new(), String::new()));
-                    (pid, text, guard.plugins.plugin_logs_loading)
+                    let Some((pid, text)) = guard.plugin_logs().cloned() else {
+                        return (String::new(), String::new(), String::new(), false);
+                    };
+                    let plugin_name = guard
+                        .plugins()
+                        .iter()
+                        .find(|p| p.plugin_id == pid)
+                        .map(|p| guard.tr(&p.name))
+                        .unwrap_or_else(|| pid.clone());
+                    let title = guard
+                        .tr("settings.pluginsPage.logsSheetTitle")
+                        .replace("{name}", &plugin_name);
+                    (title, pid, text, guard.plugins.plugin_logs_loading)
                 })
                 .unwrap_or_default();
+            let has_plugin_id = !log_plugin_id.is_empty();
             let logs_empty = log_copy_text.trim().is_empty();
             let copy_shell = footer_shell.clone();
             let refresh_shell = footer_shell.clone();
@@ -2099,7 +2170,7 @@ impl SettingsShell {
                                 .label(copy_label.clone())
                                 .outline()
                                 .small()
-                                .disabled(logs_empty || logs_loading)
+                                .disabled(!has_plugin_id || logs_empty || logs_loading)
                                 .on_click(move |_, window, cx| {
                                     let _ = copy_shell.update(cx, |this, cx| {
                                         this.copy_text_with_toast(
@@ -2117,8 +2188,12 @@ impl SettingsShell {
                                 .label(refresh_label.clone())
                                 .outline()
                                 .small()
+                                .disabled(!has_plugin_id)
                                 .loading(logs_loading)
                                 .on_click(move |_, _, cx| {
+                                    if refresh_pid.is_empty() {
+                                        return;
+                                    }
                                     let _ = refresh_shell.update(cx, |this, cx| {
                                         this.show_plugin_logs(&refresh_pid, cx);
                                     });
@@ -2131,7 +2206,11 @@ impl SettingsShell {
                         .label(open_file_label.clone())
                         .outline()
                         .small()
+                        .disabled(!has_plugin_id)
                         .on_click(move |_, window, cx| {
+                            if open_pid.is_empty() {
+                                return;
+                            }
                             let _ = open_shell.update(cx, |this, cx| {
                                 this.open_plugin_log_file(&open_pid, window, cx);
                             });
@@ -2139,13 +2218,13 @@ impl SettingsShell {
                 );
 
             sheet
-                .title(title.clone())
+                .title(title)
                 .size(rems(32.))
                 .child(body)
                 .footer(footer)
                 .on_close(move |_, _, cx| {
                     let _ = close_shell.update(cx, |this, cx| {
-                        this.close_plugin_logs(cx);
+                        this.close_plugin_logs_for_session(session, cx);
                     });
                 })
         });
@@ -3605,6 +3684,78 @@ mod tests {
             )),
             SettingsEscapeOutcome::BlockOverlay
         );
+    }
+
+    #[test]
+    fn plugin_logs_sheet_guards_overlays_reentry_and_stale_close() {
+        let mut page = PluginsPage::default();
+
+        // (a) 存在无关活跃对话框或非日志 Sheet 时一律阻塞，不改动 plugin_logs 与会话令牌
+        assert_eq!(
+            page.prepare_logs_sheet_open(true, false),
+            LogsSheetOpenAction::Blocked
+        );
+        assert_eq!(
+            page.prepare_logs_sheet_open(false, true),
+            LogsSheetOpenAction::Blocked
+        );
+        assert!(page.plugin_logs_sheet_session.is_none());
+        assert!(page.plugin_logs.is_none());
+
+        // 首次打开：分配 session_1 并启动 plugin-a 加载
+        let session_1 = match page.prepare_logs_sheet_open(false, false) {
+            LogsSheetOpenAction::OpenNewSheet(s) => s,
+            other => panic!("expected OpenNewSheet, got {other:?}"),
+        };
+        let seq_a = page.begin_logs_load("plugin-a");
+        assert_eq!(page.plugin_logs_sheet_session, Some(session_1));
+
+        // 对话框覆盖在日志 Sheet 上方时也必须阻塞
+        assert_eq!(
+            page.prepare_logs_sheet_open(true, true),
+            LogsSheetOpenAction::Blocked
+        );
+
+        // (b) 日志 Sheet 已打开时重入 plugin-b：原地复用并推进加载序号，丢弃 stale plugin-a
+        assert_eq!(
+            page.prepare_logs_sheet_open(false, true),
+            LogsSheetOpenAction::ReuseOpenSheet
+        );
+        assert_eq!(page.plugin_logs_sheet_session, Some(session_1));
+        let seq_b = page.begin_logs_load("plugin-b");
+        assert!(!page.finish_logs_load(seq_a, "plugin-a".into(), "stale A".into()));
+        assert_eq!(
+            page.plugin_logs,
+            Some(("plugin-b".to_string(), String::new()))
+        );
+        assert!(page.finish_logs_load(seq_b, "plugin-b".into(), "fresh B".into()));
+        assert_eq!(
+            page.plugin_logs,
+            Some(("plugin-b".to_string(), "fresh B".to_string()))
+        );
+
+        // 模拟前一次 Sheet 未经 on_close 被外部关闭后重开新会话：旧 session_1 的迟到 on_close 必须被忽略
+        let session_2 = match page.prepare_logs_sheet_open(false, false) {
+            LogsSheetOpenAction::OpenNewSheet(s) => s,
+            other => panic!("expected OpenNewSheet for session_2, got {other:?}"),
+        };
+        assert_ne!(session_1, session_2);
+        let seq_c = page.begin_logs_load("plugin-c");
+        assert!(!page.close_logs_for_session(session_1));
+        assert_eq!(page.plugin_logs_sheet_session, Some(session_2));
+        assert_eq!(
+            page.plugin_logs,
+            Some(("plugin-c".to_string(), String::new()))
+        );
+        assert!(page.plugin_logs_loading);
+
+        // 命中当前会话的关闭回调清理状态，并丢弃在途读取
+        assert!(page.close_logs_for_session(session_2));
+        assert!(page.plugin_logs_sheet_session.is_none());
+        assert!(page.plugin_logs.is_none());
+        assert!(!page.plugin_logs_loading);
+        assert!(!page.finish_logs_load(seq_c, "plugin-c".into(), "late C".into()));
+        assert!(page.plugin_logs.is_none());
     }
 
     #[test]
