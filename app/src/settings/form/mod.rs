@@ -21,8 +21,8 @@ use gpui_kit::{
     ParentElement as _, PathPromptOptions, Render, ScrollHandle, SharedString, Styled as _,
     Subscription, Window, div,
 };
-use hare_core::core::config::WINDOW_BEHAVIOR_CONFIG_ID;
 use hare_core::core::config::models::{ComponentInfo, ComponentSchema};
+use hare_core::core::config::{APPEARANCE_CONFIG_ID, WINDOW_BEHAVIOR_CONFIG_ID};
 use hare_core::core::host::Host as _;
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
@@ -688,6 +688,10 @@ pub(in crate::settings) struct ComponentForm {
     persist_queue: FormPersistQueue,
     /// 按组件粒度的启用状态切换串行队列（单在途 + 最新目标值合并槽）。
     enabled_queue: ComponentEnabledQueue,
+    /// 外观设置页实时预览当前是否处于深色模式（与配色分组可见性联动）。
+    pub(in crate::settings) appearance_preview_dark: bool,
+    /// 外观设置页实时预览区是否已折叠。
+    pub(in crate::settings) appearance_preview_collapsed: bool,
 }
 
 impl ComponentForm {
@@ -751,6 +755,8 @@ impl ComponentForm {
             load_epoch: 0,
             persist_queue: FormPersistQueue::default(),
             enabled_queue: ComponentEnabledQueue::default(),
+            appearance_preview_dark: false,
+            appearance_preview_collapsed: false,
         }
     }
 
@@ -885,6 +891,15 @@ impl ComponentForm {
         let Some(component_id) = self.selected_component.clone() else {
             return;
         };
+        if component_id == APPEARANCE_CONFIG_ID {
+            let reloading_same_appearance = self
+                .schema
+                .as_ref()
+                .is_some_and(|schema| schema.component_id == APPEARANCE_CONFIG_ID);
+            if !reloading_same_appearance {
+                self.appearance_preview_dark = cx.theme().mode.is_dark();
+            }
+        }
         self.clear_editor_state();
         let config = self.state.get_config_manager();
         self.schema = config.get_component_schema(&component_id);
@@ -3842,6 +3857,16 @@ impl SettingsShell {
     ) {
         self.record_field_edited(path);
         clear_pending_stub_for_edit(&mut self.form.pending_new_array_items, path, &value);
+        if self.form.selected_component.as_deref() == Some(APPEARANCE_CONFIG_ID)
+            && matches!(path, [Segment::Key(key)] if key == "theme")
+            && let Some(mode) = value.as_str()
+        {
+            self.form.appearance_preview_dark = match mode {
+                "dark" => true,
+                "light" => false,
+                _ => cx.theme().mode.is_dark(),
+            };
+        }
         schema::set_value(&mut self.form.draft, path, value);
         self.mark_draft_changed(cadence, window, cx);
     }

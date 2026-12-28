@@ -28,6 +28,7 @@ use gpui_kit::{
     MouseButton, ParentElement, StatefulInteractiveElement as _, Styled, TestSupportExt as _,
     Window, div, img, rems, rgb,
 };
+use hare_core::core::config::APPEARANCE_CONFIG_ID;
 use hare_plugin_api::config::{
     ComponentType, DataActionBinding, DetailActionDef, FieldAction, FieldUiMetadata,
     ModelPickerFilter, PathMode, SchemaKind, SchemaNode, WidgetHint,
@@ -37,6 +38,7 @@ use serde_json::Value;
 use crate::corner::border_inner_radius;
 use crate::theme;
 
+use super::super::appearance_preview;
 use super::super::chrome;
 use super::super::model_picker::ModelSelectionHealth;
 use super::super::schema::{self, Segment};
@@ -411,12 +413,76 @@ impl SettingsShell {
                 .into_any_element();
         }
         let (plugin_back_bar, header) = self.render_component_page_header(cx, true);
+        let sticky_preview = (component.component_id == APPEARANCE_CONFIG_ID).then(|| {
+            let compact = appearance_preview::should_use_compact_preview(
+                window.viewport_size().height,
+                window.rem_size(),
+            );
+            let bg_image = if self.form.appearance_preview_dark {
+                self.form
+                    .images
+                    .get("bg_image_dark")
+                    .or_else(|| self.form.images.get("bg_image"))
+                    .cloned()
+            } else {
+                self.form.images.get("bg_image").cloned()
+            };
+            let props = appearance_preview::AppearancePreviewProps {
+                draft: &self.form.draft,
+                preview_dark: self.form.appearance_preview_dark,
+                collapsed: self.form.appearance_preview_collapsed,
+                compact,
+                bg_image,
+                labels: appearance_preview::AppearancePreviewLabels {
+                    title: self.tr("settings.appearancePreview.title").into(),
+                    light: self.tr("settings.appearancePreview.light").into(),
+                    dark: self.tr("settings.appearancePreview.dark").into(),
+                    collapse: self.tr("settings.appearancePreview.collapse").into(),
+                    expand: self.tr("settings.appearancePreview.expand").into(),
+                    sample_title_primary: self
+                        .tr("settings.appearancePreview.sampleTitlePrimary")
+                        .into(),
+                    sample_subtitle_primary: self
+                        .tr("settings.appearancePreview.sampleSubtitlePrimary")
+                        .into(),
+                    sample_title_secondary: self
+                        .tr("settings.appearancePreview.sampleTitleSecondary")
+                        .into(),
+                    sample_subtitle_secondary: self
+                        .tr("settings.appearancePreview.sampleSubtitleSecondary")
+                        .into(),
+                    sample_footer_open: self.tr("settings.appearancePreview.footerOpen").into(),
+                    sample_footer_actions: self
+                        .tr("settings.appearancePreview.footerActions")
+                        .into(),
+                    sample_footer_settings: self
+                        .tr("settings.appearancePreview.footerSettings")
+                        .into(),
+                },
+            };
+            appearance_preview::render_appearance_preview(
+                props,
+                cx.listener(|this, is_dark: &bool, _window, cx| {
+                    if this.form.appearance_preview_dark != *is_dark {
+                        this.form.appearance_preview_dark = *is_dark;
+                        cx.notify();
+                    }
+                }),
+                cx.listener(|this, _, _window, cx| {
+                    this.form.appearance_preview_collapsed =
+                        !this.form.appearance_preview_collapsed;
+                    cx.notify();
+                }),
+                cx,
+            )
+        });
         let scroll_children = self.render_component_scroll_children(window, cx, true);
         v_flex()
             .size_full()
             .min_h_0()
             .when_some(plugin_back_bar, |this, bar| this.child(bar))
             .child(header)
+            .when_some(sticky_preview, |this, preview| this.child(preview))
             .child(
                 v_flex()
                     .flex_1()
@@ -723,12 +789,22 @@ impl SettingsShell {
             children.push(wrap_row(desc_el, children.is_empty()));
         }
 
+        let is_appearance = component.component_id == APPEARANCE_CONFIG_ID;
+        let preview_dark = self.form.appearance_preview_dark;
         let mut groups: Vec<(String, Vec<OwnedField>)> = Vec::new();
         for field in fields {
             if !self.field_visible(&field.ui, &[]) {
                 continue;
             }
             let group = field.ui.group.clone().unwrap_or_default();
+            if is_appearance {
+                if !preview_dark && group == appearance_preview::DARK_COLORS_GROUP_KEY {
+                    continue;
+                }
+                if preview_dark && group == appearance_preview::LIGHT_COLORS_GROUP_KEY {
+                    continue;
+                }
+            }
             if let Some((_, items)) = groups.iter_mut().find(|(name, _)| *name == group) {
                 items.push(field);
             } else {
@@ -753,7 +829,22 @@ impl SettingsShell {
             children.push(wrap_row(empty_el, children.is_empty()));
         } else {
             for (group_index, (group, group_fields)) in groups.into_iter().enumerate() {
-                let group_title = (!group.is_empty()).then(|| self.tr(&group));
+                let group_title = (!group.is_empty()).then(|| {
+                    let base = self.tr(&group);
+                    if is_appearance && group == appearance_preview::LIGHT_COLORS_GROUP_KEY {
+                        format!(
+                            "{base} · {}",
+                            self.tr("settings.appearancePreview.followsLightMode")
+                        )
+                    } else if is_appearance && group == appearance_preview::DARK_COLORS_GROUP_KEY {
+                        format!(
+                            "{base} · {}",
+                            self.tr("settings.appearancePreview.followsDarkMode")
+                        )
+                    } else {
+                        base
+                    }
+                });
                 let mut group_title_emitted = false;
                 let mut is_first_block_in_group = true;
                 let mut scalar_buf: Vec<OwnedField> = Vec::new();

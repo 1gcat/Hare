@@ -733,6 +733,22 @@
     "detailCustomTitle": "自定義標題",
     "detailCustomTitlePlaceholder": "留空則使用原始標題",
     "detailExcluded": "排除",
+    "appearancePreview": {
+      "title": "即時預覽",
+      "light": "淺色預覽",
+      "dark": "深色預覽",
+      "collapse": "收起",
+      "expand": "展開",
+      "followsLightMode": "跟隨淺色預覽",
+      "followsDarkMode": "跟隨深色預覽",
+      "sampleTitlePrimary": "Hare 設定",
+      "sampleSubtitlePrimary": "調整外觀、快速鍵與搜尋管線",
+      "sampleTitleSecondary": "文件",
+      "sampleSubtitleSecondary": "搜尋本機檔案與常用目錄",
+      "footerOpen": "開啟",
+      "footerActions": "更多操作",
+      "footerSettings": "設定"
+    },
     "thirdPartyPlugins": {
       "title": "插件管理",
       "intro": "插件介紹",

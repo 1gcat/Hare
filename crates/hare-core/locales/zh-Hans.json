@@ -733,6 +733,22 @@
     "detailCustomTitle": "自定义标题",
     "detailCustomTitlePlaceholder": "留空则使用原始标题",
     "detailExcluded": "排除",
+    "appearancePreview": {
+      "title": "实时预览",
+      "light": "浅色预览",
+      "dark": "深色预览",
+      "collapse": "收起",
+      "expand": "展开",
+      "followsLightMode": "跟随浅色预览",
+      "followsDarkMode": "跟随深色预览",
+      "sampleTitlePrimary": "Hare 设置",
+      "sampleSubtitlePrimary": "调整外观、快捷键与搜索管道",
+      "sampleTitleSecondary": "文档",
+      "sampleSubtitleSecondary": "搜索本地文件与常用目录",
+      "footerOpen": "打开",
+      "footerActions": "更多操作",
+      "footerSettings": "设置"
+    },
     "thirdPartyPlugins": {
       "title": "插件管理",
       "intro": "插件介绍",

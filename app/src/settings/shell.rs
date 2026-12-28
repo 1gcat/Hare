@@ -49,6 +49,7 @@ use crate::shell::{PluginUiHost, Surface};
 use crate::theme;
 
 use super::about::AboutPage;
+use super::appearance_preview;
 use super::assistant::AssistantPage;
 use super::debug::DebugPage;
 use super::form::{
@@ -1982,6 +1983,9 @@ impl SettingsShell {
         let Some(field_key) = field_key else {
             return;
         };
+        if self.form.schema.is_none() {
+            self.load_component(window, cx);
+        }
         let Some(schema) = self.form.schema.as_ref() else {
             return;
         };
@@ -2006,6 +2010,12 @@ impl SettingsShell {
             }
             None => return,
         };
+        if component_id == APPEARANCE_CONFIG_ID {
+            appearance_preview::sync_appearance_preview_mode_for_field(
+                &mut self.form.appearance_preview_dark,
+                &target_key,
+            );
+        }
         self.form.revealed_field = Some(target_key);
         self.form.pending_reveal_scroll = true;
         self.form.reveal_revision = self.form.reveal_revision.wrapping_add(1);
@@ -2175,15 +2185,19 @@ impl SettingsShell {
                     }
                     ThemeSaveFinishAction::IdleSucceeded { mode } => {
                         this.cached_theme_mode = mode.clone();
-                        if let Some(dirty) = sync_theme_field_in_buffers(
+                        let updated_appearance = sync_theme_field_in_buffers(
                             this.form.selected_component.as_deref(),
                             &mut this.form.draft,
                             &mut this.form.saved,
                             &mode,
-                        ) {
+                        );
+                        if let Some(dirty) = updated_appearance {
                             this.form.dirty = dirty;
                         }
-                        theme::apply_global_theme(&this.state, &this.host, cx);
+                        let is_dark = theme::apply_global_theme(&this.state, &this.host, cx);
+                        if updated_appearance.is_some() {
+                            this.form.appearance_preview_dark = is_dark;
+                        }
                     }
                     ThemeSaveFinishAction::IdleFailed { error } => {
                         this.cached_theme_mode = read_theme_mode(&this.state.get_config_manager());
@@ -5320,6 +5334,155 @@ mod tests {
             });
         })
         .expect("verify ask AI handoff across discard confirmation");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn reveal_component_field_syncs_appearance_preview_dark_mode(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::config::appearance_config::AppearanceConfigComponent;
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::APPEARANCE_CONFIG_ID;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::runtime;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-appearance-preview-reveal-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        cx.executor().allow_parking();
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api.clone());
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        let i18n = I18nManager::load(locales_dir);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+
+        let cm = Arc::new(ConfigManager::new(dir.clone()));
+        runtime::block_on(async {
+            cm.register(Arc::new(AppearanceConfigComponent::new(host_api)))
+                .await
+                .expect("register appearance-config");
+        });
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(cm);
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(crate::host::GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let state_for_win = state.clone();
+        let host_for_win = host;
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(960.), px(680.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        super::SettingsShell::new(state_for_win, host_for_win, None, window, cx)
+                    })
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                shell.reveal_component_field(
+                    APPEARANCE_CONFIG_ID,
+                    Some("dark_bg_primary".to_string()),
+                    window,
+                    cx,
+                );
+                assert!(shell.form.appearance_preview_dark);
+                assert_eq!(
+                    shell.form.revealed_field.as_deref(),
+                    Some("dark_bg_primary")
+                );
+
+                // 同组件跳转非配色字段保持当前预览模式不变。
+                shell.reveal_component_field(
+                    APPEARANCE_CONFIG_ID,
+                    Some("window_width".to_string()),
+                    window,
+                    cx,
+                );
+                assert!(shell.form.appearance_preview_dark);
+
+                // 跳转浅色配色字段切回浅色预览。
+                shell.reveal_component_field(
+                    APPEARANCE_CONFIG_ID,
+                    Some("bg_primary".to_string()),
+                    window,
+                    cx,
+                );
+                assert!(!shell.form.appearance_preview_dark);
+            });
+        })
+        .expect("verify appearance preview mode sync on reveal_component_field");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

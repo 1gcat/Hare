@@ -733,6 +733,22 @@
     "detailCustomTitle": "Custom title",
     "detailCustomTitlePlaceholder": "Leave blank to use the original title",
     "detailExcluded": "Exclude",
+    "appearancePreview": {
+      "title": "Live Preview",
+      "light": "Light Preview",
+      "dark": "Dark Preview",
+      "collapse": "Collapse",
+      "expand": "Expand",
+      "followsLightMode": "Following light preview",
+      "followsDarkMode": "Following dark preview",
+      "sampleTitlePrimary": "Hare Settings",
+      "sampleSubtitlePrimary": "Tune appearance, hotkeys, and search pipeline",
+      "sampleTitleSecondary": "Documents",
+      "sampleSubtitleSecondary": "Search local files and pinned folders",
+      "footerOpen": "Open",
+      "footerActions": "Actions",
+      "footerSettings": "Settings"
+    },
     "thirdPartyPlugins": {
       "title": "Plugins",
       "intro": "Plugin Guide",
