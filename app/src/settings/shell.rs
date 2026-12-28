@@ -477,6 +477,8 @@ pub(super) enum NavigationGuardKind {
 pub(super) enum PendingNavigation {
     /// 切换左侧主分类。
     Category(Category),
+    /// 跳转到「问 AI」页并预填且聚焦全局搜索查询词。
+    AskAi(String),
     /// 跳转到指定可配置组件（可选单字段过滤）。
     Component {
         component_id: String,
@@ -757,7 +759,7 @@ impl SettingsShell {
                             if this.global_search_revision != rev || this.filter_query != query {
                                 return;
                             }
-                            this.recompute_global_search_hits();
+                            this.recompute_global_search_hits(false);
                             cx.notify();
                         });
                     }));
@@ -768,7 +770,7 @@ impl SettingsShell {
                         return;
                     }
                     if this.global_search_pending {
-                        this.recompute_global_search_hits();
+                        this.recompute_global_search_hits(false);
                     }
                     if let Some(hit) = this
                         .global_search_hits
@@ -1230,10 +1232,45 @@ impl SettingsShell {
         if !search_focused && !shell_focused {
             return;
         }
-        if self.global_search_hits.is_empty() {
-            return;
+        if self.handle_global_search_nav_key(&event.keystroke.key, shell_focused, window, cx) {
+            cx.stop_propagation();
         }
-        match event.keystroke.key.as_str() {
+    }
+
+    /// 执行全局搜索方向键与回车导航；防抖等待期间忽略方向键以免操作过期结果，回车则先同步重算再跳转。
+    ///
+    /// 参数：`key` - 按键名；`shell_focused` - 设置窗根视图是否持焦；`window`/`cx` - GPUI 上下文。
+    /// 返回：消费了该按键时返回 `true`，否则返回 `false`。
+    fn handle_global_search_nav_key(
+        &mut self,
+        key: &str,
+        shell_focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.global_search_pending {
+            return match key {
+                "down" | "up" => true,
+                "enter" if shell_focused => {
+                    self.recompute_global_search_hits(false);
+                    if let Some(hit) = self
+                        .global_search_hits
+                        .get(self.global_search_selected)
+                        .cloned()
+                    {
+                        self.jump_to_global_search_hit(hit, window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                    true
+                }
+                _ => false,
+            };
+        }
+        if self.global_search_hits.is_empty() {
+            return false;
+        }
+        match key {
             "down" => {
                 let last = self.global_search_hits.len().saturating_sub(1);
                 if self.global_search_selected < last {
@@ -1241,15 +1278,15 @@ impl SettingsShell {
                 }
                 self.global_search_scroll
                     .scroll_to_item(self.global_search_selected);
-                cx.stop_propagation();
                 cx.notify();
+                true
             }
             "up" => {
                 self.global_search_selected = self.global_search_selected.saturating_sub(1);
                 self.global_search_scroll
                     .scroll_to_item(self.global_search_selected);
-                cx.stop_propagation();
                 cx.notify();
+                true
             }
             "enter" if shell_focused => {
                 if let Some(hit) = self
@@ -1258,10 +1295,11 @@ impl SettingsShell {
                     .cloned()
                 {
                     self.jump_to_global_search_hit(hit, window, cx);
-                    cx.stop_propagation();
+                    return true;
                 }
+                false
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -1286,12 +1324,15 @@ impl SettingsShell {
     /// 若当前正处于全局搜索状态，立即重算结果以反映最新配置、插件或语言变化。
     fn refresh_global_search_if_active(&mut self) {
         if !self.filter_query.trim().is_empty() && !self.global_search_pending {
-            self.recompute_global_search_hits();
+            self.recompute_global_search_hits(true);
         }
     }
 
     /// 基于后端 `SettingsManual`、静态页面、无字段组件与插件清单重算全局搜索结果。
-    fn recompute_global_search_hits(&mut self) {
+    ///
+    /// 参数：`preserve_selection` - 为 `true` 时保留并钳制当前高亮下标（供同查询被动刷新）；
+    /// 为 `false` 时重置高亮下标至 `0`（供新查询防抖落定或同步重算）。
+    fn recompute_global_search_hits(&mut self, preserve_selection: bool) {
         let query = self.filter_query.clone();
         self.global_search_pending = false;
         if query.trim().is_empty() {
@@ -1414,9 +1455,12 @@ impl SettingsShell {
             &plugins_category_label,
             component_breadcrumb,
         );
-        self.global_search_selected = self
-            .global_search_selected
-            .min(self.global_search_hits.len().saturating_sub(1));
+        self.global_search_selected = if preserve_selection {
+            self.global_search_selected
+                .min(self.global_search_hits.len().saturating_sub(1))
+        } else {
+            0
+        };
     }
 
     /// 跳转到全局搜索命中条目；若底层当前页存在未保存确认弹窗则保留搜索上下文直至用户确认或取消。
@@ -1460,18 +1504,38 @@ impl SettingsShell {
     }
 
     /// 从全局搜索空态把查询词移交给「问 AI」页面并聚焦提问输入框。
+    ///
+    /// 若当前页存在未保存草稿或非法输入，则将查询词携带进 `PendingNavigation::AskAi`，
+    /// 待用户确认放弃后再切换并预填聚焦。
     fn ask_ai_from_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.filter_query.trim().to_string();
-        self.select_category(Category::Assistant, window, cx);
-        if !window.has_active_dialog(cx) && self.category == Category::Assistant {
-            self.clear_global_search(window, cx);
-            self.assistant.input.update(cx, |input, cx| {
-                input.set_value(query.clone(), window, cx);
-                input.focus(window, cx);
-            });
-            self.assistant.ui.input_has_text = !query.is_empty();
-            cx.notify();
+        if self.category != Category::Assistant
+            && !self.confirm_navigation_or_run(PendingNavigation::AskAi(query.clone()), window, cx)
+        {
+            return;
         }
+        self.clear_global_search(window, cx);
+        if self.category != Category::Assistant {
+            self.navigate_to_category_unchecked(Category::Assistant, window, cx);
+        }
+        if self.category == Category::Assistant {
+            self.apply_assistant_handoff_query(query, window, cx);
+        }
+    }
+
+    /// 将查询词写入「问 AI」提问框并聚焦（供空态移交与放弃未保存更改后的待执行导航共用）。
+    fn apply_assistant_handoff_query(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.assistant.ui.input_has_text = !query.is_empty();
+        self.assistant.input.update(cx, |input, cx| {
+            input.set_value(query, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
     }
 
     /// 弹出三端统一的未保存更改确认对话框，确认后放弃草稿并按目标执行关闭或退出子页。
@@ -1617,6 +1681,10 @@ impl SettingsShell {
         self.clear_global_search(window, cx);
         match pending {
             PendingNavigation::Category(category) => self.select_category(category, window, cx),
+            PendingNavigation::AskAi(query) => {
+                self.navigate_to_category_unchecked(Category::Assistant, window, cx);
+                self.apply_assistant_handoff_query(query, window, cx);
+            }
             PendingNavigation::Component {
                 component_id,
                 field,
@@ -1669,6 +1737,16 @@ impl SettingsShell {
         if !self.confirm_navigation_or_run(PendingNavigation::Category(category), window, cx) {
             return;
         }
+        self.navigate_to_category_unchecked(category, window, cx);
+    }
+
+    /// 在已通过未保存更改守卫后执行实际的分类切换与子页初始化。
+    fn navigate_to_category_unchecked(
+        &mut self,
+        category: Category,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.release_plugin_settings_view();
         self.form.plugin_component_scope = None;
         self.form.cancel_hotkey_recording();
@@ -2832,6 +2910,9 @@ impl SettingsShell {
                         this.hover(move |style| style.bg(list_hover))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.global_search_pending {
+                            return;
+                        }
                         this.jump_to_global_search_hit(hit_for_click.clone(), window, cx);
                     }))
                     .child(
@@ -4912,5 +4993,334 @@ mod tests {
             static_models[0].target,
             GlobalSearchTarget::Category(Category::Models)
         );
+    }
+
+    #[gpui_kit::test]
+    async fn global_search_pending_ignores_arrows_resets_selection_and_recomputes_on_enter(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::config::general_config::GeneralConfigComponent;
+        use hare_core::builtin_plugin::config::hotkey_config::HotkeyConfigComponent;
+        use hare_core::builtin_plugin::config::window_behavior_config::WindowBehaviorConfigComponent;
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::runtime;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-settings-search-pending-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp config dir");
+
+        cx.executor().allow_parking();
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api.clone());
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        let i18n = I18nManager::load(locales_dir);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+
+        let cm = Arc::new(ConfigManager::new(dir.clone()));
+        runtime::block_on(async {
+            cm.register(Arc::new(GeneralConfigComponent::new(host_api.clone())))
+                .await
+                .expect("register general-config");
+            cm.register(Arc::new(WindowBehaviorConfigComponent::new()))
+                .await
+                .expect("register window-behavior-config");
+            cm.register(Arc::new(HotkeyConfigComponent::new(host_api)))
+                .await
+                .expect("register hotkey-config");
+        });
+        let pm = Arc::new(PluginManager::new());
+        pm.init_host_manager(&dir, std::collections::HashSet::new());
+        state.set_plugin_manager(pm);
+        state.set_config_manager(cm);
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(crate::host::GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let state_for_win = state.clone();
+        let host_for_win = host;
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(960.), px(640.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        super::SettingsShell::new(state_for_win, host_for_win, None, window, cx)
+                    })
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+
+        cx.update_window(window, |_, window, cx| {
+            let stale_hits = vec![
+                super::GlobalSearchHit {
+                    title: "旧结果 0".to_string(),
+                    description: String::new(),
+                    breadcrumb: "关于".to_string(),
+                    target: GlobalSearchTarget::Category(Category::About),
+                    score: 90,
+                },
+                super::GlobalSearchHit {
+                    title: "旧结果 1".to_string(),
+                    description: String::new(),
+                    breadcrumb: "插件".to_string(),
+                    target: GlobalSearchTarget::Category(Category::Plugins),
+                    score: 80,
+                },
+            ];
+
+            // 1. 防抖等待期间忽略方向键；新查询重算时重置选中下标为 0。
+            view.update(cx, |shell, cx| {
+                shell.filter_query = "管理".to_string();
+                shell.global_search_pending = true;
+                shell.global_search_hits = stale_hits.clone();
+                shell.global_search_selected = 1;
+                assert!(shell.handle_global_search_nav_key("up", true, window, cx));
+                assert_eq!(shell.global_search_selected, 1);
+                assert!(shell.handle_global_search_nav_key("down", true, window, cx));
+                assert_eq!(shell.global_search_selected, 1);
+                shell.recompute_global_search_hits(false);
+                assert!(!shell.global_search_pending);
+                assert!(shell.global_search_hits.len() >= 2);
+                assert_eq!(shell.global_search_selected, 0);
+            });
+
+            // 2. 被动刷新同查询时保留选中下标（若结果数量允许）。
+            view.update(cx, |shell, _cx| {
+                shell.filter_query = "管理".to_string();
+                shell.global_search_hits = stale_hits.clone();
+                shell.global_search_selected = 1;
+                shell.recompute_global_search_hits(true);
+                assert!(shell.global_search_hits.len() >= 2);
+                assert_eq!(shell.global_search_selected, 1);
+            });
+
+            // 3. 防抖等待期间按回车先同步重算新查询并跳转，而不是误跳旧结果。
+            view.update(cx, |shell, cx| {
+                shell.filter_query = "模型".to_string();
+                shell.global_search_pending = true;
+                shell.global_search_hits = stale_hits;
+                shell.global_search_selected = 1;
+                assert!(shell.handle_global_search_nav_key("enter", true, window, cx));
+                assert!(!shell.global_search_pending);
+                assert_eq!(shell.category(), Category::Models);
+                assert!(shell.filter_query.is_empty());
+            });
+        })
+        .expect("verify global search pending race handling");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn ask_ai_from_global_search_preserves_query_after_discard_confirmation(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::config::general_config::GeneralConfigComponent;
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::runtime;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-settings-ask-ai-handoff-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp config dir");
+
+        cx.executor().allow_parking();
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api.clone());
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        let i18n = I18nManager::load(locales_dir);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+
+        let cm = Arc::new(ConfigManager::new(dir.clone()));
+        runtime::block_on(async {
+            cm.register(Arc::new(GeneralConfigComponent::new(host_api)))
+                .await
+                .expect("register general-config");
+        });
+        let pm = Arc::new(PluginManager::new());
+        pm.init_host_manager(&dir, std::collections::HashSet::new());
+        state.set_plugin_manager(pm);
+        state.set_config_manager(cm);
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(crate::host::GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let state_for_win = state.clone();
+        let host_for_win = host;
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(960.), px(640.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        super::SettingsShell::new(state_for_win, host_for_win, None, window, cx)
+                    })
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+
+        cx.update_window(window, |_, window, cx| {
+            // 模拟手动保存/非法输入页面被未保存更改确认框拦截。
+            view.update(cx, |shell, cx| {
+                shell.page = Page::Component;
+                shell.category = Category::Core;
+                shell.form.dirty = true;
+                shell.form.schema = None;
+                shell.filter_query = "找不到这个设置".to_string();
+                shell.ask_ai_from_global_search(window, cx);
+                assert!(window.has_active_dialog(cx));
+                assert_eq!(shell.category(), Category::Core);
+                assert_eq!(shell.filter_query, "找不到这个设置");
+            });
+
+            // 模拟用户在确认弹窗点击「放弃并跳转」，执行 PendingNavigation::AskAi。
+            view.update(cx, |shell, cx| {
+                shell.form.dirty = false;
+                shell.execute_pending_navigation(
+                    super::PendingNavigation::AskAi("找不到这个设置".to_string()),
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.category(), Category::Assistant);
+                assert!(shell.filter_query.is_empty());
+                assert!(shell.assistant.ui.input_has_text);
+                assert_eq!(shell.assistant.input.read(cx).value(), "找不到这个设置");
+            });
+        })
+        .expect("verify ask AI handoff across discard confirmation");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -830,7 +830,7 @@ mod tests {
     fn locale_files_have_new_settings_keys_and_no_removed_appearance_keys() {
         let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
         let required_paths: &[&[&str]] = &[
-            &["settings", "filterPlaceholder"],
+            &["settings", "searchPlaceholder"],
             &["settings", "unsavedIndicator"],
             &["settings", "themeShort", "system"],
             &["settings", "themeShort", "light"],
