@@ -14,7 +14,8 @@ use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, rems,
+    AnyElement, App, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement, SharedString, Styled, TestSupportExt as _, Window, div, rems,
 };
 use hare_core::logging::export_log_archive;
 use hare_core::runtime;
@@ -433,29 +434,46 @@ impl SettingsShell {
                                 .bg(cx.theme().secondary)
                                 .overflow_y_scrollbar()
                                 .child(
-                                    TextView::markdown(notes_id, notes)
-                                        .style(notes_style)
+                                    div()
+                                        .id("about-update-release-notes-box")
                                         .w_full()
-                                        .p_3()
-                                        .text_xs()
-                                        .on_link_click(move |url, _, _, _| {
-                                            if !is_safe_release_note_url(url.as_ref()) {
-                                                tracing::warn!(
-                                                    url = %url,
-                                                    "忽略更新说明中的非 HTTP(S) 链接"
-                                                );
-                                                return;
-                                            }
-                                            let handle = handle.clone();
-                                            let target = url.to_string();
-                                            runtime::spawn(async move {
-                                                if let Err(error) =
-                                                    handle.shell_open(OpenTarget::Url(target)).await
-                                                {
-                                                    tracing::warn!("打开更新说明链接失败: {error}");
-                                                }
-                                            });
-                                        }),
+                                        .child(
+                                            TextView::markdown(notes_id, notes)
+                                                .style(notes_style)
+                                                .w_full()
+                                                .p_3()
+                                                .text_xs()
+                                                .link(|link, _| {
+                                                    parse_safe_release_note_url(link.url.as_ref())
+                                                        .map(|safe_url| link.clone().url(safe_url))
+                                                })
+                                                .on_link_click(move |url, event, _, _| {
+                                                    if !should_open_release_note_link_click(event) {
+                                                        return;
+                                                    }
+                                                    let Some(target) =
+                                                        parse_safe_release_note_url(url.as_ref())
+                                                    else {
+                                                        tracing::warn!(
+                                                            url = %url,
+                                                            "忽略更新说明中的非 HTTP(S) 链接"
+                                                        );
+                                                        return;
+                                                    };
+                                                    let handle = handle.clone();
+                                                    runtime::spawn(async move {
+                                                        if let Err(error) = handle
+                                                            .shell_open(OpenTarget::Url(target))
+                                                            .await
+                                                        {
+                                                            tracing::warn!(
+                                                                "打开更新说明链接失败: {error}"
+                                                            );
+                                                        }
+                                                    });
+                                                }),
+                                        )
+                                        .test_support(),
                                 ),
                         )
                     })
@@ -676,11 +694,27 @@ impl SettingsShell {
     }
 }
 
-/// 校验更新说明 Markdown 内嵌链接是否允许通过系统浏览器打开。
+/// 解析并校验更新说明 Markdown 内嵌链接是否允许通过系统浏览器打开。
 /// 参数：`url` - Markdown 链接目标地址。
-/// 返回：仅当 URL 合法且协议为 `http` 或 `https` 时返回 `true`。
-fn is_safe_release_note_url(url: &str) -> bool {
-    url::Url::parse(url.trim()).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+/// 返回：仅当 URL 合法且协议为 `http` 或 `https` 时返回规范化后的 URL 字符串，否则返回 `None`。
+fn parse_safe_release_note_url(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    (matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|host| !host.is_empty()))
+    .then(|| parsed.into())
+}
+
+/// 判断 Markdown 链接的点击事件是否应触发外部浏览器打开（与 `TextView` 默认交互一致，忽略右键等辅助按键）。
+/// 参数：`event` - GPUI 链接点击事件。
+/// 返回：左键/中键点击、键盘触发或非长按触控时返回 `true`，其余返回 `false`。
+fn should_open_release_note_link_click(event: &ClickEvent) -> bool {
+    match event {
+        ClickEvent::Mouse(click) => {
+            matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+        }
+        ClickEvent::Keyboard(_) => true,
+        ClickEvent::Touch(click) => !click.long_press,
+    }
 }
 
 /// 将字节数格式化为易读的单位字符串（B / KB / MB / GB）。
@@ -719,18 +753,21 @@ mod tests {
     use hare_core::updater::{
         InstallKind, InstallerAsset, ReleaseInfo, UpdateFailureStage, UpdateManager, UpdateState,
     };
-    use hare_plugin_api::host::PluginHandle;
+    use hare_plugin_api::host::{OpenTarget, PluginHandle};
     use hare_plugin_api::mock::helpers::mock_platform_services;
-    use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
+    use hare_plugin_api::mock::{
+        StubModelService, StubParameterResolver, StubShellExecutor, StubStorageService,
+    };
     use hare_plugin_api::services::resource::AppResourceService;
     use hare_plugin_api::services::timer::TokioTimerManager;
 
     use crate::host::GpuiHost;
     use crate::settings::shell::{Category, Page, SettingsShell};
 
-    fn make_test_state(
+    fn make_test_state_with_shell(
         cx: &mut gpui_kit::TestAppContext,
         updater: Arc<UpdateManager>,
+        shell: Option<Arc<StubShellExecutor>>,
     ) -> (Arc<AppState>, Arc<GpuiHost>, PathBuf) {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let dir = std::env::temp_dir().join(format!(
@@ -742,7 +779,10 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
         let state = Arc::new(AppState::new());
-        let platform = mock_platform_services();
+        let mut platform = mock_platform_services();
+        if let Some(shell) = shell {
+            platform.shell_executor = shell;
+        }
         let caps = platform.capabilities.clone();
         let host_api = Arc::new(
             HostApi::builder("mock_icons".to_string())
@@ -783,6 +823,13 @@ mod tests {
         ));
         state.set_host(host.clone());
         (state, host, dir)
+    }
+
+    fn make_test_state(
+        cx: &mut gpui_kit::TestAppContext,
+        updater: Arc<UpdateManager>,
+    ) -> (Arc<AppState>, Arc<GpuiHost>, PathBuf) {
+        make_test_state_with_shell(cx, updater, None)
     }
 
     #[gpui_kit::test]
@@ -829,19 +876,218 @@ mod tests {
     }
 
     #[test]
-    fn is_safe_release_note_url_allows_only_http_and_https() {
-        assert!(super::is_safe_release_note_url(
-            "https://github.com/1gcat/Hare/releases/tag/v0.2.0"
+    fn parse_safe_release_note_url_allows_and_normalizes_only_http_and_https() {
+        assert_eq!(
+            super::parse_safe_release_note_url("https://github.com/1gcat/Hare/releases/tag/v0.2.0")
+                .as_deref(),
+            Some("https://github.com/1gcat/Hare/releases/tag/v0.2.0")
+        );
+        assert_eq!(
+            super::parse_safe_release_note_url("  http://example.com/notes  ").as_deref(),
+            Some("http://example.com/notes")
+        );
+        assert_eq!(
+            super::parse_safe_release_note_url("ht\ttp://example.com/notes\n").as_deref(),
+            Some("http://example.com/notes")
+        );
+        assert_eq!(
+            super::parse_safe_release_note_url("file:///C:/Windows/System32/calc.exe"),
+            None
+        );
+        assert_eq!(
+            super::parse_safe_release_note_url("javascript:alert(1)"),
+            None
+        );
+        assert_eq!(
+            super::parse_safe_release_note_url("mailto:test@example.com"),
+            None
+        );
+        assert_eq!(super::parse_safe_release_note_url("http://"), None);
+        assert_eq!(super::parse_safe_release_note_url("not a url"), None);
+        assert_eq!(super::parse_safe_release_note_url("   "), None);
+    }
+
+    #[test]
+    fn should_open_release_note_link_click_ignores_right_click_navigate_and_long_press() {
+        use gpui_kit::{
+            ClickEvent, KeyboardClickEvent, MouseButton, MouseClickEvent, MouseDownEvent,
+            MouseUpEvent, NavigationDirection, TouchClickEvent,
+        };
+
+        let mouse_click = |button: MouseButton| {
+            ClickEvent::Mouse(MouseClickEvent {
+                down: MouseDownEvent {
+                    button,
+                    ..Default::default()
+                },
+                up: MouseUpEvent {
+                    button,
+                    ..Default::default()
+                },
+            })
+        };
+
+        assert!(super::should_open_release_note_link_click(&mouse_click(
+            MouseButton::Left
+        )));
+        assert!(super::should_open_release_note_link_click(&mouse_click(
+            MouseButton::Middle
+        )));
+        assert!(!super::should_open_release_note_link_click(&mouse_click(
+            MouseButton::Right
+        )));
+        assert!(!super::should_open_release_note_link_click(&mouse_click(
+            MouseButton::Navigate(NavigationDirection::Back)
+        )));
+        assert!(super::should_open_release_note_link_click(
+            &ClickEvent::Keyboard(KeyboardClickEvent::default())
         ));
-        assert!(super::is_safe_release_note_url(
-            "  http://example.com/notes  "
+        assert!(super::should_open_release_note_link_click(
+            &ClickEvent::Touch(TouchClickEvent {
+                long_press: false,
+                ..Default::default()
+            })
         ));
-        assert!(!super::is_safe_release_note_url(
-            "file:///C:/Windows/System32/calc.exe"
+        assert!(!super::should_open_release_note_link_click(
+            &ClickEvent::Touch(TouchClickEvent {
+                long_press: true,
+                ..Default::default()
+            })
         ));
-        assert!(!super::is_safe_release_note_url("javascript:alert(1)"));
-        assert!(!super::is_safe_release_note_url("mailto:test@example.com"));
-        assert!(!super::is_safe_release_note_url("not a url"));
+    }
+
+    #[gpui_kit::test]
+    async fn about_page_release_note_links_ignore_right_click_normalize_urls_and_block_unsafe_schemes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::{ClickOptions, TestWindowExt as _};
+        use gpui_kit::{MouseButton, point};
+
+        cx.executor().allow_parking();
+
+        // 1. 合法链接含首尾空格：右键忽略，左键打开规范化后的无空白 URL。
+        let shell = Arc::new(StubShellExecutor::default());
+        let safe_release = ReleaseInfo {
+            version: "0.2.1".to_string(),
+            tag_name: "v0.2.1".to_string(),
+            release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.1".to_string(),
+            published_at: Some("2026-12-28T08:00:00Z".to_string()),
+            notes: r#"<a href="  https://example.com/notes  ">ReleaseNotesLink</a>"#.to_string(),
+            installer_asset: None,
+        };
+        let updater = Arc::new(UpdateManager::with_initial_state(
+            InstallKind::WindowsInstaller,
+            UpdateState::Available(safe_release),
+        ));
+        let (state, host, dir) = make_test_state_with_shell(cx, updater, Some(shell.clone()));
+        host.show_settings_about();
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(960.), px(640.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| SettingsShell::new(state, host, None, window, cx)),
+            )
+        });
+        let (window, _view) = open_task.await.expect("open settings window");
+        let link_offset = point(px(28.), px(20.));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click_with_options(
+                "about-update-release-notes-box",
+                ClickOptions::new()
+                    .with_offset(link_offset)
+                    .with_button(MouseButton::Right),
+                cx,
+            );
+        })
+        .expect("right-click safe release note link");
+
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            shell.opens.lock().is_empty(),
+            "右键点击更新说明链接不应触发 shell_open"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.click_at("about-update-release-notes-box", link_offset, cx);
+        })
+        .expect("left-click safe release note link");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while shell.opens.lock().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            shell.opens.lock().as_slice(),
+            &[OpenTarget::Url("https://example.com/notes".to_string())],
+            "左键点击应以规范化 URL 调用 shell_open"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. 非 HTTP(S) 链接在渲染期降级为纯文本且点击不触发 shell_open。
+        let unsafe_shell = Arc::new(StubShellExecutor::default());
+        let unsafe_release = ReleaseInfo {
+            version: "0.2.2".to_string(),
+            tag_name: "v0.2.2".to_string(),
+            release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.2".to_string(),
+            published_at: Some("2026-12-28T08:00:00Z".to_string()),
+            notes: "[BlockedLink](javascript:alert(1))".to_string(),
+            installer_asset: None,
+        };
+        let unsafe_updater = Arc::new(UpdateManager::with_initial_state(
+            InstallKind::WindowsInstaller,
+            UpdateState::Available(unsafe_release),
+        ));
+        let (unsafe_state, unsafe_host, unsafe_dir) =
+            make_test_state_with_shell(cx, unsafe_updater, Some(unsafe_shell.clone()));
+        unsafe_host.show_settings_about();
+
+        let unsafe_open = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(960.), px(640.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| SettingsShell::new(unsafe_state, unsafe_host, None, window, cx))
+                },
+            )
+        });
+        let (unsafe_window, _view) = unsafe_open.await.expect("open unsafe release window");
+        cx.update_window(unsafe_window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click_at("about-update-release-notes-box", link_offset, cx);
+        })
+        .expect("click blocked release note link");
+
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            unsafe_shell.opens.lock().is_empty(),
+            "非 HTTP(S) 链接不应触发 shell_open"
+        );
+        let _ = std::fs::remove_dir_all(&unsafe_dir);
     }
 
     #[gpui_kit::test]

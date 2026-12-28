@@ -2093,4 +2093,208 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[gpui_kit::test]
+    async fn stale_icon_updates_never_overwrite_file_search_semantic_icons_or_newer_queries(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::triggerable::file_search::{
+            FILE_SEARCH_PLUGIN_ID, FILE_SEARCH_TARGET_STATUS,
+        };
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::storage::storage_service::StorageService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::host::{GpuiHost, HostEvent};
+        use crate::search::model::{FileSearchIcon, Mode, SearchItem, SearchItemIcon};
+        use crate::search::view::SearchView;
+        use crate::theme::apply_global_theme;
+
+        // 合法 1×1 PNG 的 data URL，确保 decode_icon 返回 Some(Image)。
+        const TINY_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-search-icon-race-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService) as Arc<dyn StorageService>)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build HostApi"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+
+        cx.executor().allow_parking();
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(640.), px(420.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| SearchView::new(state, host, None, window, cx)),
+            )
+        });
+        let (window, view) = open_task.await.expect("open search window");
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |search, cx| {
+                search.mode = Mode::Search;
+                search.candidate_generation = 7;
+                search.query_seq = 12;
+                search.list_plugin_id = Some(FILE_SEARCH_PLUGIN_ID.to_string());
+                search.results = vec![
+                    SearchItem {
+                        id: 1,
+                        title: "索引已就绪".into(),
+                        subtitle: "3 卷 · 100,000 个条目".into(),
+                        icon: Some(SearchItemIcon::FileSearch(FileSearchIcon::Status)),
+                        actions: Vec::new(),
+                        target_type: FILE_SEARCH_TARGET_STATUS.into(),
+                        user_arg_count: 0,
+                        source_badge: None,
+                        plugin_trigger: None,
+                    },
+                    SearchItem {
+                        id: 2,
+                        title: "report.pdf".into(),
+                        subtitle: "C:\\Docs\\report.pdf".into(),
+                        icon: None,
+                        actions: Vec::new(),
+                        target_type: "File".into(),
+                        user_arg_count: 0,
+                        source_badge: None,
+                        plugin_trigger: None,
+                    },
+                ];
+
+                // 1. 同 candidate_generation 的宿主静态补图事件在插件列表下必须忽略（避免 id 碰撞覆盖文件搜索行）。
+                search.on_host_event(
+                    HostEvent::IconUpdated {
+                        candidate_generation: 7,
+                        id: 1,
+                        icon: TINY_PNG_DATA_URL.to_string(),
+                    },
+                    window,
+                    cx,
+                );
+                search.on_host_event(
+                    HostEvent::IconUpdated {
+                        candidate_generation: 7,
+                        id: 2,
+                        icon: TINY_PNG_DATA_URL.to_string(),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(matches!(
+                    search.results[0].icon,
+                    Some(SearchItemIcon::FileSearch(FileSearchIcon::Status))
+                ));
+                assert!(search.results[1].icon.is_none());
+
+                // 2. 过期 query_seq 的异步补图必须丢弃，不得写入当前列表。
+                search.apply_query_icon_update(11, 2, TINY_PNG_DATA_URL, cx);
+                assert!(search.results[1].icon.is_none());
+
+                // 3. 当前 query_seq 的补图可正常回填位图行，但依然不得覆盖语义矢量图标行。
+                search.apply_query_icon_update(12, 1, TINY_PNG_DATA_URL, cx);
+                search.apply_query_icon_update(12, 2, TINY_PNG_DATA_URL, cx);
+                assert!(matches!(
+                    search.results[0].icon,
+                    Some(SearchItemIcon::FileSearch(FileSearchIcon::Status))
+                ));
+                assert!(matches!(
+                    search.results[1].icon,
+                    Some(SearchItemIcon::Raster(_))
+                ));
+
+                // 4. 即使处于默认搜索（list_plugin_id == None），HostEvent::IconUpdated 也不得覆盖语义矢量图标。
+                search.list_plugin_id = None;
+                search.on_host_event(
+                    HostEvent::IconUpdated {
+                        candidate_generation: 7,
+                        id: 1,
+                        icon: TINY_PNG_DATA_URL.to_string(),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(matches!(
+                    search.results[0].icon,
+                    Some(SearchItemIcon::FileSearch(FileSearchIcon::Status))
+                ));
+            });
+        })
+        .expect("verify icon update isolation");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -138,6 +138,8 @@ pub struct SearchView {
     pub(super) active: bool,
     /// 当前查询任务（新查询取消旧任务）。
     pub(super) query_task: Option<Task<()>>,
+    /// 当前查询列表的异步位图补图任务（新查询、重置或切换面板时丢弃并中止旧任务）。
+    pub(super) icon_tasks: Vec<Task<()>>,
     /// 当前确认任务。
     pub(super) confirm_task: Option<Task<()>>,
     /// 输入与窗口激活订阅。
@@ -271,6 +273,7 @@ impl SearchView {
             scroll: ScrollHandle::new(),
             active: false,
             query_task: None,
+            icon_tasks: Vec::new(),
             confirm_task: None,
             _subscriptions: vec![input_subscription, focus_lost, activation, bounds_observer],
             _task: task,
@@ -481,21 +484,51 @@ impl SearchView {
         }
     }
 
+    /// 回填指定查询序号对应的候选位图图标，丢弃过期查询并保护语义矢量图标不被覆写。
+    /// 参数：`seq` - 发起补图时的查询序号；`id` - 目标候选 ID；`icon` - 图标 data URL；`cx` - 视图上下文。
+    pub(super) fn apply_query_icon_update(
+        &mut self,
+        seq: u64,
+        id: u64,
+        icon: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if seq != self.query_seq {
+            return;
+        }
+        self.apply_raster_icon_to_item(id, icon, cx);
+    }
+
+    /// 将解码后的位图图标写入指定列表项；命中主题自适应语义矢量图标时保持原样避免覆写。
+    /// 参数：`id` - 列表项 ID；`icon` - 图标 data URL；`cx` - 视图上下文。
+    fn apply_raster_icon_to_item(&mut self, id: u64, icon: &str, cx: &mut Context<Self>) {
+        if let Some(item) = self.results.iter_mut().find(|item| item.id == id)
+            && !matches!(item.icon, Some(SearchItemIcon::FileSearch(_)))
+        {
+            item.icon = decode_icon(icon).map(SearchItemIcon::Raster);
+            cx.notify();
+        }
+    }
+
     /// 处理宿主事件。
-    fn on_host_event(&mut self, event: HostEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_host_event(
+        &mut self,
+        event: HostEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             HostEvent::IconUpdated {
                 candidate_generation,
                 id,
                 icon,
             } => {
-                if candidate_generation != self.candidate_generation {
+                if candidate_generation != self.candidate_generation
+                    || self.list_plugin_id.is_some()
+                {
                     return;
                 }
-                if let Some(item) = self.results.iter_mut().find(|item| item.id == id) {
-                    item.icon = decode_icon(&icon).map(SearchItemIcon::Raster);
-                    cx.notify();
-                }
+                self.apply_raster_icon_to_item(id, &icon, cx);
             }
             HostEvent::CandidatesReady => {
                 if self.mode == Mode::Search {

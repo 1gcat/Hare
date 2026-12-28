@@ -150,6 +150,7 @@ impl SearchView {
                     self.query = raw.clone();
                     self.query_seq = self.query_seq.wrapping_add(1);
                     self.query_task = None;
+                    self.icon_tasks.clear();
                     self.confirm_in_flight = false;
                     self.panel_query_dirty = true;
                     let delay = Duration::from_millis(debounce_ms);
@@ -193,6 +194,7 @@ impl SearchView {
         self.query = raw.clone();
         self.query_seq = self.query_seq.wrapping_add(1);
         let seq = self.query_seq;
+        self.icon_tasks.clear();
         self.status = None;
         self.confirm_in_flight = confirm;
         if raw.is_empty()
@@ -287,15 +289,23 @@ impl SearchView {
                 } else if dropped_sub_focus && self.plugin_view.is_none() {
                     self.ensure_valid_focus(window, cx);
                 }
+                self.icon_tasks.clear();
                 for (id, request) in outcome.pending_icons {
-                    let host = self.host.clone();
                     let core = self.state.get_core_handle();
-                    let generation = self.candidate_generation;
-                    runtime::spawn(async move {
-                        let data = core.get_icon_or_default(request).await;
-                        let icon = ImageUtils::to_data_url(&data);
-                        host.emit_icon_updated(generation, id, &icon);
+                    let task = cx.spawn(async move |this, cx| {
+                        let Ok(icon) = run_on_backend(async move {
+                            let data = core.get_icon_or_default(request).await;
+                            ImageUtils::to_data_url(&data)
+                        })
+                        .await
+                        else {
+                            return;
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            this.apply_query_icon_update(seq, id, &icon, cx);
+                        });
                     });
+                    self.icon_tasks.push(task);
                 }
             }
             Err(error) => {
@@ -406,6 +416,7 @@ impl SearchView {
                             self.list_refresh_on_hotkey_change = refresh_on_hotkey_change;
                             self.panel_query_dirty = false;
                             self.panel_debounce_task = None;
+                            self.icon_tasks.clear();
                             self.results.clear();
                             self.selected = 0;
                             self.selected_action = 0;
@@ -840,6 +851,7 @@ impl SearchView {
         self.bounds_save_task = None;
         self.query_seq = self.query_seq.wrapping_add(1);
         self.query_task = None;
+        self.icon_tasks.clear();
         self.query.clear();
         self.results.clear();
         self.selected = 0;
@@ -919,6 +931,7 @@ impl SearchView {
                     self.list_refresh_on_hotkey_change = false;
                     self.panel_query_dirty = false;
                     self.panel_debounce_task = None;
+                    self.icon_tasks.clear();
                     self.results.clear();
                     self.query.clear();
                     self.set_input_text("", window, cx);
