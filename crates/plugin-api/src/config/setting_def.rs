@@ -533,6 +533,15 @@ impl SettingsContribution {
         }
     }
 
+    /// 覆盖配置提交策略。
+    ///
+    /// 参数：`policy` - 目标提交策略（`Staged` 或 `ImmediateAllowed`）。
+    /// 返回：更新 `commit_policy` 后的 `SettingsContribution`。
+    pub fn with_commit_policy(mut self, policy: CommitPolicy) -> Self {
+        self.commit_policy = policy;
+        self
+    }
+
     /// 从 schema 中收集所有默认值。
     pub fn default_settings(&self) -> Value {
         let values = self
@@ -1620,5 +1629,15 @@ mod tests {
             REGEX_CACHE.lock().len() <= REGEX_CACHE_CAP,
             "REGEX_CACHE 条目数不应超过上限 {REGEX_CACHE_CAP}"
         );
+    }
+
+    /// `SettingsContribution::from_entries` 默认使用 `CommitPolicy::Staged`，且可通过 `with_commit_policy` 覆盖。
+    #[test]
+    fn settings_contribution_with_commit_policy_overrides_staged_default() {
+        let default_contribution = SettingsContribution::from_entries(vec![]).unwrap();
+        assert_eq!(default_contribution.commit_policy, CommitPolicy::Staged);
+
+        let immediate = default_contribution.with_commit_policy(CommitPolicy::ImmediateAllowed);
+        assert_eq!(immediate.commit_policy, CommitPolicy::ImmediateAllowed);
     }
 }

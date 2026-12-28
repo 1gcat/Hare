@@ -6,7 +6,8 @@
 
 use async_trait::async_trait;
 use hare_plugin_api::config::{
-    ComponentCore, ComponentType, ConfigActionDef, ConfigError, Configurable, SettingDefinition,
+    CommitPolicy, ComponentCore, ComponentType, ConfigActionDef, ConfigError, Configurable,
+    SettingDefinition,
 };
 use hare_plugin_api::{
     ActionExecutor, CachedCandidateData, CandidateId, CandidateIndex, CandidateIndexEntry,
@@ -520,6 +521,11 @@ impl Configurable for RemoteComponent {
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
         self.cached_schema.read().clone()
+    }
+
+    /// 第三方远端插件保持显式暂存提交策略，避免值变更时跨进程频繁触发持久化与 RPC。
+    fn commit_policy(&self) -> CommitPolicy {
+        CommitPolicy::Staged
     }
 
     fn get_settings(&self) -> serde_json::Value {
@@ -3483,5 +3489,17 @@ mod tests {
             InjectBatchStep::SkipOversized { index: 2, .. }
         ));
         assert_eq!(steps[2], InjectBatchStep::Send(3..5));
+    }
+
+    /// 第三方远端插件组件默认保持 `CommitPolicy::Staged`，不继承内置组件的即时提交默认策略。
+    #[tokio::test]
+    async fn remote_component_defaults_to_staged_commit_policy() {
+        let (client, _plugin_rx, _plugin_tx) = connected_client();
+        let remote = make_plugin_component(client);
+        assert_eq!(remote.commit_policy(), CommitPolicy::Staged);
+        assert_eq!(
+            remote.settings_contribution().unwrap().commit_policy,
+            CommitPolicy::Staged
+        );
     }
 }

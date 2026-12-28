@@ -2,7 +2,7 @@ use crate::config::action::ConfigActionDef;
 use crate::config::component_core::ComponentCore;
 use crate::config::component_type::ComponentType;
 use crate::config::error::ConfigError;
-use crate::config::setting_def::{SettingDefinition, SettingsContribution};
+use crate::config::setting_def::{CommitPolicy, SettingDefinition, SettingsContribution};
 use async_trait::async_trait;
 
 /// 所有可配置组件都需实现的核心契约。
@@ -43,12 +43,25 @@ pub trait Configurable: Send + Sync {
     /// 默认返回空列表。
     fn setting_schema(&self) -> Vec<SettingDefinition>;
 
+    /// 返回组件的配置提交策略。
+    ///
+    /// 内置组件默认允许值变更时立即提交（`CommitPolicy::ImmediateAllowed`）；
+    /// 远端进程插件等需要显式暂存确认的组件可覆写为 `CommitPolicy::Staged`。
+    /// 参数：无。
+    /// 返回：当前组件的 `CommitPolicy`。
+    fn commit_policy(&self) -> CommitPolicy {
+        CommitPolicy::ImmediateAllowed
+    }
+
     /// 将 `setting_schema()` 的输出编译为 `SettingsContribution`。
     ///
-    /// 内含 schema 校验（重复 key、UI pointer 一致性、约束合法性等）。
-    /// 默认实现调用 `SettingsContribution::from_entries()`。
+    /// 内含 schema 校验（重复 key、UI pointer 一致性、约束合法性等），
+    /// 并将 `self.commit_policy()` 写入贡献元数据。
+    /// 参数：无。
+    /// 返回：成功返回 `SettingsContribution`，schema 校验失败返回 `ConfigError::ValidationFailed`。
     fn settings_contribution(&self) -> Result<SettingsContribution, ConfigError> {
         SettingsContribution::from_entries(self.setting_schema())
+            .map(|c| c.with_commit_policy(self.commit_policy()))
             .map_err(ConfigError::ValidationFailed)
     }
 
@@ -144,4 +157,50 @@ pub trait Configurable: Send + Sync {
     /// 参数：无。
     /// 返回：无（默认空实现；宿主在退出前以有界超时并发调用）。
     async fn shutdown(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::setting_def::CommitPolicy;
+
+    struct DummyBuiltinConfigurable {
+        core: ComponentCore,
+    }
+
+    impl DummyBuiltinConfigurable {
+        fn new() -> Self {
+            Self {
+                core: ComponentCore::new(
+                    "test.builtin".into(),
+                    "Test Builtin".into(),
+                    String::new(),
+                    ComponentType::Core,
+                    0,
+                ),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Configurable for DummyBuiltinConfigurable {
+        fn core(&self) -> &ComponentCore {
+            &self.core
+        }
+
+        fn setting_schema(&self) -> Vec<SettingDefinition> {
+            Vec::new()
+        }
+    }
+
+    /// 内置 `Configurable` 默认提交策略为 `CommitPolicy::ImmediateAllowed`，并透传至 `settings_contribution()`。
+    #[test]
+    fn configurable_defaults_to_immediate_allowed_commit_policy() {
+        let dummy = DummyBuiltinConfigurable::new();
+        assert_eq!(dummy.commit_policy(), CommitPolicy::ImmediateAllowed);
+        assert_eq!(
+            dummy.settings_contribution().unwrap().commit_policy,
+            CommitPolicy::ImmediateAllowed
+        );
+    }
 }
