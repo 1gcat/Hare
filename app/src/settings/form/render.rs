@@ -423,7 +423,6 @@ impl SettingsShell {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let mono = cx.theme().mono_font_family.clone();
-        let reset_armed = self.reset_armed();
         let show_enable_toggle = with_chrome && component.component_type != ComponentType::Core;
 
         let save_indicator = chrome::render_save_indicator(
@@ -646,49 +645,24 @@ impl SettingsShell {
                             div()
                                 .text_sm()
                                 .font_medium()
-                                .when(reset_armed, |this| this.text_color(cx.theme().danger))
-                                .child(if reset_armed {
-                                    self.tr("settings.resetConfirmTitle")
-                                } else {
-                                    self.tr("settings.resetSectionTitle")
-                                }),
+                                .child(self.tr("settings.resetSectionTitle")),
                         )
-                        .child(div().text_xs().text_color(muted).child(if reset_armed {
-                            self.tr("settings.resetConfirmContent")
-                        } else {
-                            self.tr("settings.resetSectionDesc")
-                                .replace("{name}", &title)
-                        })),
+                        .child(
+                            div().text_xs().text_color(muted).child(
+                                self.tr("settings.resetSectionDesc")
+                                    .replace("{name}", &title),
+                            ),
+                        ),
                 )
                 .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_2()
-                        .when(reset_armed, |this| {
-                            this.child(
-                                Button::new("settings-reset-cancel")
-                                    .label(self.tr("settings.resetConfirmNegative"))
-                                    .outline()
-                                    .small()
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel_reset(cx))),
-                            )
-                        })
-                        .child(
-                            Button::new("settings-reset")
-                                .when(!reset_armed, |this| this.icon(IconName::RotateCw))
-                                .label(if reset_armed {
-                                    self.tr("settings.resetConfirmAction")
-                                } else {
-                                    self.tr("settings.reset")
-                                })
-                                .small()
-                                .when(reset_armed, |this| this.danger())
-                                .when(!reset_armed, |this| this.outline())
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.reset(window, cx)),
-                                ),
-                        ),
+                    Button::new("settings-reset")
+                        .icon(IconName::RotateCw)
+                        .label(self.tr("settings.resetWithEllipsis"))
+                        .outline()
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_reset_component(window, cx)
+                        })),
                 )
         });
 
@@ -2085,9 +2059,13 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let max_items = match &field.schema.kind {
-            SchemaKind::Array { max_items, .. } => *max_items,
-            _ => None,
+        let (min_items, max_items) = match &field.schema.kind {
+            SchemaKind::Array {
+                min_items,
+                max_items,
+                ..
+            } => (*min_items, *max_items),
+            _ => (None, None),
         };
         let values = self
             .value(path)
@@ -2122,22 +2100,16 @@ impl SettingsShell {
                             .icon(IconName::Close)
                             .ghost()
                             .xsmall()
-                            .disabled(read_only)
+                            .disabled(read_only || min_items.is_some_and(|min| values.len() <= min))
                             .accessibility_label(remove_label.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                let mut next = this
-                                    .value(&path_for_remove)
-                                    .and_then(Value::as_array)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                if next.try_remove(index).is_some() {
-                                    this.set_value(
-                                        &path_for_remove,
-                                        Value::Array(next),
-                                        window,
-                                        cx,
-                                    );
-                                }
+                                this.remove_array_item(
+                                    &path_for_remove,
+                                    index,
+                                    min_items,
+                                    window,
+                                    cx,
+                                );
                                 this.remove_tag_input(&key_for_remove);
                             })),
                     ),
@@ -2491,7 +2463,6 @@ impl SettingsShell {
         }
         let add_path = path.to_vec();
         let item_schema = items_schema.clone();
-        let key_for_add = key.clone();
         let detail = if values.is_empty() {
             div()
                 .p_4()
@@ -2540,13 +2511,7 @@ impl SettingsShell {
                             .w_full()
                             .disabled(!can_add)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                let next_index = this
-                                    .value(&add_path)
-                                    .and_then(Value::as_array)
-                                    .map(Vec::len)
-                                    .unwrap_or(0);
                                 this.add_array_item(&add_path, &item_schema, max_items, window, cx);
-                                this.set_array_selected(&key_for_add, next_index, cx);
                             })),
                     ),
             )

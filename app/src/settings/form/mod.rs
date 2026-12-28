@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::channel::oneshot;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
@@ -43,7 +44,7 @@ use super::model_picker::{
 use super::schema::{self, FieldPath, Segment};
 use super::shell::{
     FlushTarget, Page, PendingNavigation, PostFlushAction, SettingsShell, SettingsSubView,
-    SubViewEscapeEffect, SubViewGuardState, resolve_post_flush_action, tr,
+    SettingsToastTag, SubViewEscapeEffect, SubViewGuardState, resolve_post_flush_action, tr,
 };
 
 /// 从插件管理页打开原生 schema 设置页时的归属范围（内置插件或无脚本第三方插件）。
@@ -189,6 +190,19 @@ impl SelectItem for SelectOptionItem {
         let needle = query.to_lowercase();
         self.label.to_lowercase().contains(&needle) || self.value.to_lowercase().contains(&needle)
     }
+}
+
+/// 单步数组条目删除撤销快照（仅限 `settings::form` 内部与单元测试使用）。
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct DeletedArrayItem {
+    /// 被删除条目所属组件 ID（切换组件或跨组件时拒绝撤销）。
+    pub(super) component_id: String,
+    /// 被删除条目所在的数组字段路径。
+    pub(super) path: FieldPath,
+    /// 删除前条目在数组中的原始下标。
+    pub(super) index: usize,
+    /// 被删除条目的原始 JSON 值。
+    pub(super) value: Value,
 }
 
 /// 编辑提交节奏：区分离散控件的零延迟立即写盘与文本输入的防抖写盘。
@@ -575,8 +589,10 @@ pub(in crate::settings) struct ComponentForm {
     pub(super) field_subscriptions: Vec<Subscription>,
     /// 是否存在未提交至已保存快照的修改。
     pub(in crate::settings) dirty: bool,
-    /// 重置按钮是否处于二次确认状态。
-    pub(super) reset_armed: bool,
+    /// 尚未填入非空内容的空白数组占位项索引（键为 `path_id(path)` -> 草稿中的占位下标）。
+    pub(super) pending_new_array_items: HashMap<String, usize>,
+    /// 最近一次被删除的数组条目单步撤销快照（切换组件、重置或继续编辑同一数组时清空）。
+    pub(super) last_deleted_array_item: Option<DeletedArrayItem>,
     /// 即时保存防抖递增修订号（用于丢弃过时防抖和刷新后校验一致性）。
     pub(in crate::settings) immediate_revision: u64,
     /// 当前组件顶栏静默保存状态指示器。
@@ -643,7 +659,8 @@ impl ComponentForm {
             hotkey_recording: None,
             field_subscriptions: Vec::new(),
             dirty: false,
-            reset_armed: false,
+            pending_new_array_items: HashMap::new(),
+            last_deleted_array_item: None,
             immediate_revision: 0,
             save_state: SaveIndicator::Idle,
             saved_fade_revision: 0,
@@ -753,7 +770,8 @@ impl ComponentForm {
         self.image_attempted.clear();
         self.image_errors.clear();
         self.dirty = false;
-        self.reset_armed = false;
+        self.pending_new_array_items.clear();
+        self.last_deleted_array_item = None;
         self.save_state = SaveIndicator::Idle;
         self.saved_fade_revision = self.saved_fade_revision.wrapping_add(1);
         self.last_edited_path = None;
@@ -1058,6 +1076,17 @@ impl ComponentForm {
         }
     }
 
+    /// 计算剔除未编辑数组占位项与瞬态字段后，当前草稿是否与已保存快照存在差异。
+    pub(super) fn compute_dirty(&self) -> bool {
+        let stripped_pending =
+            strip_pending_empty_stubs(&self.draft, &self.pending_new_array_items);
+        let comparable_draft = match self.schema.as_ref() {
+            Some(schema) => schema.contribution.strip_transient(stripped_pending),
+            None => stripped_pending,
+        };
+        comparable_draft != self.saved
+    }
+
     /// 发起按组件串行化的异步保存，并在指定即时冲刷目标时等待最新修订落盘成功后通知外壳关闭或退出子页。
     ///
     /// 通过 `FormPersistQueue` 保证同一组件任意时刻最多仅有 1 个 `apply_settings` 在途，
@@ -1080,7 +1109,10 @@ impl ComponentForm {
         let component_id = schema.component_id.clone();
         let contribution = schema.contribution.clone();
         let is_immediate = schema::is_immediate(&contribution);
-        let values = contribution.strip_transient(self.draft.clone());
+        let values = contribution.strip_transient(strip_pending_empty_stubs(
+            &self.draft,
+            &self.pending_new_array_items,
+        ));
         self.save_revision = self.save_revision.wrapping_add(1);
         let req = QueuedFormSaveRequest {
             component_id,
@@ -1320,10 +1352,14 @@ impl SettingsShell {
                     return;
                 }
                 self.form.saved = completed.values;
-                self.form.dirty = completed
-                    .contribution
-                    .strip_transient(self.form.draft.clone())
-                    != self.form.saved;
+                self.form.dirty =
+                    completed
+                        .contribution
+                        .strip_transient(strip_pending_empty_stubs(
+                            &self.form.draft,
+                            &self.form.pending_new_array_items,
+                        ))
+                        != self.form.saved;
                 clear_backend_error_on_save_success(
                     &mut self.form.last_backend_error,
                     completed.edited_path.as_ref(),
@@ -1403,6 +1439,7 @@ impl SettingsShell {
                         save_state: &mut self.form.save_state,
                         immediate_revision: &mut self.form.immediate_revision,
                         invalid_fields: &mut self.form.invalid_fields,
+                        pending_new_array_items: &mut self.form.pending_new_array_items,
                         last_backend_error: &mut self.form.last_backend_error,
                         last_edited_path: self.form.last_edited_path.as_ref(),
                     };
@@ -1413,14 +1450,24 @@ impl SettingsShell {
                         last_succeeded_values,
                         &error,
                     );
+                    if let Some(failed_path) = completed.edited_path.as_ref() {
+                        invalidate_deleted_item_if_touched(
+                            &mut self.form.last_deleted_array_item,
+                            failed_path,
+                        );
+                    }
                     self.form.saved_fade_revision = self.form.saved_fade_revision.wrapping_add(1);
                     self.sync_widgets_to_draft_in_place(window, cx);
                 } else if let Some(last_saved) = last_succeeded_values {
                     self.form.saved = last_saved;
-                    self.form.dirty = completed
-                        .contribution
-                        .strip_transient(self.form.draft.clone())
-                        != self.form.saved;
+                    self.form.dirty =
+                        completed
+                            .contribution
+                            .strip_transient(strip_pending_empty_stubs(
+                                &self.form.draft,
+                                &self.form.pending_new_array_items,
+                            ))
+                            != self.form.saved;
                 }
                 let title = self.tr("settings.saveFailed");
                 self.push_settings_error_toast("form-save", &title, &error, window, cx);
@@ -1555,11 +1602,6 @@ impl SettingsShell {
                 .as_ref()
                 .map(|schema| schema::is_immediate(&schema.contribution)),
         )
-    }
-
-    /// 重置按钮是否处于确认态。
-    pub(super) fn reset_armed(&self) -> bool {
-        self.form.reset_armed
     }
 
     /// 清空插件原生 schema 子页状态并回到插件管理列表。
@@ -1710,23 +1752,48 @@ impl SettingsShell {
         }
     }
 
-    /// 取消重置确认态。
-    pub(super) fn cancel_reset(&mut self, cx: &mut Context<Self>) {
-        if self.form.reset_armed {
-            self.form.reset_armed = false;
-            cx.notify();
-        }
-    }
-
-    /// 重置当前组件设置；首次点击进入确认态，异步结果通过通知气泡反馈。
-    pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.form.cancel_hotkey_recording();
-        if !self.form.reset_armed {
-            self.form.reset_armed = true;
-            cx.notify();
+    /// 打开居中的危险态确认框，确认后将当前组件所有设置恢复为默认值。
+    ///
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    pub(super) fn confirm_reset_component(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || window.has_active_sheet(cx) {
             return;
         }
-        self.form.reset_armed = false;
+        let Some(component) = self.component_info() else {
+            return;
+        };
+        let name = self.tr(&component.component_name);
+        self.form.cancel_hotkey_recording();
+        let view = cx.entity().downgrade();
+        let title = self
+            .tr("settings.resetDialogTitle")
+            .replace("{name}", &name);
+        let description = self.tr("settings.resetDialogBody");
+        let cancel_text = self.tr("settings.cancel");
+        let ok_text = self.tr("settings.resetDialogConfirm");
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            alert
+                .confirm()
+                .centered()
+                .title(title.clone())
+                .description(description.clone())
+                .cancel_text(cancel_text.clone())
+                .ok_text(ok_text.clone())
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.execute_reset_component(window, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    /// 执行当前组件配置重置（在确认框确认后调用），异步结果通过通知气泡反馈。
+    fn execute_reset_component(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form.cancel_hotkey_recording();
+        self.form.last_deleted_array_item = None;
         self.form.immediate_revision = self.form.immediate_revision.wrapping_add(1);
         let Some(schema) = self.form.schema.as_ref() else {
             return;
@@ -1867,6 +1934,13 @@ impl SettingsShell {
                     is_integer,
                     nullable,
                 ) {
+                    if let Some(edited_val) = schema::value_at(&self.form.draft, &path).cloned() {
+                        clear_pending_stub_for_edit(
+                            &mut self.form.pending_new_array_items,
+                            &path,
+                            &edited_val,
+                        );
+                    }
                     self.mark_draft_changed(cadence, window, cx);
                 } else {
                     self.form.immediate_revision = self.form.immediate_revision.wrapping_add(1);
@@ -1884,6 +1958,13 @@ impl SettingsShell {
                     &path,
                     &text,
                 ) {
+                    if let Some(edited_val) = schema::value_at(&self.form.draft, &path).cloned() {
+                        clear_pending_stub_for_edit(
+                            &mut self.form.pending_new_array_items,
+                            &path,
+                            &edited_val,
+                        );
+                    }
                     let key = path_id(&path);
                     if let Some(picker) = self.form.color_pickers.get(&key).cloned() {
                         picker.update(cx, |state, cx| {
@@ -1902,7 +1983,8 @@ impl SettingsShell {
         }
     }
 
-    /// 添加数组元素。
+    /// 添加数组元素：追加默认空白占位条目并仅保留在本地草稿中，待用户填入非空内容后才参与落盘。
+    /// 若同一数组已存在未编辑的空白占位项，则直接选中并聚焦该占位项而不重复追加。
     pub(super) fn add_array_item(
         &mut self,
         path: &[Segment],
@@ -1911,21 +1993,78 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut values = self
-            .value(path)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if max_items.is_some_and(|max| values.len() >= max) {
-            return;
-        }
-        values.push(schema::default_value(item_schema));
-        self.form.clear_subscribed_widgets();
-        self.set_value(path, Value::Array(values), window, cx);
-        self.prepare_inputs(window, cx);
+        let key = path_id(path);
+        let existing_pending = self
+            .form
+            .pending_new_array_items
+            .get(&key)
+            .copied()
+            .filter(|&ix| {
+                self.value(path)
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| ix < items.len())
+            });
+        let stub_index = if let Some(ix) = existing_pending {
+            ix
+        } else {
+            let current_len = self
+                .value(path)
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            if max_items.is_some_and(|max| current_len >= max) {
+                return;
+            }
+            let (new_ix, added) = add_pending_array_stub(
+                &mut self.form.draft,
+                &mut self.form.pending_new_array_items,
+                path,
+                schema::default_value(item_schema),
+            );
+            if added {
+                invalidate_deleted_item_if_touched(&mut self.form.last_deleted_array_item, path);
+                self.form.clear_subscribed_widgets();
+                self.prepare_inputs(window, cx);
+            }
+            new_ix
+        };
+        self.form.array_selected.insert(key, stub_index);
+        self.focus_array_item_first_input(path, stub_index, item_schema, window, cx);
+        cx.notify();
     }
 
-    /// 删除数组元素。
+    /// 将焦点移动到指定数组条目的首个已创建文本输入框（若存在）。
+    fn focus_array_item_first_input(
+        &self,
+        array_path: &[Segment],
+        index: usize,
+        item_schema: &SchemaNode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut item_path = array_path.to_vec();
+        item_path.push(Segment::Index(index));
+        match &item_schema.kind {
+            SchemaKind::Object { properties, ui, .. } => {
+                for field in schema::object_fields(properties, ui) {
+                    let mut field_path = item_path.clone();
+                    field_path.push(Segment::Key(field.key.to_string()));
+                    if let Some(input) = self.input(&field_path) {
+                        input.focus_handle(cx).focus(window, cx);
+                        return;
+                    }
+                }
+            }
+            _ => {
+                if let Some(input) = self.input(&item_path) {
+                    input.focus_handle(cx).focus(window, cx);
+                }
+            }
+        }
+    }
+
+    /// 删除数组元素；若移除的是尚未编辑的空白占位项则仅从草稿静默移除，
+    /// 否则立即提交删除并弹出可单步撤销的轻提示。
     pub(super) fn remove_array_item(
         &mut self,
         path: &[Segment],
@@ -1942,12 +2081,75 @@ impl SettingsShell {
         if min_items.is_some_and(|min| values.len() <= min) {
             return;
         }
-        if values.try_remove(index).is_none() {
+        let Some(removed) = values.try_remove(index) else {
+            return;
+        };
+        let key = path_id(path);
+        let removed_pending_stub = self.form.pending_new_array_items.get(&key) == Some(&index);
+        adjust_pending_on_array_remove(&mut self.form.pending_new_array_items, path, index);
+        self.form.clear_subscribed_widgets();
+        if removed_pending_stub {
+            schema::set_value(&mut self.form.draft, path, Value::Array(values));
+            self.form.dirty = self.form.compute_dirty();
+            self.prepare_inputs(window, cx);
+            cx.notify();
             return;
         }
-        self.form.clear_subscribed_widgets();
+        let component_id = self.form.selected_component.clone();
         self.set_value(path, Value::Array(values), window, cx);
+        if let Some(component_id) = component_id {
+            self.form.last_deleted_array_item = Some(DeletedArrayItem {
+                component_id,
+                path: path.to_vec(),
+                index,
+                value: removed,
+            });
+            self.push_array_delete_undo_toast(window, cx);
+        }
         self.prepare_inputs(window, cx);
+    }
+
+    /// 撤销最近一次数组条目删除，将条目回插至原下标（越界时夹紧到末尾）并立即提交保存。
+    ///
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    pub(super) fn undo_last_array_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = restore_last_deleted_array_item(
+            &mut self.form.last_deleted_array_item,
+            self.form.selected_component.as_deref(),
+            &mut self.form.draft,
+            &mut self.form.pending_new_array_items,
+        ) else {
+            return;
+        };
+        self.form.clear_subscribed_widgets();
+        self.record_field_edited(&path);
+        self.mark_draft_changed(EditCommitCadence::Instant, window, cx);
+        self.prepare_inputs(window, cx);
+    }
+
+    /// 推送带单步撤销动作的数组条目删除轻提示（按固定 ID 去重并自动收起）。
+    ///
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    fn push_array_delete_undo_toast(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        let message = self.tr("settings.arrayItemDeleted");
+        let undo_label = self.tr("settings.undo");
+        let notification = Notification::info(message)
+            .id1::<SettingsToastTag>("array-delete-undo")
+            .autohide(true)
+            .action(move |_, _, cx| {
+                let view = view.clone();
+                Button::new("settings-array-delete-undo")
+                    .label(undo_label.clone())
+                    .outline()
+                    .on_click(cx.listener(move |toast, _, window, cx| {
+                        let _ = view.update(cx, |shell, cx| {
+                            shell.undo_last_array_delete(window, cx);
+                        });
+                        toast.dismiss(window, cx);
+                    }))
+            });
+        window.push_notification(notification, cx);
     }
 
     /// 取已创建的字段输入框。
@@ -3418,7 +3620,7 @@ impl SettingsShell {
         self.set_value_with_cadence(path, value, EditCommitCadence::Instant, window, cx);
     }
 
-    /// 按指定提交节奏写入字段值，记录最近编辑路径并清除旧后端错误提示。
+    /// 按指定提交节奏写入字段值，记录最近编辑路径、解除非空占位标记并清除旧后端错误提示。
     fn set_value_with_cadence(
         &mut self,
         path: &[Segment],
@@ -3428,25 +3630,26 @@ impl SettingsShell {
         cx: &mut Context<Self>,
     ) {
         self.record_field_edited(path);
+        clear_pending_stub_for_edit(&mut self.form.pending_new_array_items, path, &value);
         schema::set_value(&mut self.form.draft, path, value);
         self.mark_draft_changed(cadence, window, cx);
     }
 
-    /// 记录最近编辑的字段路径，并在新编辑发生时清除上一轮即时保存失败的内联错误提示。
+    /// 记录最近编辑的字段路径，清除上一轮即时保存失败的内联错误提示，并在触及已删数组时作废单步撤销槽。
     fn record_field_edited(&mut self, path: &[Segment]) {
         self.form.last_edited_path = Some(path.to_vec());
         self.form.last_backend_error = None;
+        invalidate_deleted_item_if_touched(&mut self.form.last_deleted_array_item, path);
     }
 
-    /// 刷新草稿脏态、重置确认态、按节奏触发即时保存并通知重绘。
+    /// 刷新草稿脏态（剔除未编辑占位项与瞬态字段）、按节奏触发即时保存并通知重绘。
     fn mark_draft_changed(
         &mut self,
         cadence: EditCommitCadence,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.form.dirty = self.form.draft != self.form.saved;
-        self.form.reset_armed = false;
+        self.form.dirty = self.form.compute_dirty();
         self.schedule_immediate_save(cadence, window, cx);
         cx.notify();
     }
@@ -4216,6 +4419,8 @@ struct ImmediateRollbackState<'a> {
     immediate_revision: &'a mut u64,
     /// 非法格式字段映射表（局部回滚时仅移除被回滚字段自身及其子路径条目）。
     invalid_fields: &'a mut HashMap<String, &'static str>,
+    /// 尚未填入非空内容的空白数组占位项索引（回滚时同步清理失效占位）。
+    pending_new_array_items: &'a mut HashMap<String, usize>,
     /// 最近一次即时保存失败时挂回对应字段的错误信息。
     last_backend_error: &'a mut Option<(FieldPath, String)>,
     /// 当前表单记录的最近一次用户编辑字段路径。
@@ -4311,11 +4516,18 @@ fn apply_immediate_save_failure(
         state
             .invalid_fields
             .retain(|key, _| key != &reverted_id && !key.starts_with(&reverted_prefix));
-        *state.dirty = contribution.strip_transient(state.draft.clone()) != *state.saved;
+        state
+            .pending_new_array_items
+            .retain(|key, _| key != &reverted_id && !key.starts_with(&reverted_prefix));
+        *state.dirty = contribution.strip_transient(strip_pending_empty_stubs(
+            state.draft,
+            state.pending_new_array_items,
+        )) != *state.saved;
     } else {
         *state.draft = state.saved.clone();
         *state.dirty = false;
         state.invalid_fields.clear();
+        state.pending_new_array_items.clear();
     }
 
     if !(preserved_newer_edit && *state.dirty && state.invalid_fields.is_empty()) {
@@ -4345,6 +4557,272 @@ fn clear_backend_error_on_save_success(
     if should_clear {
         *last_backend_error = None;
     }
+}
+
+/// 按 `path_id` 键（`/` 分隔的对象键或数组下标）在可变 JSON 配置树中定位目标节点。
+///
+/// 参数：`root` - 可变草稿 JSON 根节点；`id` - `path_id` 生成的稳定路径键。
+/// 返回：命中时返回可变引用，结构不匹配或缺失时返回 `None`。
+fn value_at_path_id_mut<'a>(root: &'a mut Value, id: &str) -> Option<&'a mut Value> {
+    if id.is_empty() {
+        return Some(root);
+    }
+    let mut current = root;
+    for segment in id.split('/') {
+        current = match current {
+            Value::Object(map) => map.get_mut(segment)?,
+            Value::Array(items) => items.get_mut(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+/// 从待比较或待落盘的草稿快照中剔除所有尚未编辑的空白数组占位条目。
+///
+/// 按路径深度降序、下标降序移除，确保嵌套数组场景下各占位下标互不干扰。
+///
+/// 参数：`draft` - 当前本地编辑草稿 JSON；`pending` - `数组路径键 -> 未编辑占位下标` 映射。
+/// 返回：剔除未编辑占位项后的快照副本。
+fn strip_pending_empty_stubs(draft: &Value, pending: &HashMap<String, usize>) -> Value {
+    if pending.is_empty() {
+        return draft.clone();
+    }
+    let mut stripped = draft.clone();
+    let mut entries: Vec<(&str, usize)> = pending
+        .iter()
+        .map(|(key, &index)| (key.as_str(), index))
+        .collect();
+    entries.sort_by(|(a_key, a_ix), (b_key, b_ix)| {
+        let a_depth = a_key.split('/').count();
+        let b_depth = b_key.split('/').count();
+        b_depth.cmp(&a_depth).then_with(|| b_ix.cmp(a_ix))
+    });
+    for (array_key, index) in entries {
+        if let Some(Value::Array(items)) = value_at_path_id_mut(&mut stripped, array_key)
+            && index < items.len()
+        {
+            items.remove(index);
+        }
+    }
+    stripped
+}
+
+/// 向草稿数组追加一条默认空白占位项并登记到 `pending`；若同数组已有未编辑占位项则直接复用其下标。
+///
+/// 参数：`draft` - 可变草稿 JSON；`pending` - 未编辑占位项映射表；
+/// `path` - 数组字段路径；`default_item` - schema 生成的默认条目值。
+/// 返回：`(占位项下标, 是否实际追加了新条目)`。
+fn add_pending_array_stub(
+    draft: &mut Value,
+    pending: &mut HashMap<String, usize>,
+    path: &[Segment],
+    default_item: Value,
+) -> (usize, bool) {
+    let key = path_id(path);
+    let mut values = schema::value_at(draft, path)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(&existing_ix) = pending.get(&key)
+        && existing_ix < values.len()
+    {
+        return (existing_ix, false);
+    }
+    let new_index = values.len();
+    values.push(default_item);
+    schema::set_value(draft, path, Value::Array(values));
+    pending.insert(key, new_index);
+    (new_index, true)
+}
+
+/// 判断写入占位数组条目的编辑值是否包含非空有效内容。
+///
+/// 参数：`value` - 用户编辑写入的 JSON 值。
+/// 返回：非空字符串、非空容器、布尔或数值返回 `true`；`null` 与空白字符串返回 `false`。
+fn is_non_empty_stub_value(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => map.values().any(is_non_empty_stub_value),
+        Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+/// 当非空编辑命中某个未编辑占位项（自身或其子字段）时，移除该占位标记使其参与正常持久化。
+///
+/// 参数：`pending` - 未编辑占位项映射表；`path` - 本次编辑字段路径；`value` - 写入的值。
+fn clear_pending_stub_for_edit(
+    pending: &mut HashMap<String, usize>,
+    path: &[Segment],
+    value: &Value,
+) {
+    if pending.is_empty() || !is_non_empty_stub_value(value) {
+        return;
+    }
+    let mut matched_keys = Vec::new();
+    for (idx, segment) in path.iter().enumerate() {
+        let Segment::Index(seg_ix) = segment else {
+            continue;
+        };
+        let array_key = path_id(&path[..idx]);
+        if pending.get(&array_key) == Some(seg_ix) {
+            matched_keys.push(array_key);
+        }
+    }
+    for key in matched_keys {
+        pending.remove(&key);
+    }
+}
+
+/// 数组移除指定下标元素后，同步移除或前移 `pending` 中受影响的同层及嵌套占位下标。
+///
+/// 参数：`pending` - 未编辑占位项映射表；`array_path` - 发生删除的数组路径；`removed_index` - 被删下标。
+fn adjust_pending_on_array_remove(
+    pending: &mut HashMap<String, usize>,
+    array_path: &[Segment],
+    removed_index: usize,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let array_key = path_id(array_path);
+    let prefix = format!("{array_key}/");
+    let old_entries = std::mem::take(pending);
+    for (key, stub_ix) in old_entries {
+        if key == array_key {
+            if removed_index == stub_ix {
+                continue;
+            }
+            let next_ix = if removed_index < stub_ix {
+                stub_ix - 1
+            } else {
+                stub_ix
+            };
+            pending.insert(key, next_ix);
+        } else if let Some(rest) = key.strip_prefix(&prefix) {
+            let (first, tail) = match rest.split_once('/') {
+                Some((f, t)) => (f, Some(t)),
+                None => (rest, None),
+            };
+            if let Ok(item_ix) = first.parse::<usize>() {
+                if item_ix == removed_index {
+                    continue;
+                }
+                let next_item_ix = if item_ix > removed_index {
+                    item_ix - 1
+                } else {
+                    item_ix
+                };
+                let next_key = match tail {
+                    Some(t) => format!("{array_key}/{next_item_ix}/{t}"),
+                    None => format!("{array_key}/{next_item_ix}"),
+                };
+                pending.insert(next_key, stub_ix);
+            } else {
+                pending.insert(key, stub_ix);
+            }
+        } else {
+            pending.insert(key, stub_ix);
+        }
+    }
+}
+
+/// 数组在指定下标回插元素后，同步后移 `pending` 中受影响的同层及嵌套占位下标。
+///
+/// 参数：`pending` - 未编辑占位项映射表；`array_path` - 发生回插的数组路径；`insert_index` - 回插下标。
+fn adjust_pending_on_array_insert(
+    pending: &mut HashMap<String, usize>,
+    array_path: &[Segment],
+    insert_index: usize,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let array_key = path_id(array_path);
+    let prefix = format!("{array_key}/");
+    let old_entries = std::mem::take(pending);
+    for (key, stub_ix) in old_entries {
+        if key == array_key {
+            let next_ix = if insert_index <= stub_ix {
+                stub_ix + 1
+            } else {
+                stub_ix
+            };
+            pending.insert(key, next_ix);
+        } else if let Some(rest) = key.strip_prefix(&prefix) {
+            let (first, tail) = match rest.split_once('/') {
+                Some((f, t)) => (f, Some(t)),
+                None => (rest, None),
+            };
+            if let Ok(item_ix) = first.parse::<usize>() {
+                let next_item_ix = if item_ix >= insert_index {
+                    item_ix + 1
+                } else {
+                    item_ix
+                };
+                let next_key = match tail {
+                    Some(t) => format!("{array_key}/{next_item_ix}/{t}"),
+                    None => format!("{array_key}/{next_item_ix}"),
+                };
+                pending.insert(next_key, stub_ix);
+            } else {
+                pending.insert(key, stub_ix);
+            }
+        } else {
+            pending.insert(key, stub_ix);
+        }
+    }
+}
+
+/// 判断某次编辑路径是否触及目标数组路径（包含父路径整体替换与子字段编辑）。
+///
+/// 参数：`edited_path` - 当前编辑路径；`array_path` - 目标数组路径。
+/// 返回：两条路径互为前缀时返回 `true`。
+fn path_touches_array(edited_path: &[Segment], array_path: &[Segment]) -> bool {
+    edited_path.starts_with(array_path) || array_path.starts_with(edited_path)
+}
+
+/// 若编辑路径触及最近删除记录所在的数组，则作废该单步撤销快照。
+///
+/// 参数：`last_deleted` - 可变单步删除撤销槽；`edited_path` - 当前发生编辑的字段路径。
+fn invalidate_deleted_item_if_touched(
+    last_deleted: &mut Option<DeletedArrayItem>,
+    edited_path: &[Segment],
+) {
+    if last_deleted
+        .as_ref()
+        .is_some_and(|item| path_touches_array(edited_path, &item.path))
+    {
+        *last_deleted = None;
+    }
+}
+
+/// 从单步删除快照中尝试恢复数组条目；仅当当前组件 ID 匹配时回插至 `index.min(len)` 并清空撤销槽。
+///
+/// 参数：`last_deleted` - 可变单步删除撤销槽；`current_component` - 当前选中组件 ID；
+/// `draft` - 可变表单草稿 JSON；`pending` - 未编辑占位项映射表（回插时同步后移下标）。
+/// 返回：成功回插时返回 `Some(数组路径)`，组件不匹配或无撤销记录时返回 `None`。
+fn restore_last_deleted_array_item(
+    last_deleted: &mut Option<DeletedArrayItem>,
+    current_component: Option<&str>,
+    draft: &mut Value,
+    pending: &mut HashMap<String, usize>,
+) -> Option<FieldPath> {
+    let item = last_deleted.take()?;
+    if current_component != Some(item.component_id.as_str()) {
+        return None;
+    }
+    let mut values = schema::value_at(draft, &item.path)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let insert_index = item.index.min(values.len());
+    values.insert(insert_index, item.value);
+    adjust_pending_on_array_insert(pending, &item.path, insert_index);
+    schema::set_value(draft, &item.path, Value::Array(values));
+    Some(item.path)
 }
 
 /// 路径转稳定字符串。
@@ -6358,6 +6836,7 @@ mod tests {
         let mut save_state = SaveIndicator::Saving;
         let mut immediate_revision = 10_u64;
         let mut invalid_fields = HashMap::new();
+        let mut pending_new_array_items = HashMap::new();
         let mut last_backend_error: Option<(FieldPath, String)> = None;
 
         let mut rollback = ImmediateRollbackState {
@@ -6367,6 +6846,7 @@ mod tests {
             save_state: &mut save_state,
             immediate_revision: &mut immediate_revision,
             invalid_fields: &mut invalid_fields,
+            pending_new_array_items: &mut pending_new_array_items,
             last_backend_error: &mut last_backend_error,
             last_edited_path: Some(&edited_path),
         };
@@ -6398,6 +6878,7 @@ mod tests {
             save_state: &mut save_state,
             immediate_revision: &mut immediate_revision,
             invalid_fields: &mut invalid_fields,
+            pending_new_array_items: &mut pending_new_array_items,
             last_backend_error: &mut last_backend_error,
             last_edited_path: Some(&edited_path),
         };
@@ -6441,6 +6922,7 @@ mod tests {
         let mut immediate_revision = 4_u64;
         let mut invalid_fields =
             HashMap::from([("accent_color".to_string(), "settings.colorInvalid")]);
+        let mut pending_new_array_items = HashMap::new();
         let mut last_backend_error: Option<(FieldPath, String)> = None;
 
         let mut rollback = ImmediateRollbackState {
@@ -6450,6 +6932,7 @@ mod tests {
             save_state: &mut save_state,
             immediate_revision: &mut immediate_revision,
             invalid_fields: &mut invalid_fields,
+            pending_new_array_items: &mut pending_new_array_items,
             last_backend_error: &mut last_backend_error,
             last_edited_path: Some(&path_b),
         };
@@ -6487,6 +6970,7 @@ mod tests {
         let mut save_state_opt = SaveIndicator::Saving;
         let mut rev_opt = 9_u64;
         let mut invalid_opt = HashMap::from([("optional_flag".to_string(), "settings.invalid")]);
+        let mut pending_opt = HashMap::new();
         let mut err_opt: Option<(FieldPath, String)> = None;
 
         let mut rollback_opt = ImmediateRollbackState {
@@ -6496,6 +6980,7 @@ mod tests {
             save_state: &mut save_state_opt,
             immediate_revision: &mut rev_opt,
             invalid_fields: &mut invalid_opt,
+            pending_new_array_items: &mut pending_opt,
             last_backend_error: &mut err_opt,
             last_edited_path: Some(&path_c),
         };
@@ -6543,6 +7028,7 @@ mod tests {
         let mut save_state = SaveIndicator::Saving;
         let mut immediate_revision = 7_u64;
         let mut invalid_fields = HashMap::new();
+        let mut pending_new_array_items = HashMap::new();
         let mut last_backend_error: Option<(FieldPath, String)> = None;
 
         let mut rollback = ImmediateRollbackState {
@@ -6552,6 +7038,7 @@ mod tests {
             save_state: &mut save_state,
             immediate_revision: &mut immediate_revision,
             invalid_fields: &mut invalid_fields,
+            pending_new_array_items: &mut pending_new_array_items,
             last_backend_error: &mut last_backend_error,
             last_edited_path: Some(&path_b),
         };
@@ -6577,6 +7064,7 @@ mod tests {
         let mut state_clean = SaveIndicator::Saving;
         let mut rev_clean = 15_u64;
         let mut invalid_clean = HashMap::new();
+        let mut pending_clean = HashMap::new();
         let mut err_clean: Option<(FieldPath, String)> = None;
 
         let mut rollback_clean = ImmediateRollbackState {
@@ -6586,6 +7074,7 @@ mod tests {
             save_state: &mut state_clean,
             immediate_revision: &mut rev_clean,
             invalid_fields: &mut invalid_clean,
+            pending_new_array_items: &mut pending_clean,
             last_backend_error: &mut err_clean,
             last_edited_path: Some(&path_b),
         };
@@ -6833,5 +7322,205 @@ mod tests {
             &invalid,
             Some(true)
         ));
+    }
+
+    #[test]
+    fn empty_array_stub_stays_draft_only_until_edited_and_drops_on_navigation() {
+        use std::collections::HashMap;
+
+        use super::{
+            Segment, add_pending_array_stub, adjust_pending_on_array_insert,
+            adjust_pending_on_array_remove, clear_pending_stub_for_edit, strip_pending_empty_stubs,
+        };
+
+        let sources_path = vec![Segment::Key("sources".to_string())];
+        let mut draft = json!({
+            "title": "Demo",
+            "sources": [
+                { "name": "Chrome", "path": "/chrome" }
+            ]
+        });
+        let saved = draft.clone();
+        let mut pending: HashMap<String, usize> = HashMap::new();
+
+        // 新增空白占位条目：仅记入 pending，不改变已剥离快照，也不重复追加第二个空白占位。
+        let (stub_ix, added_first) = add_pending_array_stub(
+            &mut draft,
+            &mut pending,
+            &sources_path,
+            json!({ "name": "", "path": "" }),
+        );
+        assert!(added_first);
+        assert_eq!(stub_ix, 1);
+        assert_eq!(pending.get("sources").copied(), Some(1));
+        assert_eq!(draft["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            strip_pending_empty_stubs(&draft, &pending),
+            saved,
+            "未编辑的空白占位项不得出现在待比较或待落盘快照中"
+        );
+
+        let (reused_ix, added_second) = add_pending_array_stub(
+            &mut draft,
+            &mut pending,
+            &sources_path,
+            json!({ "name": "", "path": "" }),
+        );
+        assert!(!added_second);
+        assert_eq!(reused_ix, 1);
+        assert_eq!(draft["sources"].as_array().unwrap().len(), 2);
+
+        // 编辑兄弟字段或空/空白内容不得提前落盘占位项。
+        draft["title"] = json!("Renamed");
+        clear_pending_stub_for_edit(
+            &mut pending,
+            &[Segment::Key("title".to_string())],
+            &json!("Renamed"),
+        );
+        assert_eq!(pending.get("sources").copied(), Some(1));
+        assert_eq!(
+            strip_pending_empty_stubs(&draft, &pending),
+            json!({
+                "title": "Renamed",
+                "sources": [{ "name": "Chrome", "path": "/chrome" }]
+            })
+        );
+
+        let stub_name_path = vec![
+            Segment::Key("sources".to_string()),
+            Segment::Index(1),
+            Segment::Key("name".to_string()),
+        ];
+        clear_pending_stub_for_edit(&mut pending, &stub_name_path, &json!("   "));
+        assert_eq!(
+            pending.get("sources").copied(),
+            Some(1),
+            "纯空白内容不得解除占位标记"
+        );
+
+        // 模拟删除更早的真实条目导致占位下标前移，回插后占位下标后移。
+        adjust_pending_on_array_remove(&mut pending, &sources_path, 0);
+        assert_eq!(pending.get("sources").copied(), Some(0));
+        adjust_pending_on_array_insert(&mut pending, &sources_path, 0);
+        assert_eq!(pending.get("sources").copied(), Some(1));
+
+        // 填入非空内容后解除占位标记，使其随后续保存管线正常落盘。
+        draft["sources"][1]["name"] = json!("Edge");
+        clear_pending_stub_for_edit(&mut pending, &stub_name_path, &json!("Edge"));
+        assert!(pending.is_empty());
+        assert_eq!(strip_pending_empty_stubs(&draft, &pending), draft);
+
+        // 模拟导航离开丢弃：重新添加未编辑占位项，清空 pending 后仅保留已保存条目。
+        let (_, added_again) = add_pending_array_stub(
+            &mut draft,
+            &mut pending,
+            &sources_path,
+            json!({ "name": "", "path": "" }),
+        );
+        assert!(added_again);
+        assert_eq!(pending.get("sources").copied(), Some(2));
+        let dropped = strip_pending_empty_stubs(&draft, &pending);
+        pending.clear();
+        assert!(pending.is_empty());
+        assert_eq!(dropped["sources"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn array_delete_undo_restores_at_original_index_and_invalidates_on_component_switch() {
+        use std::collections::HashMap;
+
+        use super::{
+            DeletedArrayItem, Segment, invalidate_deleted_item_if_touched,
+            restore_last_deleted_array_item,
+        };
+
+        let sources_path = vec![Segment::Key("sources".to_string())];
+        let mut draft = json!({
+            "sources": [
+                { "name": "Chrome" },
+                { "name": "Firefox" }
+            ],
+            "other": "keep"
+        });
+        let mut pending: HashMap<String, usize> = HashMap::from([("sources".to_string(), 1)]);
+
+        // 删除下标 0（真实条目），下标 1 的占位项同步前移至 0。
+        let removed = draft["sources"].as_array_mut().unwrap().remove(0);
+        let mut last_deleted = Some(DeletedArrayItem {
+            component_id: "bookmark-source".to_string(),
+            path: sources_path.clone(),
+            index: 0,
+            value: removed,
+        });
+        pending.insert("sources".to_string(), 0);
+
+        // 编辑无关字段不会作废撤销槽。
+        invalidate_deleted_item_if_touched(&mut last_deleted, &[Segment::Key("other".to_string())]);
+        assert!(last_deleted.is_some());
+
+        // 同组件撤销：回插至原下标 0，占位项同步后移回 1，并清空撤销槽。
+        let restored = restore_last_deleted_array_item(
+            &mut last_deleted,
+            Some("bookmark-source"),
+            &mut draft,
+            &mut pending,
+        );
+        assert_eq!(restored, Some(sources_path.clone()));
+        assert_eq!(draft["sources"][0]["name"], "Chrome");
+        assert_eq!(draft["sources"][1]["name"], "Firefox");
+        assert_eq!(pending.get("sources").copied(), Some(1));
+        assert!(last_deleted.is_none());
+
+        // 若原下标越界（数组已缩短），撤销时夹紧到数组末尾。
+        let mut short_draft = json!({ "sources": [] });
+        let mut short_pending = HashMap::new();
+        let mut oob_deleted = Some(DeletedArrayItem {
+            component_id: "bookmark-source".to_string(),
+            path: sources_path.clone(),
+            index: 5,
+            value: json!({ "name": "Safari" }),
+        });
+        let restored_oob = restore_last_deleted_array_item(
+            &mut oob_deleted,
+            Some("bookmark-source"),
+            &mut short_draft,
+            &mut short_pending,
+        );
+        assert_eq!(restored_oob, Some(sources_path.clone()));
+        assert_eq!(short_draft["sources"], json!([{ "name": "Safari" }]));
+
+        // 切换组件后拒绝撤销并清空撤销槽。
+        let mut mismatch_deleted = Some(DeletedArrayItem {
+            component_id: "bookmark-source".to_string(),
+            path: sources_path.clone(),
+            index: 0,
+            value: json!({ "name": "Brave" }),
+        });
+        let denied = restore_last_deleted_array_item(
+            &mut mismatch_deleted,
+            Some("other-component"),
+            &mut short_draft,
+            &mut short_pending,
+        );
+        assert_eq!(denied, None);
+        assert!(mismatch_deleted.is_none());
+        assert_eq!(short_draft["sources"].as_array().unwrap().len(), 1);
+
+        // 编辑同一数组任意字段后作废撤销槽。
+        let mut same_array_deleted = Some(DeletedArrayItem {
+            component_id: "bookmark-source".to_string(),
+            path: sources_path,
+            index: 0,
+            value: json!({ "name": "Arc" }),
+        });
+        invalidate_deleted_item_if_touched(
+            &mut same_array_deleted,
+            &[
+                Segment::Key("sources".to_string()),
+                Segment::Index(0),
+                Segment::Key("name".to_string()),
+            ],
+        );
+        assert!(same_array_deleted.is_none());
     }
 }
