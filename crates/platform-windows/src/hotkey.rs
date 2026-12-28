@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -43,11 +44,11 @@ pub struct WindowsHotkeyManager {
     /// 事件回调，通过 Arc<RwLock> 支持动态更新
     event_callback: Arc<RwLock<Option<HotkeyCallback>>>,
     /// 双击 Ctrl 监听是否启用
-    double_ctrl_enabled: AtomicBool,
+    double_ctrl_enabled: Arc<AtomicBool>,
     /// 是否正在监听
     is_listening: Arc<AtomicBool>,
     /// 双击 Ctrl 的原始输入监听器；未启用时为 None，进程内不读取任何全局输入
-    double_ctrl_listener: Mutex<Option<RawKeyboardListener>>,
+    double_ctrl_listener: Arc<Mutex<Option<RawKeyboardListener>>>,
     /// 已注册的全局快捷键（注册状态由本管理器独占维护，用于失败回滚与事件反查）
     registered: Arc<Mutex<Vec<Hotkey>>>,
     /// 上层回调注册表
@@ -63,21 +64,21 @@ enum HotkeyCommand {
         /// 待注册的快捷键。
         hotkey: HotKey,
         /// 注册结果回传通道。
-        reply: Sender<Result<(), String>>,
+        reply: oneshot::Sender<Result<(), String>>,
     },
     /// 注销一个全局快捷键。
     Unregister {
         /// 待注销的快捷键。
         hotkey: HotKey,
         /// 注销结果回传通道。
-        reply: Sender<Result<(), String>>,
+        reply: oneshot::Sender<Result<(), String>>,
     },
     /// 注销一组全局快捷键（清空或替换时使用）。
     UnregisterAll {
         /// 待注销的快捷键集合。
         hotkeys: Vec<HotKey>,
         /// 注销结果回传通道。
-        reply: Sender<Result<(), String>>,
+        reply: oneshot::Sender<Result<(), String>>,
     },
 }
 
@@ -184,21 +185,21 @@ impl WindowsHotkeyManager {
             thread_id,
             commands,
             event_callback,
-            double_ctrl_enabled: AtomicBool::new(false),
+            double_ctrl_enabled: Arc::new(AtomicBool::new(false)),
             is_listening: Arc::new(AtomicBool::new(false)),
-            double_ctrl_listener: Mutex::new(None),
+            double_ctrl_listener: Arc::new(Mutex::new(None)),
             registered,
             callbacks: Arc::new(DashMap::new()),
         }
     }
 
-    /// 向快捷键线程投递命令并等待执行结果。
-    /// 参数：command - 待执行命令（含结果回传通道）；reply - 与命令配对的接收端。
+    /// 向快捷键线程投递命令并异步等待执行结果（不阻塞 Tokio worker）。
+    /// 参数：command - 待执行命令（含结果回传通道）；reply - 与命令配对的异步接收端。
     /// 返回：线程执行成功返回 Ok；通道断开、线程唤醒失败或命令执行失败返回 ExecutionFailed。
-    fn send_command(
+    async fn send_command(
         &self,
         command: HotkeyCommand,
-        reply: &mpsc::Receiver<Result<(), String>>,
+        reply: oneshot::Receiver<Result<(), String>>,
     ) -> Result<(), HostApiError> {
         self.commands
             .send(command)
@@ -213,7 +214,7 @@ impl WindowsHotkeyManager {
             },
         )?;
         reply
-            .recv()
+            .await
             .map_err(|_| HostApiError::ExecutionFailed {
                 service: "hotkey".to_string(),
                 reason: "快捷键线程未返回结果".to_string(),
@@ -224,21 +225,53 @@ impl WindowsHotkeyManager {
             })
     }
 
-    /// 启动双击 Ctrl 的原始输入监听（已启动则忽略；仅在启用且处于监听态时启动）。
-    /// 原始输入由系统异步投递，不介入输入管线、不修改前台应用键盘状态，也不需要低级钩子。
+    /// 在 blocking 线程池中同步双击 Ctrl 原始输入监听器的运行状态，避免阻塞 Tokio worker 并消除并发启停竞态。
+    ///
+    /// 在持有 `double_ctrl_listener` 互斥锁期间以 `Ordering::Acquire` 重新核对 `double_ctrl_enabled` 与 `is_listening`，
+    /// 保证最终监听器状态与最新原子标志严格一致，且旧监听器的注销先于新监听器的注册完成。
+    /// 参数：无。
     /// 返回：无。启动失败只记录告警，不影响全局快捷键。
-    fn start_double_ctrl_listener(&self) {
-        if !self.double_ctrl_enabled.load(Ordering::Relaxed)
-            || !self.is_listening.load(Ordering::Relaxed)
+    async fn reconcile_double_ctrl_listener(&self) {
+        let double_ctrl_enabled = Arc::clone(&self.double_ctrl_enabled);
+        let is_listening = Arc::clone(&self.is_listening);
+        let double_ctrl_listener = Arc::clone(&self.double_ctrl_listener);
+        let event_callback = Arc::clone(&self.event_callback);
+
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            sync_double_ctrl_listener_blocking(
+                &double_ctrl_enabled,
+                &is_listening,
+                &double_ctrl_listener,
+                &event_callback,
+            );
+        })
+        .await
         {
-            return;
+            warn!("同步双击 Ctrl 监听器状态任务异常终止: {e}");
         }
-        let mut slot = self.double_ctrl_listener.lock();
+    }
+}
+
+/// 在阻塞线程中根据最新原子状态启动或停止双击 Ctrl 原始输入监听器。
+/// 参数：`double_ctrl_enabled` / `is_listening` - 启用与监听状态标志；
+///       `double_ctrl_listener` - 受互斥锁保护的监听器槽位；`event_callback` - 事件分发回调引用。
+/// 返回：无。
+fn sync_double_ctrl_listener_blocking(
+    double_ctrl_enabled: &AtomicBool,
+    is_listening: &AtomicBool,
+    double_ctrl_listener: &Mutex<Option<RawKeyboardListener>>,
+    event_callback: &Arc<RwLock<Option<HotkeyCallback>>>,
+) {
+    let mut slot = double_ctrl_listener.lock();
+    let should_run =
+        double_ctrl_enabled.load(Ordering::Acquire) && is_listening.load(Ordering::Acquire);
+
+    if should_run {
         if slot.is_some() {
             return;
         }
 
-        let callback_ref = self.event_callback.clone();
+        let callback_ref = Arc::clone(event_callback);
         let last_ctrl_press = Cell::new(Instant::now());
         let press_count = Cell::new(0u8);
         let last_key_was_release = Cell::new(false);
@@ -272,7 +305,9 @@ impl WindowsHotkeyManager {
 
             if press_count.get() == 2 {
                 press_count.set(0);
-                if let Some(callback) = callback_ref.read().as_ref() {
+                // 先克隆回调 Arc 并释放 RwLock 读锁，防止回调内重入 stop/start_listening 造成死锁
+                let callback = callback_ref.read().as_ref().cloned();
+                if let Some(callback) = callback {
                     callback(HotkeyEvent::DoubleCtrl);
                 }
             }
@@ -285,15 +320,35 @@ impl WindowsHotkeyManager {
             }
             Err(e) => warn!("双击 Ctrl 监听启动失败: {e}"),
         }
+    } else if let Some(listener) = slot.take() {
+        listener.stop();
+        info!("双击 Ctrl 监听已停止");
     }
+}
 
-    /// 停止双击 Ctrl 的原始输入监听（注销原始输入注册并等待监听线程退出）。
-    /// 返回：无。
-    fn stop_double_ctrl_listener(&self) {
-        if let Some(listener) = self.double_ctrl_listener.lock().take() {
-            listener.stop();
-            info!("双击 Ctrl 监听已停止");
-        }
+/// 先快照匹配过滤器的回调并释放 `DashMap` 分片读锁，再依次执行回调，避免回调内重入增删回调死锁。
+/// 参数：`callbacks` - 上层回调注册表；`event` - 待分发的快捷键事件。
+/// 返回：无。
+fn dispatch_registered_callbacks(
+    callbacks: &DashMap<String, CallbackRegistration>,
+    event: HotkeyEvent,
+) {
+    let matched: Vec<(String, HotkeyCallback)> = callbacks
+        .iter()
+        .filter_map(|entry| {
+            let registration = entry.value();
+            matches_filter(&registration.filter, &event)
+                .then(|| (registration.id.clone(), Arc::clone(&registration.callback)))
+        })
+        .collect();
+    debug!("按键事件分发: {:?}, 匹配回调数: {}", event, matched.len());
+    if matched.is_empty() {
+        debug!("  无匹配回调");
+        return;
+    }
+    for (id, callback) in matched {
+        debug!("  匹配回调: {}", id);
+        callback(event.clone());
     }
 }
 
@@ -304,8 +359,13 @@ impl Default for WindowsHotkeyManager {
 }
 
 impl Drop for WindowsHotkeyManager {
-    /// 请求快捷键线程退出。管理器在专用线程栈上释放，避免隐藏窗口跨线程销毁。
+    /// 停止双击 Ctrl 监听器并请求快捷键线程退出。管理器在专用线程栈上释放，避免隐藏窗口跨线程销毁。
     fn drop(&mut self) {
+        self.double_ctrl_enabled.store(false, Ordering::Release);
+        self.is_listening.store(false, Ordering::Release);
+        if let Some(listener) = self.double_ctrl_listener.lock().take() {
+            listener.stop();
+        }
         let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
     }
 }
@@ -369,28 +429,30 @@ impl HotkeyManager for WindowsHotkeyManager {
 
     async fn register_hotkey(&self, hotkey: &Hotkey) -> Result<(), HostApiError> {
         let global_hotkey = convert_hotkey(hotkey)?;
-        let (reply, reply_rx) = mpsc::channel();
+        let (reply, reply_rx) = oneshot::channel();
         self.send_command(
             HotkeyCommand::Register {
                 hotkey: global_hotkey,
                 reply,
             },
-            &reply_rx,
-        )?;
+            reply_rx,
+        )
+        .await?;
         self.registered.lock().push(hotkey.clone());
         Ok(())
     }
 
     async fn unregister_hotkey(&self, hotkey: &Hotkey) -> Result<(), HostApiError> {
         let global_hotkey = convert_hotkey(hotkey)?;
-        let (reply, reply_rx) = mpsc::channel();
+        let (reply, reply_rx) = oneshot::channel();
         self.send_command(
             HotkeyCommand::Unregister {
                 hotkey: global_hotkey,
                 reply,
             },
-            &reply_rx,
-        )?;
+            reply_rx,
+        )
+        .await?;
         self.registered
             .lock()
             .retain(|registered| registered != hotkey);
@@ -405,8 +467,9 @@ impl HotkeyManager for WindowsHotkeyManager {
                 .map(convert_hotkey)
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let (reply, reply_rx) = mpsc::channel();
-        self.send_command(HotkeyCommand::UnregisterAll { hotkeys, reply }, &reply_rx)?;
+        let (reply, reply_rx) = oneshot::channel();
+        self.send_command(HotkeyCommand::UnregisterAll { hotkeys, reply }, reply_rx)
+            .await?;
         self.registered.lock().clear();
         Ok(())
     }
@@ -431,39 +494,21 @@ impl HotkeyManager for WindowsHotkeyManager {
     }
 
     async fn set_double_ctrl_enabled(&self, enabled: bool) -> Result<(), HostApiError> {
-        self.double_ctrl_enabled.store(enabled, Ordering::Relaxed);
-        if enabled {
-            self.start_double_ctrl_listener();
-        } else {
-            // 关闭时立即注销原始输入：游戏模式下不再读取任何全局按键
-            self.stop_double_ctrl_listener();
-        }
+        self.double_ctrl_enabled.store(enabled, Ordering::Release);
+        self.reconcile_double_ctrl_listener().await;
         Ok(())
     }
 
     async fn start_listening(&self) -> Result<(), HostApiError> {
-        let was_listening = self.is_listening.swap(true, Ordering::Relaxed);
-        let callbacks = self.callbacks.clone();
-        let callback_count = callbacks.len();
-        info!("启动按键监听，已注册 {} 个回调", callback_count);
+        let was_listening = self.is_listening.swap(true, Ordering::AcqRel);
+        let callbacks = Arc::clone(&self.callbacks);
+        info!("启动按键监听，已注册 {} 个回调", callbacks.len());
         let dispatcher: HotkeyCallback = Arc::new(move |event| {
-            debug!("按键事件分发: {:?}, 回调总数: {}", event, callback_count);
-            let mut matched = 0;
-            for entry in callbacks.iter() {
-                let registration = entry.value();
-                if matches_filter(&registration.filter, &event) {
-                    debug!("  匹配回调: {}", registration.id);
-                    (registration.callback)(event.clone());
-                    matched += 1;
-                }
-            }
-            if matched == 0 {
-                debug!("  无匹配回调");
-            }
+            dispatch_registered_callbacks(&callbacks, event);
         });
         *self.event_callback.write() = Some(dispatcher);
         // 分发器就绪后再启动双击 Ctrl 监听，避免启动瞬间的事件无人接收
-        self.start_double_ctrl_listener();
+        self.reconcile_double_ctrl_listener().await;
         if was_listening {
             info!("更新按键分发器");
         } else {
@@ -474,13 +519,13 @@ impl HotkeyManager for WindowsHotkeyManager {
 
     async fn stop_listening(&self) -> Result<(), HostApiError> {
         *self.event_callback.write() = None;
-        self.is_listening.store(false, Ordering::Relaxed);
-        self.stop_double_ctrl_listener();
+        self.is_listening.store(false, Ordering::Release);
+        self.reconcile_double_ctrl_listener().await;
         Ok(())
     }
 
     fn is_listening(&self) -> bool {
-        self.is_listening.load(Ordering::Relaxed)
+        self.is_listening.load(Ordering::Acquire)
     }
 
     fn register_callback(&self, id: &str, filter: HotkeyEventFilter, callback: HotkeyCallback) {
@@ -565,5 +610,30 @@ mod tests {
         assert!(validate_global_hotkey(&Hotkey::new("Foo").with_ctrl()).is_err());
         assert!(validate_global_hotkey(&Hotkey::new("K").with_ctrl()).is_ok());
         assert!(validate_global_hotkey(&Hotkey::new("F5").with_alt()).is_ok());
+    }
+
+    /// 按键事件分发时在回调内重入注销自身不应触发 DashMap 死锁。
+    #[test]
+    fn dispatch_registered_callbacks_allows_reentrant_unregister() {
+        let callbacks = Arc::new(DashMap::<String, CallbackRegistration>::new());
+        let fired = Arc::new(AtomicBool::new(false));
+        let callbacks_clone = Arc::clone(&callbacks);
+        let fired_clone = Arc::clone(&fired);
+
+        callbacks.insert(
+            "double-ctrl".to_string(),
+            CallbackRegistration {
+                id: "double-ctrl".to_string(),
+                filter: HotkeyEventFilter::DoubleCtrl,
+                callback: Arc::new(move |_| {
+                    callbacks_clone.remove("double-ctrl");
+                    fired_clone.store(true, Ordering::SeqCst);
+                }),
+            },
+        );
+
+        dispatch_registered_callbacks(&callbacks, HotkeyEvent::DoubleCtrl);
+        assert!(fired.load(Ordering::SeqCst));
+        assert!(callbacks.is_empty());
     }
 }

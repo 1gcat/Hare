@@ -41,12 +41,18 @@ impl WindowActivateExecutor {
     async fn try_activate(&self, target: &ExecutionTarget, name: &str) -> bool {
         match target {
             ExecutionTarget::Path(path) => {
-                if path.ends_with(".url") {
+                let has_ext = |expected: &str| {
+                    std::path::Path::new(path)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case(expected))
+                };
+                if has_ext("url") {
                     self.activate_by_title(name).await
                 } else {
                     #[cfg(windows)]
                     {
-                        let exe_path = if path.ends_with(".exe") {
+                        let exe_path = if has_ext("exe") {
                             path.clone()
                         } else {
                             self.plugin_handle
@@ -315,6 +321,60 @@ mod tests {
             .await;
         assert!(activated);
         assert_eq!(*wm.calls.lock(), vec![("process", "firefox".to_string())]);
+        host_api.unregister("window-activator");
+    }
+
+    #[tokio::test]
+    async fn try_activate_matches_url_and_exe_extensions_case_insensitively() {
+        let make_exec = |process_succeeds: bool| {
+            let wm = Arc::new(RecordingWindowManager {
+                calls: Mutex::new(Vec::new()),
+                process_succeeds,
+            });
+            let mut platform = mock_platform_services();
+            platform.window_manager = wm.clone();
+            platform.lnk_resolver = Arc::new(PanicLnkResolver);
+            let host_api = Arc::new(
+                HostApi::builder("mock_icons".to_string())
+                    .platform(platform)
+                    .parameter_resolver(Arc::new(StubParameterResolver))
+                    .timer_manager(Arc::new(TokioTimerManager::new()))
+                    .storage_service(Arc::new(StubStorageService))
+                    .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                    .model_service(Arc::new(StubModelService))
+                    .notify_callback(|_, _| {})
+                    .hide_window_callback(|| {})
+                    .show_window_callback(|| {})
+                    .is_window_visible_callback(|| false)
+                    .set_window_position_callback(|_, _| {})
+                    .build()
+                    .expect("build HostApi"),
+            );
+            let handle = host_api.register("window-activator", PluginSdkConfig::default());
+            (WindowActivateExecutor::new(handle), host_api, wm)
+        };
+
+        // 大写 .URL 快捷方式按标题激活，绝不触发 LnkResolver
+        let (exec, host_api, wm) = make_exec(false);
+        let _ = exec
+            .try_activate(
+                &ExecutionTarget::Path("C:/Desktop/SteamGame.URL".to_string()),
+                "Steam Game",
+            )
+            .await;
+        assert_eq!(*wm.calls.lock(), vec![("title", "Steam Game".to_string())]);
+        host_api.unregister("window-activator");
+
+        // 大写 .EXE 路径直接按进程名激活，绝不误入 resolve_lnk_target
+        let (exec, host_api, wm) = make_exec(true);
+        let activated = exec
+            .try_activate(
+                &ExecutionTarget::Path("C:/Program Files/App/TOOL.EXE".to_string()),
+                "Tool",
+            )
+            .await;
+        assert!(activated);
+        assert_eq!(*wm.calls.lock(), vec![("process", "TOOL.EXE".to_string())]);
         host_api.unregister("window-activator");
     }
 }

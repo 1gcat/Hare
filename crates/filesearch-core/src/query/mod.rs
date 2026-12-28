@@ -46,7 +46,7 @@ pub use engine::{
 };
 pub use expr::{Anchors, Expr, FolderPath, Leaf, LenOf, PropTest, Skip, Target};
 pub use parse::{
-    Filters, Kind, ParsedQuery, QueryError, SizeRange, Wildcard, parse_query, parse_query_at,
-    parse_query_with_case,
+    Filters, Kind, MAX_EXT_VALUES, MAX_NFA_NON_ASCII, MAX_NFA_TOKENS, MAX_QUERY_BYTES, ParsedQuery,
+    QueryError, SizeRange, Wildcard, parse_query, parse_query_at, parse_query_with_case,
 };
 pub use pattern::RegexTerm;

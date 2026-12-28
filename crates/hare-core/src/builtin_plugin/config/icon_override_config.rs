@@ -30,7 +30,7 @@ struct IconOverrideEntry {
     #[serde(rename = "target", default)]
     target: String,
     /// 目标类型（Path, Url, App 等），用于重建 IconRequest
-    #[serde(rename = "targetType", default)]
+    #[serde(rename = "target_type", default)]
     target_type: String,
     /// 备注
     #[serde(rename = "note", default)]
@@ -234,5 +234,27 @@ inventory::submit! {
         component_id: "icon-override-config",
         priority: 10,
         factory: build_icon_override,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_override_settings_round_trips_snake_case_target_type() {
+        let input = serde_json::json!({
+            "entries": [{
+                "target": "C:\\Tools\\app.exe",
+                "target_type": "Path",
+                "note": "custom"
+            }]
+        });
+        let parsed: IconOverrideSettings =
+            serde_json::from_value(input.clone()).expect("deserialize IconOverrideSettings");
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].target_type, "Path");
+        let serialized = serde_json::to_value(&parsed).expect("serialize IconOverrideSettings");
+        assert_eq!(serialized, input);
     }
 }

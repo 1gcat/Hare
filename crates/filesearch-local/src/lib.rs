@@ -11,12 +11,12 @@ pub mod watcher;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Local, TimeZone};
+use chrono::{DateTime, Local, TimeZone, Timelike};
 use filesearch_core::filetime::{filetime_to_unix_ms, unix_ms_to_filetime};
 use filesearch_core::proto::{QueryResp, SortMode, VolumeStatusSummary};
 use filesearch_core::query::{DateOrder, LocalClock, UtcClock};
@@ -26,7 +26,7 @@ use filesearch_core::snapshot::{
 use filesearch_core::source::{
     BootstrapStream, EntryId, SyncCursor, VolumeDelta, VolumeKey, VolumeStatus,
 };
-use filesearch_core::types::SortSpec;
+use filesearch_core::types::{Frn, NIL, SortSpec};
 use filesearch_core::{EntryRecord, IndexStore, QueryExecError, QuerySpec, VolumeIndex};
 use parking_lot::{Condvar, Mutex, RwLock};
 use rustc_hash::FxHashSet;
@@ -44,9 +44,40 @@ const MAX_LOCAL_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
 const COORDINATOR_IDLE_POLL: Duration = Duration::from_millis(100);
 /// 后台自动刷新脏快照的静默间隔。
 const BACKGROUND_FLUSH_IDLE: Duration = Duration::from_secs(30);
+/// 对账清理与大批量监听增量应用时的单次写锁分块上限，避免长时间阻塞并发检索读锁。
+const WRITE_BATCH_CHUNK: usize = 4096;
+/// 协调线程空闲期检查名池/目录大小紧缩的周期。
+const PERIODIC_COMPACT_INTERVAL: Duration = Duration::from_secs(60);
+/// 夏令时前跳间隙探测的最大向前步进分钟数（3 小时）。
+const DST_GAP_MAX_MINUTES: i64 = 180;
 
 /// 基于 `chrono::Local` 的平台无关本地时钟，使 `dm:today` 等日期查询遵循系统本地时区。
 struct SystemLocalClock;
+
+/// 将本地壁钟 FILETIME 转换为 UTC FILETIME；若落入夏令时春跳空洞（`LocalResult::None`），
+/// 按 1 分钟步长向前探测至多 3 小时以定位跳变后首个有效本地边界时刻。
+///
+/// 入参：`tz` 为目标时区实现，`local` 为本地 wall-clock 对应的 FILETIME（100 ns 刻）。
+/// 返回：对应的 UTC FILETIME；仅在极端越界或持续 3 小时仍无有效映射时返回 `None`。
+fn resolve_local_to_utc<Tz: TimeZone>(tz: &Tz, local: i64) -> Option<i64> {
+    let ms = filetime_to_unix_ms(local);
+    let naive = DateTime::from_timestamp_millis(ms)?.naive_utc();
+    if let Some(dt_local) = tz.from_local_datetime(&naive).earliest() {
+        let sub_ms_ticks = local.rem_euclid(10_000);
+        return Some(unix_ms_to_filetime(dt_local.timestamp_millis()).saturating_add(sub_ms_ticks));
+    }
+    // 夏令时前跳空洞：归整到整分钟后以 1 分钟步进向前搜索（最多 3 小时）找到跳变边界瞬间。
+    let base_minute = naive
+        - chrono::Duration::seconds(i64::from(naive.second()))
+        - chrono::Duration::nanoseconds(i64::from(naive.nanosecond()));
+    for step_mins in 1..=DST_GAP_MAX_MINUTES {
+        let probe = base_minute + chrono::Duration::minutes(step_mins);
+        if let Some(dt_local) = tz.from_local_datetime(&probe).earliest() {
+            return Some(unix_ms_to_filetime(dt_local.timestamp_millis()));
+        }
+    }
+    None
+}
 
 impl LocalClock for SystemLocalClock {
     fn now(&self) -> i64 {
@@ -61,11 +92,7 @@ impl LocalClock for SystemLocalClock {
     }
 
     fn to_utc(&self, local: i64) -> Option<i64> {
-        let ms = filetime_to_unix_ms(local);
-        let naive = DateTime::from_timestamp_millis(ms)?.naive_utc();
-        let dt_local = Local.from_local_datetime(&naive).earliest()?;
-        let sub_ms_ticks = local.rem_euclid(10_000);
-        Some(unix_ms_to_filetime(dt_local.timestamp_millis()).saturating_add(sub_ms_ticks))
+        resolve_local_to_utc(&Local, local)
     }
 
     fn week_start(&self) -> u8 {
@@ -310,18 +337,34 @@ fn try_load_all_snapshots(
     Some(loaded)
 }
 
+/// 判断自上次成功刷盘后是否存在未落盘的索引变更。
+#[inline]
+fn is_snapshot_dirty(mutation_gen: &AtomicU64, flushed_gen: &AtomicU64) -> bool {
+    flushed_gen.load(Ordering::Acquire) < mutation_gen.load(Ordering::Acquire)
+}
+
+/// 推进索引单调变更代数（在持有 `store.write()` 期间调用，保证读锁快照捕获严格序）。
+#[inline]
+fn bump_mutation_gen(mutation_gen: &AtomicU64) {
+    mutation_gen.fetch_add(1, Ordering::Release);
+}
+
 /// 基于 `jwalk` 全量/对账遍历与 `notify` 实时监听的无特权本地目录索引引擎。
 pub struct LocalIndexEngine {
     /// 多卷共享索引容器（查询持短读锁，增量/批写入持短写锁）。
     store: Arc<RwLock<IndexStore>>,
     /// 各有效根目录对应的快照落盘路径与卷键清单（用于 `flush_snapshot`）。
     volume_snapshots: Vec<(VolumeKey, PathBuf)>,
+    /// 串行化磁盘快照写入的互斥锁（`flush_snapshot` 与后台 `flush_idle_snapshots` 共享）。
+    snapshot_write_lock: Arc<Mutex<()>>,
     /// 协调器协作停止标记。
     stop: Arc<AtomicBool>,
     /// 是否处于初始建库或恢复重扫中（结果可能不完整）。
     incomplete: Arc<AtomicBool>,
-    /// 自上次成功落盘以来索引是否发生变更。
-    dirty: Arc<AtomicBool>,
+    /// 单调递增的索引变更代数（每次索引变更均递增）。
+    mutation_gen: Arc<AtomicU64>,
+    /// 已成功原子落盘的最大变更代数（`flushed_gen < mutation_gen` 表示存在脏变）。
+    flushed_gen: Arc<AtomicU64>,
     /// 初次扫描就绪通知原语（仅供 [`Self::wait_ready`] 阻塞等待）。
     ready_state: Arc<(Mutex<bool>, Condvar)>,
     /// 指示本次启动是否命中并加载了磁盘快照。
@@ -396,10 +439,12 @@ impl LocalIndexEngine {
         }
 
         let store = Arc::new(RwLock::new(store));
+        let snapshot_write_lock = Arc::new(Mutex::new(()));
         let stop = Arc::new(AtomicBool::new(false));
         let initially_empty = active_volumes.is_empty();
         let incomplete = Arc::new(AtomicBool::new(!initially_empty));
-        let dirty = Arc::new(AtomicBool::new(false));
+        let mutation_gen = Arc::new(AtomicU64::new(0));
+        let flushed_gen = Arc::new(AtomicU64::new(0));
         let ready_state = Arc::new((Mutex::new(initially_empty), Condvar::new()));
         let (cmd_tx, cmd_rx) = mpsc::channel();
 
@@ -422,9 +467,11 @@ impl LocalIndexEngine {
 
         let shared = CoordinatorShared {
             store: Arc::clone(&store),
+            snapshot_write_lock: Arc::clone(&snapshot_write_lock),
             stop: Arc::clone(&stop),
             incomplete: Arc::clone(&incomplete),
-            dirty: Arc::clone(&dirty),
+            mutation_gen: Arc::clone(&mutation_gen),
+            flushed_gen: Arc::clone(&flushed_gen),
             ready_state: Arc::clone(&ready_state),
         };
         let worker_handle = thread::Builder::new()
@@ -445,9 +492,11 @@ impl LocalIndexEngine {
         Self {
             store,
             volume_snapshots,
+            snapshot_write_lock,
             stop,
             incomplete,
-            dirty,
+            mutation_gen,
+            flushed_gen,
             ready_state,
             loaded_from_snapshot,
             cmd_tx,
@@ -569,74 +618,119 @@ impl LocalIndexEngine {
             .volume_snapshots
             .iter()
             .any(|(_, p)| !p.as_os_str().is_empty() && !p.is_file());
-        if !self.dirty.load(Ordering::Acquire) && !any_missing {
+        if !is_snapshot_dirty(&self.mutation_gen, &self.flushed_gen) && !any_missing {
             return true;
-        }
-
-        let captured: Vec<(PathBuf, EncodedSnapshot)> = {
-            let store = self.store.read();
-            self.volume_snapshots
-                .iter()
-                .filter_map(|(key, path)| {
-                    if path.as_os_str().is_empty() {
-                        return None;
-                    }
-                    let vol = store.get(key)?;
-                    if !matches!(vol.status(), VolumeStatus::InSync) {
-                        return None;
-                    }
-                    let cursor = vol.cursor()?;
-                    let encoded = encode_snapshot(&cursor, vol).ok()?;
-                    Some((path.clone(), encoded))
-                })
-                .collect()
-        };
-
-        if captured.is_empty() {
-            return false;
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
+        let store = Arc::clone(&self.store);
+        let volume_snapshots = self.volume_snapshots.clone();
+        let write_lock = Arc::clone(&self.snapshot_write_lock);
+        let mutation_gen = Arc::clone(&self.mutation_gen);
+        let flushed_gen = Arc::clone(&self.flushed_gen);
         let (done_tx, done_rx) = mpsc::channel();
         let Ok(handle) = thread::Builder::new()
             .name("filesearch-local-snap".to_string())
             .spawn(move || {
-                let mut all_ok = true;
-                for (path, encoded) in &captured {
-                    if worker_cancel.load(Ordering::Acquire) {
-                        all_ok = false;
-                        break;
-                    }
-                    match write_encoded_atomic(
-                        path,
-                        encoded,
-                        FAST_COMPRESSION_LEVEL,
-                        Some(&worker_cancel),
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            all_ok = false;
-                            break;
-                        }
-                        Err(err) => {
-                            warn!(path = %path.display(), error = %err, "failed to flush local snapshot");
-                            all_ok = false;
-                        }
-                    }
-                }
-                let _ = done_tx.send(all_ok);
+                let saved = write_snapshots_serialized(
+                    &store,
+                    &volume_snapshots,
+                    &write_lock,
+                    &mutation_gen,
+                    &flushed_gen,
+                    &worker_cancel,
+                    true,
+                );
+                let _ = done_tx.send(saved);
             })
         else {
             return false;
         };
 
-        let saved = await_flush_worker(done_rx, &cancel, handle, timeout);
-        if saved {
-            self.dirty.store(false, Ordering::Release);
-        }
-        saved
+        await_flush_worker(done_rx, &cancel, handle, timeout)
     }
+}
+
+/// 在串行写锁 [`snapshot_write_lock`] 保护下捕获并原子写入全部就绪卷的磁盘快照。
+///
+/// 入参：
+/// - `store`：共享多卷索引容器（仅在内存编码阶段持短读锁，压缩写盘全程不持索引锁）；
+/// - `volume_snapshots`：`(VolumeKey, PathBuf)` 目标快照路径表；
+/// - `snapshot_write_lock`：串行化刷盘的共享互斥锁；
+/// - `mutation_gen` / `flushed_gen`：单调变更代数与已落盘代数（避免写盘期间并发变更导致脏标记丢失）；
+/// - `cancel`：取消令牌；
+/// - `allow_missing_rewrite`：当目标快照文件缺失时即使 `flushed_gen >= mutation_gen` 也强制补写。
+///
+/// 返回：`true` 表示本次已成功落盘（或无须写盘且文件齐备），`false` 表示无可写卷、被取消或写盘出错。
+fn write_snapshots_serialized(
+    store: &RwLock<IndexStore>,
+    volume_snapshots: &[(VolumeKey, PathBuf)],
+    snapshot_write_lock: &Mutex<()>,
+    mutation_gen: &AtomicU64,
+    flushed_gen: &AtomicU64,
+    cancel: &AtomicBool,
+    allow_missing_rewrite: bool,
+) -> bool {
+    let _write_guard = snapshot_write_lock.lock();
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    let any_missing = allow_missing_rewrite
+        && volume_snapshots
+            .iter()
+            .any(|(_, p)| !p.as_os_str().is_empty() && !p.is_file());
+    if !is_snapshot_dirty(mutation_gen, flushed_gen) && !any_missing {
+        return true;
+    }
+
+    let (captured_gen, captured): (u64, Vec<(PathBuf, EncodedSnapshot)>) = {
+        let guard = store.read();
+        let current_gen = mutation_gen.load(Ordering::Acquire);
+        let snaps = volume_snapshots
+            .iter()
+            .filter_map(|(key, path)| {
+                if path.as_os_str().is_empty() {
+                    return None;
+                }
+                let vol = guard.get(key)?;
+                if !matches!(vol.status(), VolumeStatus::InSync) {
+                    return None;
+                }
+                let cursor = vol.cursor()?;
+                let encoded = encode_snapshot(&cursor, vol).ok()?;
+                Some((path.clone(), encoded))
+            })
+            .collect();
+        (current_gen, snaps)
+    };
+
+    if captured.is_empty() {
+        return false;
+    }
+
+    let mut all_ok = true;
+    for (path, encoded) in &captured {
+        if cancel.load(Ordering::Acquire) {
+            all_ok = false;
+            break;
+        }
+        match write_encoded_atomic(path, encoded, FAST_COMPRESSION_LEVEL, Some(cancel)) {
+            Ok(true) => {}
+            Ok(false) => {
+                all_ok = false;
+                break;
+            }
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed to flush local snapshot");
+                all_ok = false;
+            }
+        }
+    }
+    if all_ok {
+        flushed_gen.fetch_max(captured_gen, Ordering::Release);
+    }
+    all_ok
 }
 
 /// 等待快照刷盘工作线程在 `timeout` 内汇报完成状态；若超时则立即置位取消并分离线程句柄，
@@ -679,12 +773,16 @@ impl Drop for LocalIndexEngine {
 struct CoordinatorShared {
     /// 多卷共享索引容器。
     store: Arc<RwLock<IndexStore>>,
+    /// 串行化快照写盘的共享互斥锁。
+    snapshot_write_lock: Arc<Mutex<()>>,
     /// 协作停止标记。
     stop: Arc<AtomicBool>,
     /// 初始构建/重扫未完成标记。
     incomplete: Arc<AtomicBool>,
-    /// 索引脏变标记。
-    dirty: Arc<AtomicBool>,
+    /// 单调递增的索引变更代数。
+    mutation_gen: Arc<AtomicU64>,
+    /// 已成功落盘的最大变更代数。
+    flushed_gen: Arc<AtomicU64>,
     /// 初次扫描就绪通知原语。
     ready_state: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -704,15 +802,31 @@ fn coordinator_loop(
 ) {
     let CoordinatorShared {
         store,
+        snapshot_write_lock,
         stop,
         incomplete,
-        dirty,
+        mutation_gen,
+        flushed_gen,
         ready_state,
     } = shared;
     if loaded_from_snapshot {
-        reconcile_volumes(&volumes, &excludes, roots_hash, &store, &stop, &dirty);
+        reconcile_volumes(
+            &volumes,
+            &excludes,
+            roots_hash,
+            &store,
+            &stop,
+            &mutation_gen,
+        );
     } else {
-        bootstrap_volumes(&volumes, &excludes, roots_hash, &store, &stop, &dirty);
+        bootstrap_volumes(
+            &volumes,
+            &excludes,
+            roots_hash,
+            &store,
+            &stop,
+            &mutation_gen,
+        );
     }
 
     if !stop.load(Ordering::Acquire) {
@@ -733,7 +847,14 @@ fn coordinator_loop(
         while !stop.load(Ordering::Acquire) {
             match cmd_rx.recv_timeout(COORDINATOR_IDLE_POLL) {
                 Ok(CoordinatorCmd::Rescan) => {
-                    reconcile_volumes(&volumes, &excludes, roots_hash, &store, &stop, &dirty);
+                    reconcile_volumes(
+                        &volumes,
+                        &excludes,
+                        roots_hash,
+                        &store,
+                        &stop,
+                        &mutation_gen,
+                    );
                     incomplete.store(false, Ordering::Release);
                 }
                 Ok(CoordinatorCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
@@ -755,6 +876,7 @@ fn coordinator_loop(
     let mut translator = EventTranslator::new(watched_roots, excludes.clone(), Arc::clone(&stop));
     let mut routed_deltas = Vec::new();
     let mut last_dirty_at: Option<Instant> = None;
+    let mut last_compact_check = Instant::now();
 
     while !stop.load(Ordering::Acquire) {
         // 先检查并响应控制指令。
@@ -768,10 +890,20 @@ fn coordinator_loop(
         }
 
         if need_rescan {
+            // 清除重扫前遗留的未配对重命名源，防止对账完成后误删仍存在的文件。
+            translator.clear_pending_rename();
             while raw_rx.try_recv().is_ok() {}
-            reconcile_volumes(&volumes, &excludes, roots_hash, &store, &stop, &dirty);
+            reconcile_volumes(
+                &volumes,
+                &excludes,
+                roots_hash,
+                &store,
+                &stop,
+                &mutation_gen,
+            );
             incomplete.store(false, Ordering::Release);
             last_dirty_at = Some(Instant::now());
+            last_compact_check = Instant::now();
             continue;
         }
 
@@ -787,30 +919,62 @@ fn coordinator_loop(
 
         if !routed_deltas.is_empty() {
             let mut sync_lost = false;
-            {
+            // 分块持短写锁应用增量事件，防止大目录创建/移动一次性长时间阻塞查询读锁。
+            let mut pending = std::mem::take(&mut routed_deltas).into_iter().peekable();
+            while pending.peek().is_some() {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
                 let mut guard = store.write();
-                for item in routed_deltas.drain(..) {
+                for item in pending.by_ref().take(WRITE_BATCH_CHUNK) {
                     if matches!(item.delta, VolumeDelta::SyncLost { .. }) {
                         sync_lost = true;
                     }
                     guard.apply_delta(&item.volume_key, item.delta);
                 }
+                bump_mutation_gen(&mutation_gen);
             }
-            dirty.store(true, Ordering::Release);
             last_dirty_at = Some(Instant::now());
 
             if sync_lost {
                 incomplete.store(true, Ordering::Release);
+                translator.clear_pending_rename();
                 while raw_rx.try_recv().is_ok() {}
-                reconcile_volumes(&volumes, &excludes, roots_hash, &store, &stop, &dirty);
+                reconcile_volumes(
+                    &volumes,
+                    &excludes,
+                    roots_hash,
+                    &store,
+                    &stop,
+                    &mutation_gen,
+                );
                 incomplete.store(false, Ordering::Release);
                 last_dirty_at = Some(Instant::now());
+                last_compact_check = Instant::now();
             }
-        } else if dirty.load(Ordering::Acquire)
-            && last_dirty_at.is_some_and(|t| t.elapsed() >= BACKGROUND_FLUSH_IDLE)
-        {
-            flush_idle_snapshots(&volumes, &store, &stop, &dirty);
-            last_dirty_at = None;
+        } else {
+            if last_compact_check.elapsed() >= PERIODIC_COMPACT_INTERVAL {
+                for vol in &volumes {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    maybe_compact_volume(&store, &vol.spec.volume_key);
+                }
+                last_compact_check = Instant::now();
+            }
+            if is_snapshot_dirty(&mutation_gen, &flushed_gen)
+                && last_dirty_at.is_some_and(|t| t.elapsed() >= BACKGROUND_FLUSH_IDLE)
+            {
+                flush_idle_snapshots(
+                    &volumes,
+                    &store,
+                    &snapshot_write_lock,
+                    &stop,
+                    &mutation_gen,
+                    &flushed_gen,
+                );
+                last_dirty_at = None;
+            }
         }
     }
 }
@@ -822,7 +986,7 @@ fn bootstrap_volumes(
     roots_hash: [u8; 32],
     store: &RwLock<IndexStore>,
     stop: &Arc<AtomicBool>,
-    dirty: &AtomicBool,
+    mutation_gen: &AtomicU64,
 ) {
     for vol in volumes {
         if stop.load(Ordering::Acquire) {
@@ -835,7 +999,8 @@ fn bootstrap_volumes(
             Arc::clone(&vol.id_map),
             Arc::clone(stop),
         ) else {
-            if let Some(idx) = store.write().get_mut(&vol.spec.volume_key) {
+            let mut guard = store.write();
+            if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
                 idx.set_status(VolumeStatus::InSync);
             }
             continue;
@@ -845,8 +1010,10 @@ fn bootstrap_volumes(
             if stop.load(Ordering::Acquire) {
                 return;
             }
-            if let Some(idx) = store.write().get_mut(&vol.spec.volume_key) {
+            let mut guard = store.write();
+            if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
                 idx.apply_bootstrap_batch(&batch.records);
+                bump_mutation_gen(mutation_gen);
             }
         }
 
@@ -857,10 +1024,13 @@ fn bootstrap_volumes(
         let (_, cursor) = Box::new(stream)
             .into_cursor()
             .unwrap_or_else(|_| (ROOT_ENTRY_ID, current_local_cursor(roots_hash)));
-        if let Some(idx) = store.write().get_mut(&vol.spec.volume_key) {
-            idx.finish_bootstrap(Some(cursor));
+        {
+            let mut guard = store.write();
+            if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
+                idx.finish_bootstrap(Some(cursor));
+                bump_mutation_gen(mutation_gen);
+            }
         }
-        dirty.store(true, Ordering::Release);
         info!(
             root = %vol.spec.root_path.display(),
             "local fallback volume bootstrap finished"
@@ -868,14 +1038,14 @@ fn bootstrap_volumes(
     }
 }
 
-/// 快照恢复对账或手动/断链重扫：复用既有 `IdMap` 遍历磁盘，只应用差异条目并剔除已删除条目。
+/// 快照恢复对账或手动/断链重扫：流式分批复用既有 `IdMap` 遍历磁盘，以短写锁增量应用差异与去重删除，并在需要时锁外规划紧缩。
 fn reconcile_volumes(
     volumes: &[ActiveVolume],
     excludes: &ExcludeMatcher,
     roots_hash: [u8; 32],
     store: &RwLock<IndexStore>,
     stop: &Arc<AtomicBool>,
-    dirty: &AtomicBool,
+    mutation_gen: &AtomicU64,
 ) {
     for vol in volumes {
         if stop.load(Ordering::Acquire) {
@@ -888,15 +1058,27 @@ fn reconcile_volumes(
                 *id_map = IdMap::new(ROOT_ENTRY_ID);
                 ids
             };
-            let mut guard = store.write();
-            if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
-                for eid in removed_ids {
-                    idx.apply_delta(VolumeDelta::Remove { entry_id: eid });
+            for chunk in removed_ids.chunks(WRITE_BATCH_CHUNK) {
+                if stop.load(Ordering::Acquire) {
+                    return;
                 }
-                idx.set_cursor(Some(current_local_cursor(roots_hash)));
-                idx.set_status(VolumeStatus::InSync);
+                let mut guard = store.write();
+                if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
+                    for &eid in chunk {
+                        idx.apply_delta(VolumeDelta::Remove { entry_id: eid });
+                    }
+                    bump_mutation_gen(mutation_gen);
+                }
             }
-            dirty.store(true, Ordering::Release);
+            {
+                let mut guard = store.write();
+                if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
+                    idx.set_cursor(Some(current_local_cursor(roots_hash)));
+                    idx.set_status(VolumeStatus::InSync);
+                    bump_mutation_gen(mutation_gen);
+                }
+            }
+            maybe_compact_volume(store, &vol.spec.volume_key);
             continue;
         }
 
@@ -911,64 +1093,120 @@ fn reconcile_volumes(
             continue;
         };
 
-        let mut disk_records: Vec<EntryRecord> = Vec::new();
+        // 逐批流式比对并按短写锁增量提交，避免整卷缓冲到巨型 Vec 或长时间独占写锁。
+        let mut any_changed = false;
         while let Ok(Some(batch)) = stream.next_batch() {
             if stop.load(Ordering::Acquire) {
                 return;
             }
-            disk_records.extend(batch.records);
+            let mut batch_changed = false;
+            {
+                let mut guard = store.write();
+                if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
+                    for rec in &batch.records {
+                        if rec.entry_id == ROOT_ENTRY_ID {
+                            continue;
+                        }
+                        if record_differs_from_index(idx, rec) {
+                            idx.apply_delta(VolumeDelta::Upsert(rec.clone()));
+                            batch_changed = true;
+                        }
+                    }
+                    if batch_changed {
+                        bump_mutation_gen(mutation_gen);
+                    }
+                }
+            }
+            any_changed |= batch_changed;
         }
         if stop.load(Ordering::Acquire) {
             return;
         }
         let seen_ids = stream.into_seen_ids();
 
-        // 计算磁盘已消失的旧条目（先移除 IdMap 节点以防父级删除造成孤儿）。
+        // 计算磁盘已消失的旧条目（先移除 IdMap 节点并利用 FxHashSet 去重，同时保留后序删除顺序）。
         let mut stale_ids: Vec<EntryId> = prev_ids.difference(&seen_ids).copied().collect();
+        let mut removed_seen: FxHashSet<EntryId> = FxHashSet::default();
         let mut removed_for_index: Vec<EntryId> = Vec::new();
         if !stale_ids.is_empty() {
             let mut id_map = vol.id_map.lock();
             for eid in stale_ids.drain(..) {
                 let subtree = id_map.remove_subtree(eid);
                 if subtree.is_empty() {
-                    // 可能作为某被删父目录的子项已在前序 `remove_subtree` 中移除，仍通知索引保险清理。
-                    removed_for_index.push(eid);
+                    if removed_seen.insert(eid) {
+                        removed_for_index.push(eid);
+                    }
                 } else {
-                    removed_for_index.extend(subtree);
+                    for sub_id in subtree {
+                        if removed_seen.insert(sub_id) {
+                            removed_for_index.push(sub_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !removed_for_index.is_empty() {
+            any_changed = true;
+            for chunk in removed_for_index.chunks(WRITE_BATCH_CHUNK) {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut guard = store.write();
+                if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
+                    for &eid in chunk {
+                        idx.apply_delta(VolumeDelta::Remove { entry_id: eid });
+                    }
+                    bump_mutation_gen(mutation_gen);
                 }
             }
         }
 
         let cursor = current_local_cursor(roots_hash);
-        let mut changed = !removed_for_index.is_empty();
         {
             let mut guard = store.write();
             if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
-                for eid in removed_for_index {
-                    idx.apply_delta(VolumeDelta::Remove { entry_id: eid });
-                }
-                for rec in &disk_records {
-                    if rec.entry_id == ROOT_ENTRY_ID {
-                        continue;
-                    }
-                    if record_differs_from_index(idx, rec) {
-                        idx.apply_delta(VolumeDelta::Upsert(rec.clone()));
-                        changed = true;
-                    }
-                }
                 idx.set_cursor(Some(cursor));
                 idx.set_status(VolumeStatus::InSync);
+                if any_changed {
+                    bump_mutation_gen(mutation_gen);
+                }
             }
         }
-        if changed {
-            dirty.store(true, Ordering::Release);
-        }
+        maybe_compact_volume(store, &vol.spec.volume_key);
     }
+}
+
+/// 当指定卷触发名池碎片率或目录大小重算阈值时，在读锁下规划紧缩并在短写锁内原子交换旧缓冲区。
+///
+/// 入参：`store` 为共享多卷索引容器，`volume_key` 为目标卷标识。
+fn maybe_compact_volume(store: &RwLock<IndexStore>, volume_key: &VolumeKey) {
+    let plan = {
+        let guard = store.read();
+        let Some(idx) = guard.get(volume_key) else {
+            return;
+        };
+        if !idx.should_compact() {
+            return;
+        }
+        idx.plan_compaction()
+    };
+    let Some(plan) = plan else {
+        return;
+    };
+    let old_buffers = {
+        let mut guard = store.write();
+        guard
+            .get_mut(volume_key)
+            .map(|idx| idx.apply_compaction(plan))
+    };
+    // 显式在写锁释放后归还旧缓冲区内存。
+    drop(old_buffers);
 }
 
 /// 比较扫描记录与索引现存槽位是否不一致，避免冷启对账对未变更条目做无意义重写。
 fn record_differs_from_index(index: &VolumeIndex, rec: &EntryRecord) -> bool {
-    let Some(entry_idx) = index.head_of(filesearch_core::types::Frn(rec.entry_id.0)) else {
+    let Some(entry_idx) = index.head_of(Frn(rec.entry_id.0)) else {
         return true;
     };
     let view = index.entry(entry_idx);
@@ -984,7 +1222,7 @@ fn record_differs_from_index(index: &VolumeIndex, rec: &EntryRecord) -> bool {
     let parent_idx = view.parent();
     let expected_parent_frn = if parent_idx == index.root() {
         index.root_entry_id().0
-    } else if parent_idx == filesearch_core::types::NIL {
+    } else if parent_idx == NIL {
         0
     } else {
         index.entry(parent_idx).frn().0
@@ -992,51 +1230,28 @@ fn record_differs_from_index(index: &VolumeIndex, rec: &EntryRecord) -> bool {
     expected_parent_frn != rec.parent_id.0
 }
 
-/// 空闲期间在后台线程执行一次快速原子快照刷新。
+/// 空闲期间在后台线程执行一次串行化的快速原子快照刷新。
 fn flush_idle_snapshots(
     volumes: &[ActiveVolume],
     store: &RwLock<IndexStore>,
+    snapshot_write_lock: &Mutex<()>,
     stop: &AtomicBool,
-    dirty: &AtomicBool,
+    mutation_gen: &AtomicU64,
+    flushed_gen: &AtomicU64,
 ) {
-    let captured: Vec<(PathBuf, EncodedSnapshot)> = {
-        let guard = store.read();
-        volumes
-            .iter()
-            .filter_map(|v| {
-                if v.snapshot_path.as_os_str().is_empty() {
-                    return None;
-                }
-                let idx = guard.get(&v.spec.volume_key)?;
-                if !matches!(idx.status(), VolumeStatus::InSync) {
-                    return None;
-                }
-                let cursor = idx.cursor()?;
-                let encoded = encode_snapshot(&cursor, idx).ok()?;
-                Some((v.snapshot_path.clone(), encoded))
-            })
-            .collect()
-    };
-
-    if captured.is_empty() {
-        return;
-    }
-
-    let mut all_ok = true;
-    for (path, encoded) in &captured {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        match write_encoded_atomic(path, encoded, FAST_COMPRESSION_LEVEL, Some(stop)) {
-            Ok(true) => {}
-            Ok(false) | Err(_) => {
-                all_ok = false;
-            }
-        }
-    }
-    if all_ok {
-        dirty.store(false, Ordering::Release);
-    }
+    let volume_snapshots: Vec<(VolumeKey, PathBuf)> = volumes
+        .iter()
+        .map(|v| (v.spec.volume_key, v.snapshot_path.clone()))
+        .collect();
+    let _ = write_snapshots_serialized(
+        store,
+        &volume_snapshots,
+        snapshot_write_lock,
+        mutation_gen,
+        flushed_gen,
+        stop,
+        false,
+    );
 }
 
 /// 构造当前 Unix 秒级时间戳对应的 [`SyncCursor::LocalWatch`]。
@@ -1404,5 +1619,199 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "timed-out flush must detach instead of blocking on join (elapsed={elapsed:?})"
         );
+    }
+
+    #[test]
+    fn resolve_local_to_utc_steps_forward_across_dst_spring_forward_gap() {
+        use chrono::{FixedOffset, LocalResult, NaiveDate, NaiveDateTime};
+
+        /// 仅限测试使用的模拟夏令时时区：2026-03-08 02:00:00 本地时间前跳至 03:00:00（UTC-5 -> UTC-4）。
+        #[derive(Clone, Copy, Debug)]
+        struct SpringForwardTestTz;
+
+        impl TimeZone for SpringForwardTestTz {
+            type Offset = FixedOffset;
+
+            fn from_offset(_offset: &Self::Offset) -> Self {
+                Self
+            }
+
+            fn offset_from_local_date(
+                &self,
+                local: &NaiveDate,
+            ) -> chrono::MappedLocalTime<Self::Offset> {
+                let transition_date = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+                let off = if *local < transition_date {
+                    FixedOffset::west_opt(5 * 3600).unwrap()
+                } else {
+                    FixedOffset::west_opt(4 * 3600).unwrap()
+                };
+                LocalResult::Single(off)
+            }
+
+            fn offset_from_local_datetime(
+                &self,
+                local: &NaiveDateTime,
+            ) -> chrono::MappedLocalTime<Self::Offset> {
+                let gap_start = NaiveDate::from_ymd_opt(2026, 3, 8)
+                    .unwrap()
+                    .and_hms_opt(2, 0, 0)
+                    .unwrap();
+                let gap_end = NaiveDate::from_ymd_opt(2026, 3, 8)
+                    .unwrap()
+                    .and_hms_opt(3, 0, 0)
+                    .unwrap();
+                if *local < gap_start {
+                    LocalResult::Single(FixedOffset::west_opt(5 * 3600).unwrap())
+                } else if *local < gap_end {
+                    LocalResult::None
+                } else {
+                    LocalResult::Single(FixedOffset::west_opt(4 * 3600).unwrap())
+                }
+            }
+
+            fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
+                let transition_date = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+                if *utc < transition_date {
+                    FixedOffset::west_opt(5 * 3600).unwrap()
+                } else {
+                    FixedOffset::west_opt(4 * 3600).unwrap()
+                }
+            }
+
+            fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+                let transition_utc = NaiveDate::from_ymd_opt(2026, 3, 8)
+                    .unwrap()
+                    .and_hms_opt(7, 0, 0)
+                    .unwrap();
+                if *utc < transition_utc {
+                    FixedOffset::west_opt(5 * 3600).unwrap()
+                } else {
+                    FixedOffset::west_opt(4 * 3600).unwrap()
+                }
+            }
+        }
+
+        let to_local_ft = |y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32| -> i64 {
+            let dt = NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, mi, s)
+                .unwrap()
+                .and_utc();
+            unix_ms_to_filetime(dt.timestamp_millis())
+        };
+
+        // 跳变边界 UTC 时刻：2026-03-08 07:00:00 UTC（对应本地 03:00:00 UTC-4）。
+        let expected_boundary_utc = to_local_ft(2026, 3, 8, 7, 0, 0);
+
+        // 空洞内任意时刻（起始、中段含秒、末尾）均应定位到跳变边界而非返回 None。
+        for (h, mi, s) in [(2, 0, 0), (2, 30, 15), (2, 59, 59)] {
+            let resolved =
+                resolve_local_to_utc(&SpringForwardTestTz, to_local_ft(2026, 3, 8, h, mi, s))
+                    .expect("DST spring-forward gap must resolve instead of returning None");
+            assert_eq!(resolved, expected_boundary_utc, "gap {h:02}:{mi:02}:{s:02}");
+        }
+
+        // 空洞前后的正常时刻保持精确偏移与子毫秒精度。
+        let before = to_local_ft(2026, 3, 8, 1, 59, 59) + 1234;
+        assert_eq!(
+            resolve_local_to_utc(&SpringForwardTestTz, before),
+            Some(to_local_ft(2026, 3, 8, 6, 59, 59) + 1234)
+        );
+        let after = to_local_ft(2026, 3, 8, 3, 0, 1) + 5678;
+        assert_eq!(
+            resolve_local_to_utc(&SpringForwardTestTz, after),
+            Some(to_local_ft(2026, 3, 8, 7, 0, 1) + 5678)
+        );
+    }
+
+    #[test]
+    fn snapshot_generation_preserves_dirty_state_across_concurrent_mutations_and_serializes_writes()
+    {
+        use filesearch_core::CompactName;
+
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().join("data");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), b"hello").unwrap();
+
+        let snap_path = temp.path().join("gen.zlfs.zst");
+        let key = VolumeKey::from_bytes([7u8; 16]);
+        let mut vol = VolumeIndex::with_root(ROOT_ENTRY_ID);
+        vol.set_mount_prefix(format!("{}\\", root.display()));
+        vol.apply_bootstrap(
+            &[
+                EntryRecord {
+                    entry_id: ROOT_ENTRY_ID,
+                    parent_id: EntryId(0),
+                    name: CompactName::from_utf8(""),
+                    is_dir: true,
+                    size: None,
+                    modified_ft: None,
+                    attributes: None,
+                },
+                EntryRecord {
+                    entry_id: EntryId(2),
+                    parent_id: ROOT_ENTRY_ID,
+                    name: CompactName::from_utf8("a.txt"),
+                    is_dir: false,
+                    size: Some(5),
+                    modified_ft: None,
+                    attributes: None,
+                },
+            ],
+            Some(current_local_cursor([9u8; 32])),
+        );
+        let mut store_inner = IndexStore::new();
+        store_inner.insert_volume(key, vol);
+        let store = Arc::new(RwLock::new(store_inner));
+        let write_lock = Arc::new(Mutex::new(()));
+        let mutation_gen = Arc::new(AtomicU64::new(5));
+        let flushed_gen = Arc::new(AtomicU64::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let targets = vec![(key, snap_path.clone())];
+
+        // 模拟高代数变更并发推进：先刷到 gen=5，再推进到 gen=6，验证仍判定为脏。
+        assert!(write_snapshots_serialized(
+            &store,
+            &targets,
+            &write_lock,
+            &mutation_gen,
+            &flushed_gen,
+            &cancel,
+            true,
+        ));
+        assert_eq!(flushed_gen.load(Ordering::Acquire), 5);
+        assert!(!is_snapshot_dirty(&mutation_gen, &flushed_gen));
+
+        // 并发刷盘不会因同路径临时文件竞态失败。
+        bump_mutation_gen(&mutation_gen);
+        assert!(is_snapshot_dirty(&mutation_gen, &flushed_gen));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let store = Arc::clone(&store);
+            let targets = targets.clone();
+            let write_lock = Arc::clone(&write_lock);
+            let mutation_gen = Arc::clone(&mutation_gen);
+            let flushed_gen = Arc::clone(&flushed_gen);
+            let cancel = Arc::clone(&cancel);
+            handles.push(thread::spawn(move || {
+                write_snapshots_serialized(
+                    &store,
+                    &targets,
+                    &write_lock,
+                    &mutation_gen,
+                    &flushed_gen,
+                    &cancel,
+                    true,
+                )
+            }));
+        }
+        for h in handles {
+            assert!(h.join().unwrap());
+        }
+        assert_eq!(flushed_gen.load(Ordering::Acquire), 6);
+        assert!(snap_path.is_file());
     }
 }

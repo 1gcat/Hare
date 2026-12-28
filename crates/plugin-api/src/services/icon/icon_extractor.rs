@@ -4,6 +4,14 @@ use crate::host::error::HostApiError;
 use crate::services::icon::icon_cache::IconCacheService;
 use crate::services::icon_request::IconRequest;
 use async_trait::async_trait;
+use dashmap::DashMap;
+use std::sync::LazyLock;
+
+/// 默认图标路径到已编码 WebP 字节的进程级缓存。
+///
+/// 职责：按默认图标文件路径缓存读取与 WebP 编码结果，避免重复磁盘 I/O 及在 Tokio worker 上同步编码；
+/// 使用范围：仅限 `IconExtractor::load_default_icon`。
+static DEFAULT_ICON_CACHE: LazyLock<DashMap<String, Vec<u8>>> = LazyLock::new(DashMap::new);
 
 /// 图标提取器 trait，定义平台原语与跨平台业务默认实现。
 /// 平台实现者只需实现 6 个原语方法，业务逻辑由默认实现提供。
@@ -57,33 +65,24 @@ pub trait IconExtractor: Send + Sync {
         }
     }
 
-    /// 提取图标并应用后处理：非位图先光栅化 → 裁剪白边 → 等比缩放到 128×128 上限 → WebP 无损编码（VP8L）。
+    /// 提取图标并应用后处理：在单次阻塞任务中完成光栅化/解码 → 裁剪白边 → 等比缩放到 128×128 上限 → WebP 无损编码（VP8L）。
     /// 参数：request - 图标请求。
-    /// 返回：处理后的 WebP 格式图标字节数据（失败回退位图原始字节，消费方按字节头嗅探），提取失败返回 HostApiError。
+    /// 返回：处理后的 WebP 格式图标字节数据；提取或后处理失败返回 HostApiError。
     async fn extract_and_process(&self, request: &IconRequest) -> Result<Vec<u8>, HostApiError> {
         const MAX_ICON_SIZE: u32 = 128;
-        let data = self.extract(request).await?;
-        // 0. 非位图输入（插件图标常以 SVG 矢量提供）先光栅化为 PNG
-        //    后续裁剪/缩放/编码都是位图链路，矢量字节会在每一步失败并原样透出，
-        //    最终按位图 MIME 编码的 data URL 消费方无法解码（图标显示为破图）。
-        let data = if is_raster_icon(&data) {
-            data
-        } else {
-            ImageUtils::convert_image_to_png(data.clone())
-                .await
-                .unwrap_or(data)
-        };
-        // 1. 裁剪透明/白边（失败回退原数据）
-        let trimmed = ImageUtils::trim_transparent_white_border(data.clone()).unwrap_or(data);
-        // 2. 超过 128×128 时等比缩放到 128（失败回退裁剪产物）
-        let resized = ImageUtils::resize_image(trimmed.clone(), MAX_ICON_SIZE, MAX_ICON_SIZE)
+        let raw = self.extract(request).await?;
+        if raw.is_empty() {
+            return Ok(raw);
+        }
+        ImageUtils::process_icon_to_webp(raw, MAX_ICON_SIZE)
             .await
-            .unwrap_or(trimmed);
-        // 3. WebP 无损编码（失败回退原始字节，MIME 侧按字节头嗅探兜底）
-        Ok(ImageUtils::to_webp(resized.clone()).unwrap_or(resized))
+            .map_err(|e| HostApiError::IconExtractionFailed {
+                request: request.get_hash_string(),
+                reason: e.to_string(),
+            })
     }
 
-    /// 加载默认图标。
+    /// 加载默认图标（结果按路径缓存在进程级 `DEFAULT_ICON_CACHE`，WebP 编码卸载到阻塞线程池）。
     /// 默认实现：URL 类型加载默认网址图标，其他类型加载默认应用图标。
     /// 参数：request - 图标请求（用于判断类型）。
     /// 返回：默认图标的 WebP 字节数据，读取失败返回空 Vec。
@@ -92,12 +91,26 @@ pub trait IconExtractor: Send + Sync {
             IconRequest::Url(_) => self.default_web_icon_path(),
             _ => self.default_app_icon_path(),
         };
-        let png = tokio::fs::read(default_path).await.unwrap_or_default();
-        if png.is_empty() {
-            return png;
+        if default_path.is_empty() {
+            return Vec::new();
         }
-        // 与提取路径一致编码为 WebP，统一返回字节格式
-        ImageUtils::to_webp(png.clone()).unwrap_or(png)
+        if let Some(cached) = DEFAULT_ICON_CACHE.get(default_path) {
+            return cached.value().clone();
+        }
+        let raw = tokio::fs::read(default_path).await.unwrap_or_default();
+        if raw.is_empty() {
+            return raw;
+        }
+        // 在阻塞线程池完成 WebP 编码（失败回退原始字节）并写入缓存，避免阻塞 Tokio worker。
+        let encoded = tokio::task::spawn_blocking(move || {
+            ImageUtils::to_webp_from_slice(&raw).unwrap_or(raw)
+        })
+        .await
+        .unwrap_or_default();
+        if !encoded.is_empty() {
+            DEFAULT_ICON_CACHE.insert(default_path.to_string(), encoded.clone());
+        }
+        encoded
     }
 
     /// 完整的图标获取流程，包含缓存策略。
@@ -337,5 +350,64 @@ mod tests {
             image::guess_format(&data).is_ok(),
             "返回内容必须是可识别位图，而不是缓存中的 SVG 文本"
         );
+    }
+
+    /// 验证 `load_default_icon` 将默认图标异步编码为 WebP 并缓存复用（删除源文件后仍命中缓存）。
+    #[tokio::test]
+    async fn load_default_icon_encodes_webp_and_caches_by_path() {
+        struct PathExtractor(String);
+
+        #[async_trait]
+        impl IconExtractor for PathExtractor {
+            async fn extract_from_path(&self, _path: &str) -> Result<Vec<u8>, HostApiError> {
+                Err(HostApiError::IconExtractionFailed {
+                    request: "path".into(),
+                    reason: "stub".into(),
+                })
+            }
+            async fn extract_from_url(&self, _url: &str) -> Result<Vec<u8>, HostApiError> {
+                Err(HostApiError::IconExtractionFailed {
+                    request: "url".into(),
+                    reason: "stub".into(),
+                })
+            }
+            async fn extract_from_extension(&self, _ext: &str) -> Result<Vec<u8>, HostApiError> {
+                Err(HostApiError::IconExtractionFailed {
+                    request: "ext".into(),
+                    reason: "stub".into(),
+                })
+            }
+            fn default_app_icon_path(&self) -> &str {
+                &self.0
+            }
+            fn default_web_icon_path(&self) -> &str {
+                &self.0
+            }
+            fn is_network_available(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let icon_path = dir.path().join("default_app.png");
+        let rgba = image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 20, 30, 255]));
+        let png_bytes = ImageUtils::rgba_image_to_png(&rgba).unwrap();
+        std::fs::write(&icon_path, png_bytes).unwrap();
+
+        let extractor = PathExtractor(icon_path.to_string_lossy().into_owned());
+        let first = extractor
+            .load_default_icon(&IconRequest::Path("x".into()))
+            .await;
+        assert_eq!(
+            image::guess_format(&first).expect("应为合法 WebP"),
+            image::ImageFormat::WebP
+        );
+
+        // 删除源文件后二次调用必须命中进程级缓存而非再次读盘
+        std::fs::remove_file(&icon_path).unwrap();
+        let second = extractor
+            .load_default_icon(&IconRequest::Path("y".into()))
+            .await;
+        assert_eq!(first, second);
     }
 }

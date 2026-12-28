@@ -3,8 +3,11 @@ use freedesktop_desktop_entry::{DesktopEntry, Iter as DesktopIter, default_paths
 use hare_plugin_api::host::HostApiError;
 use hare_plugin_api::services::app::AppLauncher;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use tokio::process::Command as TokioCommand;
 use tracing::{info, warn};
+
+use crate::utils::{has_executable_in_path, reap_tokio_child};
 
 /// 通过 gtk-launch / gio / 解析 `.desktop` 的 `Exec=` 启动应用。
 pub struct LinuxAppLauncher;
@@ -21,61 +24,83 @@ impl LinuxAppLauncher {
     }
 }
 
-#[async_trait]
-impl AppLauncher for LinuxAppLauncher {
-    async fn launch_app(&self, app_id: &str, args: Option<&[String]>) -> Result<u32, HostApiError> {
-        let desktop_path = find_desktop_file(app_id);
-        let desktop_id = normalize_desktop_id(app_id, desktop_path.as_deref());
+/// 在阻塞线程中扫描 XDG `.desktop` 目录、查 `$PATH` 并构造待拉起的启动命令。
+/// 参数：`app_id` - desktop id 或可执行路径；`args` - 可选命令行参数。
+/// 返回：构造好的标准库 `Command`，无法解析对应应用时返回 `HostApiError::AppLaunchFailed`。
+fn resolve_launch_command(app_id: &str, args: Option<&[String]>) -> Result<Command, HostApiError> {
+    let desktop_path = find_desktop_file(app_id);
+    let desktop_id = normalize_desktop_id(app_id, desktop_path.as_deref());
 
-        let mut cmd = if let Some(path) = desktop_path.as_deref() {
-            if which("gtk-launch") {
-                let mut c = Command::new("gtk-launch");
-                c.arg(&desktop_id);
-                if let Some(args) = args {
-                    c.args(args);
-                }
-                c
-            } else if which("gio") {
-                // gio launch 要求传入 .desktop 文件的完整路径，传裸 desktop id 会直接退出失败。
-                let mut c = Command::new("gio");
-                c.arg("launch").arg(path);
-                if let Some(args) = args {
-                    c.args(args);
-                }
-                c
-            } else {
-                build_command_from_desktop_file(path, args).map_err(|reason| {
-                    HostApiError::AppLaunchFailed {
-                        app_id: app_id.to_string(),
-                        reason,
-                    }
-                })?
-            }
-        } else if Path::new(app_id).is_file() {
-            let mut c = Command::new(app_id);
-            if let Some(args) = args {
-                c.args(args);
-            }
-            c
-        } else if which("gtk-launch") {
+    if let Some(path) = desktop_path.as_deref() {
+        if has_executable_in_path("gtk-launch") {
             let mut c = Command::new("gtk-launch");
             c.arg(&desktop_id);
             if let Some(args) = args {
                 c.args(args);
             }
-            c
+            Ok(c)
+        } else if has_executable_in_path("gio") {
+            // gio launch 要求传入 .desktop 文件的完整路径，传裸 desktop id 会直接退出失败。
+            let mut c = Command::new("gio");
+            c.arg("launch").arg(path);
+            if let Some(args) = args {
+                c.args(args);
+            }
+            Ok(c)
         } else {
-            return Err(HostApiError::AppLaunchFailed {
-                app_id: app_id.to_string(),
-                reason: "未找到对应的 .desktop 文件或可执行路径，且系统缺少 gtk-launch".into(),
-            });
-        };
+            build_command_from_desktop_file(path, args).map_err(|reason| {
+                HostApiError::AppLaunchFailed {
+                    app_id: app_id.to_string(),
+                    reason,
+                }
+            })
+        }
+    } else if Path::new(app_id).is_file() {
+        let mut c = Command::new(app_id);
+        if let Some(args) = args {
+            c.args(args);
+        }
+        Ok(c)
+    } else if has_executable_in_path("gtk-launch") {
+        let mut c = Command::new("gtk-launch");
+        c.arg(&desktop_id);
+        if let Some(args) = args {
+            c.args(args);
+        }
+        Ok(c)
+    } else {
+        Err(HostApiError::AppLaunchFailed {
+            app_id: app_id.to_string(),
+            reason: "未找到对应的 .desktop 文件或可执行路径，且系统缺少 gtk-launch".into(),
+        })
+    }
+}
+
+#[async_trait]
+impl AppLauncher for LinuxAppLauncher {
+    async fn launch_app(&self, app_id: &str, args: Option<&[String]>) -> Result<u32, HostApiError> {
+        let app_id_owned = app_id.to_string();
+        let args_owned = args.map(|a| a.to_vec());
+        let std_cmd = tokio::task::spawn_blocking(move || {
+            resolve_launch_command(&app_id_owned, args_owned.as_deref())
+        })
+        .await
+        .map_err(|e| HostApiError::AppLaunchFailed {
+            app_id: app_id.to_string(),
+            reason: format!("解析应用启动命令后台任务异常退出: {e}"),
+        })??;
+
+        let mut cmd = TokioCommand::from(std_cmd);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
 
         let child = cmd.spawn().map_err(|e| HostApiError::AppLaunchFailed {
             app_id: app_id.to_string(),
             reason: e.to_string(),
         })?;
-        let pid = child.id();
+        let pid = child.id().unwrap_or(0);
+        reap_tokio_child(child);
         info!("已启动应用 {app_id} (pid={pid})");
         Ok(pid)
     }
@@ -174,15 +199,6 @@ fn build_command_from_desktop_file(
         }
     }
     Ok(cmd)
-}
-
-fn which(name: &str) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {name} >/dev/null 2>&1"))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

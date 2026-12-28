@@ -55,8 +55,12 @@ const REASON_MASK: u32 = USN_REASON_FILE_CREATE
 
 /// 单次 USN 日志读取缓冲区尺寸（512 KiB）。
 const READ_BUFFER_BYTES: usize = 512 * 1024;
-/// 日志已追平时的空闲轮询间隔（50 ms）。
-const IDLE_POLL: Duration = Duration::from_millis(50);
+/// 日志已追平时的空闲轮询退避起点（活动期保持 50 ms 低延迟）。
+const IDLE_POLL_MIN: Duration = Duration::from_millis(50);
+/// 连续空读后的空闲轮询退避上限（500 ms），减少静默卷周期性无效 syscall 唤醒 CPU。
+const IDLE_POLL_MAX: Duration = Duration::from_millis(500);
+/// 空闲退避睡眠的分片检查步长（50 ms），保证停机或外部重扫请求的唤醒延迟不超过 50 ms。
+const IDLE_SLEEP_SLICE: Duration = Duration::from_millis(50);
 /// 连续读取日志失败超过该阈值后，将卷状态降级为 `Rescanning`（诚实标记索引滞后）。
 const DEGRADE_AFTER: Duration = Duration::from_secs(5);
 /// 连续读取日志失败超过该阈值后，停止重试旧游标并触发一次有界全量重扫。
@@ -179,7 +183,7 @@ pub(crate) struct TailHandle {
 impl TailHandle {
     /// 置位停止标志并阻塞 join 线程（仅用于已退出或确认会迅速响应的线程）。
     pub(crate) fn shutdown(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -187,7 +191,7 @@ impl TailHandle {
 
     /// 非阻塞地通知追平线程准备退出。
     pub(crate) fn signal_stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
     }
 
     /// 检查追平线程是否已结束运行。
@@ -254,9 +258,10 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
     let mut buf = vec![0u8; READ_BUFFER_BYTES];
     let mut failing_since: Option<Instant> = None;
     let mut backoff = RETRY_BACKOFF_MIN;
+    let mut idle_poll = IDLE_POLL_MIN;
     let mut degraded = false;
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         pulse.beat();
 
         if state.rescan_requested.swap(false, Ordering::AcqRel) {
@@ -266,6 +271,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                     journal_id = c.journal_id;
                     failing_since = None;
                     backoff = RETRY_BACKOFF_MIN;
+                    idle_poll = IDLE_POLL_MIN;
                     degraded = false;
                 }
                 None => return,
@@ -301,6 +307,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                             Some(c) => {
                                 start_usn = c.next_usn;
                                 journal_id = c.journal_id;
+                                idle_poll = IDLE_POLL_MIN;
                                 continue;
                             }
                             None => return,
@@ -310,11 +317,13 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
 
                 if walk.records.is_empty() {
                     start_usn = walk.next_usn;
-                    std::thread::sleep(IDLE_POLL);
+                    sleep_idle_interruptible(stop, &state.rescan_requested, idle_poll);
+                    idle_poll = next_idle_poll(idle_poll);
                     continue;
                 }
 
-                apply_journal_records(
+                idle_poll = IDLE_POLL_MIN;
+                if !apply_journal_records(
                     state,
                     handle,
                     &walk.records,
@@ -322,7 +331,9 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                     walk.next_usn,
                     stop,
                     pulse,
-                );
+                ) {
+                    return;
+                }
                 start_usn = walk.next_usn;
                 rescans = 0;
             }
@@ -341,6 +352,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                         journal_id = c.journal_id;
                         failing_since = None;
                         backoff = RETRY_BACKOFF_MIN;
+                        idle_poll = IDLE_POLL_MIN;
                         degraded = false;
                     }
                     None => return,
@@ -369,6 +381,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                         journal_id = c.journal_id;
                         failing_since = None;
                         backoff = RETRY_BACKOFF_MIN;
+                        idle_poll = IDLE_POLL_MIN;
                         degraded = false;
                     }
                     None => return,
@@ -391,6 +404,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                             journal_id = c.journal_id;
                             failing_since = None;
                             backoff = RETRY_BACKOFF_MIN;
+                            idle_poll = IDLE_POLL_MIN;
                             degraded = false;
                         }
                         None => return,
@@ -409,10 +423,36 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                 } else {
                     tracing::warn!(volume = %state.mount_prefix(), error = %e, "journal read failed; retrying");
                 }
+                idle_poll = IDLE_POLL_MIN;
                 sleep_unless_stopped(stop, backoff);
                 backoff = (backoff * 2).min(RETRY_BACKOFF_MAX);
             }
         }
+    }
+}
+
+/// 计算连续空读后下一次空闲轮询退避时长（按 2 倍步进并钳位至 `[IDLE_POLL_MIN, IDLE_POLL_MAX]`）。
+///
+/// 参数：`current` 为刚完成的本次空闲等待时长。
+/// 返回：下一次连续空读应使用的等待时长（50 ms → 100 ms → 200 ms → 400 ms → 500 ms）。
+fn next_idle_poll(current: Duration) -> Duration {
+    current
+        .saturating_mul(2)
+        .clamp(IDLE_POLL_MIN, IDLE_POLL_MAX)
+}
+
+/// 分片休眠 `total` 时长（每片上限 [`IDLE_SLEEP_SLICE`] = 50 ms），
+/// 期间若检测到 `stop` 或外部 `rescan_requested` 置位则立即返回。
+///
+/// 参数：`stop` 为线程停机标志；`rescan_requested` 为外部重扫请求标志；`total` 为本轮退避目标时长。
+fn sleep_idle_interruptible(stop: &AtomicBool, rescan_requested: &AtomicBool, total: Duration) {
+    let deadline = Instant::now() + total;
+    while !stop.load(Ordering::Acquire) && !rescan_requested.load(Ordering::Acquire) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(IDLE_SLEEP_SLICE));
     }
 }
 
@@ -472,19 +512,24 @@ fn reserve_room(state: &VolumeState, room: Room) {
     drop(old);
 }
 
+/// 为发生硬链接变更的 FRN 在锁外查询全集路径并写回内存索引对账。
+///
+/// 参数：`state` 为卷运行态；`handle` 为卷句柄；`frns` 为待对账 FRN 列表；
+/// `stop` 为协作停机标志；`pulse` 为线程存活脉冲。
+/// 返回：完整完成且未收到停机信号返回 `true`；被 `stop` 中断返回 `false`。
 fn reconcile_links(
     state: &VolumeState,
     handle: &VolumeHandle,
     frns: &[Frn],
     stop: &AtomicBool,
     pulse: &TailPulse,
-) {
+) -> bool {
     if frns.is_empty() {
-        return;
+        return !stop.load(Ordering::Acquire);
     }
     let mut dropped = 0u64;
     let walks = walk_each_once(frns, |frn| {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return ControlFlow::Break(());
         }
         pulse.beat();
@@ -499,29 +544,29 @@ fn reconcile_links(
         })
     });
     let ControlFlow::Continue(walks) = walks else {
-        return;
+        return false;
     };
     let walked = in_batch_order(frns, &walks);
-    if walked.is_empty() && dropped == 0 {
-        return;
+    if !walked.is_empty() || dropped > 0 {
+        reserve_room(
+            state,
+            Room::for_links(
+                walked
+                    .iter()
+                    .flat_map(|(_, links)| links.iter())
+                    .map(|wide| 3 * wide.len()),
+            ),
+        );
+        let mut index = state.write_index();
+        dropped += apply_link_walks(&mut index, &walked);
+        if !walked.is_empty() {
+            index.note_changed();
+        }
+        if dropped > 0 {
+            index.note_link_reconciles_dropped(dropped);
+        }
     }
-    reserve_room(
-        state,
-        Room::for_links(
-            walked
-                .iter()
-                .flat_map(|(_, links)| links.iter())
-                .map(|wide| 3 * wide.len()),
-        ),
-    );
-    let mut index = state.write_index();
-    dropped += apply_link_walks(&mut index, &walked);
-    if !walked.is_empty() {
-        index.note_changed();
-    }
-    if dropped > 0 {
-        index.note_link_reconciles_dropped(dropped);
-    }
+    !stop.load(Ordering::Acquire)
 }
 
 type LinkPaths = Vec<Vec<u16>>;
@@ -581,19 +626,26 @@ fn split_parent(path: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
+/// 为本批次变更的文件在锁外批量刷新大小与时间戳元数据。
+///
+/// 参数：`state` 为卷运行态；`handle` 为卷句柄；`frns` 为去重后的待刷新 FRN 列表；
+/// `stop` 为协作停机标志；`pulse` 为线程存活脉冲。
+/// 返回：完整完成且未收到停机信号返回 `true`；被 `stop` 中断返回 `false`。
 fn enrich_stats(
     state: &VolumeState,
     handle: &VolumeHandle,
     frns: &[u64],
     stop: &AtomicBool,
     pulse: &TailPulse,
-) {
+) -> bool {
     if frns.is_empty() {
-        return;
+        return !stop.load(Ordering::Acquire);
     }
     let mut stats: Vec<(Frn, StatInfo)> = Vec::with_capacity(frns.len());
+    let mut interrupted = false;
     for &frn in frns {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
+            interrupted = true;
             break;
         }
         pulse.beat();
@@ -614,35 +666,28 @@ fn enrich_stats(
             }
         }
     }
-    if stats.is_empty() {
-        return;
+    if !stats.is_empty() {
+        let mut index = state.write_index();
+        for (frn, stat) in stats {
+            index.set_stat_info(frn, &stat);
+        }
+        index.note_changed();
     }
-    let mut index = state.write_index();
-    for (frn, stat) in stats {
-        index.set_stat_info(frn, &stat);
-    }
-    index.note_changed();
+    !interrupted && !stop.load(Ordering::Acquire)
 }
 
-/// 将一批 USN 日志记录提交到卷内存索引并推进游标与脏增量计数，返回待锁外处理的副作用结果。
+/// 将一批 USN 日志记录提交到卷内存索引（不推进游标），返回待锁外处理的元数据与硬链接副作用清单。
+///
+/// 游标推进严格延迟到 [`enrich_stats`] 与 [`reconcile_links`] 全部无中断完成后执行，
+/// 确保停机打断补全流程时冷启仍会幂等重放本批次。
 fn commit_journal_batch(
     state: &VolumeState,
     records: &[filesearch_core::usn::ParsedUsnRecord],
-    journal_id: u64,
-    next_usn: i64,
 ) -> filesearch_core::index::ApplyOutcome {
-    let batch_len = records.len() as u64;
     reserve_room(state, Room::for_records(records));
     let outcome = {
         let mut index = state.write_index();
-        let outcome = index.apply_batch(records);
-        index.set_cursor(Some(SyncCursor::NtfsUsn {
-            volume_serial: volume_serial_of(state.volume_key),
-            journal_id,
-            next_usn,
-        }));
-        state.record_dirty_deltas(batch_len);
-        outcome
+        index.apply_batch(records)
     };
     for anomaly in &outcome.anomalies {
         tracing::debug!(volume = %state.mount_prefix(), ?anomaly, "index anomaly");
@@ -650,17 +695,39 @@ fn commit_journal_batch(
     outcome
 }
 
-/// 将一批 USN 日志记录应用到卷内存索引、推进游标与脏计数，并在锁外补全文件 stat 与硬链接全集。
-fn apply_journal_records(
+/// 在本批次锁外元数据补全与硬链接对账完整结束后，推进卷内存索引的 USN 游标并累计脏增量计数。
+///
+/// 参数：`state` 为卷运行态；`journal_id` 为日志 ID；`next_usn` 为批次结束后的下一 USN 游标；`batch_len` 为本批记录数。
+fn advance_journal_cursor(state: &VolumeState, journal_id: u64, next_usn: i64, batch_len: u64) {
+    let mut index = state.write_index();
+    index.set_cursor(Some(SyncCursor::NtfsUsn {
+        volume_serial: volume_serial_of(state.volume_key),
+        journal_id,
+        next_usn,
+    }));
+    state.record_dirty_deltas(batch_len);
+}
+
+/// 执行「微批入库 → 锁外补全元数据 → 锁外硬链接对账 → 推进游标」的完整批次事务（可注入锁外回调以供测试）。
+///
+/// 若 `stop` 在元数据补全或硬链接对账期间置位，本函数保持旧游标不变并返回 `false`，
+/// 保证下次冷启或重放时能够幂等重跑本批次。
+///
+/// 返回：完整完成并推进游标返回 `true`；被 `stop` 中断返回 `false`。
+fn apply_journal_records_with<E, L>(
     state: &VolumeState,
-    handle: &VolumeHandle,
     records: &[filesearch_core::usn::ParsedUsnRecord],
     journal_id: u64,
     next_usn: i64,
     stop: &AtomicBool,
-    pulse: &TailPulse,
-) {
-    let outcome = commit_journal_batch(state, records, journal_id, next_usn);
+    enrich: E,
+    reconcile: L,
+) -> bool
+where
+    E: FnOnce(&[u64]) -> bool,
+    L: FnOnce(&[Frn]) -> bool,
+{
+    let outcome = commit_journal_batch(state, records);
 
     let mut dirty: Vec<u64> = outcome
         .needs_stat
@@ -670,14 +737,49 @@ fn apply_journal_records(
         .collect();
     dirty.sort_unstable();
     dirty.dedup();
-    enrich_stats(state, handle, &dirty, stop, pulse);
-    reconcile_links(state, handle, &outcome.needs_link_reconcile, stop, pulse);
+
+    if !enrich(&dirty) {
+        return false;
+    }
+    if !reconcile(&outcome.needs_link_reconcile) {
+        return false;
+    }
+    if stop.load(Ordering::Acquire) {
+        return false;
+    }
+
+    advance_journal_cursor(state, journal_id, next_usn, records.len() as u64);
+
     if outcome.wants_merge {
         merge_names(state);
     }
     if outcome.wants_compact {
         compact_index(state);
     }
+    true
+}
+
+/// 将一批 USN 日志记录应用到卷内存索引，在锁外完整补全文件 stat 与硬链接全集后再推进游标与脏计数。
+///
+/// 返回：完整完成并推进游标返回 `true`；若在补全或对账期间被 `stop` 中断则返回 `false`（保留旧游标）。
+fn apply_journal_records(
+    state: &VolumeState,
+    handle: &VolumeHandle,
+    records: &[filesearch_core::usn::ParsedUsnRecord],
+    journal_id: u64,
+    next_usn: i64,
+    stop: &AtomicBool,
+    pulse: &TailPulse,
+) -> bool {
+    apply_journal_records_with(
+        state,
+        records,
+        journal_id,
+        next_usn,
+        stop,
+        |dirty| enrich_stats(state, handle, dirty, stop, pulse),
+        |links| reconcile_links(state, handle, links, stop, pulse),
+    )
 }
 
 /// 基于已加载的磁盘快照游标执行 USN 离线增量追平；追平失败或日志回卷时删除快照并回退全量重扫。
@@ -727,8 +829,9 @@ fn recover_from_snapshot(
         },
         |records, next_usn| {
             pulse.beat();
-            apply_journal_records(state, handle, records, journal_id, next_usn, stop, pulse);
-            caught_up_deltas = caught_up_deltas.saturating_add(records.len() as u64);
+            if apply_journal_records(state, handle, records, journal_id, next_usn, stop, pulse) {
+                caught_up_deltas = caught_up_deltas.saturating_add(records.len() as u64);
+            }
             Ok(())
         },
     );
@@ -934,7 +1037,7 @@ fn wait_for_journal(
             pulse.beat();
             let step = left.min(RETRY_BACKOFF_MAX);
             sleep_unless_stopped(stop, step);
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire) {
                 return None;
             }
             left -= step;
@@ -980,12 +1083,12 @@ fn install(
 
 fn sleep_unless_stopped(stop: &AtomicBool, total: Duration) {
     let deadline = Instant::now() + total;
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return;
         }
-        std::thread::sleep(left.min(Duration::from_millis(50)));
+        std::thread::sleep(left.min(IDLE_SLEEP_SLICE));
     }
 }
 
@@ -1161,23 +1264,104 @@ mod tests {
     }
 
     #[test]
-    fn commit_journal_batch_advances_cursor_and_tracks_dirty_deltas() {
+    fn cursor_advances_only_after_enrich_and_reconcile_finish_without_stop() {
         let state = VolumeState::found(
             r"\\?\Volume{0000000c-0000-0000-0000-000000000000}\".into(),
             vec![r"C:\".into()],
         );
+        let initial_cursor = SyncCursor::NtfsUsn {
+            volume_serial: volume_serial_of(state.volume_key),
+            journal_id: 99,
+            next_usn: 4096,
+        };
+        state.index.write().set_cursor(Some(initial_cursor));
+
         let rec = ParsedUsnRecord {
             major_version: 2,
             frn: Frn(50),
             parent_frn: NTFS_ROOT_FRN,
             usn: 8000,
             timestamp_ft: 0,
-            reason: USN_REASON_FILE_CREATE | USN_REASON_CLOSE,
+            reason: USN_REASON_FILE_CREATE | USN_REASON_HARD_LINK_CHANGE | USN_REASON_CLOSE,
             attributes: 0x20,
             name: b"created.txt".to_vec(),
             name_lossy: false,
         };
-        let _outcome = commit_journal_batch(&state, &[rec], 99, 8192);
+
+        // 1. commit_journal_batch 自身不得提前推进游标。
+        let _outcome = commit_journal_batch(&state, std::slice::from_ref(&rec));
+        assert_eq!(state.index.read().cursor(), Some(initial_cursor));
+        assert_eq!(state.dirty_deltas.load(Ordering::Acquire), 0);
+
+        // 2. stop 在 enrich 阶段打断时，不得调用 reconcile 且保留旧游标。
+        let stop_enrich = AtomicBool::new(false);
+        let mut reconcile_called = false;
+        let ok1 = apply_journal_records_with(
+            &state,
+            std::slice::from_ref(&rec),
+            99,
+            8192,
+            &stop_enrich,
+            |_| {
+                assert_eq!(state.index.read().cursor(), Some(initial_cursor));
+                stop_enrich.store(true, Ordering::Release);
+                false
+            },
+            |_| {
+                reconcile_called = true;
+                true
+            },
+        );
+        assert!(!ok1);
+        assert!(!reconcile_called);
+        assert_eq!(state.index.read().cursor(), Some(initial_cursor));
+        assert_eq!(state.dirty_deltas.load(Ordering::Acquire), 0);
+
+        // 3. stop 在 reconcile 阶段打断时，保留旧游标。
+        let stop_reconcile = AtomicBool::new(false);
+        let ok2 = apply_journal_records_with(
+            &state,
+            std::slice::from_ref(&rec),
+            99,
+            8192,
+            &stop_reconcile,
+            |_| {
+                assert_eq!(state.index.read().cursor(), Some(initial_cursor));
+                true
+            },
+            |_| {
+                assert_eq!(state.index.read().cursor(), Some(initial_cursor));
+                stop_reconcile.store(true, Ordering::Release);
+                false
+            },
+        );
+        assert!(!ok2);
+        assert_eq!(state.index.read().cursor(), Some(initial_cursor));
+
+        // 4. enrich 与 reconcile 均无中断完成且 !stop 后，游标与脏增量才正式推进。
+        let stop_ok = AtomicBool::new(false);
+        let mut saw_old_during_enrich = false;
+        let mut saw_old_during_reconcile = false;
+        let ok3 = apply_journal_records_with(
+            &state,
+            std::slice::from_ref(&rec),
+            99,
+            8192,
+            &stop_ok,
+            |dirty| {
+                saw_old_during_enrich = state.index.read().cursor() == Some(initial_cursor);
+                assert!(dirty.contains(&50));
+                true
+            },
+            |links| {
+                saw_old_during_reconcile = state.index.read().cursor() == Some(initial_cursor);
+                assert!(links.contains(&Frn(50)));
+                true
+            },
+        );
+        assert!(ok3);
+        assert!(saw_old_during_enrich);
+        assert!(saw_old_during_reconcile);
         assert_eq!(state.dirty_deltas.load(Ordering::Acquire), 1);
         assert!(state.should_shutdown_save());
         assert_eq!(
@@ -1187,6 +1371,63 @@ mod tests {
                 journal_id: 99,
                 next_usn: 8192,
             })
+        );
+    }
+
+    #[test]
+    fn idle_poll_backs_off_boundedly_and_wakes_promptly_on_stop_or_rescan() {
+        assert_eq!(IDLE_POLL_MIN, Duration::from_millis(50));
+        assert_eq!(IDLE_POLL_MAX, Duration::from_millis(500));
+        let mut poll = IDLE_POLL_MIN;
+        let mut seq = vec![poll];
+        for _ in 0..5 {
+            poll = next_idle_poll(poll);
+            seq.push(poll);
+        }
+        assert_eq!(
+            seq,
+            vec![
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(200),
+                Duration::from_millis(400),
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+            ]
+        );
+
+        // 验证 500ms 退避睡眠可在 stop 置位后迅速返回（远小于 500ms）。
+        let stop = Arc::new(AtomicBool::new(false));
+        let rescan = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let t_stop = Instant::now();
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            stop_bg.store(true, Ordering::Release);
+        });
+        sleep_idle_interruptible(&stop, &rescan, IDLE_POLL_MAX);
+        waker.join().expect("join waker");
+        assert!(
+            t_stop.elapsed() < Duration::from_millis(250),
+            "sleep_idle_interruptible took {:?} after stop",
+            t_stop.elapsed()
+        );
+
+        // 验证 500ms 退避睡眠同样在 rescan_requested 置位后迅速返回。
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let rescan2 = Arc::new(AtomicBool::new(false));
+        let rescan_bg = Arc::clone(&rescan2);
+        let t_rescan = Instant::now();
+        let waker2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            rescan_bg.store(true, Ordering::Release);
+        });
+        sleep_idle_interruptible(&stop2, &rescan2, IDLE_POLL_MAX);
+        waker2.join().expect("join waker2");
+        assert!(
+            t_rescan.elapsed() < Duration::from_millis(250),
+            "sleep_idle_interruptible took {:?} after rescan_requested",
+            t_rescan.elapsed()
         );
     }
 }

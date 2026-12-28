@@ -1,6 +1,8 @@
 //! 搜索窗键盘事件路由、动作快捷键匹配与热键唤醒调度。
 
-use gpui_kit::{App, Context, Focusable as _, KeyDownEvent, Keystroke, Modifiers, Window};
+use gpui_kit::{
+    App, Context, Focusable as _, KeyDownEvent, Keystroke, Modifiers, ScrollStrategy, Window,
+};
 use hare_core::core::host::Host as _;
 use hare_plugin_api::{PanelInteraction, PanelKeyAction};
 
@@ -353,11 +355,11 @@ impl SearchView {
         if self.selected == 0 {
             self.reset_results_scroll();
         } else if self.selected + 1 == self.results.len() {
-            // 先覆盖并消费可能滞留的 active_item，再对齐容器底部保留底部内边距。
-            self.scroll.scroll_to_item(self.selected);
-            self.scroll.scroll_to_bottom();
+            self.scroll
+                .scroll_to_item(self.selected, ScrollStrategy::Bottom);
         } else {
-            self.scroll.scroll_to_item(self.selected);
+            self.scroll
+                .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         }
     }
 
@@ -445,7 +447,10 @@ impl SearchView {
         self.panel_debounce_task = None;
         self.panel_query_dirty = false;
         self.query_seq = self.query_seq.wrapping_add(1);
-        let seq = self.query_seq;
+        self.query_task = None;
+        self.icon_task = None;
+        self.wake_seq = self.wake_seq.wrapping_add(1);
+        let seq = self.wake_seq;
         self.status = None;
         let state = self.state.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -459,10 +464,10 @@ impl SearchView {
             .await
             .unwrap_or_else(Err);
             let _ = this.update_in(cx, |this, window, cx| {
-                if seq != this.query_seq {
+                if seq != this.wake_seq {
                     return;
                 }
-                this.query_task = None;
+                this.wake_task = None;
                 match outcome {
                     Ok(()) => {
                         if this
@@ -481,7 +486,7 @@ impl SearchView {
                 cx.notify();
             });
         });
-        self.query_task = Some(task);
+        self.wake_task = Some(task);
         cx.notify();
     }
 
@@ -1807,18 +1812,24 @@ mod tests {
 
             view.update(cx, |search, cx| {
                 assert!(
-                    search.scroll.max_offset().y > px(0.),
+                    search.scroll.0.borrow().base_handle.max_offset().y > px(0.),
                     "20 条候选结果必须产生可滚动溢出"
                 );
-                search.scroll.set_offset(point(px(0.), px(-240.)));
+                search
+                    .scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(point(px(0.), px(-240.)));
                 cx.notify();
             });
             window.render_frame(cx);
             view.read_with(cx, |search, _| {
+                let offset_y = search.scroll.0.borrow().base_handle.offset().y;
                 assert!(
-                    search.scroll.offset().y < px(-100.),
+                    offset_y < px(-100.),
                     "预期列表已向下滚动，实际 offset.y = {:?}",
-                    search.scroll.offset().y
+                    offset_y
                 );
             });
 
@@ -1831,7 +1842,7 @@ mod tests {
             view.read_with(cx, |search, _| {
                 assert_eq!(search.selected, 0);
                 assert_eq!(
-                    search.scroll.offset().y,
+                    search.scroll.0.borrow().base_handle.offset().y,
                     px(0.),
                     "切换为新溢出结果集后候选列表必须置顶"
                 );
@@ -1839,7 +1850,12 @@ mod tests {
 
             // 2. 向下滚动后 reset_local（卸载 results-scroll）再加载新溢出结果集：不得沿用旧偏移。
             view.update(cx, |search, cx| {
-                search.scroll.set_offset(point(px(0.), px(-240.)));
+                search
+                    .scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(point(px(0.), px(-240.)));
                 cx.notify();
             });
             window.render_frame(cx);
@@ -1860,7 +1876,7 @@ mod tests {
             window.render_frame(cx);
             view.read_with(cx, |search, _| {
                 assert_eq!(
-                    search.scroll.offset().y,
+                    search.scroll.0.borrow().base_handle.offset().y,
                     px(0.),
                     "reset_local 后重新加载溢出结果集必须置顶"
                 );
@@ -1873,9 +1889,9 @@ mod tests {
             });
             window.render_frame(cx);
             view.read_with(cx, |search, _| {
-                let max_y = search.scroll.max_offset().y;
+                let max_y = search.scroll.0.borrow().base_handle.max_offset().y;
                 assert_eq!(
-                    search.scroll.offset().y,
+                    search.scroll.0.borrow().base_handle.offset().y,
                     -max_y,
                     "选中末项应完整滚动到底部（含底部内边距）"
                 );
@@ -1887,7 +1903,7 @@ mod tests {
             window.render_frame(cx);
             view.read_with(cx, |search, _| {
                 assert_eq!(
-                    search.scroll.offset().y,
+                    search.scroll.0.borrow().base_handle.offset().y,
                     px(0.),
                     "循环回到首项后必须回到真顶 0px，不得残留 -6px 内边距偏差"
                 );
@@ -1895,7 +1911,7 @@ mod tests {
 
             // 4. 挂起一个大索引 scroll_to_item(15)，随后切换短列表再切换长列表：不得滞后跳转到第 15 项。
             view.update(cx, |search, cx| {
-                search.scroll.scroll_to_item(15);
+                search.scroll.scroll_to_item(15, ScrollStrategy::Nearest);
                 let seq = search.query_seq;
                 search.apply_query_result(
                     seq,
@@ -1917,7 +1933,7 @@ mod tests {
             window.render_frame(cx);
             view.read_with(cx, |search, _| {
                 assert_eq!(
-                    search.scroll.offset().y,
+                    search.scroll.0.borrow().base_handle.offset().y,
                     px(0.),
                     "旧列表的越界 active_item 不得滞留并污染新长列表"
                 );
@@ -2260,13 +2276,18 @@ mod tests {
                 ));
                 assert!(search.results[1].icon.is_none());
 
-                // 2. 过期 query_seq 的异步补图必须丢弃，不得写入当前列表。
-                search.apply_query_icon_update(11, 2, TINY_PNG_DATA_URL, cx);
+                // 2. 过期 query_seq 的异步补图批次必须丢弃，不得写入当前列表。
+                let decoded_png =
+                    crate::search::model::decode_icon(TINY_PNG_DATA_URL).expect("decode tiny png");
+                search.apply_query_icon_batch(11, vec![(2, decoded_png.clone())], cx);
                 assert!(search.results[1].icon.is_none());
 
-                // 3. 当前 query_seq 的补图可正常回填位图行，但依然不得覆盖语义矢量图标行。
-                search.apply_query_icon_update(12, 1, TINY_PNG_DATA_URL, cx);
-                search.apply_query_icon_update(12, 2, TINY_PNG_DATA_URL, cx);
+                // 3. 当前 query_seq 的补图批次可正常回填位图行，但依然不得覆盖语义矢量图标行。
+                search.apply_query_icon_batch(
+                    12,
+                    vec![(1, decoded_png.clone()), (2, decoded_png)],
+                    cx,
+                );
                 assert!(matches!(
                     search.results[0].icon,
                     Some(SearchItemIcon::FileSearch(FileSearchIcon::Status))
@@ -2294,6 +2315,195 @@ mod tests {
             });
         })
         .expect("verify icon update isolation");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn stale_query_generation_panel_switch_and_confirm_cancellation(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::core::session_state::{
+            PluginIdentity, PluginPanelContent, PluginView as SessionPluginView, SessionStateEvent,
+        };
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::PanelInteraction;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::storage::storage_service::StorageService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::host::GpuiHost;
+        use crate::search::model::{Mode, QueryOutcome};
+        use crate::search::view::SearchView;
+        use crate::theme::apply_global_theme;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-search-h19-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService) as Arc<dyn StorageService>)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build HostApi"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+
+        cx.executor().allow_parking();
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(640.), px(420.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| SearchView::new(state, host, None, window, cx)),
+            )
+        });
+        let (window, view) = open_task.await.expect("open search window");
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |search, cx| {
+                // 1. 挂起常规查询与热键唤醒占位任务，推送 SessionStateEvent::Plugin 切入面板。
+                search.submit_query("abc".into(), false, false, window, cx);
+                let before_seq = search.query_seq;
+                assert!(search.query_task.is_some());
+                search.wake_task = Some(cx.spawn(async move |_, _| {}));
+
+                search.apply_session_state_event(
+                    SessionStateEvent::Plugin {
+                        generation: 5,
+                        identity: PluginIdentity {
+                            plugin_id: "calculator".into(),
+                            view: SessionPluginView::Panel,
+                            input_match: None,
+                        },
+                        interaction: PanelInteraction::default(),
+                        panel_content: Some(Box::new(PluginPanelContent {
+                            panel_type: "calculator".into(),
+                            data: serde_json::json!({ "expression": "1+1", "result": "2" }),
+                            actions: Vec::new(),
+                        })),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(search.mode, Mode::PluginPanel);
+                assert_eq!(search.generation, 5);
+                assert!(
+                    search.query_seq > before_seq,
+                    "切入插件面板必须递增 query_seq"
+                );
+                assert!(search.query_task.is_none(), "切入面板必须中止常规查询任务");
+                assert!(
+                    search.wake_task.is_some(),
+                    "切入面板不得自取消独立的 wake_task"
+                );
+
+                // 2. 即使 seq 匹配当前 query_seq，代际落后（4 < 5）的查询结果也必须被丢弃，不得覆写面板。
+                let current_seq = search.query_seq;
+                search.apply_query_result(
+                    current_seq,
+                    Ok(QueryOutcome {
+                        generation: 4,
+                        candidate_generation: 0,
+                        mode: Mode::Search,
+                        results: Vec::new(),
+                        inline: None,
+                        panel: None,
+                        pending_icons: Vec::new(),
+                        owner_plugin_id: None,
+                        list_interaction: None,
+                        list_input_match: None,
+                        refresh_on_hotkey_change: false,
+                    }),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    search.mode,
+                    Mode::PluginPanel,
+                    "过期代际的查询结果不得覆写更新的插件会话"
+                );
+                assert!(search.panel.is_some());
+
+                // 3. reset_local 必须递增 confirm_seq 并中止在途 confirm_task 与 wake_task。
+                let prev_confirm_seq = search.confirm_seq;
+                search.confirm_in_flight = true;
+                search.confirm_task = Some(cx.spawn(async move |_, _| {}));
+                search.reset_local(window, cx);
+                assert!(search.confirm_seq > prev_confirm_seq);
+                assert!(search.confirm_task.is_none());
+                assert!(!search.confirm_in_flight);
+                assert!(search.wake_task.is_none());
+            });
+        })
+        .expect("verify H-19 session/confirm isolation");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

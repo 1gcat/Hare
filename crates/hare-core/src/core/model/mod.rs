@@ -41,12 +41,57 @@ use parking_lot::RwLock;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// 宿主对外调用远端模型服务时声明的应用级 HTTP `User-Agent`。
 pub(super) const MODEL_HTTP_USER_AGENT: &str = concat!("Hare/", env!("CARGO_PKG_VERSION"));
 /// OpenCode Console / Go 对话路由与提示词缓存亲和性请求头名。
 pub(super) const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+/// 模型 HTTP 客户端建立连接的超时上限（15 秒）。
+pub(super) const MODEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 模型流式响应单个数据块的空闲超时上限（90 秒）。
+pub(super) const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// 非流式模型与模型发现 HTTP 响应体的最大允许字节数（8 MiB）。
+pub(super) const MAX_MODEL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// 有界 HTTP 响应体读取错误（仅限 `core::model` 内部提供方与模型发现复用）。
+pub(super) enum BoundedBodyError {
+    /// 底层网络传输读取失败。
+    Transport(reqwest::Error),
+    /// 响应体体积超出允许的最大字节上限。
+    TooLarge {
+        /// 允许的最大字节数上限。
+        limit: usize,
+    },
+}
+
+/// 以分块方式有界读取 HTTP 响应体文本，防止超大响应导致内存耗尽。
+///
+/// 参数：`response` - HTTP 响应句柄；`max_bytes` - 允许的最大响应体字节数。
+/// 返回：成功返回 UTF-8 文本（非法字节以替换符兜底）；读取失败或超限返回 `BoundedBodyError`。
+pub(super) async fn read_bounded_response_text(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, BoundedBodyError> {
+    if let Some(content_len) = response.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err(BoundedBodyError::TooLarge { limit: max_bytes });
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(BoundedBodyError::Transport)?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BoundedBodyError::TooLarge { limit: max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
 
 /// 判断提供商配置是否指向 OpenCode 网关（命中内置 `opencode` 预设或 `base_url` 域名为 `opencode.ai` 及其子域）。
 ///

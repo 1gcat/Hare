@@ -7,6 +7,7 @@ use hare_plugin_api::config::{
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{info, warn};
 
 /// 安装监控设置的强类型配置结构。
@@ -55,6 +56,10 @@ pub struct InstallationMonitorConfigComponent {
     host_api: Arc<HostApi>,
     /// 当前配置状态
     settings: RwLock<InstallationMonitorSettings>,
+    /// 配置副作用单调递增序号：仅最新序号任务执行安装监控启停，跳过已过期任务。
+    apply_seq: Arc<AtomicU64>,
+    /// 串行化异步安装监控启停与路径更新的互斥锁，防止并发变更乱序覆盖。
+    apply_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl InstallationMonitorConfigComponent {
@@ -71,6 +76,8 @@ impl InstallationMonitorConfigComponent {
             ),
             host_api,
             settings: RwLock::new(InstallationMonitorSettings::default()),
+            apply_seq: Arc::new(AtomicU64::new(0)),
+            apply_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -197,9 +204,17 @@ impl Configurable for InstallationMonitorConfigComponent {
             .filter(|line| !line.is_empty())
             .collect();
 
+        let seq = self.apply_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let apply_seq = Arc::clone(&self.apply_seq);
+        let apply_lock = Arc::clone(&self.apply_lock);
         let host_api = self.host_api.clone();
 
         crate::runtime::spawn(async move {
+            let _guard = apply_lock.lock().await;
+            if apply_seq.load(Ordering::Acquire) != seq {
+                return;
+            }
+
             // 无条件下发路径与去抖配置：空路径让平台层回退默认开始菜单路径，
             // 清空配置也能恢复默认行为（此前仅在非空时更新，导致清空不生效）。
             host_api.update_installation_monitor_paths(paths.clone());
@@ -211,6 +226,9 @@ impl Configurable for InstallationMonitorConfigComponent {
                     && let Err(e) = host_api.stop_installation_monitor().await
                 {
                     warn!("停止安装监控失败: {}", e);
+                    return;
+                }
+                if apply_seq.load(Ordering::Acquire) != seq {
                     return;
                 }
                 match host_api.start_installation_monitor().await {

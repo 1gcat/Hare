@@ -7,12 +7,14 @@ use crate::core::config::models::{
 use crate::core::config::registry::ConfigurableRegistry;
 use crate::core::config::smart_trigger_settings::{SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
 use crate::core::config::store::ConfigStore;
+use crate::runtime;
 use dashmap::DashMap;
 use hare_plugin_api::config::{ComponentType, ConfigError, Configurable};
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{error, info, warn};
 
 /// 配置管理中枢的共享内部状态。
@@ -39,6 +41,12 @@ struct ConfigInner {
     /// 与异步 `spawn_blocking` 路径的快照读取、合并、原子写盘及 `loaded_config` 更新，
     /// 绝不跨 `.await` 持有；使用 `FairMutex` 避免跨磁盘 I/O 持锁时发生饥饿。
     persist_lock: parking_lot::FairMutex<()>,
+    /// 运行态快照采集与落盘串行锁：横跨 `registry.get_all()` 采集与 `store.save_runtime_state()`，
+    /// 防止并发刷新导致先采集的陈旧快照后落盘覆盖新快照。
+    runtime_state_lock: parking_lot::Mutex<()>,
+    /// 组件注册表结构变更单调代数：每次 `register` / `unregister` 递增，
+    /// 供 `AgentService` 设置说明书缓存做 O(1) 失效判定。
+    registry_generation: AtomicU64,
 }
 
 impl ConfigInner {
@@ -98,6 +106,121 @@ impl ConfigInner {
         }
         self.store.load()
     }
+
+    /// 在持久化事务锁内写入单个组件启用状态并原子落盘（失败时回滚内存映射），不广播事件。
+    /// 参数：`component_id` - 组件 ID；`enabled` - 目标启用状态。
+    /// 返回：成功返回组件类型，未注册或落盘失败返回 `ConfigError`。
+    fn set_enabled_inner(
+        &self,
+        component_id: &str,
+        enabled: bool,
+    ) -> Result<ComponentType, ConfigError> {
+        let _persist_guard = self.persist_lock.lock();
+        let component = self
+            .registry
+            .get(component_id)
+            .ok_or_else(|| ConfigError::NotFound(component_id.to_string()))?;
+
+        let old_enabled = self.is_enabled(component_id);
+        self.enabled_map
+            .write()
+            .insert(component_id.to_string(), enabled);
+
+        // 先持久化，成功后才提交内存变更
+        if let Err(e) = self.save_to_storage_locked() {
+            // 持久化失败，回滚内存状态
+            self.enabled_map
+                .write()
+                .insert(component_id.to_string(), old_enabled);
+            return Err(e);
+        }
+        Ok(component.component_type())
+    }
+
+    /// 在持久化事务锁内写入组件启用状态；启用 `SearchEngine` 时原子禁用其余已启用引擎并统一落盘。
+    /// 参数：`component_id` - 组件 ID；`enabled` - 目标启用状态。
+    /// 返回：`(组件类型, 因单引擎互斥而被连带禁用的其他引擎 ID 列表)`；失败时完整回滚 `enabled_map`。
+    fn set_enabled_with_exclusivity(
+        &self,
+        component_id: &str,
+        enabled: bool,
+    ) -> Result<(ComponentType, Vec<String>), ConfigError> {
+        let _persist_guard = self.persist_lock.lock();
+        let component = self
+            .registry
+            .get(component_id)
+            .ok_or_else(|| ConfigError::NotFound(component_id.to_string()))?;
+
+        let component_type = component.component_type();
+        let old_enabled = self.is_enabled(component_id);
+
+        let disabled_others: Vec<(String, bool)> =
+            if enabled && component_type == ComponentType::SearchEngine {
+                self.registry
+                    .get_by_type(ComponentType::SearchEngine)
+                    .into_iter()
+                    .filter_map(|se| {
+                        let other_id = se.component_id();
+                        if other_id != component_id && self.is_enabled(other_id) {
+                            Some((other_id.to_string(), true))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        if !disabled_others.is_empty() {
+            warn!(
+                "SearchEngine 互斥：启用 {} 时自动禁用 {}",
+                component_id,
+                disabled_others
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+
+        {
+            let mut enabled_map = self.enabled_map.write();
+            for (other_id, _) in &disabled_others {
+                enabled_map.insert(other_id.clone(), false);
+            }
+            enabled_map.insert(component_id.to_string(), enabled);
+        }
+
+        if let Err(e) = self.save_to_storage_locked() {
+            let mut enabled_map = self.enabled_map.write();
+            enabled_map.insert(component_id.to_string(), old_enabled);
+            for (other_id, prev) in disabled_others {
+                enabled_map.insert(other_id, prev);
+            }
+            return Err(e);
+        }
+
+        let disabled_ids = disabled_others.into_iter().map(|(id, _)| id).collect();
+        Ok((component_type, disabled_ids))
+    }
+
+    /// 持运行态互斥锁串行采集全部已注册组件运行态快照并原子落盘，保证快照单调不倒退。
+    fn flush_runtime_state(&self) {
+        let _runtime_guard = self.runtime_state_lock.lock();
+        let mut states: HashMap<String, serde_json::Value> = HashMap::new();
+        for component in self.registry.get_all() {
+            if let Some(state) = component.runtime_state() {
+                states.insert(component.component_id().to_string(), state);
+            }
+        }
+        if states.is_empty() {
+            return;
+        }
+        if let Err(e) = self.store.save_runtime_state(&states) {
+            warn!("运行态保存失败: {}", e);
+        }
+    }
 }
 
 /// 配置管理中枢。
@@ -121,9 +244,16 @@ impl ConfigManager {
                 component_write_locks: DashMap::new(),
                 plugin_registered_components: DashMap::new(),
                 persist_lock: parking_lot::FairMutex::new(()),
+                runtime_state_lock: parking_lot::Mutex::new(()),
+                registry_generation: AtomicU64::new(0),
             }),
             event_sender,
         }
+    }
+
+    /// 获取组件注册表的单调变更代数（每次注册或注销递增），供外部缓存判断失效。
+    pub fn registry_generation(&self) -> u64 {
+        self.inner.registry_generation.load(Ordering::Acquire)
     }
 
     /// 获取或创建指定组件的异步写入互斥锁（DashMap 读/写守卫在返回前立即释放，绝不跨 await）。
@@ -228,6 +358,9 @@ impl ConfigManager {
             error!("拒绝注册重复组件 id: {id}（注册表原子判重命中，跳过本次注册）");
             return Err(ConfigError::AlreadyRegistered(id));
         }
+        self.inner
+            .registry_generation
+            .fetch_add(1, Ordering::Release);
         self.event_sender
             .send(ConfigEvent::Registered {
                 component_id: id,
@@ -241,6 +374,9 @@ impl ConfigManager {
     pub fn unregister(&self, component_id: &str) {
         info!("注销可配置组件: {}", component_id);
         self.inner.registry.unregister(component_id);
+        self.inner
+            .registry_generation
+            .fetch_add(1, Ordering::Release);
         self.event_sender
             .send(ConfigEvent::Unregistered {
                 component_id: component_id.to_string(),
@@ -500,118 +636,16 @@ impl ConfigManager {
         self.inner.is_enabled(component_id)
     }
 
-    /// 在持久化事务锁内写入单个组件启用状态并原子落盘（失败时回滚内存映射）。
-    ///
-    /// 仅限 `ConfigManager` 内部静默持久化使用（如冲突 `SearchEngine` 入表即禁用），不广播 `EnabledChanged`。
-    /// 参数：`component_id` - 组件 ID；`enabled` - 目标启用状态。
-    /// 返回：成功返回组件类型，未注册或落盘失败返回 `ConfigError`。
-    fn set_enabled_inner(
+    /// 广播组件启用状态变更事件（含因 `SearchEngine` 单引擎互斥连带禁用的其他引擎）。
+    /// 参数：`component_id` - 目标组件 ID；`component_type` - 目标组件类型；
+    ///       `enabled` - 目标启用状态；`disabled_others` - 连带禁用的其他引擎 ID 列表。
+    fn emit_enabled_changed(
         &self,
         component_id: &str,
+        component_type: ComponentType,
         enabled: bool,
-    ) -> Result<ComponentType, ConfigError> {
-        let _persist_guard = self.inner.persist_lock.lock();
-        let component = self
-            .inner
-            .registry
-            .get(component_id)
-            .ok_or_else(|| ConfigError::NotFound(component_id.to_string()))?;
-
-        let old_enabled = self.inner.is_enabled(component_id);
-        self.inner
-            .enabled_map
-            .write()
-            .insert(component_id.to_string(), enabled);
-
-        // 先持久化，成功后才提交内存变更
-        if let Err(e) = self.inner.save_to_storage_locked() {
-            // 持久化失败，回滚内存状态
-            self.inner
-                .enabled_map
-                .write()
-                .insert(component_id.to_string(), old_enabled);
-            return Err(e);
-        }
-        Ok(component.component_type())
-    }
-
-    /// 在持久化事务锁内写入组件启用状态；启用 `SearchEngine` 时原子禁用其余已启用引擎并统一落盘。
-    ///
-    /// 参数：`component_id` - 组件 ID；`enabled` - 目标启用状态。
-    /// 返回：`(组件类型, 因单引擎互斥而被连带禁用的其他引擎 ID 列表)`；失败时完整回滚 `enabled_map`。
-    fn set_enabled_with_exclusivity(
-        &self,
-        component_id: &str,
-        enabled: bool,
-    ) -> Result<(ComponentType, Vec<String>), ConfigError> {
-        let _persist_guard = self.inner.persist_lock.lock();
-        let component = self
-            .inner
-            .registry
-            .get(component_id)
-            .ok_or_else(|| ConfigError::NotFound(component_id.to_string()))?;
-
-        let component_type = component.component_type();
-        let old_enabled = self.inner.is_enabled(component_id);
-
-        let disabled_others: Vec<(String, bool)> =
-            if enabled && component_type == ComponentType::SearchEngine {
-                self.inner
-                    .registry
-                    .get_by_type(ComponentType::SearchEngine)
-                    .into_iter()
-                    .filter_map(|se| {
-                        let other_id = se.component_id();
-                        if other_id != component_id && self.inner.is_enabled(other_id) {
-                            Some((other_id.to_string(), true))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-        if !disabled_others.is_empty() {
-            warn!(
-                "SearchEngine 互斥：启用 {} 时自动禁用 {}",
-                component_id,
-                disabled_others
-                    .iter()
-                    .map(|(id, _)| id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
-
-        {
-            let mut enabled_map = self.inner.enabled_map.write();
-            for (other_id, _) in &disabled_others {
-                enabled_map.insert(other_id.clone(), false);
-            }
-            enabled_map.insert(component_id.to_string(), enabled);
-        }
-
-        if let Err(e) = self.inner.save_to_storage_locked() {
-            let mut enabled_map = self.inner.enabled_map.write();
-            enabled_map.insert(component_id.to_string(), old_enabled);
-            for (other_id, prev) in disabled_others {
-                enabled_map.insert(other_id, prev);
-            }
-            return Err(e);
-        }
-
-        let disabled_ids = disabled_others.into_iter().map(|(id, _)| id).collect();
-        Ok((component_type, disabled_ids))
-    }
-
-    /// 设置组件启用状态。
-    /// 持持久化事务锁完成状态变更（含 `SearchEngine` 单引擎互斥）与原子写盘（失败时回滚），释放锁后再发布事件。
-    pub fn set_enabled(&self, component_id: &str, enabled: bool) -> Result<(), ConfigError> {
-        let (component_type, disabled_others) =
-            self.set_enabled_with_exclusivity(component_id, enabled)?;
-
+        disabled_others: Vec<String>,
+    ) {
         for other_id in disabled_others {
             self.event_sender
                 .send(ConfigEvent::EnabledChanged {
@@ -629,7 +663,56 @@ impl ConfigManager {
                 enabled,
             })
             .ok();
+    }
 
+    /// 异步在持久化事务锁内写入单个组件启用状态并经 `spawn_blocking` 原子落盘（不广播 `EnabledChanged`）。
+    ///
+    /// 仅限 `ConfigManager` 内部静默持久化使用（如冲突 `SearchEngine` 入表即禁用）。
+    /// 参数：`component_id` - 组件 ID；`enabled` - 目标启用状态。
+    /// 返回：成功返回组件类型，未注册、落盘失败或后台任务异常中止返回 `ConfigError`。
+    async fn set_enabled_inner_async(
+        &self,
+        component_id: &str,
+        enabled: bool,
+    ) -> Result<ComponentType, ConfigError> {
+        let inner = Arc::clone(&self.inner);
+        let id = component_id.to_string();
+        runtime::spawn_blocking(move || inner.set_enabled_inner(&id, enabled))
+            .await
+            .map_err(|e| ConfigError::ApplyFailed(format!("组件启用状态写盘任务异常中止: {e}")))?
+    }
+
+    /// 异步设置组件启用状态：经 `spawn_blocking` 在持久化事务锁内完成状态变更（含 `SearchEngine` 单引擎互斥）
+    /// 与原子写盘（失败时回滚），写盘完成后广播 `ConfigEvent::EnabledChanged`。
+    ///
+    /// 参数：`component_id` - 组件 ID；`enabled` - 目标启用状态。
+    /// 返回：成功返回 `Ok(())`；未注册、落盘失败或后台任务异常中止返回 `ConfigError`。
+    pub async fn set_enabled_async(
+        &self,
+        component_id: &str,
+        enabled: bool,
+    ) -> Result<(), ConfigError> {
+        let inner = Arc::clone(&self.inner);
+        let id = component_id.to_string();
+        let (component_type, disabled_others) =
+            runtime::spawn_blocking(move || inner.set_enabled_with_exclusivity(&id, enabled))
+                .await
+                .map_err(|e| {
+                    ConfigError::ApplyFailed(format!("组件启用状态写盘任务异常中止: {e}"))
+                })??;
+
+        self.emit_enabled_changed(component_id, component_type, enabled, disabled_others);
+        Ok(())
+    }
+
+    /// 设置组件启用状态（同步版本，供同步调用方与单元测试使用）。
+    /// 持持久化事务锁完成状态变更（含 `SearchEngine` 单引擎互斥）与原子写盘（失败时回滚），释放锁后再发布事件。
+    pub fn set_enabled(&self, component_id: &str, enabled: bool) -> Result<(), ConfigError> {
+        let (component_type, disabled_others) = self
+            .inner
+            .set_enabled_with_exclusivity(component_id, enabled)?;
+
+        self.emit_enabled_changed(component_id, component_type, enabled, disabled_others);
         Ok(())
     }
 
@@ -878,6 +961,7 @@ impl ConfigManager {
 
             for component_id in &component_ids {
                 inner.registry.unregister(component_id);
+                inner.registry_generation.fetch_add(1, Ordering::Release);
                 if inner.enabled_map.write().remove(component_id).is_some() {
                     changed = true;
                 }
@@ -909,17 +993,14 @@ impl ConfigManager {
     /// 调用方：启动记录后（近实时落盘）与退出前清理。失败仅告警——
     /// 运行态是可再生的统计数据，写入失败不应影响主流程。
     pub fn flush_runtime_state(&self) {
-        let mut states: HashMap<String, serde_json::Value> = HashMap::new();
-        for component in self.inner.registry.get_all() {
-            if let Some(state) = component.runtime_state() {
-                states.insert(component.component_id().to_string(), state);
-            }
-        }
-        if states.is_empty() {
-            return;
-        }
-        if let Err(e) = self.inner.store.save_runtime_state(&states) {
-            warn!("运行态保存失败: {}", e);
+        self.inner.flush_runtime_state();
+    }
+
+    /// 异步将各组件运行态快照经 `spawn_blocking` 串行采集并原子落盘，避免在异步线程阻塞磁盘 I/O。
+    pub async fn flush_runtime_state_async(&self) {
+        let inner = Arc::clone(&self.inner);
+        if let Err(e) = runtime::spawn_blocking(move || inner.flush_runtime_state()).await {
+            warn!("异步运行态保存任务异常中止: {}", e);
         }
     }
 
@@ -956,7 +1037,7 @@ impl ConfigManager {
                 if is_conflicting_engine {
                     continue;
                 }
-                if let Err(err) = self.set_enabled(id, true) {
+                if let Err(err) = self.set_enabled_async(id, true).await {
                     tracing::warn!(
                         plugin_id = %plugin_id,
                         component_id = %id,
@@ -1086,7 +1167,7 @@ impl ConfigManager {
                                 "第三方搜索引擎 {} 注册时已有启用的搜索引擎，自动禁用并持久化以维持单引擎不变式",
                                 engine_id
                             );
-                            if let Err(e) = self.set_enabled_inner(engine_id, false) {
+                            if let Err(e) = self.set_enabled_inner_async(engine_id, false).await {
                                 warn!("持久化冲突搜索引擎 {} 禁用状态失败: {}", engine_id, e);
                                 self.inner
                                     .enabled_map
@@ -2323,5 +2404,56 @@ mod tests {
             ConfigEvent::EnabledChanged { component_id, component_type: ComponentType::SearchEngine, enabled: true }
             if component_id == "engine-b"
         )));
+    }
+
+    /// 回归测试 [H-12]：`set_enabled_async` 经 `spawn_blocking` 持久化并广播互斥与目标事件，
+    /// `flush_runtime_state_async` 经 `spawn_blocking` 串行落盘运行态。
+    #[tokio::test]
+    async fn set_enabled_async_and_flush_runtime_state_async_persist_and_emit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cm = ConfigManager::new(dir.path().to_path_buf());
+        cm.load_from_storage().await.unwrap();
+
+        let mk_engine = |id: &str| -> Arc<dyn Configurable> {
+            Arc::new(StubComponent {
+                core: ComponentCore::new(
+                    id.into(),
+                    id.into(),
+                    String::new(),
+                    ComponentType::SearchEngine,
+                    0,
+                ),
+            })
+        };
+        let gen0 = cm.registry_generation();
+        cm.register(mk_engine("async-engine-a")).await.unwrap();
+        cm.register(mk_engine("async-engine-b")).await.unwrap();
+        assert_eq!(cm.registry_generation(), gen0 + 2);
+
+        let mut rx = cm.event_sender().subscribe();
+        cm.set_enabled_async("async-engine-b", true).await.unwrap();
+
+        assert!(!cm.is_enabled("async-engine-a"));
+        assert!(cm.is_enabled("async-engine-b"));
+        let disk = ConfigStore::new(dir.path().to_path_buf()).load().unwrap();
+        assert!(!disk.components["async-engine-a"].enabled);
+        assert!(disk.components["async-engine-b"].enabled);
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            ConfigEvent::EnabledChanged { component_id, enabled: false, .. }
+            if component_id == "async-engine-a"
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            ConfigEvent::EnabledChanged { component_id, enabled: true, .. }
+            if component_id == "async-engine-b"
+        )));
+
+        cm.flush_runtime_state_async().await;
     }
 }

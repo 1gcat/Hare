@@ -1,3 +1,4 @@
+use crate::com_guard::ComGuard;
 use crate::utils::get_u16_vec;
 use async_trait::async_trait;
 use hare_plugin_api::host::{HostApiError, OpenTarget};
@@ -128,7 +129,9 @@ fn reveal_in_explorer(target: &Path, original_path: &str) -> Result<(), HostApiE
     Ok(())
 }
 
-/// 使用 ShellExecuteW 以系统默认方式打开指定路径
+/// 使用 `ShellExecuteW` 以系统默认方式打开指定路径。
+/// 参数：`path` - 目标文件路径、目录或 URL。
+/// 返回：成功返回 `Ok(())`；返回值 `<= 32` 时报告 `ShellExecuteW` 自身的错误码。
 fn shell_execute_open(path: &str) -> Result<(), HostApiError> {
     let wide_path = get_u16_vec(path);
 
@@ -142,16 +145,32 @@ fn shell_execute_open(path: &str) -> Result<(), HostApiError> {
             SW_SHOWNORMAL,
         );
 
-        if result.0 as isize <= 32 {
-            let error = GetLastError();
+        let code = result.0 as isize;
+        if code <= 32 {
             Err(HostApiError::ShellOperationFailed {
                 target: path.to_string(),
-                reason: format!("ShellExecuteW 失败，错误码: {}", error.0),
+                reason: format!("ShellExecuteW 失败，错误码: {code}"),
             })
         } else {
             Ok(())
         }
     }
+}
+
+/// 为 `cmd /D /S /C` 或 `/D /S /K` 包裹外层双引号，使 `/S` 仅剥离外层包装引号并完整保留命令内部引号。
+/// 参数：`command` - 去除首尾空白后的用户命令串。
+/// 返回：外层包裹了一对双引号的命令参数字符串。
+fn wrap_cmd_s_command(command: &str) -> String {
+    format!("\"{command}\"")
+}
+
+/// 组装传给 `cmd.exe` 的可见控制台参数串（`/D /S /C "..."` 或 `/D /S /K "..."`）。
+/// 参数：`command` - 待执行命令；`keep_open` - `true` 使用 `/K` 保留窗口，`false` 使用 `/C` 结束后关闭。
+/// 返回：传给 `ShellExecuteW` 的 `lpParameters` 字符串。
+fn build_console_cmd_parameters(command: &str, keep_open: bool) -> String {
+    let mode_flag = if keep_open { "/K" } else { "/C" };
+    let wrapped = wrap_cmd_s_command(command);
+    format!("/D /S {mode_flag} {wrapped}")
 }
 
 /// 后台静默执行命令：`cmd /D /S /C` + `CREATE_NO_WINDOW | DETACHED_PROCESS`，不弹出控制台窗口。
@@ -160,9 +179,10 @@ fn run_command_background(command: &str) -> Result<(), HostApiError> {
     const CREATE_NO_WINDOW: u32 = 0x08000000;
     const DETACHED_PROCESS: u32 = 0x00000008;
 
+    let wrapped = wrap_cmd_s_command(command);
     let result = std::process::Command::new("cmd")
         .args(["/D", "/S", "/C"])
-        .raw_arg(command)
+        .raw_arg(&wrapped)
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn();
 
@@ -182,12 +202,12 @@ fn run_command_background(command: &str) -> Result<(), HostApiError> {
     }
 }
 
-/// 在可见的控制台窗口中执行命令：经 ShellExecuteW 打开 cmd.exe（与「运行」对话框同一路径）。
+/// 在可见的控制台窗口中执行命令：经 `ShellExecuteW` 打开 `cmd.exe`（与「运行」对话框同一路径）。
 /// 新控制台自行持有标准句柄，不继承宿主进程的标准句柄 —— 宿主若从管道/重定向环境启动，
-/// `cmd /K` 会因 stdin 立即 EOF 而在命令结束后立刻退出。命令原样拼进 cmd 参数串，不做转义。
+/// `cmd /K` 会因 stdin 立即 EOF 而在命令结束后立刻退出。命令外层包裹一对双引号配合 `/S` 保留内部引号。
 /// keep_open = true 用 `/K`（命令结束后保留窗口），false 用 `/C`（结束后自动关闭）。调用方保证命令非空。
 fn run_command_in_console(command: &str, keep_open: bool) -> Result<(), HostApiError> {
-    let parameters = format!("/D /S {} {}", if keep_open { "/K" } else { "/C" }, command);
+    let parameters = build_console_cmd_parameters(command, keep_open);
     let verb = get_u16_vec("open");
     let file = get_u16_vec("cmd.exe");
     let params = get_u16_vec(&parameters);
@@ -202,9 +222,9 @@ fn run_command_in_console(command: &str, keep_open: bool) -> Result<(), HostApiE
             SW_SHOWNORMAL,
         );
 
-        if result.0 as isize <= 32 {
-            let error = GetLastError();
-            let msg = format!("ShellExecuteW 失败，错误码: {}", error.0);
+        let code = result.0 as isize;
+        if code <= 32 {
+            let msg = format!("ShellExecuteW 失败，错误码: {code}");
             warn!("{}", msg);
             Err(HostApiError::ShellOperationFailed {
                 target: command.to_string(),
@@ -269,9 +289,13 @@ impl ShellExecutor for WindowsShellExecutor {
         let target_label = match &target {
             OpenTarget::File(p) | OpenTarget::Url(p) | OpenTarget::Folder(p) => p.clone(),
         };
-        tokio::task::spawn_blocking(move || match &target {
-            OpenTarget::File(path) => Self::shell_open_file(path),
-            OpenTarget::Url(url) | OpenTarget::Folder(url) => shell_execute_open(url),
+        tokio::task::spawn_blocking(move || {
+            // SAFETY: ShellExecuteW 可能激活 COM Shell 扩展，在当前阻塞线程生命周期内初始化 STA COM。
+            let _com_guard = unsafe { ComGuard::init() };
+            match &target {
+                OpenTarget::File(path) => Self::shell_open_file(path),
+                OpenTarget::Url(url) | OpenTarget::Folder(url) => shell_execute_open(url),
+            }
         })
         .await
         .map_err(|e| HostApiError::ShellOperationFailed {
@@ -309,6 +333,8 @@ impl ShellExecutor for WindowsShellExecutor {
         let path_owned = path.to_string();
         let target_for_err = path_owned.clone();
         tokio::task::spawn_blocking(move || {
+            // SAFETY: ShellExecuteExW 可能调用 COM Shell 扩展，先初始化当前阻塞线程的 STA COM。
+            let _com_guard = unsafe { ComGuard::init() };
             let program_path = Path::new(&path_owned);
             let working_directory = program_path.parent().unwrap_or_else(|| Path::new("."));
             let program_path_wide = get_u16_vec(program_path);
@@ -367,7 +393,11 @@ impl ShellExecutor for WindowsShellExecutor {
         let target_for_err = trimmed.clone();
         tokio::task::spawn_blocking(move || match mode {
             CommandRunMode::Background => run_command_background(&trimmed),
-            CommandRunMode::Console { keep_open } => run_command_in_console(&trimmed, keep_open),
+            CommandRunMode::Console { keep_open } => {
+                // SAFETY: run_command_in_console 经 ShellExecuteW 启动 cmd.exe，调用前初始化 STA COM。
+                let _com_guard = unsafe { ComGuard::init() };
+                run_command_in_console(&trimmed, keep_open)
+            }
         })
         .await
         .map_err(|e| HostApiError::ShellOperationFailed {
@@ -566,5 +596,43 @@ mod tests {
             .await
             .expect_err("异常退出码 1 应返回错误");
         assert!(matches!(err, HostApiError::ShellOperationFailed { .. }));
+    }
+
+    /// `cmd /D /S` 外层引号包装应保持内部引号不被 `/S` 误剥离。
+    #[test]
+    fn wrap_cmd_s_command_preserves_inner_quotes() {
+        let cmd = r#""C:\Program Files\App\tool.exe" "arg 1""#;
+        assert_eq!(
+            wrap_cmd_s_command(cmd),
+            r#"""C:\Program Files\App\tool.exe" "arg 1"""#
+        );
+        assert_eq!(
+            build_console_cmd_parameters(cmd, false),
+            r#"/D /S /C ""C:\Program Files\App\tool.exe" "arg 1"""#
+        );
+        assert_eq!(
+            build_console_cmd_parameters(cmd, true),
+            r#"/D /S /K ""C:\Program Files\App\tool.exe" "arg 1"""#
+        );
+    }
+
+    /// 实际经 `cmd /D /S /C` 执行首尾均带引号且含空格路径的命令时，内部引号应被保留并正确执行。
+    #[test]
+    fn cmd_s_wrapped_command_executes_quoted_executable_and_quoted_output_path() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let spaced_dir = dir.path().join("dir with spaces");
+        std::fs::create_dir(&spaced_dir).expect("创建带空格目录失败");
+        let output_file = spaced_dir.join("result file.txt");
+
+        let inner_cmd = format!(r#""cmd.exe" /c echo ok>"{}""#, output_file.display());
+        let wrapped = wrap_cmd_s_command(&inner_cmd);
+        let status = std::process::Command::new("cmd")
+            .args(["/D", "/S", "/C"])
+            .raw_arg(&wrapped)
+            .status()
+            .expect("执行 cmd /D /S /C 失败");
+        assert!(status.success(), "cmd /D /S /C 应成功退出: {status:?}");
+        let content = std::fs::read_to_string(&output_file).expect("应写出目标输出文件");
+        assert_eq!(content.trim(), "ok");
     }
 }

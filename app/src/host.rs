@@ -1,12 +1,14 @@
 //! GPUI 宿主实现：把内核的窗口、通知与事件出口接到 GPUI/Win32 外壳。
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use gpui_kit::SendForegroundExecutor;
 use hare_core::core::host::Host;
 use hare_core::core::i18n::I18nManager;
 use hare_core::core::session_state::SessionStateEvent;
+use hare_core::runtime;
 use hare_plugin_api::services::window::MonitorInfo;
 use hare_plugin_api::{CandidateId, PluginRuntimeState};
 use tokio::sync::broadcast;
@@ -120,9 +122,13 @@ pub struct GpuiHost {
     settings_title: Mutex<Option<String>>,
     /// 最近一次显示的可见状态。
     visible: Arc<AtomicBool>,
+    /// 搜索主窗口显隐切换代际；每次显示或隐藏递增，用于取消过时前台任务与防 ABA 竞态。
+    main_visibility_gen: Arc<AtomicU64>,
     /// 设置窗最近一次期望的可见状态（供 X11 延后 Unmap 重试对照）。
     settings_visible: Arc<AtomicBool>,
-    /// 显示后短暂忽略失焦隐藏（毫秒时间戳，0 表示未抑制）。
+    /// 设置窗口显隐切换代际；每次显示或隐藏递增，用于取消过时前台任务与防 ABA 竞态。
+    settings_visibility_gen: Arc<AtomicU64>,
+    /// 显示后短暂忽略失焦隐藏（单调时钟毫秒值，0 表示未抑制）。
     ignore_deactivate_until_ms: AtomicU64,
     /// 搜索主窗口是否为原生 Wayland（无 X11 hwnd）。
     wayland_main: AtomicBool,
@@ -165,7 +171,9 @@ impl GpuiHost {
             settings_hwnd: Arc::new(AtomicIsize::new(0)),
             settings_title: Mutex::new(None),
             visible: Arc::new(AtomicBool::new(false)),
+            main_visibility_gen: Arc::new(AtomicU64::new(0)),
             settings_visible: Arc::new(AtomicBool::new(false)),
+            settings_visibility_gen: Arc::new(AtomicU64::new(0)),
             ignore_deactivate_until_ms: AtomicU64::new(0),
             wayland_main: AtomicBool::new(false),
             wayland_settings: AtomicBool::new(false),
@@ -248,12 +256,11 @@ impl GpuiHost {
     }
 
     /// 绑定已创建的 GPUI 窗口。
-    /// 参数：hwnd - 顶层 X11 窗口句柄（Wayland 为 0）；visible - 是否按当前显示状态初始化；
-    /// wayland - 是否为原生 Wayland 窗口（以 RawWindowHandle 为准）。
+    /// 参数：hwnd - 顶层 X11/Win32 窗口句柄（Wayland 为 0）；
+    ///       wayland - 是否为原生 Wayland 窗口（以 RawWindowHandle 为准）。
     /// 返回：无。
-    pub fn attach(&self, hwnd: isize, visible: bool, wayland: bool) {
+    pub fn attach(&self, hwnd: isize, wayland: bool) {
         self.hwnd.store(hwnd, Ordering::Release);
-        self.visible.store(visible, Ordering::Release);
         self.wayland_main.store(wayland, Ordering::Release);
         self.main_alive.store(true, Ordering::Release);
         if wayland {
@@ -263,6 +270,127 @@ impl GpuiHost {
         self.run_on_foreground(move || {
             platform::configure_launcher(hwnd);
             platform::center_window_on_active_monitor(hwnd);
+        });
+    }
+
+    /// 在非 Wayland 搜索窗完成 `attach` 绑定后，通过前景队列延迟应用初始显隐，
+    /// 避免在 `AppCell` 借用期内同步重入 `WndProc`，并保证执行晚于 `attach` 的样式与居中配置。
+    /// 参数：hwnd - 顶层窗口句柄；want_visible - 绑定瞬间期望的初始可见状态。
+    /// 返回：无。
+    pub fn finish_initial_main_window_visibility(&self, hwnd: isize, want_visible: bool) {
+        let expected_gen = self.main_visibility_gen.load(Ordering::Acquire);
+        let current_visible = self.visible.load(Ordering::Acquire);
+        let effective_visible = if expected_gen == 0 {
+            want_visible
+        } else {
+            current_visible
+        };
+        if effective_visible {
+            self.arm_deactivate_guard(600);
+        }
+        let visible = self.visible.clone();
+        let visibility_gen = self.main_visibility_gen.clone();
+        let events = self.events.clone();
+        self.run_on_foreground(move || {
+            if visibility_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            if effective_visible && (expected_gen == 0 || visible.load(Ordering::Acquire)) {
+                platform::show_window(hwnd);
+                let _ = events.send(HostEvent::MainWindowShown);
+            } else if !effective_visible && !visible.load(Ordering::Acquire) {
+                platform::hide_window(hwnd);
+            }
+        });
+        #[cfg(target_os = "linux")]
+        self.spawn_linux_visibility_retries(
+            self.hwnd.clone(),
+            self.main_visibility_gen.clone(),
+            expected_gen,
+            if effective_visible {
+                &[30, 80, 200, 500]
+            } else {
+                &[50, 150, 400, 1000, 2500]
+            },
+            effective_visible,
+        );
+    }
+
+    /// 在非 Wayland 设置窗完成 `attach_settings` 绑定后，通过前景队列延迟应用初始显隐，
+    /// 避免在 `AppCell` 借用期内同步重入 `WndProc`，并保证执行晚于深色属性、居中、图标与标题配置。
+    /// 参数：hwnd - 设置窗口句柄；want_visible - 绑定瞬间期望的初始可见状态。
+    /// 返回：无。
+    pub fn finish_initial_settings_window_visibility(&self, hwnd: isize, want_visible: bool) {
+        let expected_gen = self.settings_visibility_gen.load(Ordering::Acquire);
+        let current_visible = self.settings_visible.load(Ordering::Acquire);
+        let effective_visible = if expected_gen == 0 {
+            want_visible
+        } else {
+            current_visible
+        };
+        let settings_visible = self.settings_visible.clone();
+        let visibility_gen = self.settings_visibility_gen.clone();
+        self.run_on_foreground(move || {
+            if visibility_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            if effective_visible && (expected_gen == 0 || settings_visible.load(Ordering::Acquire))
+            {
+                platform::show_window(hwnd);
+            } else if !effective_visible && !settings_visible.load(Ordering::Acquire) {
+                platform::hide_window(hwnd);
+            }
+        });
+        #[cfg(target_os = "linux")]
+        if !effective_visible {
+            self.spawn_linux_visibility_retries(
+                self.settings_hwnd.clone(),
+                self.settings_visibility_gen.clone(),
+                expected_gen,
+                &[50, 150, 400, 1000],
+                false,
+            );
+        }
+    }
+
+    /// Linux X11 下按时间点异步重试窗口显隐操作，受代际号门控防止 ABA 竞态与 OS 线程风暴。
+    /// 参数：hwnd - 目标窗口句柄；visibility_gen - 显隐切换代际；expected_gen - 本次显隐代际；
+    ///       schedule_ms - 相对起始时刻的重试毫秒点；show - `true` 补发显示，`false` 补发隐藏。
+    /// 返回：无。
+    #[cfg(target_os = "linux")]
+    fn spawn_linux_visibility_retries(
+        &self,
+        hwnd: Arc<AtomicIsize>,
+        visibility_gen: Arc<AtomicU64>,
+        expected_gen: u64,
+        schedule_ms: &'static [u64],
+        show: bool,
+    ) {
+        let foreground = self.foreground.clone();
+        runtime::spawn(async move {
+            let start = Instant::now();
+            for &at_ms in schedule_ms {
+                let elapsed = start.elapsed().as_millis() as u64;
+                if elapsed < at_ms {
+                    tokio::time::sleep(std::time::Duration::from_millis(at_ms - elapsed)).await;
+                }
+                if visibility_gen.load(Ordering::Acquire) != expected_gen {
+                    return;
+                }
+                let h = hwnd.load(Ordering::Acquire);
+                let visibility_gen = visibility_gen.clone();
+                foreground
+                    .spawn(async move {
+                        if visibility_gen.load(Ordering::Acquire) == expected_gen {
+                            if show {
+                                platform::show_window(h);
+                            } else {
+                                platform::hide_window(h);
+                            }
+                        }
+                    })
+                    .detach();
+            }
         });
     }
 
@@ -368,6 +496,15 @@ impl GpuiHost {
         }
     }
 
+    /// 优雅关闭系统托盘线程并移除原生托盘图标（应用退出前调用，可幂等重复调用）。
+    /// 返回：无；先释放托盘锁再汇合线程，避免持锁阻塞。
+    pub fn shutdown_tray(&self) {
+        let tray = self.tray.lock().expect("host tray lock poisoned").take();
+        if let Some(mut tray) = tray {
+            tray.shutdown();
+        }
+    }
+
     /// 当前语言对应的托盘文案。
     /// 返回：完整菜单文案；翻译服务尚未安装时回退为 i18n key。
     fn tray_labels(&self) -> TrayLabels {
@@ -420,7 +557,7 @@ impl GpuiHost {
     /// 参数：ms - 自当前时刻起需要继续抑制失焦隐藏的毫秒数。
     /// 返回：无。
     pub fn arm_deactivate_guard(&self, ms: u64) {
-        let target = unix_now_ms().saturating_add(ms);
+        let target = monotonic_now_ms().saturating_add(ms);
         self.ignore_deactivate_until_ms
             .fetch_max(target, Ordering::AcqRel);
     }
@@ -437,7 +574,7 @@ impl GpuiHost {
         if until == 0 {
             return false;
         }
-        unix_now_ms() < until
+        monotonic_now_ms() < until
     }
 
     /// 广播一条宿主事件。
@@ -450,6 +587,7 @@ impl GpuiHost {
 
 impl Host for GpuiHost {
     fn hide_main_window(&self) {
+        let expected_gen = self.main_visibility_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.visible.store(false, Ordering::Release);
         self.disarm_deactivate_guard();
         if self.wayland_main.load(Ordering::Acquire) {
@@ -460,44 +598,26 @@ impl Host for GpuiHost {
             return;
         }
         let hwnd = self.hwnd.clone();
-        let visible = self.visible.clone();
+        let visibility_gen = self.main_visibility_gen.clone();
         self.run_on_foreground(move || {
-            if !visible.load(Ordering::Acquire) {
+            if visibility_gen.load(Ordering::Acquire) == expected_gen {
                 let h = hwnd.load(Ordering::Acquire);
                 platform::hide_window(h);
             }
         });
-        // GPUI 可能在首帧/MapNotify 之后再次 map override-redirect PopUp，按绝对时间点补隐藏。
+        // GPUI 可能在首帧/MapNotify 之后再次 map override-redirect PopUp，按递增时间点异步补隐藏。
         #[cfg(target_os = "linux")]
-        {
-            let hwnd = self.hwnd.clone();
-            let visible = self.visible.clone();
-            let foreground = self.foreground.clone();
-            std::thread::spawn(move || {
-                let start = std::time::Instant::now();
-                for at_ms in [50_u64, 150, 400, 1000, 2500] {
-                    let elapsed = start.elapsed().as_millis() as u64;
-                    if elapsed < at_ms {
-                        std::thread::sleep(std::time::Duration::from_millis(at_ms - elapsed));
-                    }
-                    if visible.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let h = hwnd.load(Ordering::Acquire);
-                    let visible = visible.clone();
-                    foreground
-                        .spawn(async move {
-                            if !visible.load(Ordering::Acquire) {
-                                platform::hide_window(h);
-                            }
-                        })
-                        .detach();
-                }
-            });
-        }
+        self.spawn_linux_visibility_retries(
+            self.hwnd.clone(),
+            self.main_visibility_gen.clone(),
+            expected_gen,
+            &[50, 150, 400, 1000, 2500],
+            false,
+        );
     }
 
     fn show_main_window(&self) {
+        let expected_gen = self.main_visibility_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.visible.store(true, Ordering::Release);
         self.arm_deactivate_guard(600);
         if self.wayland_main.load(Ordering::Acquire) {
@@ -511,44 +631,25 @@ impl Host for GpuiHost {
             return;
         }
         let hwnd = self.hwnd.clone();
-        let visible = self.visible.clone();
+        let visibility_gen = self.main_visibility_gen.clone();
         let events = self.events.clone();
         self.run_on_foreground(move || {
-            if visible.load(Ordering::Acquire) {
+            if visibility_gen.load(Ordering::Acquire) == expected_gen {
                 let h = hwnd.load(Ordering::Acquire);
                 tracing::info!(h, "show_main_window(X11)");
                 platform::show_window(h);
                 let _ = events.send(HostEvent::MainWindowShown);
             }
         });
-        // PopUp 可能被失焦回调立刻 Unmap；短时间补 Map+Focus。
+        // PopUp 可能被失焦回调立刻 Unmap；短时间异步补 Map+Focus。
         #[cfg(target_os = "linux")]
-        {
-            let hwnd = self.hwnd.clone();
-            let visible = self.visible.clone();
-            let foreground = self.foreground.clone();
-            std::thread::spawn(move || {
-                let start = std::time::Instant::now();
-                for at_ms in [30_u64, 80, 200, 500] {
-                    let elapsed = start.elapsed().as_millis() as u64;
-                    if elapsed < at_ms {
-                        std::thread::sleep(std::time::Duration::from_millis(at_ms - elapsed));
-                    }
-                    if !visible.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let h = hwnd.load(Ordering::Acquire);
-                    let visible = visible.clone();
-                    foreground
-                        .spawn(async move {
-                            if visible.load(Ordering::Acquire) {
-                                platform::show_window(h);
-                            }
-                        })
-                        .detach();
-                }
-            });
-        }
+        self.spawn_linux_visibility_retries(
+            self.hwnd.clone(),
+            self.main_visibility_gen.clone(),
+            expected_gen,
+            &[30, 80, 200, 500],
+            true,
+        );
     }
 
     fn is_main_window_visible(&self) -> bool {
@@ -588,6 +689,7 @@ impl Host for GpuiHost {
         if self.visible.load(Ordering::Acquire) {
             self.hide_main_window();
         }
+        let expected_gen = self.settings_visibility_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.settings_visible.store(true, Ordering::Release);
         if !self.settings_alive.load(Ordering::Acquire) {
             tracing::info!("show_settings_window: 按需创建设置窗");
@@ -600,7 +702,11 @@ impl Host for GpuiHost {
             return;
         }
         let hwnd = self.settings_hwnd.clone();
+        let visibility_gen = self.settings_visibility_gen.clone();
         self.run_on_foreground(move || {
+            if visibility_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
             let h = hwnd.load(Ordering::Acquire);
             if !platform::is_window_visible(h) {
                 platform::center_window_on_active_monitor(h);
@@ -619,6 +725,7 @@ impl Host for GpuiHost {
     }
 
     fn hide_settings_window(&self) {
+        let expected_gen = self.settings_visibility_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.settings_visible.store(false, Ordering::Release);
         if self.wayland_settings.load(Ordering::Acquire) {
             if self.settings_alive.load(Ordering::Acquire) {
@@ -628,41 +735,22 @@ impl Host for GpuiHost {
             return;
         }
         let hwnd = self.settings_hwnd.clone();
-        let settings_visible = self.settings_visible.clone();
+        let visibility_gen = self.settings_visibility_gen.clone();
         self.run_on_foreground(move || {
-            if !settings_visible.load(Ordering::Acquire) {
+            if visibility_gen.load(Ordering::Acquire) == expected_gen {
                 let h = hwnd.load(Ordering::Acquire);
                 platform::hide_window(h);
             }
         });
-        // GPUI 在 Linux 上会无条件 map；MapNotify 可能晚于首次 unmap，按标志补隐藏。
+        // GPUI 在 Linux 上会无条件 map；MapNotify 可能晚于首次 unmap，按代际异步补隐藏。
         #[cfg(target_os = "linux")]
-        {
-            let hwnd = self.settings_hwnd.clone();
-            let settings_visible = self.settings_visible.clone();
-            let foreground = self.foreground.clone();
-            std::thread::spawn(move || {
-                let start = std::time::Instant::now();
-                for at_ms in [50_u64, 150, 400, 1000] {
-                    let elapsed = start.elapsed().as_millis() as u64;
-                    if elapsed < at_ms {
-                        std::thread::sleep(std::time::Duration::from_millis(at_ms - elapsed));
-                    }
-                    if settings_visible.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let h = hwnd.load(Ordering::Acquire);
-                    let settings_visible = settings_visible.clone();
-                    foreground
-                        .spawn(async move {
-                            if !settings_visible.load(Ordering::Acquire) {
-                                platform::hide_window(h);
-                            }
-                        })
-                        .detach();
-                }
-            });
-        }
+        self.spawn_linux_visibility_retries(
+            self.settings_hwnd.clone(),
+            self.settings_visibility_gen.clone(),
+            expected_gen,
+            &[50, 150, 400, 1000],
+            false,
+        );
     }
 
     fn set_settings_window_title(&self, title: &str) {
@@ -678,19 +766,23 @@ impl Host for GpuiHost {
     }
 
     fn notify(&self, title: &str, body: &str) {
-        let mut n = notify_rust::Notification::new();
-        n.summary(title).body(body);
-        #[cfg(windows)]
-        {
-            n.app_id(APP_ID);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            n.appname("Hare");
-        }
-        if let Err(error) = n.show() {
-            tracing::warn!("发送系统通知失败: {error}");
-        }
+        let title = title.to_string();
+        let body = body.to_string();
+        runtime::spawn_blocking(move || {
+            let mut n = notify_rust::Notification::new();
+            n.summary(&title).body(&body);
+            #[cfg(windows)]
+            {
+                n.app_id(APP_ID);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                n.appname("Hare");
+            }
+            if let Err(error) = n.show() {
+                tracing::warn!("发送系统通知失败: {error}");
+            }
+        });
     }
 
     fn exit(&self) {
@@ -808,13 +900,28 @@ impl Host for GpuiHost {
     }
 }
 
-/// 读取当前 Unix 毫秒时间戳。
-/// 返回：自 UNIX_EPOCH 起的毫秒数，系统时间异常时回落 `0`。
-fn unix_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+/// 进程单调时钟基准；保证失焦保护窗口不受系统墙钟校时回拨或跳跃影响。
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// 读取自进程首次计时以来的单调毫秒数（从 `1` 起计数，保留 `0` 作为未武装哨兵）。
+/// 返回：单调递增且恒不为 `0` 的毫秒数。
+fn monotonic_now_ms() -> u64 {
+    let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    let elapsed = u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+    elapsed.saturating_add(1)
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::monotonic_now_ms;
+
+    #[test]
+    fn monotonic_now_ms_starts_nonzero_and_never_decreases() {
+        let t1 = monotonic_now_ms();
+        let t2 = monotonic_now_ms();
+        assert!(t1 >= 1, "单调时钟必须从 1 开始以保留 0 哨兵");
+        assert!(t2 >= t1, "单调时钟不得回退");
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -1220,5 +1327,83 @@ mod tests {
         host.tray_set_update_available(None);
         assert_eq!(host.tray_labels().check_update, "Check for updates");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 首次绑定窗口后的初始显隐必须经前景队列延后执行，不得在 App 借用期内同步重入 WndProc。
+    #[test]
+    fn finish_initial_visibility_does_not_reenter_wndproc_synchronously() {
+        let main_probe = Box::new(ProbeWindowState {
+            app: RefCell::new(()),
+            borrow_conflicts: AtomicUsize::new(0),
+            clean_messages: AtomicUsize::new(0),
+        });
+        let settings_probe = Box::new(ProbeWindowState {
+            app: RefCell::new(()),
+            borrow_conflicts: AtomicUsize::new(0),
+            clean_messages: AtomicUsize::new(0),
+        });
+        let main_hwnd = create_probe_window(&main_probe);
+        let settings_hwnd = create_probe_window(&settings_probe);
+
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher.clone()).to_send();
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+        let mut events = host.subscribe();
+
+        {
+            let _main_borrow = main_probe.app.borrow_mut();
+            let _settings_borrow = settings_probe.app.borrow_mut();
+            host.attach(main_hwnd.0 as isize, false);
+            host.finish_initial_main_window_visibility(main_hwnd.0 as isize, true);
+            host.attach_settings(settings_hwnd.0 as isize, false);
+            host.finish_initial_settings_window_visibility(settings_hwnd.0 as isize, true);
+        }
+
+        assert_eq!(main_probe.borrow_conflicts.load(Ordering::Relaxed), 0);
+        assert_eq!(settings_probe.borrow_conflicts.load(Ordering::Relaxed), 0);
+        assert_eq!(main_probe.clean_messages.load(Ordering::Relaxed), 0);
+        assert_eq!(settings_probe.clean_messages.load(Ordering::Relaxed), 0);
+
+        dispatcher.drain_main_thread();
+
+        let main_conflicts = main_probe.borrow_conflicts.load(Ordering::Relaxed);
+        let settings_conflicts = settings_probe.borrow_conflicts.load(Ordering::Relaxed);
+        let main_messages = main_probe.clean_messages.load(Ordering::Relaxed);
+        let settings_messages = settings_probe.clean_messages.load(Ordering::Relaxed);
+
+        unsafe {
+            SetWindowLongPtrW(main_hwnd, GWLP_USERDATA, 0);
+            SetWindowLongPtrW(settings_hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(main_hwnd);
+            let _ = DestroyWindow(settings_hwnd);
+        }
+
+        assert_eq!(main_conflicts, 0);
+        assert_eq!(settings_conflicts, 0);
+        assert!(main_messages > 0);
+        assert!(settings_messages > 0);
+        assert!(matches!(events.try_recv(), Ok(HostEvent::MainWindowShown)));
+    }
+
+    /// 连续 `show -> hide -> show` 的 ABA 切换在排空队列后仅应广播一次最新代际的 `MainWindowShown`。
+    #[test]
+    fn aba_show_hide_show_only_emits_single_main_window_shown() {
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher.clone()).to_send();
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+        let mut events = host.subscribe();
+
+        host.show_main_window();
+        host.hide_main_window();
+        host.show_main_window();
+        dispatcher.drain_main_thread();
+
+        assert!(matches!(events.try_recv(), Ok(HostEvent::MainWindowShown)));
+        assert!(
+            events.try_recv().is_err(),
+            "过时显隐代际不得重复广播 MainWindowShown"
+        );
     }
 }

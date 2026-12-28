@@ -3,6 +3,7 @@ use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 use std::sync::Arc;
 
+use crate::runtime;
 use crate::state::app_state::AppState;
 use hare_plugin_api::plugin::{PluginInfo, PluginKind};
 use hare_plugin_protocol::Manifest;
@@ -59,7 +60,9 @@ pub async fn handle_get_logs(
         .tail
         .unwrap_or(DEFAULT_LOG_TAIL_LINES)
         .clamp(MIN_LOG_TAIL_LINES, MAX_LOG_TAIL_LINES);
-    let logs = pm.get_logs(&id, tail).unwrap_or_default();
+    let logs = runtime::spawn_blocking(move || pm.get_logs(&id, tail).unwrap_or_default())
+        .await
+        .unwrap_or_default();
     Json(serde_json::json!({ "logs": logs }))
 }
 

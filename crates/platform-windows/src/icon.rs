@@ -11,13 +11,14 @@ use parking_lot::RwLock;
 use scraper::{Html, Selector};
 use std::ffi::c_void;
 use std::mem;
-use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tracing::{debug, warn};
 use url::Url;
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFOHEADER, DeleteObject, GetBitmapBits, GetObjectW, HBITMAP, HGDIOBJ,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
+    GetObjectW, HBITMAP, HDC, HGDIOBJ, RGBQUAD, ReleaseDC,
 };
 use windows::Win32::Networking::WinInet::{INTERNET_CONNECTION, InternetGetConnectedState};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
@@ -30,6 +31,179 @@ use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
 use windows::Win32::UI::WindowsAndMessaging::{IMAGE_ICON, LR_LOADFROMFILE, LoadImageW};
 use windows_core::BOOL;
 use windows_core::PCWSTR;
+
+/// 网页 favicon HTML 响应体的最大读取字节数（2 MiB），超限时仅保留前缀解析 `<head>`。
+const MAX_FAVICON_HTML_BYTES: usize = 2 * 1024 * 1024;
+/// 网页 favicon 图片字节流的最大允许大小（4 MiB），超限时拒绝加载以防内存膨胀。
+const MAX_FAVICON_ICON_BYTES: usize = 4 * 1024 * 1024;
+/// 网页 favicon HTTP 请求默认 User-Agent。
+const FAVICON_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+/// GDI `HBITMAP` RAII 守卫 — 析构时调用 `DeleteObject` 释放位图句柄。
+///
+/// 仅限本文件内使用，确保 `GetIconInfo` 返回的 `hbmMask` / `hbmColor` 在任意错误路径下都不会泄漏。
+struct HBitmapGuard(
+    /// 由 Win32 分配的位图句柄；空指针表示无关联位图，析构时跳过释放。
+    HBITMAP,
+);
+
+impl Drop for HBitmapGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: 句柄由 GetIconInfo 创建并由本守卫独占所有权，仅在此释放一次。
+            if !unsafe { DeleteObject(HGDIOBJ(self.0.0)) }.as_bool() {
+                warn!("DeleteObject 释放 HBITMAP 失败");
+            }
+        }
+    }
+}
+
+/// 屏幕设备上下文 `HDC` RAII 守卫 — 析构时调用 `ReleaseDC(None, hdc)`。
+///
+/// 仅限本文件内使用，确保 `GetDC(None)` 获取的屏幕 DC 在任意提前返回路径下都被配对释放。
+struct ScreenDcGuard(
+    /// 由 `GetDC(None)` 返回的屏幕设备上下文句柄；空指针表示无效句柄。
+    HDC,
+);
+
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: 句柄由 GetDC(None) 获取并由本守卫独占释放权。
+            if unsafe { ReleaseDC(None, self.0) } != 1 {
+                warn!("ReleaseDC 释放屏幕设备上下文失败");
+            }
+        }
+    }
+}
+
+/// 网页图标 CSS 选择器规格 — 封装预编译选择器、优先级与默认尺寸。
+///
+/// 仅限本文件内通过 `OnceLock` 缓存复用，避免每次抓取 favicon 重复解析 CSS 选择器。
+struct IconSelectorSpec {
+    /// 预编译的 `<link>` CSS 选择器。
+    selector: Selector,
+    /// 优先级（数值越大越优先）。
+    priority: u8,
+    /// 未声明 `sizes` 属性时的默认图标尺寸（像素）。
+    default_size: u32,
+}
+
+/// 返回进程级缓存的网页图标 CSS 选择器列表。
+/// 参数：无。
+/// 返回：按优先级从高到低预编译的选择器切片。
+fn cached_icon_selectors() -> &'static [IconSelectorSpec] {
+    static SELECTORS: OnceLock<Vec<IconSelectorSpec>> = OnceLock::new();
+    SELECTORS.get_or_init(|| {
+        [
+            (r#"link[rel="apple-touch-icon"]"#, 4, 180),
+            (r#"link[rel="apple-touch-icon-precomposed"]"#, 3, 180),
+            (r#"link[rel="icon"]"#, 2, 32),
+            (r#"link[rel="shortcut icon"]"#, 1, 32),
+        ]
+        .into_iter()
+        .filter_map(|(raw, priority, default_size)| {
+            Selector::parse(raw).ok().map(|selector| IconSelectorSpec {
+                selector,
+                priority,
+                default_size,
+            })
+        })
+        .collect()
+    })
+}
+
+/// 将单色图标（`hbmColor` 为空）的 32bpp 顶向下掩码缓冲合成为 RGBA 像素缓冲。
+///
+/// Win32 单色图标的 `hbmMask` 高度为图标高度的 2 倍：上半区为 AND 掩码，下半区为 XOR 掩码。
+/// 参数：`width` - 图标宽度；`height` - 图标逻辑高度；`mask_bgra` - 含 `width * height * 2` 个 4 字节像素的顶向下掩码数据。
+/// 返回：长度匹配的 RGBA 像素向量；输入尺寸不匹配时返回 `None`。
+fn compose_monochrome_icon_rgba(width: usize, height: usize, mask_bgra: &[u8]) -> Option<Vec<u8>> {
+    let plane_bytes = width.checked_mul(height)?.checked_mul(4)?;
+    let expected_len = plane_bytes.checked_mul(2)?;
+    if mask_bgra.len() < expected_len {
+        return None;
+    }
+
+    let and_plane = &mask_bgra[..plane_bytes];
+    let xor_plane = &mask_bgra[plane_bytes..expected_len];
+    let mut rgba = vec![0u8; plane_bytes];
+
+    for ((dst, and_px), xor_px) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(and_plane.as_chunks::<4>().0.iter())
+        .zip(xor_plane.as_chunks::<4>().0.iter())
+    {
+        let and_bit = (and_px[0] | and_px[1] | and_px[2]) != 0;
+        let xor_bit = (xor_px[0] | xor_px[1] | xor_px[2]) != 0;
+        *dst = match (and_bit, xor_bit) {
+            (false, false) => [0, 0, 0, 255],
+            (false, true) => [255, 255, 255, 255],
+            (true, false) => [0, 0, 0, 0],
+            (true, true) => [255, 255, 255, 255],
+        };
+    }
+
+    Some(rgba)
+}
+
+/// 按上限分块读取 HTTP 响应体，防止超大响应导致内存无界增长。
+/// 参数：`response` - 待读取的 HTTP 响应；`max_bytes` - 最大允许读取字节数；
+///       `request_label` - 错误上下文 URL；`truncate_on_limit` - `true` 时超限截断返回前缀，`false` 时超限返回错误。
+/// 返回：读取到的字节缓冲；网络失败或不可截断超限时返回 `HostApiError::IconExtractionFailed`。
+async fn read_response_bounded(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    request_label: &str,
+    truncate_on_limit: bool,
+) -> Result<Vec<u8>, HostApiError> {
+    if !truncate_on_limit
+        && let Some(content_len) = response.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err(HostApiError::IconExtractionFailed {
+            request: request_label.to_string(),
+            reason: format!(
+                "Response body too large: {} bytes (limit {} bytes)",
+                content_len, max_bytes
+            ),
+        });
+    }
+
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) =
+        response
+            .chunk()
+            .await
+            .map_err(|e| HostApiError::IconExtractionFailed {
+                request: request_label.to_string(),
+                reason: format!("Failed to read response chunk: {}", e),
+            })?
+    {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if chunk.len() > remaining {
+            if truncate_on_limit {
+                buf.extend_from_slice(&chunk[..remaining]);
+                break;
+            }
+            return Err(HostApiError::IconExtractionFailed {
+                request: request_label.to_string(),
+                reason: format!("Response body exceeded limit of {} bytes", max_bytes),
+            });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(buf)
+}
 
 /// 文件类型枚举
 #[derive(Debug, PartialEq)]
@@ -77,6 +251,8 @@ pub struct WindowsIconExtractor {
     default_web_icon_path: String,
     /// 是否启用在线图标获取
     enable_online: RwLock<bool>,
+    /// 复用的 HTTP 客户端（带连接与请求超时），避免每次拉取网站 favicon 重建连接池。
+    http_client: reqwest::Client,
 }
 
 impl WindowsIconExtractor {
@@ -84,10 +260,20 @@ impl WindowsIconExtractor {
     /// 参数：default_app_icon_path - 默认应用图标路径；default_web_icon_path - 默认网址图标路径。
     /// 返回：初始化后的 WindowsIconExtractor。
     pub fn new(default_app_icon_path: String, default_web_icon_path: String) -> Self {
+        let http_client = reqwest::Client::builder()
+            .user_agent(FAVICON_USER_AGENT)
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|e| {
+                warn!("构建图标抓取 HTTP 客户端失败，回退默认客户端: {}", e);
+                reqwest::Client::new()
+            });
         Self {
             default_app_icon_path,
             default_web_icon_path,
             enable_online: RwLock::new(true),
+            http_client,
         }
     }
 
@@ -97,11 +283,32 @@ impl WindowsIconExtractor {
         *self.enable_online.write() = enable_online;
     }
 
+    /// 将 CPU 密集型 RGBA → PNG 编码卸载到 blocking 线程池，避免阻塞异步运行时。
+    /// 参数：`rgba_image` - 待编码 RGBA 图像；`request_label` - 错误上下文标识。
+    /// 返回：PNG 编码字节；任务取消或编码失败返回 `HostApiError::IconExtractionFailed`。
+    async fn encode_rgba_to_png(
+        rgba_image: RgbaImage,
+        request_label: &str,
+    ) -> Result<Vec<u8>, HostApiError> {
+        let label = request_label.to_string();
+        tokio::task::spawn_blocking(move || ImageUtils::rgba_image_to_png(&rgba_image))
+            .await
+            .map_err(|e| HostApiError::IconExtractionFailed {
+                request: label.clone(),
+                reason: format!("PNG encoding task failed: {e}"),
+            })?
+            .map_err(|e| HostApiError::IconExtractionFailed {
+                request: label,
+                reason: e.to_string(),
+            })
+    }
+
     // ===== Windows API 图标提取 =====
 
     /// 从路径加载图标 PNG 数据。
     async fn load_image_from_path(&self, icon_path: &str) -> Result<Vec<u8>, HostApiError> {
-        match get_file_type(icon_path) {
+        let file_type = get_file_type(icon_path);
+        match file_type {
             FileType::Ico => {
                 debug!("Detected ICO file, extracting largest icon: {}", icon_path);
                 let rgba_image = Self::extract_largest_icon_from_ico_file(icon_path)
@@ -113,12 +320,7 @@ impl WindowsIconExtractor {
                             icon_path
                         ),
                     })?;
-                ImageUtils::rgba_image_to_png(&rgba_image).map_err(|e| {
-                    HostApiError::IconExtractionFailed {
-                        request: icon_path.to_string(),
-                        reason: e.to_string(),
-                    }
-                })
+                Self::encode_rgba_to_png(rgba_image, icon_path).await
             }
             FileType::Image => {
                 debug!("Detected image file, loading directly: {}", icon_path);
@@ -149,17 +351,12 @@ impl WindowsIconExtractor {
                             icon_path
                         ),
                     })?;
-                ImageUtils::rgba_image_to_png(&rgba_image).map_err(|e| {
-                    HostApiError::IconExtractionFailed {
-                        request: icon_path.to_string(),
-                        reason: e.to_string(),
-                    }
-                })
+                Self::encode_rgba_to_png(rgba_image, icon_path).await
             }
             FileType::Program | FileType::Other => {
                 debug!(
                     "Detected {} file, extracting system icon: {}",
-                    if matches!(get_file_type(icon_path), FileType::Program) {
+                    if matches!(file_type, FileType::Program) {
                         "program"
                     } else {
                         "non-image"
@@ -176,12 +373,7 @@ impl WindowsIconExtractor {
                                 icon_path
                             ),
                         })?;
-                ImageUtils::rgba_image_to_png(&rgba_image).map_err(|e| {
-                    HostApiError::IconExtractionFailed {
-                        request: icon_path.to_string(),
-                        reason: e.to_string(),
-                    }
-                })
+                Self::encode_rgba_to_png(rgba_image, icon_path).await
             }
         }
     }
@@ -370,7 +562,7 @@ impl WindowsIconExtractor {
                 icon_path, icon_index
             );
 
-            if !Path::new(&icon_path).exists() {
+            if !tokio::fs::try_exists(&icon_path).await.unwrap_or(false) {
                 warn!("Icon file does not exist: {}", icon_path);
                 return Self::extract_icon_from_file(&file_path).await;
             }
@@ -520,15 +712,34 @@ impl WindowsIconExtractor {
         .flatten()
         .unwrap_or_default();
 
-        ImageUtils::rgba_image_to_png(&image_buffer).map_err(|e| {
-            HostApiError::IconExtractionFailed {
-                request: ext_for_error,
-                reason: e.to_string(),
-            }
-        })
+        Self::encode_rgba_to_png(image_buffer, &ext_for_error).await
     }
 
-    /// 将 HICON 转换为 RGBA 图像。
+    /// 构造请求 32bpp 顶向下 `BI_RGB` DIB 的 `BITMAPINFO`。
+    /// 参数：`biheader_size` - `BITMAPINFOHEADER` 字节长度；`width` - 图像宽度；`height` - 图像高度（正值，内部取负以请求顶向下扫描行）。
+    /// 返回：用于传给 `GetDIBits` 的 `BITMAPINFO`。
+    fn make_top_down_32bpp_bmi(biheader_size: u32, width: i32, height: i32) -> BITMAPINFO {
+        BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: biheader_size,
+                biWidth: width,
+                biHeight: -height.abs(),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [RGBQUAD::default()],
+        }
+    }
+
+    /// 将 `HICON` 转换为 `RgbaImage`（支持彩色图标与单色图标，并经 RAII 守卫确保零 GDI 句柄泄漏）。
+    /// 参数：`icon` - 有效的 Win32 `HICON` 句柄。
+    /// 返回：解码后的 `RgbaImage`；GDI 查询失败或尺寸非法时返回 `HostApiError::IconExtractionFailed`。
     unsafe fn convert_icon_to_image(icon: HICON) -> Result<RgbaImage, HostApiError> {
         let bitmap_size_i32 = i32::try_from(mem::size_of::<BITMAP>()).map_err(|_| {
             HostApiError::IconExtractionFailed {
@@ -544,7 +755,7 @@ impl WindowsIconExtractor {
                 }
             })?;
 
-        // SAFETY: HBITMAP 为空指针包装类型，全零位表示空句柄，随后由 GetIconInfo 填充并由 DeleteObject 释放。
+        // SAFETY: HBITMAP 为空指针包装类型，全零位表示空句柄，随后由 GetIconInfo 填充并交由 HBitmapGuard 释放。
         let mut info = unsafe {
             ICONINFO {
                 fIcon: BOOL(0),
@@ -561,10 +772,132 @@ impl WindowsIconExtractor {
                 reason: "Failed to get icon information".to_string(),
             }
         })?;
-        // SAFETY: info.hbmMask 由 GetIconInfo 返回，此处立即释放不再使用。
-        unsafe { DeleteObject(HGDIOBJ(info.hbmMask.0)) }.expect("Failed to delete mask object");
-        let mut bitmap: MaybeUninit<BITMAP> = MaybeUninit::uninit();
+        let _mask_guard = HBitmapGuard(info.hbmMask);
+        let _color_guard = HBitmapGuard(info.hbmColor);
 
+        // SAFETY: 获取屏幕 DC 并交由 ScreenDcGuard 在函数退出时配对 ReleaseDC。
+        let raw_dc = unsafe { GetDC(None) };
+        if raw_dc.0.is_null() {
+            return Err(HostApiError::IconExtractionFailed {
+                request: "convert_icon_to_image".to_string(),
+                reason: "Failed to get device context".to_string(),
+            });
+        }
+        let dc = ScreenDcGuard(raw_dc);
+
+        // 单色图标：hbmColor 为空，hbmMask 垂直拼接 AND（上半）与 XOR（下半）掩码。
+        if info.hbmColor.0.is_null() {
+            if info.hbmMask.0.is_null() {
+                return Err(HostApiError::IconExtractionFailed {
+                    request: "convert_icon_to_image".to_string(),
+                    reason: "Icon contains neither color nor mask bitmap".to_string(),
+                });
+            }
+
+            let mut mask_bitmap: MaybeUninit<BITMAP> = MaybeUninit::uninit();
+            // SAFETY: mask_bitmap 指向有效 BITMAP 内存，仅在返回值等于 bitmap_size_i32 时读取。
+            let obj_result = unsafe {
+                GetObjectW(
+                    HGDIOBJ(info.hbmMask.0),
+                    bitmap_size_i32,
+                    Some(mask_bitmap.as_mut_ptr() as *mut c_void),
+                )
+            };
+            if obj_result != bitmap_size_i32 {
+                return Err(HostApiError::IconExtractionFailed {
+                    request: "convert_icon_to_image".to_string(),
+                    reason: "Failed to get monochrome mask bitmap information".to_string(),
+                });
+            }
+            // SAFETY: GetObjectW 已完整写入 BITMAP 结构。
+            let mask_bitmap = unsafe { mask_bitmap.assume_init_ref() };
+
+            let full_height_i32 = mask_bitmap.bmHeight.abs();
+            if mask_bitmap.bmWidth <= 0 || full_height_i32 < 2 || full_height_i32 % 2 != 0 {
+                return Err(HostApiError::IconExtractionFailed {
+                    request: "convert_icon_to_image".to_string(),
+                    reason: format!(
+                        "Invalid monochrome mask dimensions: {}x{}",
+                        mask_bitmap.bmWidth, mask_bitmap.bmHeight
+                    ),
+                });
+            }
+
+            let height_i32 = full_height_i32 / 2;
+            let width_u32 = u32::try_from(mask_bitmap.bmWidth).map_err(|_| {
+                HostApiError::IconExtractionFailed {
+                    request: "convert_icon_to_image".to_string(),
+                    reason: format!("Invalid monochrome bitmap width: {}", mask_bitmap.bmWidth),
+                }
+            })?;
+            let height_u32 =
+                u32::try_from(height_i32).map_err(|_| HostApiError::IconExtractionFailed {
+                    request: "convert_icon_to_image".to_string(),
+                    reason: format!("Invalid monochrome bitmap height: {}", height_i32),
+                })?;
+            let full_height_u32 =
+                u32::try_from(full_height_i32).map_err(|_| HostApiError::IconExtractionFailed {
+                    request: "convert_icon_to_image".to_string(),
+                    reason: format!("Invalid monochrome mask height: {}", full_height_i32),
+                })?;
+            let width_usize = width_u32 as usize;
+            let height_usize = height_u32 as usize;
+            let mask_buf_size = width_usize
+                .checked_mul(full_height_u32 as usize)
+                .and_then(|size| size.checked_mul(4))
+                .ok_or_else(|| HostApiError::IconExtractionFailed {
+                    request: "convert_icon_to_image".to_string(),
+                    reason: format!(
+                        "Integer overflow calculating monochrome buffer size: {}x{}x4",
+                        width_usize, full_height_u32
+                    ),
+                })?;
+            let _ =
+                i32::try_from(mask_buf_size).map_err(|_| HostApiError::IconExtractionFailed {
+                    request: "convert_icon_to_image".to_string(),
+                    reason: format!("Monochrome buffer size exceeds i32::MAX: {mask_buf_size}"),
+                })?;
+
+            let mut bmi = Self::make_top_down_32bpp_bmi(
+                biheader_size_u32,
+                mask_bitmap.bmWidth,
+                full_height_i32,
+            );
+            let mut mask_buf = vec![0u8; mask_buf_size];
+            // SAFETY: mask_buf 长度严格匹配 width * full_height * 4 字节，bmi 为有效 32bpp BITMAPINFO。
+            let scan_lines = unsafe {
+                GetDIBits(
+                    dc.0,
+                    info.hbmMask,
+                    0,
+                    full_height_u32,
+                    Some(mask_buf.as_mut_ptr() as *mut c_void),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            };
+            if scan_lines == 0 {
+                return Err(HostApiError::IconExtractionFailed {
+                    request: "convert_icon_to_image".to_string(),
+                    reason: "GetDIBits failed for monochrome icon mask".to_string(),
+                });
+            }
+
+            let rgba = compose_monochrome_icon_rgba(width_usize, height_usize, &mask_buf)
+                .ok_or_else(|| HostApiError::IconExtractionFailed {
+                    request: "convert_icon_to_image".to_string(),
+                    reason: "Failed to compose monochrome icon pixels".to_string(),
+                })?;
+            return RgbaImage::from_vec(width_u32, height_u32, rgba).ok_or_else(|| {
+                HostApiError::IconExtractionFailed {
+                    request: "convert_icon_to_image".to_string(),
+                    reason: "Failed to create RgbaImage from monochrome pixel data".to_string(),
+                }
+            });
+        }
+
+        // 彩色图标：经 GetDIBits 请求 32bpp 顶向下 DIB。
+        let mut bitmap: MaybeUninit<BITMAP> = MaybeUninit::uninit();
         // SAFETY: bitmap 指向有效 BITMAP 大小的未初始化内存，仅在返回值等于 bitmap_size_i32 时读取。
         let result = unsafe {
             GetObjectW(
@@ -573,7 +906,6 @@ impl WindowsIconExtractor {
                 Some(bitmap.as_mut_ptr() as *mut c_void),
             )
         };
-
         if result != bitmap_size_i32 {
             return Err(HostApiError::IconExtractionFailed {
                 request: "convert_icon_to_image".to_string(),
@@ -583,26 +915,29 @@ impl WindowsIconExtractor {
         // SAFETY: GetObjectW 已完整写入 bitmap_size_i32 字节到 bitmap。
         let bitmap = unsafe { bitmap.assume_init_ref() };
 
+        let height_i32 = bitmap.bmHeight.abs();
+        if bitmap.bmWidth <= 0 || height_i32 <= 0 {
+            return Err(HostApiError::IconExtractionFailed {
+                request: "convert_icon_to_image".to_string(),
+                reason: format!(
+                    "Invalid bitmap dimensions: {}x{}",
+                    bitmap.bmWidth, bitmap.bmHeight
+                ),
+            });
+        }
+
         let width_u32 =
             u32::try_from(bitmap.bmWidth).map_err(|_| HostApiError::IconExtractionFailed {
                 request: "convert_icon_to_image".to_string(),
                 reason: format!("Invalid bitmap width: {}", bitmap.bmWidth),
             })?;
         let height_u32 =
-            u32::try_from(bitmap.bmHeight).map_err(|_| HostApiError::IconExtractionFailed {
+            u32::try_from(height_i32).map_err(|_| HostApiError::IconExtractionFailed {
                 request: "convert_icon_to_image".to_string(),
                 reason: format!("Invalid bitmap height: {}", bitmap.bmHeight),
             })?;
-        let width_usize =
-            usize::try_from(bitmap.bmWidth).map_err(|_| HostApiError::IconExtractionFailed {
-                request: "convert_icon_to_image".to_string(),
-                reason: format!("Invalid bitmap width for usize: {}", bitmap.bmWidth),
-            })?;
-        let height_usize =
-            usize::try_from(bitmap.bmHeight).map_err(|_| HostApiError::IconExtractionFailed {
-                request: "convert_icon_to_image".to_string(),
-                reason: format!("Invalid bitmap height for usize: {}", bitmap.bmHeight),
-            })?;
+        let width_usize = width_u32 as usize;
+        let height_usize = height_u32 as usize;
         let buf_size = width_usize
             .checked_mul(height_usize)
             .and_then(|size| size.checked_mul(4))
@@ -613,48 +948,61 @@ impl WindowsIconExtractor {
                     width_usize, height_usize
                 ),
             })?;
+        let _ = i32::try_from(buf_size).map_err(|_| HostApiError::IconExtractionFailed {
+            request: "convert_icon_to_image".to_string(),
+            reason: format!("Bitmap buffer size exceeds i32::MAX: {buf_size}"),
+        })?;
 
-        // SAFETY: 获取屏幕 DC，在下方校验非空后成对调用 ReleaseDC。
-        let dc: windows::Win32::Graphics::Gdi::HDC =
-            unsafe { windows::Win32::Graphics::Gdi::GetDC(None) };
-        if dc == windows::Win32::Graphics::Gdi::HDC(std::ptr::null_mut()) {
-            return Err(HostApiError::IconExtractionFailed {
-                request: "convert_icon_to_image".to_string(),
-                reason: "Failed to get device context".to_string(),
-            });
-        }
-
-        let _bitmap_info = BITMAPINFOHEADER {
-            biSize: biheader_size_u32,
-            biWidth: bitmap.bmWidth,
-            biHeight: -bitmap.bmHeight.abs(),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
-
+        let mut bmi = Self::make_top_down_32bpp_bmi(biheader_size_u32, bitmap.bmWidth, height_i32);
         let mut bmp: Vec<u8> = vec![0; buf_size];
-        // SAFETY: bmp 长度恰为 buf_size，GetBitmapBits 最多写入 buf_size 字节；随后释放 dc 与 hbmColor。
-        let _mr_right = unsafe {
-            GetBitmapBits(
+        // SAFETY: bmp 长度恰为 width * height * 4 字节，GetDIBits 按 32bpp 顶向下格式填充像素。
+        let scan_lines = unsafe {
+            GetDIBits(
+                dc.0,
                 info.hbmColor,
-                buf_size as i32,
-                bmp.as_mut_ptr() as *mut c_void,
+                0,
+                height_u32,
+                Some(bmp.as_mut_ptr() as *mut c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
             )
         };
-        let result = unsafe { windows::Win32::Graphics::Gdi::ReleaseDC(None, dc) };
-        if result != 1 {
+        if scan_lines == 0 {
             return Err(HostApiError::IconExtractionFailed {
                 request: "convert_icon_to_image".to_string(),
-                reason: "Failed to release device context".to_string(),
+                reason: "GetDIBits failed for color icon".to_string(),
             });
         }
-        unsafe { DeleteObject(HGDIOBJ(info.hbmColor.0)) }.expect("Failed to delete color object");
+
+        // 旧式无 Alpha 通道彩色图标（全部像素 alpha=0）：用 hbmMask 补全不透明度。
+        if !info.hbmMask.0.is_null() && bmp.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+            let mut mask_bmi =
+                Self::make_top_down_32bpp_bmi(biheader_size_u32, bitmap.bmWidth, height_i32);
+            let mut mask_buf = vec![0u8; buf_size];
+            // SAFETY: mask_buf 长度匹配 width * height * 4，仅在 GetDIBits 成功时回填 alpha。
+            let mask_lines = unsafe {
+                GetDIBits(
+                    dc.0,
+                    info.hbmMask,
+                    0,
+                    height_u32,
+                    Some(mask_buf.as_mut_ptr() as *mut c_void),
+                    &mut mask_bmi,
+                    DIB_RGB_COLORS,
+                )
+            };
+            if mask_lines != 0 {
+                for (px, mask_px) in bmp
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(mask_buf.as_chunks::<4>().0.iter())
+                {
+                    let is_transparent = (mask_px[0] | mask_px[1] | mask_px[2]) != 0;
+                    px[3] = if is_transparent { 0 } else { 255 };
+                }
+            }
+        }
 
         // BGR → RGB：as_chunks_mut 保证每块恰为 4 字节，解构不可反驳（无残缺块）。
         for [b, _, r, _] in bmp.as_chunks_mut::<4>().0 {
@@ -684,15 +1032,6 @@ impl WindowsIconExtractor {
                 reason: "No network connection available".to_string(),
             });
         }
-
-        let client = reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| HostApiError::IconExtractionFailed {
-                request: url.to_string(),
-                reason: format!("Failed to build reqwest client: {}", e),
-            })?;
 
         // 定义候选 URL列表：首先尝试原始 URL
         // 然后尝试根域名及逐级向上的父域名
@@ -739,7 +1078,7 @@ impl WindowsIconExtractor {
 
             let primary = match tokio::time::timeout(
                 remaining,
-                Self::fetch_favicon_primary(&client, candidate_url),
+                Self::fetch_favicon_primary(&self.http_client, candidate_url),
             )
             .await
             {
@@ -798,24 +1137,11 @@ impl WindowsIconExtractor {
         if let Some(ct) = response.headers().get(reqwest::header::CONTENT_TYPE)
             && ct.to_str().unwrap_or("").starts_with("image/")
         {
-            return Ok(response
-                .bytes()
-                .await
-                .map_err(|e| HostApiError::IconExtractionFailed {
-                    request: url.to_string(),
-                    reason: format!("Failed to read image bytes: {}", e),
-                })?
-                .to_vec());
+            return read_response_bounded(response, MAX_FAVICON_ICON_BYTES, url, false).await;
         }
 
-        let html_content =
-            response
-                .text()
-                .await
-                .map_err(|e| HostApiError::IconExtractionFailed {
-                    request: url.to_string(),
-                    reason: format!("Failed to read response text: {}", e),
-                })?;
+        let html_bytes = read_response_bounded(response, MAX_FAVICON_HTML_BYTES, url, true).await?;
+        let html_content = String::from_utf8_lossy(&html_bytes);
 
         let icon_url = {
             let document = Html::parse_document(&html_content);
@@ -824,48 +1150,36 @@ impl WindowsIconExtractor {
                 reason: format!("Invalid URL format: {}", e),
             })?;
 
-            let icon_selectors = [
-                r#"link[rel="apple-touch-icon"]"#,
-                r#"link[rel="apple-touch-icon-precomposed"]"#,
-                r#"link[rel="icon"]"#,
-                r#"link[rel="shortcut icon"]"#,
-            ];
-
+            /// 网页 HTML `<link>` 图标候选条目。
+            ///
+            /// 仅限 `fetch_favicon_primary` 内部排序选取最优 favicon。
             #[derive(Debug)]
             struct IconCandidate {
+                /// 解析后的绝对图标 URL（或 `data:` URI）。
                 url: String,
+                /// 估算像素边长，用于同优先级择大。
                 size: u32,
+                /// 按 rel 类型划分的优先级（数值越大越优先）。
                 priority: u8,
             }
 
             let mut candidates = Vec::new();
 
-            for (index, selector_str) in icon_selectors.iter().enumerate() {
-                let base_priority = (icon_selectors.len() - index) as u8;
-
-                let selector = Selector::parse(selector_str).map_err(|e| {
-                    HostApiError::IconExtractionFailed {
-                        request: url.to_string(),
-                        reason: format!("Failed to parse CSS selector: {}", e),
-                    }
-                })?;
-
-                for element in document.select(&selector) {
+            for spec in cached_icon_selectors() {
+                for element in document.select(&spec.selector) {
                     if let Some(href) = element.value().attr("href")
                         && let Ok(icon_url) = base_url.join(href)
                     {
-                        let size = if let Some(sizes_attr) = element.value().attr("sizes") {
-                            Self::parse_icon_size(sizes_attr)
-                        } else if selector_str.contains("apple-touch-icon") {
-                            180
-                        } else {
-                            32
-                        };
+                        let size = element
+                            .value()
+                            .attr("sizes")
+                            .map(Self::parse_icon_size)
+                            .unwrap_or(spec.default_size);
 
                         candidates.push(IconCandidate {
                             url: icon_url.to_string(),
                             size,
-                            priority: base_priority,
+                            priority: spec.priority,
                         });
                     }
                 }
@@ -902,14 +1216,39 @@ impl WindowsIconExtractor {
             let data = &icon_url[comma_pos + 1..];
 
             if meta.ends_with(";base64") {
+                // Base64 膨胀约 4/3，先做编码长度初筛，再校验解码后上限
+                if data.len() > MAX_FAVICON_ICON_BYTES / 3 * 4 + 4 {
+                    return Err(HostApiError::IconExtractionFailed {
+                        request: url.to_string(),
+                        reason: format!(
+                            "Base64 data URI exceeds icon size limit ({MAX_FAVICON_ICON_BYTES} bytes)"
+                        ),
+                    });
+                }
                 let decoded = BASE64_STANDARD.decode(data).map_err(|e| {
                     HostApiError::IconExtractionFailed {
                         request: url.to_string(),
                         reason: format!("Failed to decode base64 data URI: {}", e),
                     }
                 })?;
+                if decoded.len() > MAX_FAVICON_ICON_BYTES {
+                    return Err(HostApiError::IconExtractionFailed {
+                        request: url.to_string(),
+                        reason: format!(
+                            "Decoded data URI exceeds icon size limit ({MAX_FAVICON_ICON_BYTES} bytes)"
+                        ),
+                    });
+                }
                 return Ok(decoded);
             } else {
+                if data.len() > MAX_FAVICON_ICON_BYTES {
+                    return Err(HostApiError::IconExtractionFailed {
+                        request: url.to_string(),
+                        reason: format!(
+                            "Data URI exceeds icon size limit ({MAX_FAVICON_ICON_BYTES} bytes)"
+                        ),
+                    });
+                }
                 return Ok(data.as_bytes().to_vec());
             }
         }
@@ -924,16 +1263,7 @@ impl WindowsIconExtractor {
                     reason: format!("Failed to fetch favicon from: {}: {}", icon_url, e),
                 })?;
 
-        let icon_data =
-            icon_response
-                .bytes()
-                .await
-                .map_err(|e| HostApiError::IconExtractionFailed {
-                    request: url.to_string(),
-                    reason: format!("Failed to read favicon bytes: {}", e),
-                })?;
-
-        Ok(icon_data.to_vec())
+        read_response_bounded(icon_response, MAX_FAVICON_ICON_BYTES, url, false).await
     }
 
     /// 解析图标尺寸字符串。
@@ -993,5 +1323,88 @@ impl IconExtractor for WindowsIconExtractor {
             let mut flags = INTERNET_CONNECTION::default();
             InternetGetConnectedState(&mut flags, None).is_ok()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIcon, IDI_APPLICATION, LoadIconW};
+
+    /// 单色图标合成函数应准确映射 AND/XOR 真值表（黑、白、透明、反色）。
+    #[test]
+    fn compose_monochrome_icon_rgba_maps_truth_table() {
+        // 2x2 图标：前 4 像素为 AND 平面，后 4 像素为 XOR 平面
+        let black = [0u8, 0, 0, 0];
+        let white = [255u8, 255, 255, 0];
+        let mut mask_bgra = Vec::new();
+        // AND plane: (0,0)=0, (1,0)=0, (0,1)=1, (1,1)=1
+        mask_bgra.extend_from_slice(&black);
+        mask_bgra.extend_from_slice(&black);
+        mask_bgra.extend_from_slice(&white);
+        mask_bgra.extend_from_slice(&white);
+        // XOR plane: (0,0)=0, (1,0)=1, (0,1)=0, (1,1)=1
+        mask_bgra.extend_from_slice(&black);
+        mask_bgra.extend_from_slice(&white);
+        mask_bgra.extend_from_slice(&black);
+        mask_bgra.extend_from_slice(&white);
+
+        let rgba = compose_monochrome_icon_rgba(2, 2, &mask_bgra).expect("合成单色像素应成功");
+        assert_eq!(
+            rgba,
+            vec![
+                0, 0, 0, 255, // AND=0, XOR=0 -> 不透明黑
+                255, 255, 255, 255, // AND=0, XOR=1 -> 不透明白
+                0, 0, 0, 0, // AND=1, XOR=0 -> 完全透明
+                255, 255, 255, 255, // AND=1, XOR=1 -> 反色回退白
+            ]
+        );
+    }
+
+    /// 缓存的 favicon CSS 选择器应全部预编译成功并保持优先级降序。
+    #[test]
+    fn cached_icon_selectors_are_populated_in_priority_order() {
+        let selectors = cached_icon_selectors();
+        assert_eq!(selectors.len(), 4);
+        assert!(selectors.windows(2).all(|w| w[0].priority > w[1].priority));
+    }
+
+    /// `convert_icon_to_image` 应能通过 `GetDIBits` 无报错提取系统彩色图标。
+    #[test]
+    fn convert_icon_to_image_extracts_system_color_icon() {
+        let hicon = unsafe { LoadIconW(None, IDI_APPLICATION) }.expect("加载系统默认图标应成功");
+        let img = unsafe { WindowsIconExtractor::convert_icon_to_image(hicon) }
+            .expect("转换系统彩色图标应成功");
+        assert!(img.width() > 0 && img.height() > 0);
+    }
+
+    /// `convert_icon_to_image` 应能无崩溃处理 `hbmColor == NULL` 的单色图标。
+    #[test]
+    fn convert_icon_to_image_extracts_monochrome_icon() {
+        // 构造 16x16 单色图标（每行恰好 2 字节，满足 WORD 对齐，共 32 字节）：
+        // 第 0 行：AND=0x00, XOR=0xFF -> 不透明白
+        // 第 1 行：AND=0x00, XOR=0x00 -> 不透明黑
+        // 其余行：AND=0xFF, XOR=0x00 -> 完全透明
+        let mut and_bits = [0xFFu8; 32];
+        let mut xor_bits = [0x00u8; 32];
+        and_bits[0] = 0x00;
+        and_bits[1] = 0x00;
+        and_bits[2] = 0x00;
+        and_bits[3] = 0x00;
+        xor_bits[0] = 0xFF;
+        xor_bits[1] = 0xFF;
+
+        let hicon = unsafe {
+            CreateIcon(None, 16, 16, 1, 1, and_bits.as_ptr(), xor_bits.as_ptr())
+                .expect("CreateIcon 创建单色图标应成功")
+        };
+        let img_res = unsafe { WindowsIconExtractor::convert_icon_to_image(hicon) };
+        let _ = unsafe { DestroyIcon(hicon) };
+
+        let img = img_res.expect("单色图标转换应成功");
+        assert_eq!((img.width(), img.height()), (16, 16));
+        assert_eq!(img.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(img.get_pixel(0, 1).0, [0, 0, 0, 255]);
+        assert_eq!(img.get_pixel(0, 2).0, [0, 0, 0, 0]);
     }
 }

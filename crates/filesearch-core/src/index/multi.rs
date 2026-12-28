@@ -5,7 +5,7 @@ use crate::proto::{PROTOCOL_VERSION, SearchHit, SortMode, StatusResp, VolumeStat
 use crate::query::budget::Budget;
 use crate::query::engine::{execute_volume_query, parse_spec_at};
 use crate::query::{LocalClock, QueryExecError, QueryOutput, QuerySpec, UtcClock};
-use crate::ranking::{compare_explicit_hits, compare_relevance_hits};
+use crate::ranking::{sort_merged_explicit_hits_with_keys, sort_merged_relevance_hits};
 use crate::source::{EntryId, EntryRecord, SyncCursor, VolumeDelta, VolumeKey};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -140,6 +140,7 @@ impl IndexStore {
                 total_matched: 0,
                 incomplete: true,
                 elapsed_us: 0,
+                sort_keys: Vec::new(),
             })
     }
 
@@ -175,6 +176,7 @@ impl IndexStore {
                 total_matched: 0,
                 incomplete: false,
                 elapsed_us: started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                sort_keys: Vec::new(),
             });
         }
 
@@ -199,6 +201,7 @@ impl IndexStore {
                 total_matched: slice.total_matched,
                 incomplete: vol.is_incomplete() || slice.timed_out,
                 elapsed_us: started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                sort_keys: slice.sort_keys,
             });
         }
 
@@ -208,6 +211,7 @@ impl IndexStore {
         let fetch_limit = req.limit.map(|l| req.offset.saturating_add(l));
 
         let mut merged_hits: Vec<SearchHit> = Vec::new();
+        let mut merged_sort_keys: Vec<u64> = Vec::new();
         let mut total_matched = 0u64;
         let mut incomplete = false;
 
@@ -217,12 +221,13 @@ impl IndexStore {
             total_matched = total_matched.saturating_add(slice.total_matched);
             incomplete |= vol.is_incomplete() || slice.timed_out;
             merged_hits.extend(slice.hits);
+            merged_sort_keys.extend(slice.sort_keys);
         }
 
         if let Some(sort_spec) = explicit_sort {
-            merged_hits.sort_unstable_by(|a, b| compare_explicit_hits(a, b, sort_spec));
+            sort_merged_explicit_hits_with_keys(&mut merged_hits, &merged_sort_keys, sort_spec);
         } else {
-            merged_hits.sort_unstable_by(compare_relevance_hits);
+            sort_merged_relevance_hits(&mut merged_hits);
         }
 
         let start = (req.offset as usize).min(merged_hits.len());
@@ -236,6 +241,115 @@ impl IndexStore {
             total_matched,
             incomplete,
             elapsed_us: started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+            sort_keys: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::Column;
+    use crate::layout::{LayoutFile, LayoutName};
+    use crate::types::{Frn, SortDir, SortKey, SortSpec};
+
+    #[test]
+    fn multi_volume_merge_preserves_exact_extended_sort_column_order() {
+        let root_c = EntryId(0x0005_0000_0000_0005);
+        let root_d = EntryId(0x0005_0000_0000_0005);
+        let mut vol_c = VolumeIndex::with_root(root_c);
+        vol_c.set_mount_prefix(r"C:\");
+        vol_c.set_column(Column::DateCreated, true);
+        vol_c.set_column(Column::Attributes, true);
+        vol_c.insert_layout(&LayoutFile {
+            frn: Frn(10),
+            attributes: 0x20,
+            size: Some(10),
+            mtime_ft: Some(100),
+            ctime_ft: Some(300_000_000),
+            atime_ft: None,
+            basic_attributes: Some(0x20),
+            names: vec![LayoutName {
+                parent_frn: Frn(root_c.0),
+                name: b"c_newest.txt".to_vec(),
+                name_lossy: false,
+                dos_only: false,
+            }],
+        });
+        vol_c.insert_layout(&LayoutFile {
+            frn: Frn(11),
+            attributes: 0x02,
+            size: Some(10),
+            mtime_ft: Some(100),
+            ctime_ft: Some(100_000_000),
+            atime_ft: None,
+            basic_attributes: Some(0x02),
+            names: vec![LayoutName {
+                parent_frn: Frn(root_c.0),
+                name: b"c_oldest.txt".to_vec(),
+                name_lossy: false,
+                dos_only: false,
+            }],
+        });
+        vol_c.settle_column(Column::DateCreated);
+        vol_c.settle_column(Column::Attributes);
+        vol_c.finish_bootstrap(None);
+
+        let mut vol_d = VolumeIndex::with_root(root_d);
+        vol_d.set_mount_prefix(r"D:\");
+        vol_d.set_column(Column::DateCreated, true);
+        vol_d.set_column(Column::Attributes, true);
+        vol_d.insert_layout(&LayoutFile {
+            frn: Frn(20),
+            attributes: 0x01,
+            size: Some(10),
+            mtime_ft: Some(100),
+            ctime_ft: Some(200_000_000),
+            atime_ft: None,
+            basic_attributes: Some(0x01),
+            names: vec![LayoutName {
+                parent_frn: Frn(root_d.0),
+                name: b"d_middle.txt".to_vec(),
+                name_lossy: false,
+                dos_only: false,
+            }],
+        });
+        vol_d.settle_column(Column::DateCreated);
+        vol_d.settle_column(Column::Attributes);
+        vol_d.finish_bootstrap(None);
+
+        let mut store = IndexStore::new();
+        store.insert_volume(VolumeKey::from_bytes([1; 16]), vol_c);
+        store.insert_volume(VolumeKey::from_bytes([2; 16]), vol_d);
+
+        let cancel = AtomicBool::new(false);
+        for (dir, want) in [
+            (
+                SortDir::Asc,
+                vec!["c_oldest.txt", "d_middle.txt", "c_newest.txt"],
+            ),
+            (
+                SortDir::Desc,
+                vec!["c_newest.txt", "d_middle.txt", "c_oldest.txt"],
+            ),
+        ] {
+            let req = QuerySpec {
+                raw_query: ".txt".to_string(),
+                offset: 0,
+                limit: Some(10),
+                sort_mode: SortMode::Explicit,
+                fallback_sort: SortSpec {
+                    key: SortKey::DateCreated,
+                    dir,
+                },
+                match_case: false,
+                enable_pinyin: false,
+            };
+            let out = store
+                .try_query(&req, &cancel, Duration::from_secs(2))
+                .unwrap();
+            let names: Vec<&str> = out.hits.iter().map(|h| h.name.as_str()).collect();
+            assert_eq!(names, want, "DateCreated multi-volume {dir:?}");
+        }
     }
 }

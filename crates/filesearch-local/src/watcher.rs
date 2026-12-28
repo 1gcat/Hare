@@ -171,6 +171,11 @@ impl EventTranslator {
             .map(|p| RENAME_PAIR_TIMEOUT.saturating_sub(p.received_at.elapsed()))
     }
 
+    /// 清除尚未配对的 `RenameMode::From` 挂起状态，避免重扫对账完成后误发出陈旧删除事件。
+    pub(crate) fn clear_pending_rename(&mut self) {
+        self.pending_from = None;
+    }
+
     /// 处理一批已从 `notify` 通道收集的原始结果并追加翻译后的 [`RoutedDelta`]。
     pub(crate) fn process_batch(
         &mut self,
@@ -435,13 +440,18 @@ impl EventTranslator {
             return;
         }
 
-        let (ensured, was_new) = {
+        let (ensured, needs_walk) = {
             let mut guard = root_ctx.id_map.lock();
-            let already_present = guard.get_rel(&components).is_some();
             let Some(ensured) = guard.ensure_rel_path(&components) else {
                 return;
             };
-            (ensured, !already_present)
+            // 仅凭 `was_new` 会在子事件或 Modify 先到达时漏扫目录子项；改以 `children_walked`
+            // 追踪该目录是否已完成完整子树扫描。
+            let needs_walk = is_dir && walk_new_dir && !guard.is_children_walked(ensured.entry_id);
+            if needs_walk {
+                guard.mark_children_walked(ensured.entry_id);
+            }
+            (ensured, needs_walk)
         };
 
         for (anc_parent, anc_id, anc_name) in ensured.new_ancestors {
@@ -479,7 +489,7 @@ impl EventTranslator {
             }),
         });
 
-        if is_dir && walk_new_dir && was_new {
+        if needs_walk {
             let children = walk_created_subtree(
                 &root_ctx.root,
                 root_ctx.canonical_root.as_deref(),
@@ -644,5 +654,128 @@ mod tests {
             names.iter().any(|n| n == "inside.txt"),
             "upgrading Modify->Create must walk newly created directory children, got {names:?}"
         );
+    }
+
+    #[test]
+    fn out_of_order_child_or_modify_before_dir_create_still_walks_subtree_once() {
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        let new_dir = root.join("ooo_dir");
+        let nested_dir = new_dir.join("sub");
+        let child_a = new_dir.join("child_a.txt");
+        let child_b = new_dir.join("child_b.txt");
+        let deep = nested_dir.join("deep.txt");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(&child_a, b"a").unwrap();
+        fs::write(&child_b, b"b").unwrap();
+        fs::write(&deep, b"deep").unwrap();
+
+        let id_map = Arc::new(Mutex::new(IdMap::new(ROOT_ENTRY_ID)));
+        let watched = WatchedRoot {
+            volume_key: VolumeKey::from_bytes([2u8; 16]),
+            root: root.clone(),
+            canonical_root: fs::canonicalize(&root).ok(),
+            id_map,
+        };
+        let mut translator = EventTranslator::new(
+            vec![watched],
+            ExcludeMatcher::default(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // 批次 1：子文件 Create 先于父目录到达，隐式在 IdMap 中创建 ooo_dir（children_walked == false）。
+        let mut out1 = Vec::new();
+        translator.process_batch(
+            vec![Ok(Event {
+                kind: EventKind::Create(CreateKind::File),
+                paths: vec![child_a.clone()],
+                attrs: Default::default(),
+            })],
+            &mut out1,
+        );
+
+        // 批次 2：随后父目录 Create（或 RenameMode::To）到达，必须仍补扫整个子树找到 child_b 与 sub/deep.txt。
+        let mut out2 = Vec::new();
+        translator.process_batch(
+            vec![Ok(Event {
+                kind: EventKind::Create(CreateKind::Folder),
+                paths: vec![new_dir.clone()],
+                attrs: Default::default(),
+            })],
+            &mut out2,
+        );
+        let names2: Vec<String> = out2
+            .iter()
+            .filter_map(|r| match &r.delta {
+                VolumeDelta::Upsert(rec) => {
+                    Some(String::from_utf8_lossy(rec.name.as_bytes()).into_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            names2.iter().any(|n| n == "child_b.txt"),
+            "delayed dir Create must discover sibling child_b.txt, got {names2:?}"
+        );
+        assert!(
+            names2.iter().any(|n| n == "deep.txt"),
+            "delayed dir Create must discover nested sub/deep.txt, got {names2:?}"
+        );
+
+        // 批次 3：再次收到同一目录的 Create 时，因 children_walked 已为 true，不再重复递归补扫。
+        let mut out3 = Vec::new();
+        translator.process_batch(
+            vec![Ok(Event {
+                kind: EventKind::Create(CreateKind::Folder),
+                paths: vec![new_dir],
+                attrs: Default::default(),
+            })],
+            &mut out3,
+        );
+        assert_eq!(
+            out3.len(),
+            1,
+            "already-walked dir must not redundantly re-walk subtree"
+        );
+    }
+
+    #[test]
+    fn clear_pending_rename_discards_stale_from_before_rescan() {
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        let file = root.join("keep.txt");
+        fs::write(&file, b"keep").unwrap();
+
+        let id_map = Arc::new(Mutex::new(IdMap::new(ROOT_ENTRY_ID)));
+        id_map
+            .lock()
+            .get_or_insert_child(ROOT_ENTRY_ID, b"keep.txt");
+        let watched = WatchedRoot {
+            volume_key: VolumeKey::from_bytes([3u8; 16]),
+            root: root.clone(),
+            canonical_root: fs::canonicalize(&root).ok(),
+            id_map,
+        };
+        let mut translator = EventTranslator::new(
+            vec![watched],
+            ExcludeMatcher::default(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let mut out = Vec::new();
+        translator.process_batch(
+            vec![Ok(Event {
+                kind: EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                paths: vec![file],
+                attrs: Default::default(),
+            })],
+            &mut out,
+        );
+        assert!(translator.next_deadline().is_some());
+
+        translator.clear_pending_rename();
+        assert!(translator.next_deadline().is_none());
+        translator.flush_expired_rename(&mut out);
+        assert!(out.is_empty(), "cleared pending rename must emit no Remove");
     }
 }

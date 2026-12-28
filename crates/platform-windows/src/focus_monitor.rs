@@ -137,9 +137,20 @@ unsafe extern "system" fn on_foreground_changed(
     });
 
     if let (Some(callbacks), true) = (callbacks, lost) {
-        for entry in callbacks.iter() {
-            (entry.value())(FocusEvent::Lost);
-        }
+        dispatch_focus_lost(&callbacks);
+    }
+}
+
+/// 先快照回调列表并释放 `DashMap` 分片读锁，再依次分发失焦事件，防止回调内重入增删回调导致死锁。
+/// 参数：`callbacks` - 已注册的失焦回调表。
+/// 返回：无。
+fn dispatch_focus_lost(callbacks: &DashMap<String, FocusCallback>) {
+    let snapshot: Vec<FocusCallback> = callbacks
+        .iter()
+        .map(|entry| Arc::clone(entry.value()))
+        .collect();
+    for callback in snapshot {
+        callback(FocusEvent::Lost);
     }
 }
 
@@ -180,5 +191,32 @@ impl FocusMonitor for WindowsFocusMonitor {
 
     fn unregister_callback(&self, id: &str) {
         self.callbacks.remove(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// 在失焦回调中重入注销自身不应触发 DashMap 分片锁死锁。
+    #[test]
+    fn dispatch_focus_lost_allows_reentrant_unregister() {
+        let callbacks = Arc::new(DashMap::<String, FocusCallback>::new());
+        let fired = Arc::new(AtomicBool::new(false));
+
+        let callbacks_clone = Arc::clone(&callbacks);
+        let fired_clone = Arc::clone(&fired);
+        callbacks.insert(
+            "self".to_string(),
+            Arc::new(move |_| {
+                callbacks_clone.remove("self");
+                fired_clone.store(true, Ordering::SeqCst);
+            }),
+        );
+
+        dispatch_focus_lost(&callbacks);
+        assert!(fired.load(Ordering::SeqCst));
+        assert!(callbacks.is_empty());
     }
 }

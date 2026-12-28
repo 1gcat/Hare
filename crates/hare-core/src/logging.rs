@@ -753,7 +753,10 @@ fn print_system_info(log_dir: &Path, os_version: &str) {
 /// 设置 panic 处理钩子。
 fn setup_panic_hook() {
     panic::set_hook(Box::new(|panic_info| {
-        let location = panic_info.location().expect("无法获取panic位置信息");
+        let (location_file, location_line) = match panic_info.location() {
+            Some(loc) => (loc.file(), loc.line()),
+            None => ("<unknown>", 0),
+        };
         let message = match panic_info.payload().downcast_ref::<&str>() {
             Some(s) => *s,
             None => match panic_info.payload().downcast_ref::<String>() {
@@ -780,8 +783,8 @@ fn setup_panic_hook() {
                 file,
                 "[{}] Panic发生在文件 '{}' 第{}行: {}",
                 now.format("%Y-%m-%d %H:%M:%S"),
-                location.file(),
-                location.line(),
+                location_file,
+                location_line,
                 message
             );
 
@@ -799,11 +802,14 @@ fn setup_panic_hook() {
             }
         }
 
-        error!(
+        // 直接写 stderr，禁止在 panic hook 中调用 tracing::error!，
+        // 避免 panic 发生在 tracing_subscriber 内部时引发重入死锁。
+        let _ = writeln!(
+            std::io::stderr(),
             "[PANIC] {} ({}:{})",
             message,
-            location.file(),
-            location.line()
+            location_file,
+            location_line
         );
     }));
 }

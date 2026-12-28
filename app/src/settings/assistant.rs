@@ -585,11 +585,6 @@ impl SettingsShell {
             .is_some_and(|state| state.input.read(cx).is_composing())
     }
 
-    /// 判断 `help-agent-config` 是否已配置非空模型。
-    pub(super) fn assistant_model_configured(&self) -> bool {
-        self.state.agent_service().is_model_configured()
-    }
-
     /// 生成助手说明书使用的设置页路径（完整包含搜索管道组件类型页签与插件「配置」层级）。
     /// 返回：每个可配置组件一条完整设置页点击路径；仅当前视图消费。
     fn assistant_navigation(&self) -> Vec<ComponentNavigation> {
@@ -1489,6 +1484,7 @@ impl SettingsShell {
                         .input
                         .update(cx, |input, cx| input.set_value("", window, cx));
                     this.assistant.ui.input_has_text = false;
+                    this.assistant_manual_search_task = None;
                     this.assistant.ui.direct_jump_hits.clear();
                 }
 
@@ -1914,7 +1910,7 @@ impl SettingsShell {
         let sidebar_open = assistant.sidebar_open;
         let active_conv = assistant.active.as_ref();
         let active_stream = assistant.active_stream();
-        let model_ready = self.assistant_model_configured();
+        let model_ready = self.assistant.model_health == ModelSelectionHealth::Valid;
 
         let header_title: String = active_conv
             .map(|conv| conv.title.clone())
@@ -3880,7 +3876,7 @@ mod tests {
                 view.read(cx).assistant.model_health,
                 ModelSelectionHealth::Unavailable
             );
-            assert!(!view.read(cx).assistant_model_configured());
+            assert!(!state.agent_service().is_model_configured());
             assert!(
                 window.try_find("assistant-no-model-banner").is_some(),
                 "所选模型被禁用后应重新显示不可用提示横幅"

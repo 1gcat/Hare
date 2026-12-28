@@ -144,11 +144,8 @@ impl BookmarkSource {
             Ok(c) => c,
             Err(_) => {
                 let temp_dir = std::env::temp_dir();
-                let timestamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis();
-                let temp_path = temp_dir.join(format!("hare_bookmarks_{}.tmp", timestamp));
+                let temp_path =
+                    temp_dir.join(format!("hare_bookmarks_{}.tmp", uuid::Uuid::new_v4()));
 
                 match fs::copy(&path, &temp_path) {
                     Ok(_) => {
@@ -466,8 +463,12 @@ impl Configurable for BookmarkSource {
                 let path = params
                     .get("bookmarks_path")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| "缺少参数 bookmarks_path".to_string())?;
-                let bookmarks = Self::read_bookmarks_from_path(path)?;
+                    .ok_or_else(|| "缺少参数 bookmarks_path".to_string())?
+                    .to_string();
+                let bookmarks =
+                    crate::runtime::spawn_blocking(move || Self::read_bookmarks_from_path(&path))
+                        .await
+                        .map_err(|error| format!("读取书签任务异常: {error}"))??;
                 serde_json::to_value(bookmarks).map_err(|e| e.to_string())
             }
             _ => Err(format!("Unknown config action: {}", action)),
@@ -475,32 +476,23 @@ impl Configurable for BookmarkSource {
     }
 }
 
-#[async_trait]
-impl DataSource for BookmarkSource {
-    async fn fetch_candidates(&self) -> CachedCandidateData {
+impl BookmarkSource {
+    /// 在阻塞线程池中读取已启用书签源、应用覆盖规则并构建候选项快照。
+    ///
+    /// 参数：`sources` - 书签源配置快照；`overrides` - 书签覆盖规则快照。
+    /// 返回：构建完成的 `CachedCandidateData`。
+    fn load_bookmark_candidates(
+        sources: Vec<BookmarkSourceConfig>,
+        overrides: Vec<BookmarkOverride>,
+    ) -> CachedCandidateData {
         let mut result = CachedCandidateData::new();
 
-        // Clone data and release the lock guard before any I/O operations.
-        let (sources, overrides) = {
-            let s = self.settings.read();
-            (s.sources.clone(), s.overrides.clone())
-        };
-
-        // 过滤出已启用的书签源
-        let enabled_sources: Vec<&BookmarkSourceConfig> =
-            sources.iter().filter(|src| src.enabled).collect();
-
-        if enabled_sources.is_empty() {
-            return result;
-        }
-
-        // 构建规范化的 URL → Override 映射
         let override_map: HashMap<String, &BookmarkOverride> = overrides
             .iter()
             .map(|o| (normalize_url(&o.url), o))
             .collect();
 
-        for source in enabled_sources {
+        for source in sources.iter().filter(|src| src.enabled) {
             match Self::read_bookmarks_from_path(&source.bookmarks_path) {
                 Ok(bookmark_list) => {
                     debug!("从 {} 加载了 {} 个书签", source.name, bookmark_list.len());
@@ -546,6 +538,33 @@ impl DataSource for BookmarkSource {
         }
 
         result
+    }
+}
+
+#[async_trait]
+impl DataSource for BookmarkSource {
+    async fn fetch_candidates(&self) -> CachedCandidateData {
+        // Clone data and release the lock guard before offloading blocking I/O.
+        let (sources, overrides) = {
+            let s = self.settings.read();
+            (s.sources.clone(), s.overrides.clone())
+        };
+
+        if !sources.iter().any(|src| src.enabled) {
+            return CachedCandidateData::new();
+        }
+
+        match crate::runtime::spawn_blocking(move || {
+            Self::load_bookmark_candidates(sources, overrides)
+        })
+        .await
+        {
+            Ok(data) => data,
+            Err(e) => {
+                warn!("书签数据源后台读取任务异常终止: {e}");
+                CachedCandidateData::new()
+            }
+        }
     }
 }
 
@@ -662,6 +681,58 @@ mod tests {
                 .iter()
                 .any(|s| s["name"] == "Google Chrome (Default)")
         );
+
+        // 验证 fetch_candidates 与 read_bookmarks 在阻塞线程池中正确解析书签并应用覆盖规则
+        let bookmarks_file = temp.path().join("sample_bookmarks.json");
+        std::fs::write(
+            &bookmarks_file,
+            serde_json::json!({
+                "roots": {
+                    "bookmark_bar": {
+                        "type": "folder",
+                        "name": "Bar",
+                        "children": [
+                            { "type": "url", "name": "Rust", "url": "https://www.rust-lang.org/" },
+                            { "type": "url", "name": "Excluded", "url": "https://example.com/skip" }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let read_res = source
+            .execute_config_action(
+                "read_bookmarks",
+                &serde_json::json!({ "bookmarks_path": bookmarks_file.to_string_lossy() }),
+            )
+            .await
+            .expect("read_bookmarks should succeed");
+        assert_eq!(read_res.as_array().unwrap().len(), 2);
+
+        source
+            .apply_settings(serde_json::json!({
+                "sources": [{
+                    "name": "Sample",
+                    "bookmarks_path": bookmarks_file.to_string_lossy(),
+                    "enabled": true
+                }],
+                "overrides": [
+                    { "url": "https://www.rust-lang.org", "excluded": false, "custom_title": "Rust Lang" },
+                    { "url": "https://example.com/skip/", "excluded": true, "custom_title": null }
+                ]
+            }))
+            .await
+            .expect("apply settings");
+
+        let candidates = source.fetch_candidates().await;
+        let names: Vec<&str> = candidates
+            .get_candidates()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Rust Lang"]);
 
         host_api.unregister("bookmark-source");
     }

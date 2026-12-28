@@ -8,16 +8,18 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use filesearch_core::filetime::FILETIME_UNIX_EPOCH;
 use filesearch_core::{
     BootstrapBatch, BootstrapStream, CompactName, EntryId, EntryRecord, SourceError, SyncCursor,
 };
-use jwalk::{DirEntryIter, Parallelism, WalkDir};
+use jwalk::{ClientState, DirEntryIter, Parallelism, WalkDirGeneric};
 use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
 use tracing::debug;
@@ -28,6 +30,27 @@ use crate::id_map::{
 
 /// 单批全量引导流产出条目上限（控制单次写锁持有时间）。
 pub const DEFAULT_BOOTSTRAP_BATCH_SIZE: usize = 4096;
+
+/// `jwalk` 工作线程在 `process_read_dir` 回调中并行采集的单条目元数据负载。
+///
+/// 仅限 `walker` 模块内部通过 [`WalkClientState`] 挂载至 [`jwalk::DirEntry`]，
+/// 避免消费者线程串行执行 `symlink_metadata`。
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct WalkEntryMeta {
+    /// 文件逻辑大小（字节）；目录、符号链接或读取失败时为 `None`。
+    pub(crate) size: Option<u64>,
+    /// 最近修改时间（Windows FILETIME 100 ns 刻）；读取失败时为 `None`。
+    pub(crate) modified_ft: Option<i64>,
+}
+
+/// [`WalkDirGeneric`] 客户端状态标记类型，仅限 `walker` 模块内部使用。
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct WalkClientState;
+
+impl ClientState for WalkClientState {
+    type ReadDirState = ();
+    type DirEntryState = WalkEntryMeta;
+}
 
 /// 排除目录名匹配器（按规范化折叠键进行 $O(1)$ 判断）。
 #[derive(Debug, Clone, Default)]
@@ -152,8 +175,10 @@ pub(crate) fn strip_relative_components<'a>(
 }
 
 /// 将单条 `jwalk` 目录条目转化为一个或多个 [`EntryRecord`]（含按需补齐的中间祖先目录）。
+///
+/// 直接复用工作线程在 `process_read_dir` 中并行采集的 [`WalkEntryMeta`]，不在消费者线程执行文件元数据系统调用。
 fn append_jwalk_entry_records(
-    entry: &jwalk::DirEntry<((), ())>,
+    entry: &jwalk::DirEntry<WalkClientState>,
     components: &[&OsStr],
     id_map: &Mutex<IdMap>,
     mut seen_ids: Option<&mut FxHashSet<EntryId>>,
@@ -161,18 +186,21 @@ fn append_jwalk_entry_records(
 ) {
     let is_symlink = entry.file_type.is_symlink();
     let is_dir = entry.file_type.is_dir() && !is_symlink;
-    let meta = entry.metadata().ok();
     let size = if !is_dir && !is_symlink {
-        meta.as_ref().map(|m| m.len())
+        entry.client_state.size
     } else {
         None
     };
-    let modified_ft = meta
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .map(system_time_to_filetime);
+    let modified_ft = entry.client_state.modified_ft;
 
-    let Some(ensured) = id_map.lock().ensure_rel_path(components) else {
+    let Some(ensured) = ({
+        let mut guard = id_map.lock();
+        let ensured = guard.ensure_rel_path(components);
+        if is_dir && let Some(ref e) = ensured {
+            guard.mark_children_walked(e.entry_id);
+        }
+        ensured
+    }) else {
         return;
     };
 
@@ -210,17 +238,27 @@ pub(crate) fn is_existing_dir(root: &Path) -> bool {
     fs::metadata(root).is_ok_and(|m| m.is_dir())
 }
 
-/// 构造配置好 `follow_links(false)`、`skip_hidden(false)` 与 `excludes` 剪枝的 `jwalk` 迭代器。
+/// 计算本地目录遍历器专用有界线程池的线程数（限制在 `2..=4`，避免磁盘 I/O 争抢全局 Rayon 查询排序池）。
+fn walker_pool_threads() -> usize {
+    thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
+/// 构造配置好 `follow_links(false)`、`skip_hidden(false)`、`excludes` 剪枝与并行元数据采集的 `jwalk` 迭代器。
+///
+/// 使用独立有界 [`Parallelism::RayonNewPool`]，防止目录遍历 I/O 阻塞 `filesearch-core` 全局查询排序池。
 pub(crate) fn build_jwalk_iter(
     root: &Path,
     excludes: &ExcludeMatcher,
     stop: &Arc<AtomicBool>,
     min_depth: usize,
-) -> DirEntryIter<((), ())> {
+) -> DirEntryIter<WalkClientState> {
     let make_walk = |parallelism: Parallelism| {
         let excludes = excludes.clone();
         let stop_flag = Arc::clone(stop);
-        WalkDir::new(root)
+        WalkDirGeneric::<WalkClientState>::new(root)
             .follow_links(false)
             .skip_hidden(false)
             .min_depth(min_depth)
@@ -236,8 +274,9 @@ pub(crate) fn build_jwalk_iter(
                 }
                 children.retain_mut(|entry_res| match entry_res {
                     Ok(dir_entry) => {
-                        if dir_entry.file_type.is_symlink() {
-                            // 绝不跟随符号链接或 Windows 目录联接（Review Focus #5）。
+                        let is_symlink = dir_entry.file_type.is_symlink();
+                        if is_symlink {
+                            // 绝不跟随符号链接或 Windows 目录联接。
                             dir_entry.read_children = None;
                         }
                         if dir_entry.file_type.is_dir()
@@ -245,6 +284,13 @@ pub(crate) fn build_jwalk_iter(
                         {
                             dir_entry.read_children = None;
                             return false;
+                        }
+                        let is_dir = dir_entry.file_type.is_dir() && !is_symlink;
+                        if let Ok(meta) = dir_entry.metadata() {
+                            dir_entry.client_state = WalkEntryMeta {
+                                size: (!is_dir && !is_symlink).then_some(meta.len()),
+                                modified_ft: meta.modified().ok().map(system_time_to_filetime),
+                            };
                         }
                         true
                     }
@@ -256,11 +302,7 @@ pub(crate) fn build_jwalk_iter(
             })
     };
 
-    match make_walk(Parallelism::RayonDefaultPool {
-        busy_timeout: Duration::from_secs(5),
-    })
-    .try_into_iter()
-    {
+    match make_walk(Parallelism::RayonNewPool(walker_pool_threads())).try_into_iter() {
         Ok(iter) => iter,
         Err(_) => make_walk(Parallelism::Serial).into_iter(),
     }
@@ -281,7 +323,7 @@ pub struct LocalBootstrapStream {
     /// 是否已发出根目录首记录。
     emitted_root: bool,
     /// 当前遍历状态（完成后置 `None`）。
-    iter: Option<DirEntryIter<((), ())>>,
+    iter: Option<DirEntryIter<WalkClientState>>,
     /// 本次引导遍历实际访问到的全量 [`EntryId`]（供对账清理失效条目复用）。
     seen_ids: FxHashSet<EntryId>,
 }
@@ -456,10 +498,50 @@ pub(crate) fn walk_created_subtree(
     records
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
+    #[test]
+    fn jwalk_worker_threads_collect_metadata_into_client_state() {
+        let temp = TempDir::new().expect("create tempdir");
+        let sub = temp.path().join("sub");
+        let excluded = temp.path().join(".git");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&excluded).unwrap();
+        fs::write(sub.join("payload.bin"), vec![42u8; 1234]).unwrap();
+        fs::write(excluded.join("ignored.txt"), b"skip").unwrap();
+
+        let excludes = ExcludeMatcher::new(&[".git".to_string()]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let entries: Vec<_> = build_jwalk_iter(temp.path(), &excludes, &stop, 1)
+            .filter_map(Result::ok)
+            .collect();
+
+        let file = entries
+            .iter()
+            .find(|e| e.file_name == OsStr::new("payload.bin"))
+            .expect("payload.bin must be visited");
+        assert_eq!(file.client_state.size, Some(1234));
+        assert!(file.client_state.modified_ft.is_some());
+
+        let dir = entries
+            .iter()
+            .find(|e| e.file_name == OsStr::new("sub"))
+            .expect("sub dir must be visited");
+        assert_eq!(dir.client_state.size, None);
+        assert!(dir.client_state.modified_ft.is_some());
+
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.file_name != OsStr::new("ignored.txt")),
+            "excluded directory children must not be visited"
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn strip_relative_components_folds_non_ascii_windows_root_prefix() {
         let root = Path::new(r"C:\Übung\Docs");

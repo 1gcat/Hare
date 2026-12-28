@@ -1,3 +1,4 @@
+use crate::runtime;
 use dashmap::DashMap;
 use hare_plugin_api::platform::{PlatformCapabilities, PlatformServices};
 use hare_plugin_api::services::IconRequest;
@@ -87,6 +88,10 @@ pub struct HostApi {
     plugin_disk_quota_bytes: AtomicU64,
     /// 按 `plugin_id` 串行化磁盘配额校验与写入，防止并发写入突破配额。
     disk_quota_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// 按 `plugin_id` 缓存 `resources/<plugin_id>` 与 `plugin-cache/<plugin_id>` 合计磁盘占用（字节），
+    /// 仅在持有对应 `disk_quota_locks` 期间懒加载与增量更新，避免每次写入全量扫描目录。
+    /// 失效点：`purge_plugin_storage` 与 `unregister` 时移除条目，下次写入时重新扫描初始化。
+    disk_usage_bytes: DashMap<String, u64>,
 }
 
 impl HostApi {
@@ -130,6 +135,7 @@ impl HostApi {
     pub fn unregister(&self, plugin_id: &str) {
         self.handles.remove(plugin_id);
         self.disk_quota_locks.remove(plugin_id);
+        self.disk_usage_bytes.remove(plugin_id);
     }
 
     /// 卸载插件时彻底清理其在宿主托管下的持久化资源与本地缓存目录：
@@ -155,10 +161,18 @@ impl HostApi {
             match self.storage.list(&prefix).await {
                 Ok(keys) => {
                     for key in keys {
-                        if let Err(e) = self.storage.delete(&key).await {
+                        let Ok(scoped) = build_resource_path(plugin_id, Some(&key)) else {
                             tracing::warn!(
                                 plugin_id = %plugin_id,
                                 key = %key,
+                                "卸载清理跳过非法插件资源键名"
+                            );
+                            continue;
+                        };
+                        if let Err(e) = self.storage.delete(&scoped).await {
+                            tracing::warn!(
+                                plugin_id = %plugin_id,
+                                key = %scoped,
                                 "卸载清理插件资源对象失败: {}",
                                 e
                             );
@@ -184,7 +198,7 @@ impl HostApi {
             .map(|root| Path::new(&root).join(plugin_id));
 
         let pid = plugin_id.to_string();
-        let _ = crate::runtime::spawn_blocking(move || {
+        let _ = runtime::spawn_blocking(move || {
             for (label, dir_opt) in [("resources", resource_dir), ("plugin-cache", cache_dir)] {
                 if let Some(dir) = dir_opt
                     && dir.exists()
@@ -202,6 +216,8 @@ impl HostApi {
             }
         })
         .await;
+
+        self.disk_usage_bytes.remove(plugin_id);
     }
 
     /// 仅供单元测试覆盖单插件磁盘配额上限，避免测试在临时目录写入 256 MiB 大文件。
@@ -220,24 +236,25 @@ impl HostApi {
             .clone()
     }
 
-    /// 校验单插件 `resources/<plugin_id>` 与 `plugin-cache/<plugin_id>` 合计磁盘占用是否在配额内。
-    /// 参数：`plugin_id` - 插件标识；`cache_root` - 可选本地缓存根目录；
-    ///       `existing_target_bytes` - 即将被同路径覆盖的既有文件字节数；`new_bytes` - 本次待写入字节数。
-    /// 返回：未超限返回 `Ok(())`；超限返回 `HostApiError::QuotaExceeded`。
-    async fn ensure_plugin_disk_quota(
+    /// 在已持有 `disk_quota_lock(plugin_id)` 的前提下读取插件当前磁盘占用字节数；
+    /// 命中内存缓存时直接返回，未命中时执行一次目录汇总并回填缓存。
+    /// 参数：`plugin_id` - 插件标识；`cache_root` - 可选本地缓存根目录。
+    /// 返回：当前总占用字节数；统计任务异常中止返回 `HostApiError::StorageOperationFailed`。
+    async fn current_plugin_disk_usage_locked(
         &self,
         plugin_id: &str,
         cache_root: Option<String>,
-        existing_target_bytes: u64,
-        new_bytes: u64,
-    ) -> Result<(), HostApiError> {
-        let quota = self.plugin_disk_quota_bytes.load(Ordering::Relaxed);
+    ) -> Result<u64, HostApiError> {
+        if let Some(cached) = self.disk_usage_bytes.get(plugin_id) {
+            return Ok(*cached.value());
+        }
+
         let storage_root = self.storage.target_dir_path();
         let resource_dir = (!storage_root.trim().is_empty())
             .then(|| Path::new(&storage_root).join("resources").join(plugin_id));
         let cache_dir = cache_root.map(|root| Path::new(&root).join(plugin_id));
 
-        let current_usage = crate::runtime::spawn_blocking(move || {
+        let current_usage = runtime::spawn_blocking(move || {
             let res_bytes = resource_dir.as_deref().map(sum_dir_bytes).unwrap_or(0);
             let cache_bytes = cache_dir.as_deref().map(sum_dir_bytes).unwrap_or(0);
             res_bytes.saturating_add(cache_bytes)
@@ -247,6 +264,39 @@ impl HostApi {
             file: plugin_id.to_string(),
             reason: format!("统计插件磁盘占用失败: {e}"),
         })?;
+
+        self.disk_usage_bytes
+            .insert(plugin_id.to_string(), current_usage);
+        Ok(current_usage)
+    }
+
+    /// 在持有 `disk_quota_lock(plugin_id)` 期间从缓存占用中扣减已删除字节数（尚未缓存时不做扫描初始化）。
+    /// 参数：`plugin_id` - 插件标识；`removed_bytes` - 本次实际释放的字节数。
+    /// 返回：无。
+    fn subtract_cached_disk_usage(&self, plugin_id: &str, removed_bytes: u64) {
+        if removed_bytes == 0 {
+            return;
+        }
+        if let Some(mut entry) = self.disk_usage_bytes.get_mut(plugin_id) {
+            *entry = entry.saturating_sub(removed_bytes);
+        }
+    }
+
+    /// 校验单插件 `resources/<plugin_id>` 与 `plugin-cache/<plugin_id>` 合计磁盘占用是否在配额内。
+    /// 参数：`plugin_id` - 插件标识；`cache_root` - 可选本地缓存根目录；
+    ///       `existing_target_bytes` - 即将被同路径覆盖的既有文件字节数；`new_bytes` - 本次待写入字节数。
+    /// 返回：未超限返回写入后的预计总占用字节数 `Ok(projected)`；超限返回 `HostApiError::QuotaExceeded`。
+    async fn ensure_plugin_disk_quota(
+        &self,
+        plugin_id: &str,
+        cache_root: Option<String>,
+        existing_target_bytes: u64,
+        new_bytes: u64,
+    ) -> Result<u64, HostApiError> {
+        let quota = self.plugin_disk_quota_bytes.load(Ordering::Relaxed);
+        let current_usage = self
+            .current_plugin_disk_usage_locked(plugin_id, cache_root)
+            .await?;
 
         let projected = current_usage
             .saturating_sub(existing_target_bytes)
@@ -258,17 +308,25 @@ impl HostApi {
                 ),
             });
         }
-        Ok(())
+        Ok(projected)
     }
 
     /// 校验定时器注册期间归属是否仍存在；若在途被并发取消（`cancel_all` / `cancel_timer`），
     /// 立即向底层 `timer_manager` 补发取消并返回错误，防止在途定时器在取消后继续存活。
+    ///
+    /// 参数：`id` - 定时器 ID；`fired` - 一次性定时器的触发完成标记（重复定时器传 `None`）。
+    /// 返回：仍有效或一次性定时器已自然触发返回 `Ok(id)`；被并发取消返回 `HostApiError::ExecutionFailed`。
     async fn finish_timer_registration(
         &self,
         id: TimerId,
-        was_fired: bool,
+        fired: Option<&AtomicBool>,
     ) -> Result<TimerId, HostApiError> {
-        if !was_fired && !self.timer_owners.contains_key(&id) {
+        // 必须先检查 timer_owners 是否已缺失，再以 Acquire 语义检查 fired：
+        // 回调中 `fired.store(true, Release)` 严格先于 `owners.remove(&id)`，
+        // 若缺失源自自然触发，此处 Acquire 读取必然观察到 `true`，消除 `Duration::ZERO` 竞态误判。
+        if !self.timer_owners.contains_key(&id)
+            && !fired.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             let _ = self.timer_manager.cancel_timer(id).await;
             return Err(HostApiError::ExecutionFailed {
                 service: "timer".to_string(),
@@ -874,7 +932,7 @@ impl PluginHost for HostApi {
             owners.remove(&id);
             return Err(e);
         }
-        self.finish_timer_registration(id, fired.load(Ordering::Acquire))
+        self.finish_timer_registration(id, Some(fired.as_ref()))
             .await
     }
 
@@ -895,7 +953,7 @@ impl PluginHost for HostApi {
             self.timer_owners.remove(&id);
             return Err(e);
         }
-        self.finish_timer_registration(id, false).await
+        self.finish_timer_registration(id, None).await
     }
 
     /// 取消指定插件的指定定时器。
@@ -1052,7 +1110,8 @@ impl PluginHost for HostApi {
         let _quota_guard = quota_lock.lock().await;
         let existing_bytes = self.existing_resource_file_len(&storage_path).await;
         let cache_root = self.resolve_cache_root().ok();
-        self.ensure_plugin_disk_quota(plugin_id, cache_root, existing_bytes, data.len() as u64)
+        let projected = self
+            .ensure_plugin_disk_quota(plugin_id, cache_root, existing_bytes, data.len() as u64)
             .await?;
 
         let storage = self.storage.clone();
@@ -1062,6 +1121,8 @@ impl PluginHost for HostApi {
                 reason: e.to_string(),
             }
         })?;
+        self.disk_usage_bytes
+            .insert(plugin_id.to_string(), projected);
         Ok(resource_id.to_string())
     }
 
@@ -1076,7 +1137,8 @@ impl PluginHost for HostApi {
         let _quota_guard = quota_lock.lock().await;
         let existing_bytes = self.existing_resource_file_len(&storage_path).await;
         let cache_root = self.resolve_cache_root().ok();
-        self.ensure_plugin_disk_quota(plugin_id, cache_root, existing_bytes, data.len() as u64)
+        let projected = self
+            .ensure_plugin_disk_quota(plugin_id, cache_root, existing_bytes, data.len() as u64)
             .await?;
 
         let storage: Arc<dyn StorageService> = self.storage.clone();
@@ -1085,7 +1147,10 @@ impl PluginHost for HostApi {
                 file: storage_path,
                 reason: e.to_string(),
             }
-        })
+        })?;
+        self.disk_usage_bytes
+            .insert(plugin_id.to_string(), projected);
+        Ok(())
     }
 
     async fn resource_get(
@@ -1113,6 +1178,9 @@ impl PluginHost for HostApi {
         resource_id: &str,
     ) -> Result<(), HostApiError> {
         let path = build_resource_path(plugin_id, Some(resource_id))?;
+        let quota_lock = self.disk_quota_lock(plugin_id);
+        let _quota_guard = quota_lock.lock().await;
+        let existing_bytes = self.existing_resource_file_len(&path).await;
         let storage = self.storage.clone();
         storage
             .delete(&path)
@@ -1120,7 +1188,9 @@ impl PluginHost for HostApi {
             .map_err(|e| HostApiError::StorageOperationFailed {
                 file: path,
                 reason: e.to_string(),
-            })
+            })?;
+        self.subtract_cached_disk_usage(plugin_id, existing_bytes);
+        Ok(())
     }
 
     async fn resource_list(&self, plugin_id: &str) -> Result<Vec<String>, HostApiError> {
@@ -1149,13 +1219,14 @@ impl PluginHost for HostApi {
         let quota_lock = self.disk_quota_lock(plugin_id);
         let _quota_guard = quota_lock.lock().await;
         let existing_bytes = regular_file_len(Path::new(&path)).await;
-        self.ensure_plugin_disk_quota(
-            plugin_id,
-            Some(cache_root),
-            existing_bytes,
-            data.len() as u64,
-        )
-        .await?;
+        let projected = self
+            .ensure_plugin_disk_quota(
+                plugin_id,
+                Some(cache_root),
+                existing_bytes,
+                data.len() as u64,
+            )
+            .await?;
 
         if let Some(parent) = std::path::Path::new(&path).parent() {
             tokio::fs::create_dir_all(parent).await.map_err(|e| {
@@ -1171,6 +1242,8 @@ impl PluginHost for HostApi {
                 file: path,
                 reason: format!("写入缓存文件失败: {}", e),
             })?;
+        self.disk_usage_bytes
+            .insert(plugin_id.to_string(), projected);
         Ok(())
     }
 
@@ -1200,8 +1273,14 @@ impl PluginHost for HostApi {
     ) -> Result<(), HostApiError> {
         let cache_root = self.resolve_cache_root()?;
         let path = build_cache_path(&cache_root, plugin_id, domain, key)?;
+        let quota_lock = self.disk_quota_lock(plugin_id);
+        let _quota_guard = quota_lock.lock().await;
+        let existing_bytes = regular_file_len(Path::new(&path)).await;
         match tokio::fs::remove_file(&path).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.subtract_cached_disk_usage(plugin_id, existing_bytes);
+                Ok(())
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(HostApiError::StorageOperationFailed {
                 file: path,
@@ -1219,6 +1298,9 @@ impl PluginHost for HostApi {
         let cache_root = self.resolve_cache_root()?;
         let domain_dir = build_cache_domain_dir(&cache_root, plugin_id, domain)?;
         let domain_dir_display = domain_dir.to_string_lossy().to_string();
+
+        let quota_lock = self.disk_quota_lock(plugin_id);
+        let _quota_guard = quota_lock.lock().await;
 
         // 若目录尚未创建或为失效符号链接则无可淘汰条目；若存在则用 canonicalize 复核防软链/联接逃逸。
         let canonical_domain_dir = match tokio::fs::canonicalize(&domain_dir).await {
@@ -1238,8 +1320,8 @@ impl PluginHost for HostApi {
             });
         }
 
-        // 收集全部条目（含两级分片目录）及其修改时间
-        let mut entries: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+        // 收集全部条目（含两级分片目录）及其修改时间与字节大小
+        let mut entries: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
         let mut shards = match tokio::fs::read_dir(&canonical_domain_dir).await {
             Ok(shards) => shards,
             // 缓存域目录尚未创建：无可淘汰条目
@@ -1276,6 +1358,7 @@ impl PluginHost for HostApi {
                 if metadata.is_file() {
                     entries.push((
                         metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
+                        metadata.len(),
                         file_path,
                     ));
                 }
@@ -1285,12 +1368,16 @@ impl PluginHost for HostApi {
         if entries.len() <= max_entries {
             return Ok(());
         }
-        entries.sort_by_key(|(mtime, _)| *mtime);
+        entries.sort_by_key(|(mtime, _, _)| *mtime);
         let excess = entries.len() - max_entries;
-        for (_, path) in entries.into_iter().take(excess) {
+        let mut removed_bytes = 0u64;
+        for (_, size, path) in entries.into_iter().take(excess) {
             // 淘汰失败不阻断清理：残留条目由下次清理继续处理
-            let _ = tokio::fs::remove_file(&path).await;
+            if tokio::fs::remove_file(&path).await.is_ok() {
+                removed_bytes = removed_bytes.saturating_add(size);
+            }
         }
+        self.subtract_cached_disk_usage(plugin_id, removed_bytes);
         Ok(())
     }
 
@@ -1536,6 +1623,7 @@ impl HostApiBuilder {
             )?),
             plugin_disk_quota_bytes: AtomicU64::new(DEFAULT_PLUGIN_DISK_QUOTA_BYTES),
             disk_quota_locks: DashMap::new(),
+            disk_usage_bytes: DashMap::new(),
         })
     }
 }
@@ -2323,5 +2411,189 @@ mod tests {
             storage_victim.exists() && cache_victim.exists(),
             "合法清理不得波及外部目录"
         );
+    }
+
+    /// 回归测试 [H-27]：`purge_plugin_storage` 必须对 `storage.list` 返回的裸文件名
+    /// 拼接作用域路径 `resources/<plugin_id>/<filename>` 后删除，绝不能误删 `<storage_root>/<filename>`。
+    #[tokio::test]
+    async fn purge_plugin_storage_scopes_listed_keys_and_preserves_storage_root_sentinel() {
+        use hare_plugin_api::services::storage::local_storage::LocalStorageService;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage_root = tmp.path().join("storage");
+        let cache_root = tmp.path().join("plugin-cache");
+        std::fs::create_dir_all(&storage_root).unwrap();
+
+        let root_sentinel = storage_root.join("shared-name.txt");
+        std::fs::write(&root_sentinel, b"must-stay").unwrap();
+
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(TestThemeProvider);
+        platform.path_resolver = Arc::new(TestCachePathResolver {
+            cache_dir: cache_root,
+        });
+        let storage: Arc<dyn StorageService> = Arc::new(LocalStorageService::new(&storage_root));
+        let api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(storage)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("构建测试 HostApi 失败"),
+        );
+
+        let handle = api.register("com.a.p", PluginSdkConfig::default());
+        handle
+            .resource_put("shared-name.txt", b"plugin-data")
+            .await
+            .unwrap();
+        let plugin_resource = storage_root
+            .join("resources")
+            .join("com.a.p")
+            .join("shared-name.txt");
+        assert!(plugin_resource.exists());
+
+        api.purge_plugin_storage("com.a.p").await;
+
+        assert!(
+            !plugin_resource.exists(),
+            "插件作用域内的资源文件必须被删除"
+        );
+        assert!(
+            root_sentinel.exists(),
+            "storage_root 根目录下同名哨兵文件绝不能被误删"
+        );
+        assert_eq!(std::fs::read(&root_sentinel).unwrap(), b"must-stay");
+        api.unregister("com.a.p");
+    }
+
+    /// 回归测试 [M-17]：`Duration::ZERO` 一次性定时器在真实异步调度下不应因触发先于检查而误报取消错误。
+    #[tokio::test]
+    async fn zero_delay_set_timeout_never_fails_spuriously() {
+        let tmp = tempfile::tempdir().unwrap();
+        let api =
+            test_host_api_with_cache(tmp.path().to_path_buf(), Arc::new(TokioTimerManager::new()));
+        let handle = api.register("com.a.zero", PluginSdkConfig::default());
+
+        let fired_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total = 200usize;
+        for _ in 0..total {
+            let counter = fired_count.clone();
+            handle
+                .set_timeout(
+                    std::time::Duration::ZERO,
+                    Arc::new(move |_| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }),
+                )
+                .await
+                .expect("Duration::ZERO 一次性定时器绝不应误报并发取消错误");
+        }
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while fired_count.load(Ordering::SeqCst) < total {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "所有 Duration::ZERO 定时器应在超时前触发完成，当前={}",
+                fired_count.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(api.timer_owners.is_empty());
+        api.unregister("com.a.zero");
+    }
+
+    /// 回归测试 [H-21]：磁盘配额缓存随增删与清理准确更新，释放空间后允许继续写入并在卸载时失效。
+    #[tokio::test]
+    async fn disk_quota_cache_updates_on_delete_cleanup_and_purge() {
+        use hare_plugin_api::services::storage::local_storage::LocalStorageService;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_root = tmp.path().join("plugin-cache");
+        let storage_root = tmp.path().join("storage");
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(TestThemeProvider);
+        platform.path_resolver = Arc::new(TestCachePathResolver {
+            cache_dir: cache_root,
+        });
+        let storage: Arc<dyn StorageService> = Arc::new(LocalStorageService::new(&storage_root));
+        let api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(storage)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("构建测试 HostApi 失败"),
+        );
+        api.set_plugin_disk_quota_for_test(1000);
+        let handle = api.register("com.a.quota", PluginSdkConfig::default());
+
+        handle.resource_put("r1.bin", &[1u8; 400]).await.unwrap();
+        handle
+            .cache_put("d", "aa/k1.bin", &[2u8; 300])
+            .await
+            .unwrap();
+        handle
+            .cache_put("d", "aa/k2.bin", &[3u8; 250])
+            .await
+            .unwrap();
+        assert_eq!(
+            api.disk_usage_bytes.get("com.a.quota").map(|v| *v),
+            Some(950)
+        );
+
+        // 超过 1000 字节应被拒绝且缓存值保持 950 不漂移
+        let err = handle
+            .cache_put("d", "aa/k3.bin", &[4u8; 100])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HostApiError::QuotaExceeded { .. }));
+        assert_eq!(
+            api.disk_usage_bytes.get("com.a.quota").map(|v| *v),
+            Some(950)
+        );
+
+        // 删除资源与单条缓存后配额实时释放
+        handle.resource_delete("r1.bin").await.unwrap();
+        assert_eq!(
+            api.disk_usage_bytes.get("com.a.quota").map(|v| *v),
+            Some(550)
+        );
+        handle.cache_delete("d", "aa/k1.bin").await.unwrap();
+        assert_eq!(
+            api.disk_usage_bytes.get("com.a.quota").map(|v| *v),
+            Some(250)
+        );
+
+        // cache_cleanup 淘汰后继续实时扣减
+        handle.cache_cleanup("d", 0).await.unwrap();
+        assert_eq!(api.disk_usage_bytes.get("com.a.quota").map(|v| *v), Some(0));
+
+        // 释放后可重新写入 900 字节；purge_plugin_storage 后缓存条目被移除
+        handle.resource_put("r2.bin", &[5u8; 900]).await.unwrap();
+        assert_eq!(
+            api.disk_usage_bytes.get("com.a.quota").map(|v| *v),
+            Some(900)
+        );
+        api.purge_plugin_storage("com.a.quota").await;
+        assert!(api.disk_usage_bytes.get("com.a.quota").is_none());
+
+        api.unregister("com.a.quota");
     }
 }

@@ -9,6 +9,7 @@ use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, warn};
 
+use hare_plugin_protocol::codec::MAX_FRAME_SIZE;
 use hare_plugin_protocol::messages::CancelRequestParams;
 use hare_plugin_protocol::methods::{cancel as cancel_methods, plugin as plugin_methods};
 use hare_plugin_protocol::{
@@ -84,6 +85,44 @@ impl Drop for PendingGuard<'_> {
 type PendingResponseMap =
     DashMap<u64, oneshot::Sender<Result<Option<Box<RawValue>>, JsonRpcError>>>;
 
+/// 清空并立即以 `transport closed` 失败指定在途请求映射表中的所有等待者。
+///
+/// 参数：`pending` - 在途出站请求映射表。
+fn fail_pending_map(pending: &PendingResponseMap) {
+    let keys: Vec<u64> = pending.iter().map(|e| *e.key()).collect();
+    for key in keys {
+        if let Some((_, tx)) = pending.remove(&key) {
+            let _ = tx.send(Err(JsonRpcError::new(
+                codes::PLUGIN_CRASHED,
+                "transport closed",
+            )));
+        }
+    }
+}
+
+/// 在入队前序列化出站 JSON-RPC 消息并校验不超过协议单帧上限（`MAX_FRAME_SIZE`）。
+///
+/// 参数：`msg` - 待发送的 JSON-RPC 消息信封。
+/// 返回：校验通过的 JSON 字节；序列化失败返回 `ProtocolError::Serde`，
+///       超长返回 `ProtocolError::InvalidFrame`，避免污染出站管道或杀掉健康写循环。
+fn serialize_outbound_checked(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        debug!(
+            "发送给插件的消息: {:?}",
+            hare_plugin_protocol::codec::summarize_message(msg)
+        );
+    }
+    let payload = serde_json::to_vec(msg)?;
+    if payload.len() > MAX_FRAME_SIZE {
+        return Err(ProtocolError::InvalidFrame(format!(
+            "outbound JSON-RPC frame too large: {} > {} bytes",
+            payload.len(),
+            MAX_FRAME_SIZE
+        )));
+    }
+    Ok(payload)
+}
+
 /// 读循环退出清理守卫：无论 `read_loop` 因 EOF、帧错误还是 panic 退出，
 /// 均置位 `closed`、清空并失败全部在途请求，同时中止 `write_loop`。
 ///
@@ -100,30 +139,25 @@ struct ReadLoopGuard {
 impl Drop for ReadLoopGuard {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
-        let keys: Vec<u64> = self.pending.iter().map(|e| *e.key()).collect();
-        for key in keys {
-            if let Some((_, tx)) = self.pending.remove(&key) {
-                let _ = tx.send(Err(JsonRpcError::new(
-                    codes::PLUGIN_CRASHED,
-                    "transport closed",
-                )));
-            }
-        }
+        fail_pending_map(&self.pending);
         self.write_abort.abort();
     }
 }
 
-/// 写循环退出清理守卫：写循环因 I/O 错误或异常退出时置位 `closed`。
+/// 写循环退出清理守卫：写循环因 I/O 错误或异常退出时置位 `closed` 并失败全部在途请求。
 ///
 /// 仅限本文件内 `JsonRpcClient::new` 的写循环任务使用。
 struct WriteLoopGuard {
     /// 与 `JsonRpcClient::closed` 共享的传输关闭标志。
     closed: Arc<AtomicBool>,
+    /// 与 `JsonRpcClient::pending` 共享的在途请求映射表。
+    pending: Arc<PendingResponseMap>,
 }
 
 impl Drop for WriteLoopGuard {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
+        fail_pending_map(&self.pending);
     }
 }
 
@@ -144,7 +178,8 @@ pub(crate) struct SyncedIndexState {
 pub struct JsonRpcClient {
     next_id: AtomicU64,
     pending: Arc<PendingResponseMap>,
-    outbound_tx: mpsc::Sender<Message>,
+    /// 已在入队前完成序列化与长度上限校验的出站 JSON 载荷通道。
+    outbound_tx: mpsc::Sender<Vec<u8>>,
     closed: Arc<AtomicBool>,
     /// 进程级 `plugin/shutdown` RPC 异步关停门闩（防止并发调用抢跑跳过在途关停直接关闭传输）。
     shutdown_done: tokio::sync::Mutex<bool>,
@@ -156,6 +191,15 @@ pub struct JsonRpcClient {
     _read_handle: tokio::task::JoinHandle<()>,
     /// Handle to the write-loop task.
     _write_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for JsonRpcClient {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.fail_all_pending();
+        self._read_handle.abort();
+        self._write_handle.abort();
+    }
 }
 
 impl JsonRpcClient {
@@ -178,32 +222,30 @@ impl JsonRpcClient {
         let pending: Arc<PendingResponseMap> = Arc::new(DashMap::new());
         let closed = Arc::new(AtomicBool::new(false));
 
-        // 串行写入：防止多线程并发写入导致 JSON-RPC 帧交错
-        let (outbound_tx, outbound_rx) = mpsc::channel::<Message>(256);
+        // 串行写入：防止多线程并发写入导致 JSON-RPC 帧交错（载荷已在入队前序列化并校验帧长上限）
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(256);
 
         // 先启动写循环，以便把 AbortHandle 交给读循环在退出时联动中止写端。
         let closed_w = closed.clone();
+        let pending_w = pending.clone();
         let write_handle = tokio::spawn(async move {
-            let _guard = WriteLoopGuard { closed: closed_w };
+            let _guard = WriteLoopGuard {
+                closed: closed_w,
+                pending: pending_w,
+            };
             let mut writer = writer;
             let mut rx = outbound_rx;
-            while let Some(msg) = rx.recv().await {
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!(
-                        "发送给插件的消息: {:?}",
-                        hare_plugin_protocol::codec::summarize_message(&msg)
-                    );
-                }
-                let payload = match serde_json::to_vec(&msg) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        error!("Failed to serialize message: {}", e);
+            while let Some(payload) = rx.recv().await {
+                match codec::write_frame(&mut writer, &payload).await {
+                    Ok(()) => {}
+                    Err(ProtocolError::InvalidFrame(reason)) => {
+                        error!("跳过超限或非法出站帧，保持插件连接存活: {}", reason);
                         continue;
                     }
-                };
-                if let Err(e) = codec::write_frame(&mut writer, &payload).await {
-                    error!("Failed to write frame: {}", e);
-                    break;
+                    Err(e) => {
+                        error!("Failed to write frame: {}", e);
+                        break;
+                    }
                 }
             }
         });
@@ -372,11 +414,28 @@ impl JsonRpcClient {
         self.sync_lock.lock().await
     }
 
-    /// 关闭传输：标记已关闭并中止写循环，释放子进程 stdin 句柄（EOF 是 SDK 进程的退出信号）。
+    /// 清空并立即以 `transport closed` 失败全部在途出站请求。
+    pub(crate) fn fail_all_pending(&self) {
+        fail_pending_map(&self.pending);
+    }
+
+    /// 关闭传输：标记已关闭、失败全部在途请求并中止写循环，释放子进程 stdin 句柄（EOF 是 SDK 进程的退出信号）。
     /// 由 shutdown 调用，此后不再发送任何消息。
     pub fn close_transport(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.fail_all_pending();
         self._write_handle.abort();
+    }
+
+    /// 关闭传输并强制中止读/写循环与失败全部在途请求。
+    ///
+    /// 供 `PluginProcess::shutdown`（watchdog 完成后）与 `cleanup_failed_spawn` 调用，
+    /// 防止孙进程继承 stdout 导致 `read_loop` 与入站分发器泄漏。
+    pub fn close_and_abort(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.fail_all_pending();
+        self._write_handle.abort();
+        self._read_handle.abort();
     }
 
     /// 返回传输层是否已关闭（读/写循环退出或已调用 `close_transport`）。
@@ -409,7 +468,14 @@ impl JsonRpcClient {
                 return;
             }
         };
-        if let Err(e) = self.outbound_tx.try_send(Message::Notification(notif)) {
+        let payload = match serialize_outbound_checked(&Message::Notification(notif)) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("编码 $/cancelRequest(id={}) 失败: {}", id, e);
+                return;
+            }
+        };
+        if let Err(e) = self.outbound_tx.try_send(payload) {
             debug!("发送 $/cancelRequest(id={}) 失败，忽略: {}", id, e);
         }
     }
@@ -418,7 +484,8 @@ impl JsonRpcClient {
     ///
     /// 参数：`method` - 插件方法名；`params` - 可序列化参数；`timeout` - 涵盖出站入队与响应等待的共享期限。
     /// 返回：反序列化后的响应结果 `R`。
-    /// 错误：传输已关闭返回 `TransportClosed`，超时返回 `Timeout`，对端返回错误码返回 `Rpc`，序列化/反序列化失败返回 `Serde`。
+    /// 错误：传输已关闭返回 `TransportClosed`，超时返回 `Timeout`，超长帧返回 `InvalidFrame`，
+    ///       对端返回错误码返回 `Rpc`，序列化/反序列化失败返回 `Serde`。
     pub async fn call<P: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
@@ -442,7 +509,7 @@ impl JsonRpcClient {
         self.call_inner(method, params, timeout, true).await
     }
 
-    /// 共享出站请求实现：根据 `cancellable` 决定是否在超时/Future 取消时自动发送 `$/cancelRequest`。
+    /// 共享出站请求实现：先完成序列化与帧长校验再登记 `pending`，根据 `cancellable` 决定是否在超时/Future 取消时自动发送 `$/cancelRequest`。
     async fn call_inner<P: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
@@ -457,6 +524,8 @@ impl JsonRpcClient {
         let deadline = tokio::time::Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let raw_params = to_raw(&params)?;
+        let request = Request::new(id, method, Some(raw_params));
+        let payload = serialize_outbound_checked(&Message::Request(request))?;
 
         let (tx, rx) = oneshot::channel();
         let mut guard = PendingGuard::new(self, id);
@@ -467,11 +536,8 @@ impl JsonRpcClient {
             return Err(ProtocolError::TransportClosed);
         }
 
-        let request = Request::new(id, method, Some(raw_params));
         // 发送入队与响应等待共享同一个 deadline，背压场景下严格遵守调用方超时。
-        match tokio::time::timeout_at(deadline, self.outbound_tx.send(Message::Request(request)))
-            .await
-        {
+        match tokio::time::timeout_at(deadline, self.outbound_tx.send(payload)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return Err(ProtocolError::TransportClosed),
             Err(_) => return Err(ProtocolError::Timeout),
@@ -505,15 +571,15 @@ impl JsonRpcClient {
         }
     }
 
-    /// 向出站通道投递单向消息（通知或响应），带 5s 发送超时与关闭快速失败。
+    /// 向出站通道投递已完成序列化与帧长校验的单向消息，带 5s 发送超时与关闭快速失败。
     ///
-    /// 参数：`msg` - 待发送的 JSON-RPC 信封。
+    /// 参数：`payload` - 校验通过的 JSON 载荷字节。
     /// 错误：传输已关闭或 5s 内无法入队返回 `ProtocolError::TransportClosed`。
-    async fn send_outbound(&self, msg: Message) -> Result<(), ProtocolError> {
+    async fn send_outbound_bytes(&self, payload: Vec<u8>) -> Result<(), ProtocolError> {
         if self.is_closed() {
             return Err(ProtocolError::TransportClosed);
         }
-        tokio::time::timeout(Duration::from_secs(5), self.outbound_tx.send(msg))
+        tokio::time::timeout(Duration::from_secs(5), self.outbound_tx.send(payload))
             .await
             .map_err(|_| ProtocolError::TransportClosed)?
             .map_err(|_| ProtocolError::TransportClosed)?;
@@ -523,11 +589,12 @@ impl JsonRpcClient {
     /// Send a notification (fire-and-forget, no response expected).
     pub async fn notify<P: Serialize>(&self, method: &str, params: P) -> Result<(), ProtocolError> {
         let notif = Notification::with_params(method, &params)?;
-        self.send_outbound(Message::Notification(notif)).await
+        let payload = serialize_outbound_checked(&Message::Notification(notif))?;
+        self.send_outbound_bytes(payload).await
     }
 
     /// 可靠发送通知（用于模型流式分片等不可静默丢失的推送）：
-    /// 不设 5 秒强制超时，随 `outbound_tx` 自然背压直至出站可用或传输真实关闭。
+    /// 先校验帧长上限，再随 `outbound_tx` 自然背压直至出站可用或传输真实关闭。
     pub async fn notify_reliable<P: Serialize>(
         &self,
         method: &str,
@@ -537,38 +604,82 @@ impl JsonRpcClient {
             return Err(ProtocolError::TransportClosed);
         }
         let notif = Notification::with_params(method, &params)?;
+        let payload = serialize_outbound_checked(&Message::Notification(notif))?;
         self.outbound_tx
-            .send(Message::Notification(notif))
+            .send(payload)
             .await
             .map_err(|_| ProtocolError::TransportClosed)?;
         Ok(())
     }
 
     /// 向插件侧已收到的请求回发成功响应（直接携带原始 JSON，避免双重 DOM）。
+    /// 若序列化后超过 `MAX_FRAME_SIZE`，自动改发紧凑 `INTERNAL_ERROR` 响应，防止插件端挂起或打断写循环。
     pub async fn respond_ok(
         &self,
         id: impl Into<RequestId>,
         result: Option<Box<RawValue>>,
     ) -> Result<(), ProtocolError> {
-        let response = Response::ok(id, result);
-        self.send_outbound(Message::Response(response)).await
+        let id = id.into();
+        let response = Response::ok(id.clone(), result);
+        let payload = match serialize_outbound_checked(&Message::Response(response)) {
+            Ok(bytes) => bytes,
+            Err(ProtocolError::InvalidFrame(reason)) => {
+                warn!(
+                    id = %id,
+                    reason = %reason,
+                    "host/* 响应超过单帧上限，改发紧凑 INTERNAL_ERROR 响应以保护连接"
+                );
+                let fallback = Response::err(
+                    id,
+                    JsonRpcError::new(
+                        codes::INTERNAL_ERROR,
+                        format!("host response exceeds max frame size: {reason}"),
+                    ),
+                );
+                serialize_outbound_checked(&Message::Response(fallback))?
+            }
+            Err(e) => return Err(e),
+        };
+        self.send_outbound_bytes(payload).await
     }
 
-    /// 向插件侧已收到的请求回发错误响应。
+    /// 向插件侧已收到的请求回发错误响应（超长错误信息自动回退紧凑摘要）。
     pub async fn respond_err(
         &self,
         id: impl Into<RequestId>,
         error: JsonRpcError,
     ) -> Result<(), ProtocolError> {
-        let response = Response::err(id, error);
-        self.send_outbound(Message::Response(response)).await
+        let id = id.into();
+        let code = error.code;
+        let response = Response::err(id.clone(), error);
+        let payload = match serialize_outbound_checked(&Message::Response(response)) {
+            Ok(bytes) => bytes,
+            Err(ProtocolError::InvalidFrame(reason)) => {
+                warn!(
+                    id = %id,
+                    reason = %reason,
+                    "错误响应超过单帧上限，改发紧凑错误摘要"
+                );
+                let fallback = Response::err(
+                    id,
+                    JsonRpcError::new(code, "error response exceeds max frame size"),
+                );
+                serialize_outbound_checked(&Message::Response(fallback))?
+            }
+            Err(e) => return Err(e),
+        };
+        self.send_outbound_bytes(payload).await
     }
 }
 
 /// 非阻塞回发 JSON-RPC 错误响应（用于入站队列饱和时立即拒绝而不阻塞读循环，也不派生无界等待任务）。
-fn send_error_nonblocking(outbound_tx: &mpsc::Sender<Message>, id: RequestId, error: JsonRpcError) {
+fn send_error_nonblocking(outbound_tx: &mpsc::Sender<Vec<u8>>, id: RequestId, error: JsonRpcError) {
     let err_msg = Message::Response(Response::err(id.clone(), error));
-    match outbound_tx.try_send(err_msg) {
+    let Ok(payload) = serialize_outbound_checked(&err_msg) else {
+        warn!("序列化 host call queue full 错误响应失败: id={}", id);
+        return;
+    };
+    match outbound_tx.try_send(payload) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) => {
             warn!(
@@ -835,7 +946,8 @@ mod tests {
         let client = JsonRpcClient::new(BufReader::new(p2h_r), h2p_w, req_tx, notif_tx);
 
         // 先投递 1 条 ping 让 write_loop 取出并阻塞在 1 字节写管道，再填满全部 256 个出站槽位
-        let ping = || Message::Notification(Notification::new("ping", None));
+        let ping =
+            || serde_json::to_vec(&Message::Notification(Notification::new("ping", None))).unwrap();
         client.outbound_tx.try_send(ping()).unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
@@ -1117,5 +1229,112 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ProtocolError::TransportClosed));
+    }
+
+    /// 超限出站请求/通知必须在入队前即返回 `InvalidFrame`（不留 `pending` 且不杀 `write_loop`）；
+    /// 超限 `respond_ok` 必须改发紧凑 `INTERNAL_ERROR` 并保持连接存活。
+    #[tokio::test]
+    async fn oversized_outbound_messages_fail_cleanly_without_breaking_transport() {
+        let (h2p_w, h2p_r) = tokio::io::duplex(64 * 1024);
+        let (_p2h_w, p2h_r) = tokio::io::duplex(64 * 1024);
+        let (req_tx, _req_rx) = mpsc::channel(8);
+        let (notif_tx, _notif_rx) = mpsc::channel(8);
+        let client = JsonRpcClient::new(BufReader::new(p2h_r), h2p_w, req_tx, notif_tx);
+
+        let huge_str = "x".repeat(MAX_FRAME_SIZE + 128);
+
+        // 1. call() 超限：入队前立即报错，不占 pending，不关闭连接
+        let call_err = client
+            .call::<_, serde_json::Value>("plugin/huge", &huge_str, Duration::from_secs(2))
+            .await
+            .expect_err("超限 call 应立即失败");
+        assert!(matches!(call_err, ProtocolError::InvalidFrame(_)));
+        assert_eq!(client.pending_len(), 0);
+        assert!(!client.is_closed());
+
+        // 2. notify_reliable() 超限：入队前立即报错，不关闭连接
+        let notif_err = client
+            .notify_reliable("plugin/huge_notif", &huge_str)
+            .await
+            .expect_err("超限 notify_reliable 应立即失败");
+        assert!(matches!(notif_err, ProtocolError::InvalidFrame(_)));
+        assert!(!client.is_closed());
+
+        // 3. respond_ok() 超限：自动降级为紧凑 INTERNAL_ERROR 响应，且后续正常通知仍可达
+        let huge_raw = to_raw(&huge_str).unwrap();
+        client
+            .respond_ok(77u64, Some(huge_raw))
+            .await
+            .expect("超限 respond_ok 应回退发送紧凑错误响应");
+        client
+            .notify("plugin/still_alive", serde_json::json!({ "ok": true }))
+            .await
+            .expect("超限消息后连接必须保持存活");
+
+        let mut plugin_rx = BufReader::new(h2p_r);
+        let resp_frame =
+            tokio::time::timeout(Duration::from_secs(2), codec::read_frame(&mut plugin_rx))
+                .await
+                .expect("应收到降级后的错误响应")
+                .unwrap();
+        match serde_json::from_slice::<Message>(&resp_frame).unwrap() {
+            Message::Response(resp) => {
+                assert_eq!(resp.id, RequestId::Number(77));
+                let err = resp.error.expect("超限 respond_ok 应降级为错误响应");
+                assert_eq!(err.code, codes::INTERNAL_ERROR);
+            }
+            other => panic!("期望 Response，实际: {other:?}"),
+        }
+
+        let alive_frame =
+            tokio::time::timeout(Duration::from_secs(2), codec::read_frame(&mut plugin_rx))
+                .await
+                .expect("后续正常消息必须继续正常发送")
+                .unwrap();
+        match serde_json::from_slice::<Message>(&alive_frame).unwrap() {
+            Message::Notification(n) => assert_eq!(n.method, "plugin/still_alive"),
+            other => panic!("期望 Notification，实际: {other:?}"),
+        }
+        assert!(!client.is_closed());
+    }
+
+    /// `close_and_abort` 必须在对端仍保持 stdout 打开时立即失败所有在途请求并中止读/写循环。
+    #[tokio::test]
+    async fn close_and_abort_fails_pending_and_aborts_loops_even_if_stdout_held_open() {
+        let (h2p_w, h2p_r) = tokio::io::duplex(16 * 1024);
+        // 故意持有 _p2h_w 模拟孙进程继承 stdout 导致永不 EOF
+        let (_p2h_w, p2h_r) = tokio::io::duplex(16 * 1024);
+        let (req_tx, _req_rx) = mpsc::channel(8);
+        let (notif_tx, _notif_rx) = mpsc::channel(8);
+        let client = JsonRpcClient::new(BufReader::new(p2h_r), h2p_w, req_tx, notif_tx);
+
+        let (seen_tx, seen_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut plugin_rx = BufReader::new(h2p_r);
+            let _ = codec::read_frame(&mut plugin_rx).await;
+            let _ = seen_tx.send(());
+        });
+
+        let c_call = Arc::clone(&client);
+        let call_task = tokio::spawn(async move {
+            c_call
+                .call::<_, serde_json::Value>(
+                    "plugin/slow",
+                    serde_json::Value::Null,
+                    Duration::from_secs(30),
+                )
+                .await
+        });
+
+        seen_rx.await.unwrap();
+        client.close_and_abort();
+
+        let res = tokio::time::timeout(Duration::from_secs(1), call_task)
+            .await
+            .expect("close_and_abort 后在途请求必须立即返回而非等待 30s")
+            .unwrap();
+        assert!(res.is_err());
+        assert!(client.is_closed());
+        assert_eq!(client.pending_len(), 0);
     }
 }

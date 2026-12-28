@@ -858,6 +858,8 @@ fn is_hot_path_method(method: &str) -> bool {
         plugin_methods::MATCH_CANDIDATE
             | plugin_methods::MATCH_QUERY
             | plugin_methods::INTERACTION_POLICY
+            | plugin_methods::CALCULATE_SCORES
+            | plugin_methods::BOOSTER_BOOST
     )
 }
 
@@ -872,12 +874,36 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// 将单条 JSON-RPC 响应消息序列化并投入出站通道（序列化失败时回落为结构化 `INTERNAL_ERROR`）。
+/// 将单条 JSON-RPC 响应消息序列化并校验 `MAX_FRAME_SIZE` 后投入出站通道；
+/// 序列化失败或超过单帧上限时回落为紧凑的结构化 `INTERNAL_ERROR`，避免宿主端挂起等待超时。
 async fn send_response(outbound_tx: &mpsc::Sender<Vec<u8>>, response: Response) {
     let id = response.id.clone();
     let msg = Message::Response(response);
     let payload = match serde_json::to_vec(&msg) {
-        Ok(p) => p,
+        Ok(p) if p.len() <= MAX_FRAME_SIZE => p,
+        Ok(p) => {
+            tracing::error!(
+                "插件响应超过单帧上限，改发紧凑 INTERNAL_ERROR (id={}, {} bytes > {} bytes)",
+                id,
+                p.len(),
+                MAX_FRAME_SIZE
+            );
+            let fallback = Message::Response(Response::err(
+                id,
+                JsonRpcError::new(
+                    codes::INTERNAL_ERROR,
+                    format!(
+                        "plugin response exceeds max frame size: {} > {} bytes",
+                        p.len(),
+                        MAX_FRAME_SIZE
+                    ),
+                ),
+            ));
+            let Ok(bytes) = serde_json::to_vec(&fallback) else {
+                return;
+            };
+            bytes
+        }
         Err(e) => {
             tracing::error!("序列化响应失败 (id={}): {}", id, e);
             let fallback = Message::Response(Response::err(
@@ -1024,6 +1050,7 @@ where
     let shutdown_token = CancellationToken::new();
     let write_shutdown = CancellationToken::new();
     let panic_tracker = Arc::new(PanicTracker::new());
+    let shutdown_rpc_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // --- 写任务：outbound_rx → stdout，退出前排空缓冲 ---
     let write_shutdown_w = write_shutdown.clone();
@@ -1067,6 +1094,7 @@ where
     let in_flight_empty_r = in_flight_empty.clone();
     let shutdown_r = shutdown_token.clone();
     let panic_tracker_r = panic_tracker.clone();
+    let shutdown_rpc_started_r = shutdown_rpc_started.clone();
 
     let mut read_handle = tokio::spawn(async move {
         let _read_guard = SdkReadGuard {
@@ -1166,37 +1194,51 @@ where
                     }
                 }
                 Message::Request(req) => {
-                    let (sem, pool_name) = if is_hot_path_method(&req.method) {
-                        (&hot_sem_r, "hot-path")
+                    let permit = if req.method == plugin_methods::SHUTDOWN {
+                        // plugin/shutdown 豁免常规池信号量（受单飞 AtomicBool 守卫），
+                        // 确保即便 16 个常规请求全部挂起，关停清理钩子仍能立即执行且不会并发重入。
+                        if shutdown_rpc_started_r.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            let outbound_dup = outbound_r.clone();
+                            let dup_id = req.id;
+                            tokio::spawn(async move {
+                                send_response(&outbound_dup, Response::ok(dup_id, None)).await;
+                            });
+                            continue;
+                        }
+                        None
                     } else {
-                        (&normal_sem_r, "normal")
-                    };
-                    let permit = match sem.clone().try_acquire_owned() {
-                        Ok(p) => p,
-                        Err(_) => {
-                            // 给同一批 fill_buf 中刚 spawn 的短请求一次调度机会再重试，绝不长时间阻塞 read_task
-                            tokio::task::yield_now().await;
-                            match sem.clone().try_acquire_owned() {
-                                Ok(p) => p,
-                                Err(_) => {
-                                    tracing::warn!(
-                                        "插件 {} 并发信号量已满（{}），拒绝请求 method={} id={}",
-                                        pool_name,
-                                        max_concurrency,
-                                        req.method,
-                                        req.id
-                                    );
-                                    send_error_nonblocking(
-                                        &outbound_r,
-                                        req.id,
-                                        JsonRpcError::new(
-                                            codes::INTERNAL_ERROR,
-                                            format!(
-                                                "plugin busy: {pool_name} concurrency limit reached"
+                        let (sem, pool_name) = if is_hot_path_method(&req.method) {
+                            (&hot_sem_r, "hot-path")
+                        } else {
+                            (&normal_sem_r, "normal")
+                        };
+                        match sem.clone().try_acquire_owned() {
+                            Ok(p) => Some(p),
+                            Err(_) => {
+                                // 给同一批 fill_buf 中刚 spawn 的短请求一次调度机会再重试，绝不长时间阻塞 read_task
+                                tokio::task::yield_now().await;
+                                match sem.clone().try_acquire_owned() {
+                                    Ok(p) => Some(p),
+                                    Err(_) => {
+                                        tracing::warn!(
+                                            "插件 {} 并发信号量已满（{}），拒绝请求 method={} id={}",
+                                            pool_name,
+                                            max_concurrency,
+                                            req.method,
+                                            req.id
+                                        );
+                                        send_error_nonblocking(
+                                            &outbound_r,
+                                            req.id,
+                                            JsonRpcError::new(
+                                                codes::INTERNAL_ERROR,
+                                                format!(
+                                                    "plugin busy: {pool_name} concurrency limit reached"
+                                                ),
                                             ),
-                                        ),
-                                    );
-                                    continue;
+                                        );
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -3707,6 +3749,183 @@ mod tests {
         );
 
         let _ = injected_proxy.unsubscribe_hotkey("scoped-evt-k1").await;
+        drop(host_to_sdk_w);
+        let reason = tokio::time::timeout(Duration::from_secs(2), runtime_task)
+            .await
+            .expect("runtime exits on EOF")
+            .unwrap();
+        assert_eq!(reason, RuntimeExitReason::Eof);
+    }
+
+    /// 验证 `CALCULATE_SCORES` 与 `BOOSTER_BOOST` 归属热路径池；
+    /// 验证 `send_response` 对超过 `MAX_FRAME_SIZE` 的响应自动降级为紧凑 `INTERNAL_ERROR`。
+    #[tokio::test]
+    async fn hot_path_includes_search_scoring_and_send_response_guards_oversized_payloads() {
+        assert!(is_hot_path_method(plugin_methods::CALCULATE_SCORES));
+        assert!(is_hot_path_method(plugin_methods::BOOSTER_BOOST));
+        assert!(is_hot_path_method(plugin_methods::MATCH_QUERY));
+        assert!(is_hot_path_method(plugin_methods::MATCH_CANDIDATE));
+        assert!(is_hot_path_method(plugin_methods::INTERACTION_POLICY));
+        assert!(!is_hot_path_method(plugin_methods::QUERY));
+
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
+        let huge_raw = to_raw(&"z".repeat(MAX_FRAME_SIZE + 64)).unwrap();
+        send_response(&tx, Response::ok(RequestId::Number(99), Some(huge_raw))).await;
+
+        let bytes = rx.recv().await.expect("应投递降级错误响应");
+        assert!(bytes.len() <= MAX_FRAME_SIZE);
+        match serde_json::from_slice::<Message>(&bytes).unwrap() {
+            Message::Response(resp) => {
+                assert_eq!(resp.id, RequestId::Number(99));
+                let err = resp.error.expect("超限响应必须被替换为错误响应");
+                assert_eq!(err.code, codes::INTERNAL_ERROR);
+            }
+            other => panic!("期望 Response，实际: {other:?}"),
+        }
+    }
+
+    /// 当常规请求池被慢请求完全占满时，`plugin/shutdown` 必须豁免信号量限制并正常执行 `on_shutdown` 钩子。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_bypasses_saturated_normal_semaphore_and_is_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BlockingQueryPlugin {
+            core: ComponentCore,
+            entered: Arc<tokio::sync::Notify>,
+            entered_count: Arc<AtomicUsize>,
+        }
+
+        impl Configurable for BlockingQueryPlugin {
+            fn core(&self) -> &ComponentCore {
+                &self.core
+            }
+            fn setting_schema(&self) -> Vec<SettingDefinition> {
+                Vec::new()
+            }
+        }
+
+        #[async_trait]
+        impl Plugin for BlockingQueryPlugin {
+            async fn init(
+                &self,
+                _ctx: &PluginContext,
+                _handle: Option<Arc<PluginHandle>>,
+            ) -> Result<(), PluginError> {
+                Ok(())
+            }
+            async fn query(
+                &self,
+                _ctx: &PluginContext,
+                _query: &Query,
+            ) -> Result<QueryResponse, PluginError> {
+                self.entered_count.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_waiters();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            async fn execute_action(
+                &self,
+                _ctx: &PluginContext,
+                _action_id: &str,
+                _payload: serde_json::Value,
+            ) -> Result<(), PluginError> {
+                Ok(())
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_count = Arc::new(AtomicUsize::new(0));
+        let shutdown_runs = Arc::new(AtomicUsize::new(0));
+        let shutdown_runs_hook = Arc::clone(&shutdown_runs);
+
+        // max_concurrency = 2，发 2 个挂起的 plugin/query 占满 normal_sem
+        let app = Arc::new(
+            PluginApp::builder()
+                .with_plugin(BlockingQueryPlugin {
+                    core: ComponentCore::new(
+                        "com.example.shutdown-bypass".into(),
+                        "ShutdownBypass".into(),
+                        String::new(),
+                        ComponentType::Plugin,
+                        100,
+                    ),
+                    entered: Arc::clone(&entered),
+                    entered_count: Arc::clone(&entered_count),
+                })
+                .max_concurrency(2)
+                .with_host_proxy(Arc::new(HostProxy::new(
+                    Arc::new(DashMap::new()),
+                    mpsc::channel(8).0,
+                )))
+                .on_shutdown(move || {
+                    shutdown_runs_hook.fetch_add(1, Ordering::SeqCst);
+                })
+                .build(),
+        );
+
+        let (mut host_to_sdk_w, host_to_sdk_r) = tokio::io::duplex(64 * 1024);
+        let (sdk_to_host_w, sdk_to_host_r) = tokio::io::duplex(64 * 1024);
+        let runtime_task = tokio::spawn(run_with_io(
+            app,
+            BufReader::new(host_to_sdk_r),
+            sdk_to_host_w,
+        ));
+        let mut sdk_reader = BufReader::new(sdk_to_host_r);
+
+        for req_id in [1u64, 2u64] {
+            let params = to_raw(&QueryParams {
+                plugin_id: "com.example.shutdown-bypass".into(),
+                ctx: PluginContext::new(&format!("t-{req_id}")),
+                query: Query {
+                    id: format!("q-{req_id}"),
+                    raw_query: "hang".into(),
+                    search_term: "hang".into(),
+                    confirm: false,
+                    is_paste: false,
+                },
+            })
+            .unwrap();
+            write_sdk_frame(
+                &mut host_to_sdk_w,
+                &Message::Request(Request::new(req_id, plugin_methods::QUERY, Some(params))),
+            )
+            .await;
+        }
+
+        // 等待 2 个慢请求占满常规池
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while entered_count.load(Ordering::SeqCst) < 2 {
+                entered.notified().await;
+            }
+        })
+        .await
+        .expect("2 个阻塞 query 应已占满 normal_sem");
+
+        // 发送第 1 次与第 2 次 plugin/shutdown：两者都应迅速收到 Ok，且 on_shutdown 钩子仅执行 1 次
+        for sid in [10u64, 11u64] {
+            write_sdk_frame(
+                &mut host_to_sdk_w,
+                &Message::Request(Request::new(sid, plugin_methods::SHUTDOWN, None)),
+            )
+            .await;
+            let body = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut sdk_reader))
+                .await
+                .expect("plugin/shutdown 必须豁免信号量并立即响应")
+                .unwrap();
+            match serde_json::from_slice::<Message>(&body).unwrap() {
+                Message::Response(resp) => {
+                    assert_eq!(resp.id, RequestId::Number(sid));
+                    assert!(
+                        resp.error.is_none(),
+                        "shutdown 不应返回 busy 错误: {:?}",
+                        resp.error
+                    );
+                }
+                other => panic!("expected Response, got {other:?}"),
+            }
+        }
+        assert_eq!(shutdown_runs.load(Ordering::SeqCst), 1);
+
         drop(host_to_sdk_w);
         let reason = tokio::time::timeout(Duration::from_secs(2), runtime_task)
             .await

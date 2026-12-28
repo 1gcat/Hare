@@ -3,7 +3,7 @@
 use parking_lot::RwLock;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -93,12 +93,23 @@ pub struct PluginProcess {
     /// 子进程的 PID，用于强制终止（当持有句柄不可用时的兜底）。
     pub pid: Option<u32>,
     /// OS 级进程树兜底句柄（Windows Job Object / Unix setsid 进程组）。
-    job: Option<ProcessJob>,
+    job: Option<Arc<ProcessJob>>,
+    /// 标记子进程是否已被 `wait()` 回收，防止回收后再向可能复用的 PID 发起强杀。
+    reaped: Arc<AtomicBool>,
+    /// 入站 `host/*` 分发器取消令牌：进程退出或卸载时取消，立即中止慢速在途调用（如 `host/model.*`）。
+    dispatch_cancel: CancellationToken,
     /// Windows 下复制的进程句柄（用于优先通过句柄 TerminateProcess，避免 PID 复用 TOCTOU）。
     #[cfg(windows)]
     os_process_handle: Option<std::os::windows::io::OwnedHandle>,
     /// watchdog 任务句柄：进程退出时该任务完成，shutdown 据此等待退出。
     watchdog_handle: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for PluginProcess {
+    fn drop(&mut self) {
+        self.dispatch_cancel.cancel();
+        self.client.close_and_abort();
+    }
 }
 
 impl PluginProcess {
@@ -188,6 +199,7 @@ impl PluginProcess {
             stderr: child_stderr,
             job,
         } = transport;
+        let job = job.map(Arc::new);
         let child_handle = Arc::new(parking_lot::Mutex::new(Some(child)));
 
         // Start stderr logger task (persistent BufWriter<File>, raw bytes, 10 MiB rotation)
@@ -212,12 +224,14 @@ impl PluginProcess {
         // 注入宿主 → 插件事件推送通道（重启 spawn 覆盖为新通道）。
         host_call_handler.attach_event_sink(spawn_event_forwarder(client.clone()));
 
+        let dispatch_cancel = CancellationToken::new();
         let _ = spawn_incoming_dispatchers_with_policy(
             client.clone(),
             host_call_handler.clone(),
             incoming_request_rx,
             incoming_notification_rx,
             on_policy_changed,
+            dispatch_cancel.clone(),
         );
 
         let host_version = env!("CARGO_PKG_VERSION").to_string();
@@ -252,8 +266,9 @@ impl PluginProcess {
                 cleanup_failed_spawn(
                     &host_call_handler,
                     &client,
+                    &dispatch_cancel,
                     &child_handle,
-                    job.as_ref(),
+                    job.as_deref(),
                     #[cfg(windows)]
                     os_process_handle.as_ref(),
                     pid,
@@ -273,8 +288,9 @@ impl PluginProcess {
             cleanup_failed_spawn(
                 &host_call_handler,
                 &client,
+                &dispatch_cancel,
                 &child_handle,
-                job.as_ref(),
+                job.as_deref(),
                 #[cfg(windows)]
                 os_process_handle.as_ref(),
                 pid,
@@ -301,6 +317,8 @@ impl PluginProcess {
             restart_count,
             pid,
             job,
+            reaped: Arc::new(AtomicBool::new(false)),
+            dispatch_cancel,
             #[cfg(windows)]
             os_process_handle,
             watchdog_handle: parking_lot::Mutex::new(None),
@@ -497,6 +515,11 @@ impl PluginProcess {
         let auto_restart = self.manifest.runtime.auto_restart;
         let restart_count = self.restart_count;
         let crash_tx = self.crash_tx.clone();
+        let job = self.job.clone();
+        let pid = self.pid;
+        let reaped = self.reaped.clone();
+        let dispatch_cancel = self.dispatch_cancel.clone();
+        let client = self.client.clone();
 
         tokio::spawn(async move {
             // 从 Mutex 中取出子进程句柄，然后立即释放锁。
@@ -518,6 +541,16 @@ impl PluginProcess {
                     return;
                 }
             };
+
+            // 子进程已由 wait() 回收：立刻标记 reaped 并解除 Unix PGID 登记，
+            // 防止后续 terminate_job() / Drop 向被 OS 复用的 PID 发送 SIGKILL。
+            reaped.store(true, Ordering::Release);
+            if let (Some(job), Some(pid)) = (&job, pid) {
+                job.disarm_reaped(pid);
+            }
+            // 子进程已退出，立即取消在途 host/* 分发任务并中止可能因孙进程继承 stdout 滞留的读循环。
+            dispatch_cancel.cancel();
+            client.close_and_abort();
 
             info!(
                 "Plugin {} (instance={}) process exited with status: {:?}",
@@ -587,7 +620,8 @@ impl PluginProcess {
         let rpc_timeout = timeout.min(Duration::from_millis(1500));
         self.client.shutdown_plugin_once(rpc_timeout).await;
 
-        // Step 3: 关闭 stdin → SDK 读任务 EOF → 进程自行退出。
+        // Step 3: 关闭 stdin → SDK 读任务 EOF → 进程自行退出；同时取消慢速在途 host/* 调用。
+        self.dispatch_cancel.cancel();
         self.client.close_transport();
 
         // Step 4: 等待进程退出（watchdog 独占 Child 并 wait，完成即退出），
@@ -610,18 +644,27 @@ impl PluginProcess {
             self.force_kill().await;
         }
 
-        // Step 5: 无论父进程是否优雅响应 EOF 退出，均收口终止进程树清理孤儿孙进程。
+        // Step 5: 收口中止 read_loop/write_loop 与入站分发器（防止孙进程继承 stdout 导致任务泄漏），
+        // 并终止进程树清理孤儿孙进程（Unix 已回收 PID 已在 watchdog 中 disarm，不会误杀复用 PID）。
+        self.dispatch_cancel.cancel();
+        self.client.close_and_abort();
         self.terminate_job();
 
         info!("Plugin {} shut down", plugin_id);
     }
 
-    /// 优先通过持有句柄与 Job Object 强杀进程及进程树；若未能绑定进程树控制句柄，
-    /// 趁子进程存活先走阻塞线程池 `force_kill_process`（Windows `taskkill /F /T /PID`）
-    /// 回收整棵进程树，再使用持有进程句柄确保直接子进程退出。
+    /// 优先通过持有句柄与 Job Object 强杀进程及进程树；若未能绑定进程树控制句柄且子进程尚未回收，
+    /// 走阻塞线程池 `force_kill_process`（Windows `taskkill /F /T /PID`）回收整棵进程树，
+    /// 再使用持有进程句柄确保直接子进程退出。
     pub(crate) async fn force_kill(&self) {
-        let tree_killed = self.job.as_ref().is_some_and(ProcessJob::terminate);
-        if !tree_killed && let Some(pid) = self.pid {
+        if self.reaped.load(Ordering::Acquire) {
+            return;
+        }
+        let tree_killed = self.job.as_deref().is_some_and(ProcessJob::terminate);
+        if !tree_killed
+            && !self.reaped.load(Ordering::Acquire)
+            && let Some(pid) = self.pid
+        {
             force_kill_process(pid).await;
         }
         if let Some(mut child) = self.child_handle.lock().take() {
@@ -664,29 +707,50 @@ pub fn spawn_incoming_dispatchers(
         incoming_request_rx,
         incoming_notification_rx,
         None,
+        CancellationToken::new(),
     )
 }
 
-/// 启动入站请求/通知分发任务，并在收到 `host/plugin.policy_changed` 时触发策略刷新回调。
+/// 启动入站请求/通知分发任务，支持按 `cancel_token` 在卸载/崩溃时及时中止慢速 `handle_host_call` 任务，
+/// 并在收到 `host/plugin.policy_changed` 时触发策略刷新回调。
 pub(crate) fn spawn_incoming_dispatchers_with_policy(
     client: Arc<JsonRpcClient>,
     host_call_handler: Arc<dyn HostCallHandler>,
     mut incoming_request_rx: mpsc::Receiver<IncomingRequest>,
     mut incoming_notification_rx: mpsc::Receiver<(String, Option<Box<RawValue>>)>,
     on_policy_changed: Option<PolicyChangedCallback>,
+    cancel_token: CancellationToken,
 ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HOST_CALLS));
     let req_handler = host_call_handler.clone();
     let req_client = client.clone();
+    let cancel_req = cancel_token.clone();
     let req_handle = tokio::spawn(async move {
-        while let Some(incoming) = incoming_request_rx.recv().await {
-            let Ok(permit) = sem.clone().acquire_owned().await else {
-                break;
+        loop {
+            let incoming = tokio::select! {
+                biased;
+                _ = cancel_req.cancelled() => break,
+                maybe = incoming_request_rx.recv() => match maybe {
+                    Some(req) => req,
+                    None => break,
+                },
+            };
+            let permit = tokio::select! {
+                biased;
+                _ = cancel_req.cancelled() => break,
+                res = sem.clone().acquire_owned() => match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
             };
             let hc = req_handler.clone();
             let cl = req_client.clone();
+            let cancel_task = cancel_req.clone();
             tokio::spawn(async move {
                 let _permit = permit;
+                if cancel_task.is_cancelled() {
+                    return;
+                }
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     debug!(
                         "处理插件请求: method={} params={}",
@@ -694,7 +758,18 @@ pub(crate) fn spawn_incoming_dispatchers_with_policy(
                         hare_plugin_protocol::codec::summarize_raw(incoming.params.as_deref())
                     );
                 }
-                let result = hc.handle_host_call(&incoming.method, incoming.params).await;
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel_task.cancelled() => {
+                        debug!(
+                            method = %incoming.method,
+                            id = %incoming.id,
+                            "插件已退出或卸载，立即中止在途 host/* 调用"
+                        );
+                        return;
+                    }
+                    res = hc.handle_host_call(&incoming.method, incoming.params) => res,
+                };
                 match result {
                     Ok(val) => {
                         if let Err(e) = cl.respond_ok(incoming.id, val).await {
@@ -713,9 +788,18 @@ pub(crate) fn spawn_incoming_dispatchers_with_policy(
             });
         }
     });
+    let cancel_notif = cancel_token;
     let notif_handle = tokio::spawn(async move {
         use hare_plugin_protocol::methods::{host as host_methods, notify as notify_methods};
-        while let Some((method, params)) = incoming_notification_rx.recv().await {
+        loop {
+            let (method, params) = tokio::select! {
+                biased;
+                _ = cancel_notif.cancelled() => break,
+                maybe = incoming_notification_rx.recv() => match maybe {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
             if method != host_methods::LOG && method != notify_methods::POLICY_CHANGED {
                 warn!(
                     method = %method,
@@ -891,14 +975,17 @@ fn terminate_os_handle(handle: &std::os::windows::io::OwnedHandle) -> bool {
 async fn cleanup_failed_spawn(
     host_call_handler: &Arc<dyn HostCallHandler>,
     client: &Arc<JsonRpcClient>,
+    dispatch_cancel: &CancellationToken,
     child_handle: &Arc<parking_lot::Mutex<Option<tokio::process::Child>>>,
     job: Option<&ProcessJob>,
     #[cfg(windows)] os_process_handle: Option<&std::os::windows::io::OwnedHandle>,
     pid: Option<u32>,
 ) {
+    dispatch_cancel.cancel();
     host_call_handler.detach_event_sink().await;
-    client.close_transport();
+    client.close_and_abort();
 
+    // 在 wait() 回收子进程前先终止整棵进程树（Unix 上避免回收后 PID 复用 TOCTOU）。
     let tree_killed = job.is_some_and(ProcessJob::terminate);
     if !tree_killed && let Some(pid) = pid {
         force_kill_process(pid).await;
@@ -907,7 +994,11 @@ async fn cleanup_failed_spawn(
     let taken_child = child_handle.lock().take();
     if let Some(mut child) = taken_child {
         let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(1), child.wait()).await
+            && let (Some(job), Some(pid)) = (job, pid)
+        {
+            job.disarm_reaped(pid);
+        }
     }
     #[cfg(windows)]
     if let Some(handle) = os_process_handle {
@@ -916,7 +1007,7 @@ async fn cleanup_failed_spawn(
 }
 
 /// 强制终止指定 PID 的进程树（在 `spawn_blocking` 阻塞线程池执行，绝不阻塞异步 worker）。
-/// Windows 下附带 `CREATE_NO_WINDOW` 避免闪出控制台窗口；Unix 向 `-pgid` 与 `pid` 发送 `SIGKILL`。
+/// Windows 下附带 `CREATE_NO_WINDOW` 避免闪出控制台窗口；Unix 仅向尚未回收的独立进程组 `-pgid` 发送 `SIGKILL`。
 pub(crate) async fn force_kill_process(pid: u32) {
     let _ = tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
@@ -933,10 +1024,9 @@ pub(crate) async fn force_kill_process(pid: u32) {
             if let Ok(raw_pid) = libc::pid_t::try_from(pid)
                 && raw_pid > 0
             {
-                // SAFETY: kill(2) 向独立进程组 (-pgid) 与目标进程发送 SIGKILL。
+                // SAFETY: 仅在子进程未回收时调用；向独立进程组 (-pgid) 发送 SIGKILL 回收整棵进程树。
                 unsafe {
                     let _ = libc::kill(-raw_pid, libc::SIGKILL);
-                    let _ = libc::kill(raw_pid, libc::SIGKILL);
                 }
             }
         }
@@ -1159,7 +1249,8 @@ mod tests {
             request_tx,
             notification_tx,
         );
-        let sink = spawn_event_forwarder(client);
+        // 保持 client 存活至读取完帧，避免 JsonRpcClient::Drop 提前中止后台读/写循环。
+        let sink = spawn_event_forwarder(client.clone());
 
         std::thread::spawn(move || {
             let raw = to_raw(&json!({ "id": 7 })).unwrap();
@@ -1350,6 +1441,7 @@ mod tests {
             req_rx,
             notif_rx,
             Some(policy_hook),
+            tokio_util::sync::CancellationToken::new(),
         );
 
         let mut p2h_w = p2h_w;
@@ -1554,5 +1646,93 @@ mod tests {
         sink.notify("plugin/timer.fired", Some(p3));
         let (method, _) = lossy_rx.recv().await.expect("有损通知通道应独立可达");
         assert_eq!(method, "plugin/timer.fired");
+    }
+
+    /// 取消 `spawn_incoming_dispatchers_with_policy` 的令牌时，慢速在途 `handle_host_call` 必须立即被中止。
+    #[tokio::test]
+    async fn incoming_dispatcher_cancels_inflight_slow_host_call_promptly() {
+        use crate::host_dispatch::HostCallHandler;
+        use hare_plugin_protocol::RawValue;
+        use hare_plugin_protocol::jsonrpc::RequestId;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        use tokio_util::sync::CancellationToken;
+
+        struct DropNotifyGuard(Arc<Notify>);
+        impl Drop for DropNotifyGuard {
+            fn drop(&mut self) {
+                self.0.notify_waiters();
+            }
+        }
+
+        struct SlowModelHandler {
+            started: Arc<Notify>,
+            dropped: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl HostCallHandler for SlowModelHandler {
+            async fn handle_host_call(
+                &self,
+                _method: &str,
+                _params: Option<Box<RawValue>>,
+            ) -> Result<Option<Box<RawValue>>, hare_plugin_protocol::JsonRpcError> {
+                let _guard = DropNotifyGuard(Arc::clone(&self.dropped));
+                self.started.notify_waiters();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+
+        let (_p2h_w, p2h_r) = duplex(4096);
+        let (h2p_w, _h2p_r) = duplex(4096);
+        let (req_tx, req_rx) = mpsc::channel::<IncomingRequest>(4);
+        let (notif_tx, notif_rx) = mpsc::channel::<(String, Option<Box<RawValue>>)>(4);
+        let client = JsonRpcClient::new(BufReader::new(p2h_r), h2p_w, req_tx.clone(), notif_tx);
+
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(Notify::new());
+        let handler: Arc<dyn HostCallHandler> = Arc::new(SlowModelHandler {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+
+        let cancel_token = CancellationToken::new();
+        let (req_handle, notif_handle) = super::spawn_incoming_dispatchers_with_policy(
+            client.clone(),
+            handler,
+            req_rx,
+            notif_rx,
+            None,
+            cancel_token.clone(),
+        );
+
+        let started_wait = started.notified();
+        let dropped_wait = dropped.notified();
+        req_tx
+            .send(IncomingRequest {
+                id: RequestId::Number(1),
+                method: "host/model.chat".into(),
+                params: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_wait)
+            .await
+            .expect("慢速 host/model.chat 应已进入执行");
+
+        // 触发卸载/退出取消令牌，慢速任务必须在毫秒级被取消并释放资源
+        cancel_token.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped_wait)
+            .await
+            .expect("取消令牌置位后，在途慢速 handle_host_call 必须立即中止");
+        tokio::time::timeout(std::time::Duration::from_secs(1), req_handle)
+            .await
+            .expect("req_handle 应迅速退出")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), notif_handle)
+            .await
+            .expect("notif_handle 应迅速退出")
+            .unwrap();
     }
 }

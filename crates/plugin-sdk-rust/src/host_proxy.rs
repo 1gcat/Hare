@@ -24,6 +24,7 @@ use hare_plugin_api::services::parameter::types::ParameterSnapshot;
 use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::services::shell::CommandRunMode;
 use hare_plugin_api::services::theme::Theme;
+use hare_plugin_protocol::codec::MAX_FRAME_SIZE;
 use hare_plugin_protocol::jsonrpc::{Message, Notification, Request, parse_raw, to_raw};
 use hare_plugin_protocol::messages::{
     AppIconPathParams, AppLaunchParams, CacheCleanupParams, CacheDeleteParams, CacheGetParams,
@@ -207,35 +208,44 @@ impl ModelStreamRegGuard {
     }
 }
 
+/// 后台异步向宿主发送 `host/model.stream_cancel` 请求以释放上游 LLM 资源。
+///
+/// 参数：`transport` - 宿主传输层句柄；`stream_id` - 待取消的流标识。
+fn spawn_remote_stream_cancel(transport: Arc<dyn HostTransport>, stream_id: String) {
+    let Ok(params) = to_raw(&ModelStreamCancelParams { stream_id }) else {
+        return;
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = transport
+                .send_request(
+                    host::MODEL_STREAM_CANCEL,
+                    Some(params),
+                    Duration::from_secs(5),
+                )
+                .await;
+        });
+    }
+}
+
 impl Drop for ModelStreamRegGuard {
     fn drop(&mut self) {
         if let Some(id) = self.stream_id.take() {
             events::unregister_model_stream(&id);
-            if self.notify_remote_cancel
-                && let Ok(params) = to_raw(&ModelStreamCancelParams { stream_id: id })
-            {
-                let transport = Arc::clone(&self.transport);
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = transport
-                            .send_request(
-                                host::MODEL_STREAM_CANCEL,
-                                Some(params),
-                                Duration::from_secs(5),
-                            )
-                            .await;
-                    });
-                }
+            if self.notify_remote_cancel {
+                spawn_remote_stream_cancel(Arc::clone(&self.transport), id);
             }
         }
     }
 }
 
-/// 跨进程流式对话句柄：按序接收宿主通过 `plugin/model.stream_chunk` 推送的分片，并支持显式或 Drop 取消。
+/// 跨进程流式对话句柄：按序接收宿主通过 `plugin/model.stream_chunk` 推送的分片（有界缓冲 256），并支持显式或 Drop 取消。
 pub struct ModelChatStream {
     stream_id: String,
-    rx: mpsc::UnboundedReceiver<ModelStreamChunk>,
+    rx: mpsc::Receiver<ModelStreamChunk>,
     transport: Arc<dyn HostTransport>,
+    /// 标记是否已向宿主发出取消请求（与溢出回调共享，避免溢出后 Drop 重复发送）。
+    cancel_sent: Arc<AtomicBool>,
     terminated: bool,
 }
 
@@ -280,6 +290,9 @@ impl ModelChatStream {
         self.terminated = true;
         events::unregister_model_stream(&self.stream_id);
         self.rx.close();
+        if self.cancel_sent.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
         let params = to_raw(&ModelStreamCancelParams {
             stream_id: self.stream_id.clone(),
         })
@@ -302,23 +315,10 @@ impl Drop for ModelChatStream {
         }
         self.terminated = true;
         events::unregister_model_stream(&self.stream_id);
-        let Ok(params) = to_raw(&ModelStreamCancelParams {
-            stream_id: self.stream_id.clone(),
-        }) else {
+        if self.cancel_sent.swap(true, Ordering::SeqCst) {
             return;
-        };
-        let transport = Arc::clone(&self.transport);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = transport
-                    .send_request(
-                        host::MODEL_STREAM_CANCEL,
-                        Some(params),
-                        Duration::from_secs(5),
-                    )
-                    .await;
-            });
         }
+        spawn_remote_stream_cancel(Arc::clone(&self.transport), self.stream_id.clone());
     }
 }
 
@@ -404,6 +404,13 @@ impl HostTransport for ChannelHostTransport {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let request = Message::Request(Request::new(id, method, params));
         let payload = serde_json::to_vec(&request).map_err(|e| HostError::Encode(e.to_string()))?;
+        if payload.len() > MAX_FRAME_SIZE {
+            return Err(HostError::Encode(format!(
+                "host request payload exceeds max frame size: {} > {} bytes",
+                payload.len(),
+                MAX_FRAME_SIZE
+            )));
+        }
 
         // 登记在途响应并用守卫兜底清理，防止 Future 被取消或超时后泄漏 pending 条目。
         let (tx, rx) = oneshot::channel();
@@ -446,6 +453,13 @@ impl HostTransport for ChannelHostTransport {
         }
         let payload = serde_json::to_vec(&Message::Notification(Notification::new(method, params)))
             .map_err(|e| HostError::Encode(e.to_string()))?;
+        if payload.len() > MAX_FRAME_SIZE {
+            return Err(HostError::Encode(format!(
+                "host notification payload exceeds max frame size: {} > {} bytes",
+                payload.len(),
+                MAX_FRAME_SIZE
+            )));
+        }
         let timeout = Duration::from_secs(30);
         match tokio::time::timeout(timeout, self.outbound_tx.send(payload)).await {
             Ok(Ok(())) => Ok(()),
@@ -463,6 +477,15 @@ impl HostTransport for ChannelHostTransport {
         else {
             return;
         };
+        if payload.len() > MAX_FRAME_SIZE {
+            tracing::warn!(
+                method = %method,
+                bytes = payload.len(),
+                limit = MAX_FRAME_SIZE,
+                "非阻塞 host 通知超过单帧长度上限，已丢弃"
+            );
+            return;
+        }
         // 同 send_request：只投递干净 JSON，分帧由 write_task 统一完成；Notification 不写 pending。
         let _ = self.outbound_tx.try_send(payload);
     }
@@ -732,8 +755,18 @@ impl HostProxy {
             "ms-{}",
             NEXT_MODEL_STREAM_ID.fetch_add(1, Ordering::Relaxed)
         );
-        let (tx, rx) = mpsc::unbounded_channel();
-        events::register_model_stream(stream_id.clone(), tx);
+        let (tx, rx) = mpsc::channel(events::MODEL_STREAM_BUFFER_CAPACITY);
+        let cancel_sent = Arc::new(AtomicBool::new(false));
+        let cancel_sent_cb = Arc::clone(&cancel_sent);
+        let cancel_transport = Arc::clone(&self.transport);
+        let cancel_stream_id = stream_id.clone();
+        let on_overflow_cancel: events::ModelStreamCancelCallback = Arc::new(move || {
+            if cancel_sent_cb.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            spawn_remote_stream_cancel(Arc::clone(&cancel_transport), cancel_stream_id.clone());
+        });
+        events::register_model_stream(stream_id.clone(), tx, on_overflow_cancel);
         let mut guard = ModelStreamRegGuard::new(stream_id.clone(), Arc::clone(&self.transport));
 
         let params = ModelStreamChatParams {
@@ -753,6 +786,7 @@ impl HostProxy {
             stream_id,
             rx,
             transport: Arc::clone(&self.transport),
+            cancel_sent,
             terminated: false,
         })
     }
@@ -2113,6 +2147,66 @@ mod tests {
             transport.cancelled.lock().unwrap().len(),
             cancels_before_abort + 1
         );
+
+        // 8. 消费滞后导致 256 槽有界缓冲满时，自动注销流、向宿主发送 stream_cancel，且消费完 256 条后自然结束
+        let mut s_overflow = proxy
+            .model_stream_chat(make_req())
+            .await
+            .expect("overflow stream start");
+        let sid_overflow = s_overflow.stream_id().to_string();
+        let wait_overflow_cancel = transport.cancel_notify.notified();
+        for i in 0..=events::MODEL_STREAM_BUFFER_CAPACITY {
+            let ev = to_raw(&ModelStreamChunkEvent {
+                stream_id: sid_overflow.clone(),
+                chunk: ModelStreamChunk::Delta(format!("d-{i}")),
+            })
+            .unwrap();
+            assert!(events::dispatch(
+                event::MODEL_STREAM_CHUNK,
+                Some(ev.as_ref())
+            ));
+        }
+        assert!(
+            !events::has_model_stream(&sid_overflow),
+            "溢出后应立即注销本地流表"
+        );
+        tokio::time::timeout(Duration::from_secs(2), wait_overflow_cancel)
+            .await
+            .expect("有界缓冲溢出后应自动异步向宿主发送 host/model.stream_cancel");
+        assert!(transport.cancelled.lock().unwrap().contains(&sid_overflow));
+        let mut drained = 0usize;
+        while s_overflow.recv().await.is_some() {
+            drained += 1;
+        }
+        assert_eq!(drained, events::MODEL_STREAM_BUFFER_CAPACITY);
+    }
+
+    /// `ChannelHostTransport` 在出站请求或通知超过 `MAX_FRAME_SIZE` 时必须在登记 `pending` 前立即返回 `HostError::Encode`。
+    #[tokio::test]
+    async fn channel_host_transport_rejects_oversized_outbound_frames_before_pending() {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
+        let pending: Arc<PendingHostCalls> = Arc::new(DashMap::new());
+        let transport = ChannelHostTransport::new(Arc::clone(&pending), tx);
+
+        let huge_params = to_raw(&"x".repeat(MAX_FRAME_SIZE + 64)).unwrap();
+        let req_err = transport
+            .send_request(
+                host::RESOURCE_PUT,
+                Some(huge_params.clone()),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("超限 host 请求必须立即返回 Encode 错误");
+        assert!(matches!(req_err, HostError::Encode(_)));
+        assert_eq!(pending.len(), 0, "超限请求不得写入 pending");
+        assert!(rx.try_recv().is_err(), "超限请求不得入队");
+
+        let notif_err = transport
+            .send_notification(host::LOG, Some(huge_params))
+            .await
+            .expect_err("超限 host 通知必须立即返回 Encode 错误");
+        assert!(matches!(notif_err, HostError::Encode(_)));
+        assert!(rx.try_recv().is_err(), "超限通知不得入队");
     }
 
     #[tokio::test]

@@ -23,6 +23,12 @@ const RULE_ID_EXPR: &str = "expr";
 /// 算式粗筛正则：仅匹配数字、空白、括号与基础算术运算符，不命中纯字母哨兵词。
 const EXPR_RULE_PATTERN: &str = r"^[\d\s().+\-*/%^]+$";
 
+/// 表达式解析最大递归深度限制，防止深层嵌套括号或右结合幂运算导致栈溢出。
+const MAX_PARSE_DEPTH: usize = 64;
+
+/// 数学表达式最大字符长度限制，防止超大输入消耗过多内存与解析时间。
+const MAX_EXPR_LENGTH: usize = 4096;
+
 pub struct CalculatorPlugin {
     core: ComponentCore,
     metadata: PluginMetadata,
@@ -92,8 +98,15 @@ impl CalculatorPlugin {
     }
 
     /// 对数学表达式求值，返回计算结果。
-    /// 错误时返回描述性字符串。
+    ///
+    /// 参数：`expr` - 待求值的数学表达式文本。
+    /// 返回：成功返回 `Ok(f64)`；超长、递归超深或语法/除零错误返回描述性字符串。
     fn evaluate(&self, expr: &str) -> Result<f64, String> {
+        if expr.len() > MAX_EXPR_LENGTH {
+            return Err(format!(
+                "Expression exceeds maximum length of {MAX_EXPR_LENGTH}"
+            ));
+        }
         let mut parser = ExprParser::new(expr);
         parser.parse()
     }
@@ -192,7 +205,7 @@ impl Plugin for CalculatorPlugin {
             return CandidateMatchOutcome::Rejected;
         }
         let expr = req.raw_query.trim();
-        if expr.is_empty() || !has_binary_or_power_operator(expr) {
+        if expr.is_empty() || expr.len() > MAX_EXPR_LENGTH || !has_binary_or_power_operator(expr) {
             return CandidateMatchOutcome::Rejected;
         }
         let Ok(value) = self.evaluate(expr) else {
@@ -362,17 +375,49 @@ impl Plugin for CalculatorPlugin {
 
 // ---- Expression Parser ----
 
+/// 递归下降数学表达式解析器（仅限本模块计算器插件内部使用）。
+///
+/// 通过 `depth` 限制括号嵌套与右结合幂运算递归深度，并以迭代方式处理一元正负号，
+/// 防止恶意或异常超深表达式引发栈溢出。
 struct ExprParser {
+    /// 输入表达式字符切片。
     chars: Vec<char>,
+    /// 当前读取字符索引。
     pos: usize,
+    /// 当前递归解析深度（受 [`MAX_PARSE_DEPTH`] 约束）。
+    depth: usize,
 }
 
 impl ExprParser {
+    /// 构造数学表达式解析器。
+    ///
+    /// 参数：`input` - 原始表达式字符串。
+    /// 返回：位于起始位置且递归深度为 0 的 `ExprParser`。
     fn new(input: &str) -> Self {
         Self {
             chars: input.chars().collect(),
             pos: 0,
+            depth: 0,
         }
+    }
+
+    /// 进入一层递归解析并在结束后恢复深度；超过 [`MAX_PARSE_DEPTH`] 时返回错误。
+    ///
+    /// 参数：`f` - 需在递增深度上下文中执行的子解析函数。
+    /// 返回：子解析结果或深度超限错误。
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(format!(
+                "Expression nesting exceeds maximum depth of {MAX_PARSE_DEPTH}"
+            ));
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
     }
 
     fn peek(&self) -> Option<char> {
@@ -397,15 +442,22 @@ impl ExprParser {
         }
     }
 
+    /// 执行完整表达式解析与求值，入口先校验长度上限并要求消耗全部字符。
+    ///
+    /// 返回：求值结果 `Ok(f64)`；超长、语法错误、除零或深度超限时返回 `Err(String)`。
     fn parse(&mut self) -> Result<f64, String> {
+        if self.chars.len() > MAX_EXPR_LENGTH {
+            return Err(format!(
+                "Expression exceeds maximum length of {MAX_EXPR_LENGTH}"
+            ));
+        }
         self.skip_whitespace();
         let result = self.parse_expr()?;
         self.skip_whitespace();
-        if self.peek().is_some() {
+        if let Some(unexpected) = self.peek() {
             return Err(format!(
                 "Unexpected character '{}' at position {}",
-                self.peek().unwrap(),
-                self.pos
+                unexpected, self.pos
             ));
         }
         Ok(result)
@@ -461,38 +513,51 @@ impl ExprParser {
         Ok(left)
     }
 
+    /// 解析幂运算因子（右结合 `^`），右分支受 [`MAX_PARSE_DEPTH`] 保护。
+    ///
+    /// 返回：因子求值结果；深度超限或子表达式非法时返回错误。
     fn parse_factor(&mut self) -> Result<f64, String> {
         let base = self.parse_unary()?;
         self.skip_whitespace();
         if self.peek() == Some('^') {
             self.advance();
-            let exp = self.parse_factor()?;
+            let exp = self.with_depth(Self::parse_factor)?;
             return Ok(base.powf(exp));
         }
         Ok(base)
     }
 
+    /// 迭代解析任意数量的前置一元正负号，避免连续 `----...1` 引发递归栈溢出。
+    ///
+    /// 返回：应用符号后的一元表达式结果；主表达式非法时返回错误。
     fn parse_unary(&mut self) -> Result<f64, String> {
-        self.skip_whitespace();
-        match self.peek() {
-            Some('-') => {
-                self.advance();
-                Ok(-self.parse_unary()?)
+        let mut negate = false;
+        loop {
+            self.skip_whitespace();
+            match self.peek() {
+                Some('-') => {
+                    self.advance();
+                    negate = !negate;
+                }
+                Some('+') => {
+                    self.advance();
+                }
+                _ => break,
             }
-            Some('+') => {
-                self.advance();
-                self.parse_unary()
-            }
-            _ => self.parse_primary(),
         }
+        let value = self.parse_primary()?;
+        Ok(if negate { -value } else { value })
     }
 
+    /// 解析括号子表达式或数值字面量；括号递归受 [`MAX_PARSE_DEPTH`] 保护。
+    ///
+    /// 返回：主表达式求值结果；括号不匹配、深度超限或非法字符时返回错误。
     fn parse_primary(&mut self) -> Result<f64, String> {
         self.skip_whitespace();
         match self.peek() {
             Some('(') => {
                 self.advance();
-                let result = self.parse_expr()?;
+                let result = self.with_depth(Self::parse_expr)?;
                 self.skip_whitespace();
                 match self.advance() {
                     Some(')') => Ok(result),
@@ -672,5 +737,87 @@ mod tests {
             &["5".to_string()],
             "Direct 复制必须使用 payload.raw_query 实时求值而非 last_result 缓存"
         );
+    }
+
+    #[tokio::test]
+    async fn parser_guards_deep_nesting_unary_chains_and_power_chains_without_stack_overflow() {
+        let plugin = CalculatorPlugin::new();
+
+        // 1. 深层嵌套括号超过 MAX_PARSE_DEPTH：返回清晰错误而不栈溢出
+        let deep_parens = format!("{}1{}", "(".repeat(500), ")".repeat(500));
+        let paren_err = plugin
+            .evaluate(&deep_parens)
+            .expect_err("500 层嵌套括号应返回深度超限错误");
+        assert!(
+            paren_err.contains("depth"),
+            "期望深度超限错误，实际: {paren_err}"
+        );
+
+        // 2. 10,000 个连续一元负号：超过长度上限返回错误；长度内的长负号链按迭代正常求值
+        let huge_unary = format!("{}1", "-".repeat(10_000));
+        let unary_err = plugin
+            .evaluate(&huge_unary)
+            .expect_err("超长负号链应触发长度限制错误");
+        assert!(
+            unary_err.contains("length"),
+            "期望长度超限错误，实际: {unary_err}"
+        );
+
+        let even_unary = format!("{}1", "-".repeat(3_000));
+        assert_eq!(
+            plugin.evaluate(&even_unary).expect("迭代解析偶数负号链"),
+            1.0
+        );
+        let odd_unary = format!("{}1", "-".repeat(3_001));
+        assert_eq!(
+            plugin.evaluate(&odd_unary).expect("迭代解析奇数负号链"),
+            -1.0
+        );
+
+        // 3. 500 层右结合幂运算：返回深度超限错误而不栈溢出
+        let deep_power = format!("{}2", "2^".repeat(500));
+        let power_err = plugin
+            .evaluate(&deep_power)
+            .expect_err("500 层幂运算应返回深度超限错误");
+        assert!(
+            power_err.contains("depth"),
+            "期望深度超限错误，实际: {power_err}"
+        );
+
+        // 4. 合法深度内的嵌套括号与右结合幂运算正常求值（2^3^2 == 2^(3^2) == 512）
+        let valid_parens = format!(
+            "{}42{}",
+            "(".repeat(MAX_PARSE_DEPTH),
+            ")".repeat(MAX_PARSE_DEPTH)
+        );
+        assert_eq!(
+            plugin.evaluate(&valid_parens).expect("边界深度应通过"),
+            42.0
+        );
+        assert_eq!(plugin.evaluate("2^3^2").expect("右结合幂运算"), 512.0);
+
+        // 5. Plugin::query 收到恶意超深表达式返回带 error 字段的面板而非崩溃
+        let ctx = PluginContext::new("trace-calc-depth");
+        let resp = plugin
+            .query(
+                &ctx,
+                &Query {
+                    id: "q-deep".to_string(),
+                    raw_query: format!("= {deep_parens}"),
+                    search_term: deep_parens,
+                    confirm: false,
+                    is_paste: false,
+                },
+            )
+            .await
+            .expect("query 应返回错误面板而非 Err");
+        match resp {
+            QueryResponse::CustomPanel { data, actions, .. } => {
+                assert!(data["result"].is_null());
+                assert!(data["error"].as_str().is_some_and(|e| e.contains("depth")));
+                assert!(actions.is_empty());
+            }
+            other => panic!("期望 CustomPanel 错误面板，实际: {other:?}"),
+        }
     }
 }

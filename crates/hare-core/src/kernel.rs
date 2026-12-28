@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-use crate::cli_server::server::apply_enabled as apply_cli_server_enabled;
+use crate::cli_server::server::apply_enabled_with as apply_cli_server_enabled_with;
 use crate::core::agent::AgentHistoryStore;
 use crate::core::app_command;
 use crate::core::config::bias_settings::{BiasSettings, bias_settings_to_rules};
@@ -89,7 +89,7 @@ pub async fn do_cleanup_before_exit(state: Arc<AppState>) {
         warn!("退出前配置保存失败: {}", e);
     }
     // 运行态（启动历史/查询亲和）落在独立文件，与用户配置分开保存
-    config_manager.flush_runtime_state();
+    config_manager.flush_runtime_state_async().await;
     // 注销全局快捷键和双击 Ctrl 监听器
     let host_api = state.get_host_api();
     if let Err(e) = host_api.unregister_all_hotkeys().await {
@@ -363,12 +363,9 @@ pub async fn init(
 
     // Start CLI HTTP server（通用设置「本机 CLI 服务」控制启停）
     info!("=== Phase 5: 启动 CLI HTTP 服务器... ===");
-    let cli_enabled = cli_server_enabled(&state.get_config_manager());
-    if let Err(e) =
-        apply_cli_server_enabled(state.clone(), Path::new(&app_data_dir), cli_enabled).await
-    {
+    if let Err(e) = sync_cli_server_enabled(state.clone(), Path::new(&app_data_dir)).await {
         warn!("CLI HTTP 服务器启动失败: {}", e);
-    } else if !cli_enabled {
+    } else if !cli_server_enabled(&state.get_config_manager()) {
         info!("通用设置未启用本机 CLI 服务，跳过启动");
     }
 
@@ -462,6 +459,19 @@ fn cli_server_enabled(config_manager: &ConfigManager) -> bool {
     load_settings_or_default::<GeneralSettings>(config_manager, GENERAL_CONFIG_ID)
         .map(|s| s.enable_cli_server)
         .unwrap_or(true)
+}
+
+/// 获取 CLI 服务运行锁后再读取最新通用设置并收敛本机 CLI HTTP 服务启停状态。
+/// 参数：`state` - 应用全局状态；`data_dir` - CLI token 落盘目录。
+/// 返回：启停应用结果；失败时返回底层错误。
+async fn sync_cli_server_enabled(
+    state: Arc<AppState>,
+    data_dir: &Path,
+) -> Result<(), anyhow::Error> {
+    apply_cli_server_enabled_with(state, data_dir, |app_state| {
+        cli_server_enabled(&app_state.get_config_manager())
+    })
+    .await
 }
 
 /// 将外观配置中的主题模式同步到 HostApi，供插件查询实际主题。
@@ -560,13 +570,11 @@ pub(crate) async fn init_plugin_system(
                         if component_id == GENERAL_CONFIG_ID {
                             sync_backend_language(&state_for_events, &cm_for_events);
                             sync_tray_visibility(&state_for_events);
-                            let cli_enabled = cli_server_enabled(&cm_for_events);
                             let state_for_cli = state_for_events.clone();
                             let data_dir = data_dir_for_events.clone();
                             runtime::spawn(async move {
                                 if let Err(e) =
-                                    apply_cli_server_enabled(state_for_cli, &data_dir, cli_enabled)
-                                        .await
+                                    sync_cli_server_enabled(state_for_cli, &data_dir).await
                                 {
                                     warn!("应用本机 CLI 服务开关失败: {}", e);
                                 }
@@ -939,10 +947,12 @@ fn spawn_app_command_consumer(
                     handle_check_for_updates_command(&state);
                 }
                 app_command::AppCommand::RefreshCandidates => {
-                    let session_dispatcher = state.get_session_dispatcher();
-                    session_dispatcher.refresh_candidates().await;
-                    let count = session_dispatcher.get_cached_candidates_count();
-                    info!("AppCommand: 候选项刷新完成，共 {} 个", count);
+                    let session_dispatcher = state.get_session_dispatcher().clone();
+                    runtime::spawn(async move {
+                        session_dispatcher.refresh_candidates().await;
+                        let count = session_dispatcher.get_cached_candidates_count();
+                        info!("AppCommand: 候选项刷新完成，共 {} 个", count);
+                    });
                 }
                 app_command::AppCommand::ReregisterHotkeys => {
                     let config_manager = state.get_config_manager();

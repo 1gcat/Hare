@@ -55,6 +55,102 @@ use super::models::ModelsPage;
 use super::plugins::PluginsPage;
 use super::{CloseSettings, CloseSettingsWindow, SETTINGS_KEY_CONTEXT};
 
+/// 「问 AI」提问框输入触发说明书直达检索的防抖延迟（毫秒）。
+const ASSISTANT_MANUAL_SEARCH_DEBOUNCE_MS: u64 = 80;
+
+/// 单次主题模式异步落盘完成后的串行队列流转指令（仅限 `settings::shell` 内部与单元测试使用）。
+#[derive(Debug, PartialEq, Eq)]
+enum ThemeSaveFinishAction {
+    /// 在途期间仍有更新的目标主题模式排队：立即按序派发合并后的下一条写盘任务。
+    DispatchNext {
+        /// 排队合并后的最新目标主题模式。
+        next_mode: String,
+        /// 下一条待派发写盘对应的单调递增序号。
+        next_seq: u64,
+        /// 前一次已完成写盘若失败则携带错误文本用于提示（不回滚缓存，待最新任务收敛）。
+        prior_error: Option<String>,
+    },
+    /// 队列已清空且最近一次写盘成功且序号匹配最新请求。
+    IdleSucceeded {
+        /// 本次成功落盘的主题模式。
+        mode: String,
+    },
+    /// 队列已清空且最近一次写盘失败，需从 `ConfigManager` 回滚缓存并弹错提示。
+    IdleFailed {
+        /// 失败原因文本。
+        error: String,
+    },
+    /// 过时回调（序号落后于最新请求），静默丢弃。
+    Stale,
+}
+
+/// 侧栏主题快捷切换串行持久化队列（单在途序号 + 最新目标合并槽 + 单调递增序号）。
+///
+/// 仅限 `SettingsShell` 内部使用，确保快速连续点击主题切换器时严格串行写盘并收敛至最终选中模式。
+#[derive(Debug, Default)]
+struct ThemeModeSaveQueue {
+    /// 当前正在后台 `persist_theme_mode` 执行中的请求序号；`None` 表示当前无在途写盘。
+    in_flight_seq: Option<u64>,
+    /// 在途期间新到达的目标主题模式合并槽（后写覆写前写）。
+    pending_theme_mode: Option<String>,
+    /// 单调递增的主题保存序号，用于防止陈旧/乱序回调覆写状态。
+    theme_save_seq: u64,
+}
+
+impl ThemeModeSaveQueue {
+    /// 队列是否忙碌（存在在途落盘或尚有待发合并模式）。
+    ///
+    /// 返回：存在在途或排队写盘时返回 `true`，空闲返回 `false`。
+    fn is_busy(&self) -> bool {
+        self.in_flight_seq.is_some() || self.pending_theme_mode.is_some()
+    }
+
+    /// 入队目标主题模式；空闲时占槽并返回 `(mode, seq)` 立即派发，忙碌时覆写合并槽并返回 `None`。
+    ///
+    /// 参数：`mode` - 已规范化的目标主题模式字符串。
+    /// 返回：需要立即派发时返回 `Some((mode, seq))`，否则返回 `None`。
+    fn enqueue(&mut self, mode: String) -> Option<(String, u64)> {
+        self.theme_save_seq = self.theme_save_seq.wrapping_add(1);
+        if self.in_flight_seq.is_some() {
+            self.pending_theme_mode = Some(mode);
+            return None;
+        }
+        self.in_flight_seq = Some(self.theme_save_seq);
+        Some((mode, self.theme_save_seq))
+    }
+
+    /// 在途写盘任务结束时推进队列状态，返回串行派发、空闲成功、失败回滚或过时丢弃指令。
+    ///
+    /// 参数：`seq` - 完成任务分配的序号；`completed_mode` - 完成任务写入的模式；`result` - 后台写盘结果。
+    /// 返回：`ThemeSaveFinishAction`。
+    fn on_finish(
+        &mut self,
+        seq: u64,
+        completed_mode: String,
+        result: Result<(), String>,
+    ) -> ThemeSaveFinishAction {
+        if self.in_flight_seq != Some(seq) {
+            return ThemeSaveFinishAction::Stale;
+        }
+        if let Some(next_mode) = self.pending_theme_mode.take() {
+            let next_seq = self.theme_save_seq;
+            self.in_flight_seq = Some(next_seq);
+            return ThemeSaveFinishAction::DispatchNext {
+                next_mode,
+                next_seq,
+                prior_error: result.err(),
+            };
+        }
+        self.in_flight_seq = None;
+        match result {
+            Ok(()) => ThemeSaveFinishAction::IdleSucceeded {
+                mode: completed_mode,
+            },
+            Err(error) => ThemeSaveFinishAction::IdleFailed { error },
+        }
+    }
+}
+
 /// 当前设置页路由（仅限 `settings` 模块内部使用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Page {
@@ -337,6 +433,12 @@ pub struct SettingsShell {
     filter_input: Entity<InputState>,
     /// 侧栏实时筛选关键词。
     pub(super) filter_query: String,
+    /// 当前缓存的主题模式（`system` / `light` / `dark`），避免 `render_theme_switcher` 每帧反序列化外观配置。
+    cached_theme_mode: String,
+    /// 侧栏主题快捷切换串行持久化队列（单在途 + 最新目标合并槽 + 单调序号）。
+    theme_save_queue: ThemeModeSaveQueue,
+    /// 「问 AI」提问框输入触发说明书直达检索的 80ms 防抖前台任务句柄（覆写或清空时自动取消前序定时器）。
+    pub(super) assistant_manual_search_task: Option<Task<()>>,
     /// 通用 Schema 表单编辑器与搜索管道主从状态（域 1 & 2）。
     pub(super) form: ComponentForm,
     /// 模型管理专属页状态（域 7）。
@@ -390,6 +492,7 @@ impl SettingsShell {
             cx,
         );
         let components = state.get_config_manager().get_all_components();
+        let cached_theme_mode = read_theme_mode(&state.get_config_manager());
         let selected_component = default_component_id(&components);
 
         let event_receiver = host.subscribe();
@@ -437,6 +540,9 @@ impl SettingsShell {
             },
             filter_input,
             filter_query: String::new(),
+            cached_theme_mode,
+            theme_save_queue: ThemeModeSaveQueue::default(),
+            assistant_manual_search_task: None,
             form,
             models,
             plugins: PluginsPage::new(plugin_ui),
@@ -446,6 +552,7 @@ impl SettingsShell {
             subscriptions: Vec::new(),
             _event_task: event_task,
         };
+        view.refresh_smart_trigger_settings();
         view.init_models_subscriptions(window, cx);
         view.init_assistant_subscriptions(window, cx);
 
@@ -459,18 +566,47 @@ impl SettingsShell {
                 InputEvent::Change => {
                     let value = input.read(cx).value().to_string();
                     let has_text = !value.trim().is_empty();
-                    let hits = if has_text {
-                        this.state.agent_service().search_manual(&value, 5)
-                    } else {
-                        Vec::new()
-                    };
-                    if this.assistant.ui.input_has_text != has_text
-                        || this.assistant.ui.direct_jump_hits != hits
-                    {
+                    let mut changed = false;
+                    if this.assistant.ui.input_has_text != has_text {
                         this.assistant.ui.input_has_text = has_text;
-                        this.assistant.ui.direct_jump_hits = hits;
+                        changed = true;
+                    }
+                    if !has_text {
+                        this.assistant_manual_search_task = None;
+                        if !this.assistant.ui.direct_jump_hits.is_empty() {
+                            this.assistant.ui.direct_jump_hits.clear();
+                            changed = true;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    if changed {
                         cx.notify();
                     }
+                    let query = value;
+                    this.assistant_manual_search_task =
+                        Some(cx.spawn_in(window, async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(ASSISTANT_MANUAL_SEARCH_DEBOUNCE_MS))
+                                .await;
+                            let _ = this.update_in(cx, |this, _window, cx| {
+                                let current = this.assistant.input.read(cx).value().to_string();
+                                if current != query {
+                                    return;
+                                }
+                                let hits = if current.trim().is_empty() {
+                                    Vec::new()
+                                } else {
+                                    this.state.agent_service().search_manual(&current, 5)
+                                };
+                                if this.assistant.ui.direct_jump_hits != hits {
+                                    this.assistant.ui.direct_jump_hits = hits;
+                                    cx.notify();
+                                }
+                            });
+                        }));
                 }
                 _ => {}
             },
@@ -1422,12 +1558,14 @@ impl SettingsShell {
         .detach();
     }
 
-    /// 读取当前持久化主题模式（`system` / `light` / `dark`）。
-    pub(super) fn current_theme_mode(&self) -> String {
-        read_theme_mode(&self.state.get_config_manager())
+    /// 读取当前缓存的主题模式（`system` / `light` / `dark`），避免渲染热路径重复反序列化配置。
+    pub(super) fn current_theme_mode(&self) -> &str {
+        &self.cached_theme_mode
     }
 
-    /// 从侧栏快捷切换器更新主题模式并立即同步双窗，不破坏 `appearance-config` 中其他未保存编辑。
+    /// 从侧栏快捷切换器更新主题模式并按序串行落盘，不破坏 `appearance-config` 中其他未保存编辑。
+    ///
+    /// 快速连点时立即乐观更新缓存并合并覆写待发槽位，确保最终严格收敛至最后一次点击。
     pub(super) fn set_theme_mode(
         &mut self,
         mode: &str,
@@ -1435,10 +1573,28 @@ impl SettingsShell {
         cx: &mut Context<Self>,
     ) {
         let normalized = normalize_theme_mode(mode);
+        if self.cached_theme_mode == normalized && !self.theme_save_queue.is_busy() {
+            return;
+        }
+        self.cached_theme_mode = normalized.clone();
+        if let Some((mode_to_write, seq)) = self.theme_save_queue.enqueue(normalized) {
+            self.dispatch_theme_mode_save(mode_to_write, seq, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 派发单次后台主题模式持久化任务，并在完成后推进串行队列、同步双窗或在失败时回滚缓存。
+    ///
+    /// 参数：`mode` - 本次写入的规范化主题模式；`seq` - 单调递增保存序号；`window`/`cx` - GPUI 上下文。
+    fn dispatch_theme_mode_save(
+        &self,
+        mode: String,
+        seq: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let config = self.state.get_config_manager();
-        let state = self.state.clone();
-        let host = self.host.clone();
-        let mode_for_write = normalized.clone();
+        let mode_for_write = mode.clone();
         let (sender, receiver) = oneshot::channel();
         runtime::spawn(async move {
             let result = persist_theme_mode(&config, &mode_for_write).await;
@@ -1447,26 +1603,46 @@ impl SettingsShell {
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                match result {
-                    Ok(Ok(())) => {
+                let mapped = match result {
+                    Ok(inner) => inner,
+                    Err(_) => Err(this.tr("settings.saveFailed")),
+                };
+                match this.theme_save_queue.on_finish(seq, mode, mapped) {
+                    ThemeSaveFinishAction::DispatchNext {
+                        next_mode,
+                        next_seq,
+                        prior_error,
+                    } => {
+                        if let Some(error) = prior_error {
+                            let title = this.tr("settings.saveFailed");
+                            this.push_settings_error_toast(
+                                "theme-save",
+                                &title,
+                                &error,
+                                window,
+                                cx,
+                            );
+                        }
+                        this.dispatch_theme_mode_save(next_mode, next_seq, window, cx);
+                    }
+                    ThemeSaveFinishAction::IdleSucceeded { mode } => {
+                        this.cached_theme_mode = mode.clone();
                         if let Some(dirty) = sync_theme_field_in_buffers(
                             this.form.selected_component.as_deref(),
                             &mut this.form.draft,
                             &mut this.form.saved,
-                            &normalized,
+                            &mode,
                         ) {
                             this.form.dirty = dirty;
                         }
-                        theme::apply_global_theme(&state, &host, cx);
+                        theme::apply_global_theme(&this.state, &this.host, cx);
                     }
-                    Ok(Err(error)) => {
+                    ThemeSaveFinishAction::IdleFailed { error } => {
+                        this.cached_theme_mode = read_theme_mode(&this.state.get_config_manager());
                         let title = this.tr("settings.saveFailed");
                         this.push_settings_error_toast("theme-save", &title, &error, window, cx);
                     }
-                    Err(_) => {
-                        let title = this.tr("settings.saveFailed");
-                        this.push_settings_error_toast("theme-save", &title, &title, window, cx);
-                    }
+                    ThemeSaveFinishAction::Stale => return,
                 }
                 cx.notify();
             });
@@ -1511,7 +1687,11 @@ impl SettingsShell {
         match event {
             HostEvent::ConfigChanged { component_id, .. } => {
                 if component_id == APPEARANCE_CONFIG_ID {
+                    if !self.theme_save_queue.is_busy() {
+                        self.cached_theme_mode = read_theme_mode(&self.state.get_config_manager());
+                    }
                     theme::apply_global_theme(&self.state, &self.host, cx);
+                    cx.notify();
                 }
                 if component_id == GENERAL_CONFIG_ID {
                     self.sync_language_placeholders(window, cx);
@@ -1532,10 +1712,12 @@ impl SettingsShell {
                     cx.notify();
                 }
                 if component_id == SMART_TRIGGER_CONFIG_ID {
+                    self.refresh_smart_trigger_settings();
                     cx.notify();
                 }
                 if self.form.selected_component.as_deref() == Some(component_id.as_str()) {
-                    if !self.form.has_pending_edits() {
+                    if !self.form.has_pending_edits() && !self.form.is_save_in_flight(&component_id)
+                    {
                         self.load_component(window, cx);
                     } else if component_id == WINDOW_BEHAVIOR_CONFIG_ID
                         && let Some(latest) = self
@@ -1570,6 +1752,7 @@ impl SettingsShell {
                     view.refresh(cx);
                 }
                 self.components = self.state.get_config_manager().get_all_components();
+                self.form.apply_optimistic_enabled(&mut self.components);
             }
             HostEvent::SystemThemeChanged => {
                 theme::apply_global_theme(&self.state, &self.host, cx);
@@ -1590,6 +1773,7 @@ impl SettingsShell {
             HostEvent::ApplyMainWindowVisibility(_) | HostEvent::MainWindowShown => {}
             HostEvent::PluginInstalled { plugin_id, .. } => {
                 self.components = self.state.get_config_manager().get_all_components();
+                self.form.apply_optimistic_enabled(&mut self.components);
                 self.reload_active_plugin_settings(&plugin_id, window, cx);
                 if self.page == Page::Plugins {
                     self.reload_plugins(cx);
@@ -1617,6 +1801,7 @@ impl SettingsShell {
                     self.page = Page::Plugins;
                 }
                 self.components = self.state.get_config_manager().get_all_components();
+                self.form.apply_optimistic_enabled(&mut self.components);
                 if self.page == Page::Plugins {
                     self.reload_plugins(cx);
                 }
@@ -1646,6 +1831,7 @@ impl SettingsShell {
                     }
                 }
                 self.components = self.state.get_config_manager().get_all_components();
+                self.form.apply_optimistic_enabled(&mut self.components);
                 self.reload_plugins(cx);
             }
             HostEvent::PluginToast {
@@ -1683,8 +1869,12 @@ impl SettingsShell {
     /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
     /// 返回：无。
     fn resync_after_lag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.theme_save_queue.is_busy() {
+            self.cached_theme_mode = read_theme_mode(&self.state.get_config_manager());
+        }
         theme::apply_global_theme(&self.state, &self.host, cx);
         self.components = self.state.get_config_manager().get_all_components();
+        self.form.apply_optimistic_enabled(&mut self.components);
         self.reload_plugins(cx);
         if let Some(active) = self.plugins.plugin_settings.as_ref() {
             let active_id = active.plugin_id.as_str();
@@ -1720,7 +1910,11 @@ impl SettingsShell {
         self.refresh_form_model_pickers(window, cx);
         self.models_on_external_config_changed(window, cx);
         self.assistant_sync_model_picker(window, cx);
-        if self.form.selected_component.is_some() && !self.form.has_pending_edits() {
+        let should_reload_form =
+            self.form.selected_component.as_deref().is_some_and(|id| {
+                !self.form.has_pending_edits() && !self.form.is_save_in_flight(id)
+            });
+        if should_reload_form {
             self.load_component(window, cx);
         }
         self.refresh_inspector(cx);
@@ -3274,5 +3468,63 @@ mod tests {
             )),
             SettingsEscapeOutcome::CloseNow
         );
+    }
+
+    #[test]
+    fn theme_mode_save_queue_serializes_rapid_clicks_and_rejects_stale_callbacks() {
+        use super::{ThemeModeSaveQueue, ThemeSaveFinishAction};
+
+        let mut queue = ThemeModeSaveQueue::default();
+        assert!(!queue.is_busy());
+
+        // 连续快速点击 light -> dark -> system：仅首次派发，后续合并覆写为 system
+        let (first_mode, seq1) = queue
+            .enqueue("light".to_string())
+            .expect("first theme save should dispatch immediately");
+        assert_eq!(first_mode, "light");
+        assert_eq!(seq1, 1);
+        assert!(queue.is_busy());
+
+        assert!(queue.enqueue("dark".to_string()).is_none());
+        assert!(queue.enqueue("system".to_string()).is_none());
+
+        // 首次完成报错但存在排队项：携带 prior_error 并立即串行派发合并后的 system (seq=3)
+        assert_eq!(
+            queue.on_finish(seq1, "light".to_string(), Err("disk busy".to_string())),
+            ThemeSaveFinishAction::DispatchNext {
+                next_mode: "system".to_string(),
+                next_seq: 3,
+                prior_error: Some("disk busy".to_string()),
+            }
+        );
+        assert!(queue.is_busy());
+
+        // 过时序号回调被安全忽略且不破坏仍在途的 seq=3
+        assert_eq!(
+            queue.on_finish(seq1, "light".to_string(), Ok(())),
+            ThemeSaveFinishAction::Stale
+        );
+        assert!(queue.is_busy());
+
+        // 最新在途序号 (seq=3) 正常收敛
+        assert_eq!(
+            queue.on_finish(3, "system".to_string(), Ok(())),
+            ThemeSaveFinishAction::IdleSucceeded {
+                mode: "system".to_string(),
+            }
+        );
+        assert!(!queue.is_busy());
+
+        // 失败且无排队项 -> IdleFailed 触发回滚
+        let (_, seq4) = queue
+            .enqueue("light".to_string())
+            .expect("queue idle before error test");
+        assert_eq!(
+            queue.on_finish(seq4, "light".to_string(), Err("io error".to_string())),
+            ThemeSaveFinishAction::IdleFailed {
+                error: "io error".to_string(),
+            }
+        );
+        assert!(!queue.is_busy());
     }
 }

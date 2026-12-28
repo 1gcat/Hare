@@ -1,5 +1,6 @@
 #[cfg(feature = "portable")]
 use crate::utils::exe_dir;
+use crate::utils::pwstr_to_owned_and_free;
 use hare_plugin_api::host::HostApiError;
 use hare_plugin_api::services::path::{KnownPath, PathResolver};
 use std::path::{Path, PathBuf};
@@ -159,7 +160,7 @@ impl PathResolver for WindowsPathResolver {
 
         unsafe {
             match SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None) {
-                Ok(pwstr) => match pwstr.to_string() {
+                Ok(pwstr) => match pwstr_to_owned_and_free(pwstr) {
                     Ok(s) => Ok(s),
                     Err(e) => {
                         warn!("路径转换失败 ({:?}): {}", path, e);

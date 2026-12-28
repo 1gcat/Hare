@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use super::service_ops::ActionFeedbackPayload;
@@ -43,6 +43,8 @@ const BROKEN_PIPE_RECONNECT_PAUSE: Duration = Duration::from_millis(150);
 const REPROBE_COOLDOWN: Duration = Duration::from_secs(30);
 /// 单次管道读缓冲区大小。
 const READ_BUF_BYTES: usize = 16 * 1024;
+/// 守护进程专用写任务命令队列容量（有界背压，避免取消或突发输入无限堆积帧）。
+const WRITER_CHANNEL_CAPACITY: usize = 64;
 
 /// 客户端程序语义版本号，用于与守护进程握手返回的 `hare-fs-daemon <version>` 对比提醒升级。
 pub(crate) const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -105,6 +107,36 @@ struct LocalFallbackConfig {
     excludes: Vec<String>,
     /// 磁盘快照持久化路径（空路径禁用磁盘持久化）。
     snapshot_path: PathBuf,
+}
+
+/// 本地回退查询取消 RAII 守卫（仅限 `LocalFallbackEngine::query` 内部使用）。
+///
+/// 若调用方 Future 在后台阻塞查询完成前被取消或丢弃，析构时自动置位取消令牌
+/// 并清理仍指向自身的 `active_cancel` 槽位，避免后台阻塞线程继续空转。
+struct LocalCancelGuard<'a> {
+    /// 本次查询绑定的取消标志。
+    cancel: Arc<AtomicBool>,
+    /// 若本次为可抢占查询，指向共享 `active_cancel` 槽位以便析构时精准清理。
+    active_cancel: Option<&'a Mutex<Option<Arc<AtomicBool>>>>,
+    /// 守卫是否仍处于未完成状态（查询正常返回前应置 `false`）。
+    armed: bool,
+}
+
+impl Drop for LocalCancelGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.store(true, Ordering::Release);
+        }
+        if let Some(slot) = self.active_cancel {
+            let mut guard = slot.lock();
+            if guard
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.cancel))
+            {
+                *guard = None;
+            }
+        }
+    }
 }
 
 /// 生产级跨平台 `filesearch-local` 懒加载回退引擎包装器。
@@ -241,18 +273,27 @@ impl LocalFallbackEngine {
     }
 
     /// 使用 Everything 查询语法执行本地回退检索。
+    ///
+    /// 参数：`preempt` 为 `true`（UI 通道）时抢占前序在途本地查询并登记为当前活跃查询；
+    /// 为 `false`（CLI 只读通道）时不触碰也不取消在途 UI 查询。
     pub async fn query(
         &self,
         raw_query: &str,
         limit: u32,
         sort_mode: SortMode,
         enable_pinyin: bool,
+        preempt: bool,
     ) -> Result<FallbackQueryOutput, FallbackQueryError> {
         let eng = self.ensure_started().await?;
         let cancel = Arc::new(AtomicBool::new(false));
-        if let Some(prev) = self.active_cancel.lock().replace(Arc::clone(&cancel)) {
+        if preempt && let Some(prev) = self.active_cancel.lock().replace(Arc::clone(&cancel)) {
             prev.store(true, Ordering::Release);
         }
+        let mut cancel_guard = LocalCancelGuard {
+            cancel: Arc::clone(&cancel),
+            active_cancel: preempt.then_some(&self.active_cancel),
+            armed: true,
+        };
 
         let query_owned = raw_query.to_string();
         let cancel_for_task = Arc::clone(&cancel);
@@ -267,15 +308,8 @@ impl LocalFallbackEngine {
         })
         .await;
 
-        {
-            let mut guard = self.active_cancel.lock();
-            if guard
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &cancel))
-            {
-                *guard = None;
-            }
-        }
+        cancel_guard.armed = false;
+        drop(cancel_guard);
 
         match res {
             Ok(Ok(response)) => Ok(FallbackQueryOutput { response }),
@@ -491,17 +525,19 @@ impl Default for WindowsPipeConnector {
 #[async_trait]
 impl PipeConnector for WindowsPipeConnector {
     async fn connect(&self) -> Result<Box<dyn AsyncPipeStream>, ConnectFailure> {
-        use std::os::windows::io::AsRawHandle;
-        use tokio::net::windows::named_pipe::ClientOptions;
+        use std::os::windows::io::{AsRawHandle, IntoRawHandle};
+        use tokio::net::windows::named_pipe::NamedPipeClient;
 
+        /// Win32 错误码：找不到指定管道（`ERROR_FILE_NOT_FOUND`）。
+        const ERROR_FILE_NOT_FOUND: u32 = 2;
         /// Win32 错误码：所有命名管道实例均正忙（`ERROR_PIPE_BUSY`）。
-        const ERROR_PIPE_BUSY: i32 = 231;
+        const ERROR_PIPE_BUSY: u32 = 231;
 
         let deadline = Instant::now() + PIPE_CONNECT_TIMEOUT;
-        let client = loop {
-            match ClientOptions::new().open(&self.pipe_name) {
-                Ok(client) => break client,
-                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+        let owned = loop {
+            match filesearch_winfs::open_hardened_pipe_client_raw(&self.pipe_name) {
+                Ok(handle) => break handle,
+                Err(e) if e.win32_code() == Some(ERROR_PIPE_BUSY) => {
                     if Instant::now() >= deadline {
                         return Err(ConnectFailure::NotAvailable(format!(
                             "pipe {} busy after {:?}",
@@ -510,7 +546,7 @@ impl PipeConnector for WindowsPipeConnector {
                     }
                     tokio::time::sleep(PIPE_BUSY_POLL_INTERVAL).await;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if e.win32_code() == Some(ERROR_FILE_NOT_FOUND) => {
                     return Err(ConnectFailure::NotAvailable(format!(
                         "pipe {} not found: {e}",
                         self.pipe_name
@@ -526,11 +562,20 @@ impl PipeConnector for WindowsPipeConnector {
         };
 
         // Fail-Closed：写入任何协议字节之前必须核验管道服务端 Owner 属于 SYSTEM 或 Administrators。
-        if let Err(err) =
-            filesearch_winfs::verify_server_owner_is_privileged(client.as_raw_handle())
+        if let Err(err) = filesearch_winfs::verify_server_owner_is_privileged(owned.as_raw_handle())
         {
             return Err(ConnectFailure::UntrustedOwner(err.to_string()));
         }
+
+        // SAFETY: `owned` 是由 `open_hardened_pipe_client_raw` 以 `FILE_FLAG_OVERLAPPED`
+        // 打开的有效独占命名管道客户端句柄，经 `into_raw_handle()` 完整移交 Tokio `NamedPipeClient` 管理。
+        let client =
+            unsafe { NamedPipeClient::from_raw_handle(owned.into_raw_handle()) }.map_err(|e| {
+                ConnectFailure::Other(format!(
+                    "failed to register pipe {} handle with tokio: {e}",
+                    self.pipe_name
+                ))
+            })?;
 
         Ok(Box::new(client))
     }
@@ -591,9 +636,63 @@ impl PendingWaiters {
     }
 }
 
+/// 发送至守护进程管道专用写任务的原子帧写入命令（仅限本模块内部使用）。
+///
+/// 调用方在投递前已编码完整协议帧，即使调用方 `Future` 被 `AbortOnDrop` 中途取消，
+/// 专用写任务仍会完整写完单帧或将连接标记失效，绝不在管道上留下撕裂帧。
+struct WriterCommand {
+    /// 必须按序写入的前置帧（例如对前序在途查询的 `CancelReq`），不受 `preempt_check` 跳过影响。
+    always_frames: Vec<Vec<u8>>,
+    /// 主业务请求帧（如 `QueryReq` / `StatusReq` / `RescanReq`）；过期时跳过写入。
+    primary_frame: Option<Vec<u8>>,
+    /// 可选抢占校验 `(query_id, active_query_id)`：写入主帧前若已被更新查询覆盖则跳过。
+    preempt_check: Option<(u64, Arc<AtomicU64>)>,
+    /// 可选写完成回执：`Ok(true)` 已写入、`Ok(false)` 因过期跳过、`Err(err)` 写失败/超时。
+    done: Option<oneshot::Sender<Result<bool, DaemonRpcError>>>,
+}
+
+/// 在途守护进程查询的 RAII 清理守卫（仅限 `DaemonClient::query` 内部使用）。
+///
+/// 若调用方 `Future` 在收到响应前被丢弃或取消，析构时自动从 `pending.queries` 摘除自身条目，
+/// 并在查询已发往服务端且尚未完成时尽力通过非阻塞 `try_send` 追加 `CancelReq(qid)`。
+struct QueryWaiterGuard {
+    /// 当前查询序号。
+    qid: u64,
+    /// 共享挂起等待表。
+    pending: Arc<Mutex<PendingWaiters>>,
+    /// 专用写任务发送端（用于尽力追加取消帧）。
+    writer_tx: mpsc::Sender<WriterCommand>,
+    /// 查询是否已提交给写任务发往守护进程。
+    sent_to_server: bool,
+    /// 守卫是否仍处于激活态（收到终态响应或显式清理后置 `false`）。
+    active: bool,
+}
+
+impl Drop for QueryWaiterGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let removed = self.pending.lock().queries.remove(&self.qid).is_some();
+        if self.sent_to_server
+            && removed
+            && let Ok(cancel_bytes) =
+                encode_client_frame(&ClientMessage::Cancel(CancelReq { query_id: self.qid }))
+        {
+            let _ = self.writer_tx.try_send(WriterCommand {
+                always_frames: vec![cancel_bytes],
+                primary_frame: None,
+                preempt_check: None,
+                done: None,
+            });
+        }
+    }
+}
+
 /// 已完成安全验证与 v1 握手的双向守护进程 RPC 会话客户端。
 ///
-/// 仅限 [`FileSearchBackend`] 内部持有，通过独立异步读任务路由响应，写半部由异步互斥锁保护。
+/// 仅限 [`FileSearchBackend`] 内部持有，通过独立异步读任务路由响应，
+/// 全部管道写帧由单一专用异步写任务串行完成以保证取消安全与帧完整性。
 struct DaemonClient {
     /// 服务端名称（来自握手响应）。
     server_name: String,
@@ -603,24 +702,27 @@ struct DaemonClient {
     version_mismatch: bool,
     /// 单次 RPC 等待超时阈值（生产为 [`RPC_REQUEST_TIMEOUT`]，测试可缩短验证超时失效路径）。
     rpc_timeout: Duration,
-    /// 管道写入半部（仅在写帧期间短持异步锁）。
-    writer: tokio::sync::Mutex<WriteHalf<Box<dyn AsyncPipeStream>>>,
+    /// 专用写任务有界命令通道发送端。
+    writer_tx: mpsc::Sender<WriterCommand>,
     /// 挂起中的等待者路由表（短持同步锁）。
     pending: Arc<Mutex<PendingWaiters>>,
     /// 单调递增的请求 `query_id` 发号器。
     next_query_id: AtomicU64,
-    /// 当前最新激活的查询序号，用于后到查询向在途前序查询发送 [`CancelReq`]。
-    active_query_id: AtomicU64,
+    /// 当前最新激活的可抢占（UI）查询序号，用于后到 UI 查询向在途前序 UI 查询发送 [`CancelReq`]。
+    active_query_id: Arc<AtomicU64>,
     /// 会话是否仍然存活。
     alive: Arc<AtomicBool>,
     /// 后台读取任务中止句柄（在失效或 [`Drop`] 时立即停止读取循环，防止残留异步任务）。
     reader_abort: tokio::task::AbortHandle,
+    /// 后台写入任务中止句柄（在失效或 [`Drop`] 时立即停止写入循环，防止残留异步任务）。
+    writer_abort: tokio::task::AbortHandle,
 }
 
 impl Drop for DaemonClient {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
         self.reader_abort.abort();
+        self.writer_abort.abort();
     }
 }
 
@@ -633,7 +735,7 @@ enum ClientQueryOutcome {
 }
 
 impl DaemonClient {
-    /// 连接并执行 v1 协议握手；握手通过后启动 [`crate::runtime::spawn`] 读取循环。
+    /// 连接并执行 v1 协议握手；握手通过后启动独立的读写异步任务。
     async fn connect(
         connector: &dyn PipeConnector,
         rpc_timeout: Duration,
@@ -679,17 +781,34 @@ impl DaemonClient {
         });
         let reader_abort = reader_task.abort_handle();
 
+        let (writer_tx, writer_rx) = mpsc::channel(WRITER_CHANNEL_CAPACITY);
+        let writer_pending = Arc::clone(&pending);
+        let writer_alive = Arc::clone(&alive);
+        let writer_reader_abort = reader_abort.clone();
+        let writer_task = crate::runtime::spawn(async move {
+            daemon_writer_loop(
+                writer,
+                writer_rx,
+                writer_pending,
+                writer_alive,
+                writer_reader_abort,
+            )
+            .await;
+        });
+        let writer_abort = writer_task.abort_handle();
+
         Ok(Self {
             server_name,
             daemon_version,
             version_mismatch,
             rpc_timeout,
-            writer: tokio::sync::Mutex::new(writer),
+            writer_tx,
             pending,
             next_query_id: AtomicU64::new(1),
-            active_query_id: AtomicU64::new(0),
+            active_query_id: Arc::new(AtomicU64::new(0)),
             alive,
             reader_abort,
+            writer_abort,
         })
     }
 
@@ -698,34 +817,49 @@ impl DaemonClient {
         self.alive.load(Ordering::Acquire)
     }
 
-    /// 将会话置为失效、唤醒全部挂起等待者并中止后台读任务，防止写错或超时后的队列错位。
+    /// 将会话置为失效、唤醒全部挂起等待者并中止后台读写任务，防止写错或超时后的队列错位。
     fn fail_connection(&self, err: &DaemonRpcError) {
         self.alive.store(false, Ordering::Release);
         self.pending.lock().fail_all(err);
         self.reader_abort.abort();
+        self.writer_abort.abort();
     }
 
-    /// 发送一条完整编码的客户端控制帧。
+    /// 经由专用写任务发送一条完整编码的客户端控制帧。
     async fn write_frame(&self, msg: &ClientMessage) -> Result<(), DaemonRpcError> {
         let bytes =
             encode_client_frame(msg).map_err(|e| DaemonRpcError::RemoteError(e.to_string()))?;
-        let mut writer = self.writer.lock().await;
-        tokio::time::timeout(PIPE_WRITE_TIMEOUT, async {
-            writer.write_all(&bytes).await?;
-            writer.flush().await
-        })
-        .await
-        .map_err(|_| DaemonRpcError::BrokenPipe("pipe write timed out".to_string()))?
-        .map_err(|e| DaemonRpcError::BrokenPipe(format!("pipe write failed: {e}")))
+        let (done_tx, done_rx) = oneshot::channel();
+        let cmd = WriterCommand {
+            always_frames: Vec::new(),
+            primary_frame: Some(bytes),
+            preempt_check: None,
+            done: Some(done_tx),
+        };
+        tokio::time::timeout(PIPE_WRITE_TIMEOUT, self.writer_tx.send(cmd))
+            .await
+            .map_err(|_| DaemonRpcError::BrokenPipe("pipe writer queue timed out".to_string()))?
+            .map_err(|_| DaemonRpcError::BrokenPipe("daemon writer task closed".to_string()))?;
+        match done_rx.await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(DaemonRpcError::BrokenPipe(
+                "daemon writer task closed".to_string(),
+            )),
+        }
     }
 
-    /// 发起一次可抢占查询：若已有旧查询尚在途，先向管道写入 `CancelReq(prev_id)` 再写新 `QueryReq`。
+    /// 发起一次守护进程查询。
+    ///
+    /// 参数：`preempt` 为 `true`（UI 通道）时，若已有旧 UI 查询尚在途，先向管道写入 `CancelReq(prev_id)`
+    /// 再写新 `QueryReq`；为 `false`（CLI 只读通道）时不修改 `active_query_id`，不取消在途 UI 查询。
     async fn query(
         &self,
         raw_query: &str,
         limit: u32,
         sort_mode: SortMode,
         enable_pinyin: bool,
+        preempt: bool,
     ) -> Result<ClientQueryOutcome, DaemonRpcError> {
         if !self.is_alive() {
             return Err(DaemonRpcError::BrokenPipe(
@@ -734,15 +868,19 @@ impl DaemonClient {
         }
 
         let qid = self.next_query_id.fetch_add(1, Ordering::Relaxed);
-        let prev_id = self.active_query_id.swap(qid, Ordering::AcqRel);
+        let prev_id = if preempt {
+            self.active_query_id.swap(qid, Ordering::AcqRel)
+        } else {
+            0
+        };
         let (tx, rx) = oneshot::channel();
 
-        // 插入新查询等待通道的同时，立即本地移除并唤醒被抢占的旧查询（避免旧查询空等服务端回包甚至误触 10s RPC 超时拆毁连接）；
-        // 若旧查询仍在途，随后仍会向管道写入 `CancelReq(prev_id)` 通知服务端尽快释放索引读锁。
+        // 插入新查询等待通道；仅当 preempt=true 时本地立即移除并唤醒被抢占的旧 UI 查询，
+        // 避免旧查询空等服务端回包或误触 RPC 超时拆毁连接。
         let prev_in_flight = {
             let mut guard = self.pending.lock();
             guard.queries.insert(qid, tx);
-            if prev_id != 0 {
+            if preempt && prev_id != 0 {
                 if let Some(prev_tx) = guard.queries.remove(&prev_id) {
                     let _ = prev_tx.send(Err(DaemonRpcError::Cancelled));
                     true
@@ -754,69 +892,104 @@ impl DaemonClient {
             }
         };
 
-        // 持 writer 锁期间顺序下发 Cancel(prev) 与 Query(qid)，保证帧顺序确定无穿插。
-        {
-            let mut writer = self.writer.lock().await;
-            if prev_in_flight {
-                let cancel = ClientMessage::Cancel(CancelReq { query_id: prev_id });
-                if let Ok(cancel_bytes) = encode_client_frame(&cancel)
-                    && let Err(e) = tokio::time::timeout(PIPE_WRITE_TIMEOUT, async {
-                        writer.write_all(&cancel_bytes).await?;
-                        writer.flush().await
-                    })
-                    .await
-                    .map_err(|_| DaemonRpcError::BrokenPipe("cancel write timed out".into()))
-                    .and_then(|r| r.map_err(|e| DaemonRpcError::BrokenPipe(e.to_string())))
-                {
-                    self.fail_connection(&e);
-                    return Err(e);
-                }
-            }
+        let mut waiter_guard = QueryWaiterGuard {
+            qid,
+            pending: Arc::clone(&self.pending),
+            writer_tx: self.writer_tx.clone(),
+            sent_to_server: false,
+            active: true,
+        };
 
-            // 若等待 writer 锁期间已被更新的查询覆盖，则不向管道发送过期请求。
-            if self.active_query_id.load(Ordering::Acquire) != qid {
+        let mut always_frames = Vec::new();
+        if prev_in_flight {
+            let cancel = ClientMessage::Cancel(CancelReq { query_id: prev_id });
+            if let Ok(cancel_bytes) = encode_client_frame(&cancel) {
+                always_frames.push(cancel_bytes);
+            }
+        }
+
+        let req = ClientMessage::Query(QueryReq {
+            query_id: qid,
+            raw_query: raw_query.to_string(),
+            limit: Some(limit),
+            sort_mode,
+            enable_pinyin,
+        });
+        let req_bytes = encode_client_frame(&req).map_err(|e| {
+            self.pending.lock().queries.remove(&qid);
+            waiter_guard.active = false;
+            DaemonRpcError::RemoteError(e.to_string())
+        })?;
+
+        let (done_tx, done_rx) = oneshot::channel();
+        let cmd = WriterCommand {
+            always_frames,
+            primary_frame: Some(req_bytes),
+            preempt_check: preempt.then(|| (qid, Arc::clone(&self.active_query_id))),
+            done: Some(done_tx),
+        };
+
+        let enqueue_res = tokio::time::timeout(PIPE_WRITE_TIMEOUT, self.writer_tx.send(cmd))
+            .await
+            .map_err(|_| DaemonRpcError::BrokenPipe("query writer queue timed out".to_string()))
+            .and_then(|res| {
+                res.map_err(|_| DaemonRpcError::BrokenPipe("daemon writer task closed".to_string()))
+            });
+        if let Err(e) = enqueue_res {
+            waiter_guard.active = false;
+            self.fail_connection(&e);
+            return Err(e);
+        }
+
+        // 已投递给写任务：此后若调用方 Future 被中止，Drop 守卫将摘除 waiter 并尽力追加 CancelReq(qid)。
+        waiter_guard.sent_to_server = true;
+
+        match done_rx.await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                // 写任务落盘前已被更新的 UI 查询覆盖，未向服务端发送该 QueryReq。
+                waiter_guard.sent_to_server = false;
+                waiter_guard.active = false;
                 self.pending.lock().queries.remove(&qid);
                 return Ok(ClientQueryOutcome::Cancelled);
             }
-
-            let req = ClientMessage::Query(QueryReq {
-                query_id: qid,
-                raw_query: raw_query.to_string(),
-                limit: Some(limit),
-                sort_mode,
-                enable_pinyin,
-            });
-            let req_bytes = match encode_client_frame(&req) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.pending.lock().queries.remove(&qid);
-                    return Err(DaemonRpcError::RemoteError(e.to_string()));
-                }
-            };
-            let write_res = tokio::time::timeout(PIPE_WRITE_TIMEOUT, async {
-                writer.write_all(&req_bytes).await?;
-                writer.flush().await
-            })
-            .await
-            .map_err(|_| DaemonRpcError::BrokenPipe("query write timed out".to_string()))
-            .and_then(|r| r.map_err(|e| DaemonRpcError::BrokenPipe(e.to_string())));
-
-            if let Err(e) = write_res {
-                self.fail_connection(&e);
+            Ok(Err(e)) => {
+                waiter_guard.sent_to_server = false;
+                waiter_guard.active = false;
                 return Err(e);
+            }
+            Err(_) => {
+                waiter_guard.sent_to_server = false;
+                waiter_guard.active = false;
+                let err = DaemonRpcError::BrokenPipe("daemon writer task closed".to_string());
+                self.fail_connection(&err);
+                return Err(err);
             }
         }
 
         match tokio::time::timeout(self.rpc_timeout, rx).await {
-            Ok(Ok(Ok(resp))) => Ok(ClientQueryOutcome::Completed(resp)),
-            Ok(Ok(Err(DaemonRpcError::Cancelled))) => Ok(ClientQueryOutcome::Cancelled),
-            Ok(Ok(Err(e))) => Err(e),
-            Ok(Err(_)) => Err(DaemonRpcError::BrokenPipe(
-                "daemon response channel closed".to_string(),
-            )),
+            Ok(Ok(Ok(resp))) => {
+                waiter_guard.active = false;
+                Ok(ClientQueryOutcome::Completed(resp))
+            }
+            Ok(Ok(Err(DaemonRpcError::Cancelled))) => {
+                waiter_guard.active = false;
+                Ok(ClientQueryOutcome::Cancelled)
+            }
+            Ok(Ok(Err(e))) => {
+                waiter_guard.active = false;
+                Err(e)
+            }
+            Ok(Err(_)) => {
+                waiter_guard.active = false;
+                Err(DaemonRpcError::BrokenPipe(
+                    "daemon response channel closed".to_string(),
+                ))
+            }
             Err(_) => {
                 self.pending.lock().queries.remove(&qid);
-                if self.active_query_id.load(Ordering::Acquire) != qid {
+                waiter_guard.active = false;
+                if preempt && self.active_query_id.load(Ordering::Acquire) != qid {
                     return Ok(ClientQueryOutcome::Cancelled);
                 }
                 let err = DaemonRpcError::BrokenPipe("daemon query timed out".to_string());
@@ -938,6 +1111,75 @@ async fn read_handshake_response(
                     "unexpected first frame before handshake: {other:?}"
                 ))),
             };
+        }
+    }
+}
+
+/// 在 [`PIPE_WRITE_TIMEOUT`] 预算内将一条完整编码的协议帧写入并刷出管道。
+///
+/// 参数：`writer` - 管道写入半部；`bytes` - 完整帧字节切片。
+/// 返回：写完返回 `Ok(())`；超时或底层 I/O 错误返回 [`DaemonRpcError::BrokenPipe`]。
+async fn write_full_frame(
+    writer: &mut WriteHalf<Box<dyn AsyncPipeStream>>,
+    bytes: &[u8],
+) -> Result<(), DaemonRpcError> {
+    tokio::time::timeout(PIPE_WRITE_TIMEOUT, async {
+        writer.write_all(bytes).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| DaemonRpcError::BrokenPipe("pipe write timed out".to_string()))?
+    .map_err(|e| DaemonRpcError::BrokenPipe(format!("pipe write failed: {e}")))
+}
+
+/// 守护进程命名管道专用写循环（运行在 `crate::runtime::spawn` 上）：
+/// 串行执行预编码协议帧写入，避免调用方 `Future` 被 `AbortOnDrop` 中途取消导致半帧撕裂。
+///
+/// 参数：`writer` - 管道写入半部；`rx` - 有界写命令通道接收端；`pending` - 挂起等待表；
+///       `alive` - 会话存活标志；`reader_abort` - 后台读任务中止句柄。
+async fn daemon_writer_loop(
+    mut writer: WriteHalf<Box<dyn AsyncPipeStream>>,
+    mut rx: mpsc::Receiver<WriterCommand>,
+    pending: Arc<Mutex<PendingWaiters>>,
+    alive: Arc<AtomicBool>,
+    reader_abort: tokio::task::AbortHandle,
+) {
+    while let Some(cmd) = rx.recv().await {
+        for frame in cmd.always_frames {
+            if let Err(err) = write_full_frame(&mut writer, &frame).await {
+                alive.store(false, Ordering::Release);
+                pending.lock().fail_all(&err);
+                reader_abort.abort();
+                if let Some(done) = cmd.done {
+                    let _ = done.send(Err(err));
+                }
+                return;
+            }
+        }
+
+        if let Some((qid, active_query_id)) = cmd.preempt_check
+            && active_query_id.load(Ordering::Acquire) != qid
+        {
+            if let Some(done) = cmd.done {
+                let _ = done.send(Ok(false));
+            }
+            continue;
+        }
+
+        if let Some(frame) = cmd.primary_frame
+            && let Err(err) = write_full_frame(&mut writer, &frame).await
+        {
+            alive.store(false, Ordering::Release);
+            pending.lock().fail_all(&err);
+            reader_abort.abort();
+            if let Some(done) = cmd.done {
+                let _ = done.send(Err(err));
+            }
+            return;
+        }
+
+        if let Some(done) = cmd.done {
+            let _ = done.send(Ok(true));
         }
     }
 }
@@ -1394,6 +1636,7 @@ impl FileSearchBackend {
         limit: u32,
         sort_mode: SortMode,
         enable_pinyin: bool,
+        preempt: bool,
     ) -> BackendQueryOutcome {
         match res {
             Ok(ClientQueryOutcome::Completed(resp)) => BackendQueryOutcome::Results {
@@ -1412,25 +1655,29 @@ impl FileSearchBackend {
             Err(DaemonRpcError::UnsupportedVersion(reason)) => {
                 warn!(reason = %reason, "daemon reported unsupported wire version during query; degrading");
                 let track = self.enter_fallback(Some(reason), None);
-                self.run_fallback_query(raw_query, limit, sort_mode, enable_pinyin, track)
+                self.run_fallback_query(raw_query, limit, sort_mode, enable_pinyin, preempt, track)
                     .await
             }
             Err(retry_err) => {
                 debug!(error = ?retry_err, "daemon query failed after retry; entering throttled fallback");
                 let track = self.enter_fallback(None, None);
-                self.run_fallback_query(raw_query, limit, sort_mode, enable_pinyin, track)
+                self.run_fallback_query(raw_query, limit, sort_mode, enable_pinyin, preempt, track)
                     .await
             }
         }
     }
 
     /// 执行一次文件检索（Daemon 优先；断线暂停 150 ms 重试 1 次；不可达/不兼容时平滑回落 Fallback）。
+    ///
+    /// 参数：`preempt` 为 `true`（UI 通道）时抢占前序在途 UI 查询；为 `false`（CLI 只读通道）时
+    /// 独立执行且不取消任何在途 UI 查询。
     pub async fn query(
         &self,
         raw_query: &str,
         limit: u32,
         sort_mode: SortMode,
         enable_pinyin: bool,
+        preempt: bool,
     ) -> BackendQueryOutcome {
         let Ok(client) = self.acquire_daemon(false).await else {
             return self
@@ -1439,13 +1686,14 @@ impl FileSearchBackend {
                     limit,
                     sort_mode,
                     enable_pinyin,
+                    preempt,
                     self.track_snapshot(),
                 )
                 .await;
         };
 
         match client
-            .query(raw_query, limit, sort_mode, enable_pinyin)
+            .query(raw_query, limit, sort_mode, enable_pinyin, preempt)
             .await
         {
             Err(DaemonRpcError::BrokenPipe(reason)) | Err(DaemonRpcError::RemoteError(reason)) => {
@@ -1453,7 +1701,7 @@ impl FileSearchBackend {
                 match self.reconnect_once_after_broken_pipe(&client).await {
                     Ok(retry_client) => {
                         let retry_res = retry_client
-                            .query(raw_query, limit, sort_mode, enable_pinyin)
+                            .query(raw_query, limit, sort_mode, enable_pinyin, preempt)
                             .await;
                         self.finish_daemon_query(
                             retry_res,
@@ -1461,17 +1709,25 @@ impl FileSearchBackend {
                             limit,
                             sort_mode,
                             enable_pinyin,
+                            preempt,
                         )
                         .await
                     }
                     Err(track) => {
-                        self.run_fallback_query(raw_query, limit, sort_mode, enable_pinyin, track)
-                            .await
+                        self.run_fallback_query(
+                            raw_query,
+                            limit,
+                            sort_mode,
+                            enable_pinyin,
+                            preempt,
+                            track,
+                        )
+                        .await
                     }
                 }
             }
             other => {
-                self.finish_daemon_query(other, raw_query, limit, sort_mode, enable_pinyin)
+                self.finish_daemon_query(other, raw_query, limit, sort_mode, enable_pinyin, preempt)
                     .await
             }
         }
@@ -1484,6 +1740,7 @@ impl FileSearchBackend {
         limit: u32,
         sort_mode: SortMode,
         enable_pinyin: bool,
+        preempt: bool,
         track: BackendTrack,
     ) -> BackendQueryOutcome {
         let concurrent_daemon = {
@@ -1497,7 +1754,7 @@ impl FileSearchBackend {
         if let Some(client) = concurrent_daemon {
             self.fallback.deactivate().await;
             let res = client
-                .query(raw_query, limit, sort_mode, enable_pinyin)
+                .query(raw_query, limit, sort_mode, enable_pinyin, preempt)
                 .await;
             return Box::pin(self.finish_daemon_query(
                 res,
@@ -1505,6 +1762,7 @@ impl FileSearchBackend {
                 limit,
                 sort_mode,
                 enable_pinyin,
+                preempt,
             ))
             .await;
         }
@@ -1513,7 +1771,7 @@ impl FileSearchBackend {
         }
         let outcome = match self
             .fallback
-            .query(raw_query, limit, sort_mode, enable_pinyin)
+            .query(raw_query, limit, sort_mode, enable_pinyin, preempt)
             .await
         {
             Ok(output) => BackendQueryOutcome::Results {
@@ -1879,13 +2137,13 @@ mod tests {
 
         let b1 = Arc::clone(&backend);
         let q1_task = crate::runtime::spawn(async move {
-            b1.query("slow", 20, SortMode::LauncherRelevance, true)
+            b1.query("slow", 20, SortMode::LauncherRelevance, true, true)
                 .await
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
 
         let q2_outcome = backend
-            .query("fast", 20, SortMode::LauncherRelevance, true)
+            .query("fast", 20, SortMode::LauncherRelevance, true, true)
             .await;
         match q2_outcome {
             BackendQueryOutcome::Results { resp, cancelled } => {
@@ -1987,7 +2245,7 @@ mod tests {
 
         let started = Instant::now();
         let outcome = backend
-            .query("recovered", 10, SortMode::LauncherRelevance, true)
+            .query("recovered", 10, SortMode::LauncherRelevance, true, true)
             .await;
         let elapsed = started.elapsed();
         assert!(
@@ -2008,14 +2266,14 @@ mod tests {
         fail_all.store(true, Ordering::SeqCst);
         backend.invalidate_daemon().await;
         let offline = backend
-            .query("foo", 10, SortMode::LauncherRelevance, true)
+            .query("foo", 10, SortMode::LauncherRelevance, true, true)
             .await;
         assert!(matches!(offline, BackendQueryOutcome::Unavailable { .. }));
         let count_after_first_miss = attempts.load(Ordering::SeqCst);
 
         // Within 30s throttle window, additional queries must not hammer connect().
         let offline_again = backend
-            .query("bar", 10, SortMode::LauncherRelevance, true)
+            .query("bar", 10, SortMode::LauncherRelevance, true, true)
             .await;
         assert!(matches!(
             offline_again,
@@ -2027,7 +2285,13 @@ mod tests {
         fail_all.store(false, Ordering::SeqCst);
         backend.set_fallback_last_probe_for_test(Some(Instant::now() - Duration::from_secs(31)));
         let recovered = backend
-            .query("after-cooldown", 10, SortMode::LauncherRelevance, true)
+            .query(
+                "after-cooldown",
+                10,
+                SortMode::LauncherRelevance,
+                true,
+                true,
+            )
             .await;
         assert!(matches!(recovered, BackendQueryOutcome::Results { .. }));
         assert_eq!(attempts.load(Ordering::SeqCst), count_after_first_miss + 1);
@@ -2063,7 +2327,7 @@ mod tests {
             BadWireVersionConnector,
         ));
         let outcome = backend
-            .query("report", 10, SortMode::LauncherRelevance, true)
+            .query("report", 10, SortMode::LauncherRelevance, true, true)
             .await;
         assert!(matches!(
             outcome,
@@ -2328,7 +2592,7 @@ mod tests {
         client.pending.lock().status.push_back(waiter_tx);
 
         let query_res = client
-            .query("anything", 10, SortMode::LauncherRelevance, true)
+            .query("anything", 10, SortMode::LauncherRelevance, true, true)
             .await;
         assert!(matches!(query_res, Err(DaemonRpcError::BrokenPipe(_))));
         assert!(!client.is_alive());
@@ -2440,7 +2704,7 @@ mod tests {
 
         // 2. 守护进程离线时发起查询，懒初始化本地引擎并返回命中结果。
         let outcome = backend
-            .query("fallback_hit", 10, SortMode::LauncherRelevance, true)
+            .query("fallback_hit", 10, SortMode::LauncherRelevance, true, true)
             .await;
         assert!(
             backend.has_local_engine(),
@@ -2461,7 +2725,7 @@ mod tests {
         healthy.store(false, Ordering::SeqCst);
         backend.invalidate_daemon().await;
         let _ = backend
-            .query("fallback_hit", 10, SortMode::LauncherRelevance, true)
+            .query("fallback_hit", 10, SortMode::LauncherRelevance, true, true)
             .await;
         assert!(backend.has_local_engine());
         backend.on_disabled().await;
@@ -2567,7 +2831,7 @@ mod tests {
 
         // 2. 首次非空查询激活本地回退引擎，随后等待首轮扫描就绪并核验命中与排除规则。
         let _ = backend
-            .query("alpha", 10, SortMode::LauncherRelevance, true)
+            .query("alpha", 10, SortMode::LauncherRelevance, true, true)
             .await;
         assert!(backend.has_local_engine());
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -2575,7 +2839,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         match backend
-            .query("ext:pdf", 20, SortMode::LauncherRelevance, true)
+            .query("ext:pdf", 20, SortMode::LauncherRelevance, true, true)
             .await
         {
             BackendQueryOutcome::Results { resp, cancelled } => {
@@ -2590,7 +2854,13 @@ mod tests {
         // 3. 本地回退命中语法错误时返回 InvalidQuery（不误报 Unavailable）。
         assert!(matches!(
             backend
-                .query("size:>notanumber", 10, SortMode::LauncherRelevance, true)
+                .query(
+                    "size:>notanumber",
+                    10,
+                    SortMode::LauncherRelevance,
+                    true,
+                    true
+                )
                 .await,
             BackendQueryOutcome::InvalidQuery { .. }
         ));
@@ -2611,7 +2881,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         match backend
-            .query("beta.pdf", 10, SortMode::LauncherRelevance, true)
+            .query("beta.pdf", 10, SortMode::LauncherRelevance, true, true)
             .await
         {
             BackendQueryOutcome::Results { resp, .. } => {
@@ -2624,7 +2894,7 @@ mod tests {
         healthy.store(true, Ordering::SeqCst);
         backend.set_fallback_last_probe_for_test(Some(Instant::now() - Duration::from_secs(31)));
         match backend
-            .query("from_daemon", 10, SortMode::LauncherRelevance, true)
+            .query("from_daemon", 10, SortMode::LauncherRelevance, true, true)
             .await
         {
             BackendQueryOutcome::Results { resp, .. } => {
@@ -2726,20 +2996,20 @@ mod tests {
         // 先发起 q1（挂起）与 q2（挂起），再发起 q3（快速响应）
         let b1 = Arc::clone(&backend);
         let q1 = crate::runtime::spawn(async move {
-            b1.query("slow1", 20, SortMode::LauncherRelevance, true)
+            b1.query("slow1", 20, SortMode::LauncherRelevance, true, true)
                 .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let b2 = Arc::clone(&backend);
         let q2 = crate::runtime::spawn(async move {
-            b2.query("slow2", 20, SortMode::LauncherRelevance, true)
+            b2.query("slow2", 20, SortMode::LauncherRelevance, true, true)
                 .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let q3 = backend
-            .query("final", 20, SortMode::LauncherRelevance, true)
+            .query("final", 20, SortMode::LauncherRelevance, true, true)
             .await;
         match q3 {
             BackendQueryOutcome::Results { resp, cancelled } => {
@@ -2777,7 +3047,7 @@ mod tests {
         // 等待超过 rpc_timeout 后再发起后续查询，确认旧查询未误杀长连接
         tokio::time::sleep(Duration::from_millis(300)).await;
         match backend
-            .query("after", 20, SortMode::LauncherRelevance, true)
+            .query("after", 20, SortMode::LauncherRelevance, true, true)
             .await
         {
             BackendQueryOutcome::Results { resp, cancelled } => {
@@ -2790,6 +3060,281 @@ mod tests {
             connect_count.load(Ordering::SeqCst),
             1,
             "superseded queries must never tear down or reconnect the healthy daemon pipe"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_non_preempt_query_does_not_cancel_inflight_ui_query() {
+        /// 测试桩：暂存 UI 慢查询直至收到 CLI 查询后再同时放行双端回包，并记录是否误发取消帧。
+        struct ConcurrentUiCliConnector {
+            /// 记录服务端收到的所有 `CancelReq::query_id`（应为空）。
+            saw_cancel: Arc<Mutex<Vec<u64>>>,
+        }
+
+        #[async_trait]
+        impl PipeConnector for ConcurrentUiCliConnector {
+            async fn connect(&self) -> Result<Box<dyn AsyncPipeStream>, ConnectFailure> {
+                let (client, mut server) = tokio::io::duplex(8192);
+                let saw_cancel = Arc::clone(&self.saw_cancel);
+                crate::runtime::spawn(async move {
+                    let mut decoder = FrameDecoder::new();
+                    let mut buf = [0u8; 4096];
+                    let mut held_ui: Option<u64> = None;
+
+                    while let Ok(n) = server.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let Ok(frames) = decoder.push_and_drain(&buf[..n]) else {
+                            break;
+                        };
+                        for payload in frames {
+                            match decode_client_payload(&payload) {
+                                Ok(ClientMessage::Handshake(_)) => {
+                                    let frame = encode_server_frame(&ServerMessage::Handshake(
+                                        HandshakeResp {
+                                            server_version: PROTOCOL_VERSION,
+                                            accepted: true,
+                                            server_name: format!("hare-fs-daemon {CLIENT_VERSION}"),
+                                        },
+                                    ))
+                                    .unwrap();
+                                    let _ = server.write_all(&frame).await;
+                                }
+                                Ok(ClientMessage::Cancel(cancel)) => {
+                                    saw_cancel.lock().push(cancel.query_id);
+                                }
+                                Ok(ClientMessage::Query(req)) if req.raw_query == "ui-slow" => {
+                                    held_ui = Some(req.query_id);
+                                }
+                                Ok(ClientMessage::Query(req)) if req.raw_query == "cli-read" => {
+                                    let cli_resp =
+                                        encode_server_frame(&ServerMessage::Query(QueryResp {
+                                            query_id: req.query_id,
+                                            hits: vec![SearchHit {
+                                                path: r"C:\cli.txt".into(),
+                                                name: "cli.txt".into(),
+                                                ..Default::default()
+                                            }],
+                                            total_matched: 1,
+                                            incomplete: false,
+                                            elapsed_us: 1,
+                                        }))
+                                        .unwrap();
+                                    let _ = server.write_all(&cli_resp).await;
+                                    if let Some(ui_qid) = held_ui.take() {
+                                        let ui_resp =
+                                            encode_server_frame(&ServerMessage::Query(QueryResp {
+                                                query_id: ui_qid,
+                                                hits: vec![SearchHit {
+                                                    path: r"C:\ui.txt".into(),
+                                                    name: "ui.txt".into(),
+                                                    ..Default::default()
+                                                }],
+                                                total_matched: 1,
+                                                incomplete: false,
+                                                elapsed_us: 2,
+                                            }))
+                                            .unwrap();
+                                        let _ = server.write_all(&ui_resp).await;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+                Ok(Box::new(client))
+            }
+        }
+
+        let saw_cancel = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(FileSearchBackend::with_unavailable_fallback_for_test(
+            Arc::new(ConcurrentUiCliConnector {
+                saw_cancel: Arc::clone(&saw_cancel),
+            }),
+        ));
+
+        let b_ui = Arc::clone(&backend);
+        let ui_task = crate::runtime::spawn(async move {
+            b_ui.query("ui-slow", 20, SortMode::LauncherRelevance, true, true)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let cli_outcome = backend
+            .query("cli-read", 20, SortMode::LauncherRelevance, true, false)
+            .await;
+        match cli_outcome {
+            BackendQueryOutcome::Results { resp, cancelled } => {
+                assert!(!cancelled);
+                assert_eq!(resp.hits[0].name, "cli.txt");
+            }
+            other => panic!("expected CLI results, got {other:?}"),
+        }
+
+        let ui_outcome = ui_task.await.expect("ui task join");
+        match ui_outcome {
+            BackendQueryOutcome::Results { resp, cancelled } => {
+                assert!(!cancelled, "CLI 只读查询绝不可取消在途 UI 查询");
+                assert_eq!(resp.hits[0].name, "ui.txt");
+            }
+            other => panic!("expected UI results, got {other:?}"),
+        }
+        assert!(
+            saw_cancel.lock().is_empty(),
+            "CLI 非抢占查询不得发送 CancelReq"
+        );
+    }
+
+    #[tokio::test]
+    async fn aborting_inflight_daemon_query_cleans_waiter_sends_cancel_and_preserves_pipe() {
+        /// 测试桩：记录收到的取消请求并在后续查询上返回健康结果，验证中止调用方 Future 不会撕裂管道帧。
+        struct AbortSafeConnector {
+            /// 记录服务端收到的 `CancelReq::query_id`。
+            saw_cancel: Arc<Mutex<Vec<u64>>>,
+        }
+
+        #[async_trait]
+        impl PipeConnector for AbortSafeConnector {
+            async fn connect(&self) -> Result<Box<dyn AsyncPipeStream>, ConnectFailure> {
+                let (client, mut server) = tokio::io::duplex(8192);
+                let saw_cancel = Arc::clone(&self.saw_cancel);
+                crate::runtime::spawn(async move {
+                    let mut decoder = FrameDecoder::new();
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = server.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let Ok(frames) = decoder.push_and_drain(&buf[..n]) else {
+                            break;
+                        };
+                        for payload in frames {
+                            match decode_client_payload(&payload) {
+                                Ok(ClientMessage::Handshake(_)) => {
+                                    let frame = encode_server_frame(&ServerMessage::Handshake(
+                                        HandshakeResp {
+                                            server_version: PROTOCOL_VERSION,
+                                            accepted: true,
+                                            server_name: format!("hare-fs-daemon {CLIENT_VERSION}"),
+                                        },
+                                    ))
+                                    .unwrap();
+                                    let _ = server.write_all(&frame).await;
+                                }
+                                Ok(ClientMessage::Cancel(cancel)) => {
+                                    saw_cancel.lock().push(cancel.query_id);
+                                }
+                                Ok(ClientMessage::Query(req)) if req.raw_query == "after-abort" => {
+                                    let resp =
+                                        encode_server_frame(&ServerMessage::Query(QueryResp {
+                                            query_id: req.query_id,
+                                            hits: vec![SearchHit {
+                                                path: r"C:\intact.txt".into(),
+                                                name: "intact.txt".into(),
+                                                ..Default::default()
+                                            }],
+                                            total_matched: 1,
+                                            incomplete: false,
+                                            elapsed_us: 1,
+                                        }))
+                                        .unwrap();
+                                    let _ = server.write_all(&resp).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+                Ok(Box::new(client))
+            }
+        }
+
+        let saw_cancel = Arc::new(Mutex::new(Vec::new()));
+        let connector = AbortSafeConnector {
+            saw_cancel: Arc::clone(&saw_cancel),
+        };
+        let client = Arc::new(
+            DaemonClient::connect(&connector, Duration::from_secs(5))
+                .await
+                .expect("handshake ok"),
+        );
+
+        let c1 = Arc::clone(&client);
+        let aborted_task = crate::runtime::spawn(async move {
+            let _ = c1
+                .query("hang", 10, SortMode::LauncherRelevance, true, true)
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        aborted_task.abort();
+        let _ = aborted_task.await;
+
+        assert!(
+            client.pending.lock().queries.is_empty(),
+            "中止在途查询后 QueryWaiterGuard 必须立即清理 pending.queries 防止泄漏"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            saw_cancel.lock().as_slice(),
+            &[1],
+            "QueryWaiterGuard 析构时应尽力向专用写任务投递 CancelReq(1)"
+        );
+        assert!(client.is_alive(), "中止单次查询后管道长连接必须保持健康");
+
+        let next = client
+            .query("after-abort", 10, SortMode::LauncherRelevance, true, true)
+            .await
+            .expect("后续查询在同一管道上必须正常完成");
+        match next {
+            ClientQueryOutcome::Completed(resp) => {
+                assert_eq!(resp.hits[0].name, "intact.txt");
+            }
+            ClientQueryOutcome::Cancelled => panic!("unexpected cancellation"),
+        }
+    }
+
+    #[test]
+    fn local_cancel_guard_sets_flag_and_clears_active_slot_on_drop() {
+        let active_cancel: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        *active_cancel.lock() = Some(Arc::clone(&cancel1));
+
+        {
+            let _guard = LocalCancelGuard {
+                cancel: Arc::clone(&cancel1),
+                active_cancel: Some(&active_cancel),
+                armed: true,
+            };
+        }
+        assert!(
+            cancel1.load(Ordering::Acquire),
+            "未完成时 Drop 必须置位取消标志"
+        );
+        assert!(
+            active_cancel.lock().is_none(),
+            "active_cancel 仍指向自身时 Drop 必须清空槽位"
+        );
+
+        // 若 active_cancel 已被更新的查询替换，旧守卫 Drop 不得误清更新查询的槽位
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let newer = Arc::new(AtomicBool::new(false));
+        *active_cancel.lock() = Some(Arc::clone(&newer));
+        {
+            let _guard = LocalCancelGuard {
+                cancel: Arc::clone(&cancel2),
+                active_cancel: Some(&active_cancel),
+                armed: true,
+            };
+        }
+        assert!(cancel2.load(Ordering::Acquire));
+        assert!(
+            active_cancel
+                .lock()
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &newer)),
+            "旧守卫 Drop 绝不可误清更新查询的 active_cancel"
         );
     }
 }

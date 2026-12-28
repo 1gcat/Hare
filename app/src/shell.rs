@@ -9,7 +9,7 @@
 //! **不挂载** `gpui_shell::ShellRoot`，插件脚本不支持直接调用 `gpui-shell` 原生 `window.open_dialog` /
 //! `window.push_toast`，统一改为调用受控的 `hare.toast(message)` 经宿主路由至 `gpui-kit` 通知层展示。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -34,6 +34,12 @@ pub const HOST_MODULE: &str = "hare";
 
 /// `hare.readResource` 允许读取的单文件最大字节数（1 MiB）。
 const MAX_RESOURCE_BYTES: u64 = 1024 * 1024;
+
+/// `hare.readResource` 内存缓存最大条目数。
+const MAX_CACHED_RESOURCES: usize = 128;
+
+/// `hare.readResource` 内存缓存总字节上限（8 MiB）。
+const MAX_CACHED_RESOURCE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// `hare.toast` 单条轻提示最大字符数，防止恶意脚本注入超大通知文本。
 const MAX_TOAST_CHARS: usize = 512;
@@ -181,6 +187,100 @@ impl Drop for DefaultPolicyResetGuard {
     }
 }
 
+/// 插件脚本 `hare.readResource` 的有界内存缓存（按 `(plugin_id, rel_path)` 索引）。
+///
+/// 仅限 `PluginUiHost` 与 `hare` 宿主模块内部使用，避免脚本在 `render()` 热路径中重复在 UI 线程
+/// 执行 `canonicalize` 与同步磁盘读。
+/// 失效点与触发者：`PluginUiHost::unload_surface` / `PluginUiHost::unload_plugin`（卸载、禁用、崩溃、
+/// 安装热重载）按 `plugin_id` 清理，`PluginUiHost::clear_all`（应用退出）全量清空。
+#[derive(Default)]
+struct ResourceCache {
+    /// 按 `plugin_id -> (rel_path -> UTF-8 文本)` 组织的缓存表。
+    entries: HashMap<String, HashMap<String, String>>,
+    /// 按写入顺序记录的淘汰队列 `(plugin_id, rel_path)`，超限时按 FIFO 淘汰最旧条目。
+    order: VecDeque<(String, String)>,
+    /// 当前缓存总条目数。
+    entry_count: usize,
+    /// 当前缓存内容累计字节数。
+    total_bytes: usize,
+}
+
+impl ResourceCache {
+    /// 查询指定插件的缓存文本资源。
+    /// 参数：plugin_id - 插件 ID；rel_path - 插件内相对路径。
+    /// 返回：命中时返回缓存文本副本；未命中返回 `None`。
+    fn get(&self, plugin_id: &str, rel_path: &str) -> Option<String> {
+        self.entries.get(plugin_id)?.get(rel_path).cloned()
+    }
+
+    /// 写入文本资源缓存并在超过条目上限或总字节上限时淘汰最旧条目。
+    /// 参数：plugin_id - 插件 ID；rel_path - 插件内相对路径；text - 已校验的 UTF-8 资源内容。
+    /// 返回：无。
+    fn insert(&mut self, plugin_id: String, rel_path: String, text: String) {
+        let size = text.len();
+        if size > MAX_CACHED_RESOURCE_TOTAL_BYTES {
+            return;
+        }
+        if let Some(old) = self
+            .entries
+            .get_mut(&plugin_id)
+            .and_then(|files| files.remove(&rel_path))
+        {
+            self.entry_count = self.entry_count.saturating_sub(1);
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            self.order
+                .retain(|(pid, path)| !(pid == &plugin_id && path == &rel_path));
+        }
+        while self.entry_count >= MAX_CACHED_RESOURCES
+            || self.total_bytes.saturating_add(size) > MAX_CACHED_RESOURCE_TOTAL_BYTES
+        {
+            let Some((evict_pid, evict_path)) = self.order.pop_front() else {
+                break;
+            };
+            let mut remove_plugin_bucket = false;
+            if let Some(files) = self.entries.get_mut(&evict_pid) {
+                if let Some(removed) = files.remove(&evict_path) {
+                    self.entry_count = self.entry_count.saturating_sub(1);
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+                }
+                remove_plugin_bucket = files.is_empty();
+            }
+            if remove_plugin_bucket {
+                self.entries.remove(&evict_pid);
+            }
+        }
+        self.entries
+            .entry(plugin_id.clone())
+            .or_default()
+            .insert(rel_path.clone(), text);
+        self.order.push_back((plugin_id, rel_path));
+        self.entry_count += 1;
+        self.total_bytes += size;
+    }
+
+    /// 清理指定插件的全部缓存资源。
+    /// 参数：plugin_id - 目标插件 ID。
+    /// 返回：无。
+    fn invalidate_plugin(&mut self, plugin_id: &str) {
+        if let Some(removed) = self.entries.remove(plugin_id) {
+            for text in removed.values() {
+                self.total_bytes = self.total_bytes.saturating_sub(text.len());
+            }
+            self.entry_count = self.entry_count.saturating_sub(removed.len());
+            self.order.retain(|(pid, _)| pid != plugin_id);
+        }
+    }
+
+    /// 清空全部插件资源缓存。
+    /// 返回：无。
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.entry_count = 0;
+        self.total_bytes = 0;
+    }
+}
+
 /// 插件 UI 宿主：按 `(plugin_id, Surface)` 维护独立隔离的 `ShellRuntime` 实例，
 /// 禁止跨插件或跨界面共享 JS VM，确保单界面重载/关闭不影响另一窗口。
 pub struct PluginUiHost {
@@ -190,6 +290,8 @@ pub struct PluginUiHost {
     host: Arc<GpuiHost>,
     /// 面板/设置会话桥。
     bridge: Arc<PluginBridge>,
+    /// 插件静态文本资源有界内存缓存，供 `hare.readResource` 复用并在插件重载/卸载时失效。
+    resource_cache: Arc<Mutex<ResourceCache>>,
     /// 按 `(plugin_id, Surface)` 隔离持有的 QuickJS 脚本运行时；卸载/禁用/窗口关闭后移除释放。
     runtimes: HashMap<(String, Surface), Rc<ShellRuntime>>,
 }
@@ -205,6 +307,7 @@ impl PluginUiHost {
             state,
             host,
             bridge: Arc::new(PluginBridge::default()),
+            resource_cache: Arc::new(Mutex::new(ResourceCache::default())),
             runtimes: HashMap::new(),
         })
     }
@@ -216,6 +319,7 @@ impl PluginUiHost {
             state,
             host,
             bridge,
+            resource_cache: Arc::new(Mutex::new(ResourceCache::default())),
             runtimes: HashMap::new(),
         }
     }
@@ -253,15 +357,19 @@ impl PluginUiHost {
     }
 
     /// 仅卸载并释放指定插件某个界面（面板或设置页）的独立 `ShellRuntime` 及桥接槽位，
-    /// 用于单界面关闭、切换或 `PluginInstalled` 热重载，不干扰同插件在另一窗口的活动界面。
+    /// 并同步失效该插件的资源缓存（用于单界面关闭、切换或 `PluginInstalled` 热重载），不干扰同插件在另一窗口的活动界面。
     /// 参数：plugin_id - 目标插件 ID；surface - 目标界面。
     /// 返回：无。
     pub fn unload_surface(&mut self, plugin_id: &str, surface: Surface) {
         self.runtimes.remove(&(plugin_id.to_string(), surface));
         self.bridge.clear_surface(plugin_id, surface);
+        self.resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_plugin(plugin_id);
     }
 
-    /// 卸载并释放指定插件在全部界面的独立 `ShellRuntime` 及桥接快照（用于插件卸载、禁用、崩溃或错误停机）。
+    /// 卸载并释放指定插件在全部界面的独立 `ShellRuntime`、资源缓存及桥接快照（用于插件卸载、禁用、崩溃或错误停机）。
     /// 参数：plugin_id - 目标插件 ID。
     /// 返回：无。
     pub fn unload_plugin(&mut self, plugin_id: &str) {
@@ -270,14 +378,22 @@ impl PluginUiHost {
         self.runtimes
             .remove(&(plugin_id.to_string(), Surface::Settings));
         self.bridge.clear_plugin(plugin_id);
+        self.resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_plugin(plugin_id);
     }
 
-    /// 清空全部插件 `ShellRuntime`、桥接快照与默认导出模块（应用退出前调用）。
+    /// 清空全部插件 `ShellRuntime`、资源缓存、桥接快照与默认导出模块（应用退出前调用）。
     /// 返回：无。
     pub fn clear_all(&mut self) {
         self.runtimes.clear();
         self.bridge.set_session(None, None);
         self.bridge.set_settings_plugin(None);
+        self.resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         gpui_shell::clear_exported_modules();
     }
 
@@ -318,6 +434,7 @@ impl PluginUiHost {
             self.state.clone(),
             self.host.clone(),
             self.bridge.clone(),
+            self.resource_cache.clone(),
         );
         let policy = Policy::new()
             .with_application(format!("{plugin_id}:{}", surface.as_str()))
@@ -441,6 +558,7 @@ fn build_module(
     state: Arc<AppState>,
     host: Arc<GpuiHost>,
     bridge: Arc<PluginBridge>,
+    resource_cache: Arc<Mutex<ResourceCache>>,
 ) -> HostModule {
     let module = HostModule::new(HOST_MODULE);
     let pid_session = plugin_id.clone();
@@ -475,6 +593,7 @@ fn build_module(
 
     let pid_resource = plugin_id.clone();
     let state_resource = state.clone();
+    let cache_resource = resource_cache;
 
     let pid_toast = plugin_id;
     let host_toast = host;
@@ -684,6 +803,13 @@ fn build_module(
             {
                 return Err(HostError::new("资源路径必须是插件目录内的相对路径"));
             }
+            if let Some(cached) = cache_resource
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pid_resource, rel_path)
+            {
+                return Ok(HostValue::from(cached));
+            }
             let root = state_resource
                 .get_plugin_manager()
                 .plugin_dir(&pid_resource)
@@ -720,6 +846,10 @@ fn build_module(
             }
             let text = String::from_utf8(bytes)
                 .map_err(|error| HostError::new(format!("资源不是可读的 UTF-8 文本: {error}")))?;
+            cache_resource
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pid_resource.clone(), rel_path.to_string(), text.clone());
             Ok(HostValue::from(text))
         })
         .function("toast", move |arguments| {
@@ -1117,12 +1247,14 @@ settingsEntry = "panel.js"
         );
         bridge.set_settings_plugin(Some("com.example.b"));
 
+        let resource_cache = Arc::new(Mutex::new(ResourceCache::default()));
         let panel_a = build_module(
             "com.example.a".to_string(),
             Surface::Panel,
             state.clone(),
             host.clone(),
             bridge.clone(),
+            resource_cache.clone(),
         );
         panel_a
             .validate()
@@ -1134,6 +1266,7 @@ settingsEntry = "panel.js"
             state.clone(),
             host.clone(),
             bridge.clone(),
+            resource_cache,
         );
         settings_b
             .validate()
@@ -1446,5 +1579,132 @@ settingsEntry = "panel.js"
                 result.expect("reader thread panicked");
             }
         });
+    }
+
+    #[test]
+    fn resource_cache_hits_invalidates_and_enforces_bounds() {
+        // 1. 条目上限（MAX_CACHED_RESOURCES）按 FIFO 淘汰最旧条目。
+        let mut cache = ResourceCache::default();
+        for idx in 0..(MAX_CACHED_RESOURCES + 5) {
+            cache.insert(
+                "com.example.a".to_string(),
+                format!("file-{idx}.txt"),
+                format!("val-{idx}"),
+            );
+        }
+        assert_eq!(cache.entry_count, MAX_CACHED_RESOURCES);
+        assert_eq!(cache.get("com.example.a", "file-0.txt"), None);
+        assert_eq!(cache.get("com.example.a", "file-4.txt"), None);
+        assert_eq!(
+            cache.get("com.example.a", "file-5.txt").as_deref(),
+            Some("val-5")
+        );
+
+        // 2. 总字节上限（MAX_CACHED_RESOURCE_TOTAL_BYTES）淘汰旧条目，不突破 8 MiB。
+        cache.clear();
+        let one_mib = "a".repeat(1024 * 1024);
+        for idx in 0..10 {
+            cache.insert(
+                "com.example.a".to_string(),
+                format!("big-{idx}.txt"),
+                one_mib.clone(),
+            );
+        }
+        assert!(cache.total_bytes <= MAX_CACHED_RESOURCE_TOTAL_BYTES);
+        assert_eq!(cache.get("com.example.a", "big-0.txt"), None);
+        assert_eq!(cache.get("com.example.a", "big-1.txt"), None);
+        assert!(cache.get("com.example.a", "big-9.txt").is_some());
+
+        // 3. invalidate_plugin 仅清理指定插件条目，不干扰其他插件。
+        cache.insert(
+            "com.example.b".to_string(),
+            "keep.txt".to_string(),
+            "ok".to_string(),
+        );
+        cache.invalidate_plugin("com.example.a");
+        assert_eq!(cache.get("com.example.a", "big-9.txt"), None);
+        assert_eq!(
+            cache.get("com.example.b", "keep.txt").as_deref(),
+            Some("ok")
+        );
+
+        // 4. 真实 readResource 路径命中缓存，且 unload_plugin 立即失效缓存重新读盘。
+        let dir = TestTempDir::new("resource-cache");
+        let plugin_dir = dir.path().join("plugins").join("com.example.cache");
+        std::fs::create_dir_all(&plugin_dir).expect("create plugin dir");
+        std::fs::write(
+            plugin_dir.join("manifest.toml"),
+            r#"
+[plugin]
+id = "com.example.cache"
+name = "Cache"
+version = "1.0.0"
+description = "Cache test"
+author = "tester"
+mode = "panel"
+triggerKeywords = ["pc"]
+supportedOs = ["windows", "linux", "macos"]
+priority = 100
+
+[runtime]
+command = "./bin/c.exe"
+
+[components]
+provides = ["plugin"]
+
+[ui]
+panelEntry = "panel.js"
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(plugin_dir.join("data.txt"), "v1").expect("write v1");
+
+        let state = Arc::new(AppState::new());
+        let pm = Arc::new(hare_core::plugin_framework::plugin_manager::PluginManager::new());
+        pm.init_host_manager(dir.path(), HashSet::new());
+        state.set_plugin_manager(pm);
+        let host = make_test_host();
+        let bridge = Arc::new(PluginBridge::default());
+        let mut ui_host = PluginUiHost::new_for_test(state.clone(), host.clone(), bridge.clone());
+        let module = build_module(
+            "com.example.cache".to_string(),
+            Surface::Panel,
+            state,
+            host,
+            bridge,
+            ui_host.resource_cache.clone(),
+        );
+
+        assert_eq!(
+            module
+                .call(
+                    "readResource",
+                    &HostArguments::new([HostValue::from("data.txt")])
+                )
+                .expect("first read"),
+            HostValue::from("v1")
+        );
+        std::fs::write(plugin_dir.join("data.txt"), "v2").expect("overwrite v2");
+        assert_eq!(
+            module
+                .call(
+                    "readResource",
+                    &HostArguments::new([HostValue::from("data.txt")])
+                )
+                .expect("cached read"),
+            HostValue::from("v1"),
+            "热路径重复 readResource 应命中内存缓存"
+        );
+        ui_host.unload_plugin("com.example.cache");
+        assert_eq!(
+            module
+                .call(
+                    "readResource",
+                    &HostArguments::new([HostValue::from("data.txt")])
+                )
+                .expect("reloaded read"),
+            HostValue::from("v2"),
+            "unload_plugin 必须失效插件资源缓存"
+        );
     }
 }

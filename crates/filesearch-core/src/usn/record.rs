@@ -374,14 +374,16 @@ fn extract_name(
     if span_end > rec.len() {
         return Err(WalkError::MalformedName { offset });
     }
-    let units: Vec<u16> = rec[name_off..span_end]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&pair| u16::from_le_bytes(pair))
-        .collect();
+    let units_len = name_len / 2;
+    let mut unit_buf = [0u16; MAX_NAME_UTF16_BYTES / 2];
+    for (dst, &pair) in unit_buf[..units_len]
+        .iter_mut()
+        .zip(rec[name_off..span_end].as_chunks::<2>().0)
+    {
+        *dst = u16::from_le_bytes(pair);
+    }
     let mut name = Vec::with_capacity(name_len);
-    let name_lossy = wtf8::from_utf16(&units, &mut name);
+    let name_lossy = wtf8::from_utf16(&unit_buf[..units_len], &mut name);
     Ok((name, name_lossy))
 }
 

@@ -55,6 +55,17 @@ pub fn enable_volume_privileges() -> Result<(), WinError> {
     result
 }
 
+/// 在当前进程令牌上启用 `SeTakeOwnershipPrivilege`，用于提权后接管被普通用户预创建的受保护目录所有权。
+///
+/// 返回：成功启用返回 `Ok(())`；令牌未持有该特权或 Win32 调用失败时返回 [`WinError`]。
+pub(crate) fn enable_take_ownership_privilege() -> Result<(), WinError> {
+    let token = open_current_process_token(TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES)?;
+    let result = enable_privilege(token, "SeTakeOwnershipPrivilege");
+    // SAFETY: `token` 由本函数持有，无论成功与否都在此精确关闭一次。
+    unsafe { CloseHandle(token) };
+    result
+}
+
 fn open_current_process_token(access: u32) -> Result<HANDLE, WinError> {
     let mut token: HANDLE = ptr::null_mut();
     // SAFETY: GetCurrentProcess 返回伪句柄无需关闭，`token` 为有效输出参数。

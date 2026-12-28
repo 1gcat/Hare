@@ -28,7 +28,7 @@ use dashmap::{DashMap, DashSet};
 use hare_plugin_api::services::ParameterSnapshot;
 use hare_plugin_api::{
     CachedCandidateData, CandidateId, PanelInteraction, Plugin, PluginContext, PluginKind,
-    PluginMetadata, PluginMode, Query, QueryResponse,
+    PluginMetadata, PluginMode, Query, QueryResponse, QueryRevisionGate,
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
@@ -350,12 +350,14 @@ impl SessionDispatcher {
         }
     }
 
-    /// 注销一个插件：移除注册、面板策略与启用状态；重置其热路径熔断状态；活动会话属于该插件时先执行会话重置。
+    /// 注销一个插件：移除注册、面板策略与启用状态；重置其热路径熔断状态并推进查询版本使在途提交门控失效；
+    /// 活动会话属于该插件时执行会话重置。
     pub fn unregister_plugin(&self, plugin_id: &str) {
         self.plugin_registry.unregister(plugin_id);
         self.panel_policies.remove(plugin_id);
         self.enabled_plugins.remove(plugin_id);
         self.trigger_circuit_breaker.reset(plugin_id);
+        self.query_revision.fetch_add(1, Ordering::AcqRel);
 
         self.drop_owned_session(plugin_id);
     }
@@ -381,6 +383,7 @@ impl SessionDispatcher {
     pub fn set_plugin_enabled(&self, plugin_id: &str, enabled: bool) {
         self.set_plugin_enabled_state(plugin_id, enabled);
         if !enabled {
+            self.query_revision.fetch_add(1, Ordering::AcqRel);
             self.drop_owned_session(plugin_id);
         }
         if let Some(plugin) = self.plugin_registry.get(plugin_id) {
@@ -529,24 +532,55 @@ impl SessionDispatcher {
         *self.active_dynamic_triggers.write() = DynamicTriggerTable::default();
     }
 
-    /// 异步刷新运行时持久化文件（`runtime_state.json`）；未注入回调（CLI/单测）时静默跳过。
+    /// 在阻塞线程池中异步刷新运行时持久化文件（`runtime_state.json`）；未注入回调（CLI/单测）时静默跳过。
     pub(super) fn spawn_flush_runtime_state(&self) {
         if let Some(flusher) = self.runtime_state_flusher.read().clone() {
-            crate::runtime::spawn(async move {
+            drop(crate::runtime::spawn_blocking(move || {
                 flusher();
-            });
+            }));
         }
     }
 
     // ==================== 会话维护 ====================
 
-    /// 进入宿主会话投影（变更通知语义）：形态变化时递增代际并更新活动会话；
-    /// 投影未变则不推送。
+    /// 原子进入宿主会话投影并更新默认搜索子状态（确认路径使用，无查询版本门控）。
     ///
-    /// 适用：载荷随 `bridge_query` 响应下发的宿主形态（默认搜索 / 行内参数 / 参数面板）——
-    /// 前端渲染这些形态不依赖事件投递。
-    pub(super) fn enter_host_session(&self, view: HostView) {
-        self.enter_session_inner(SessionOwner::Host(view), None, false);
+    /// 参数：`view` - 目标宿主形态；`sub_state` - 默认搜索子状态。
+    /// 返回：本次提交对应的权威会话代际。
+    pub(super) fn enter_host_session_with_sub_state(
+        &self,
+        view: HostView,
+        sub_state: SearchSubState,
+    ) -> u64 {
+        self.enter_session_inner(
+            SessionOwner::Host(view),
+            None,
+            false,
+            None,
+            Some(sub_state),
+            None,
+        )
+        .expect("无门控宿主会话提交不可失败")
+    }
+
+    /// 带查询版本门控的宿主会话投影写入：在持有 `active_session` 写锁期间复核 `gate.is_current()`。
+    ///
+    /// 参数：`view` - 目标宿主形态；`sub_state` - 默认搜索子状态；`gate` - UI 查询版本门控。
+    /// 返回：提交成功返回该次写入对应的权威代际 `Some(generation)`；若已被新请求取代返回 `None`。
+    pub(super) fn enter_host_session_gated(
+        &self,
+        view: HostView,
+        sub_state: SearchSubState,
+        gate: &QueryRevisionGate,
+    ) -> Option<u64> {
+        self.enter_session_inner(
+            SessionOwner::Host(view),
+            None,
+            false,
+            Some(gate),
+            Some(sub_state),
+            None,
+        )
     }
 
     /// 投递插件会话投影（投递语义）：无条件推送，不按投影变化裁剪。
@@ -556,47 +590,99 @@ impl SessionDispatcher {
     /// 不能作为"前端已持有交互契约"的依据——命中路径必须每次投递，否则同面板重入会
     /// 丢失交互契约（Escape 等按键失效）。此处不得按投影变化"优化"为变更通知。
     ///
-    /// 调用方：① UI 查询命中插件（`content` 为 None，载荷随查询响应下发）；
-    /// ② 热键唤醒（`content` 是唤醒路径唯一的载荷通道）。
+    /// 参数：`identity` - 插件会话身份；`content` - 唤醒路径的面板渲染载荷。
+    /// 返回：插件仍处于启用态并成功提交时返回权威代际 `Some(generation)`；若期间已禁用/注销返回 `None`。
     pub(super) fn deliver_plugin_session(
         &self,
         identity: PluginIdentity,
         content: Option<PluginPanelContent>,
-    ) {
-        self.enter_session_inner(SessionOwner::Plugin(identity), content, true);
+    ) -> Option<u64> {
+        self.enter_session_inner(
+            SessionOwner::Plugin(identity),
+            content,
+            true,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// 带查询版本门控的插件会话投递：在持有 `active_session` 写锁期间同时复核 `gate.is_current()` 与插件启用态。
+    ///
+    /// 参数：`identity` - 插件会话身份；`content` - 可选面板载荷；`gate` - 查询/唤醒版本门控；
+    ///       `snapshot` - 可选系统参数快照（热键唤醒路径在锁内原子写入，避免过期唤醒污染快照）。
+    /// 返回：成功提交返回权威代际 `Some(generation)`；已过期或插件已禁用/注销返回 `None`。
+    pub(super) fn deliver_plugin_session_gated(
+        &self,
+        identity: PluginIdentity,
+        content: Option<PluginPanelContent>,
+        gate: &QueryRevisionGate,
+        snapshot: Option<ParameterSnapshot>,
+    ) -> Option<u64> {
+        self.enter_session_inner(
+            SessionOwner::Plugin(identity),
+            content,
+            true,
+            Some(gate),
+            None,
+            snapshot,
+        )
     }
 
     /// 会话投影写入内部实现：`content` 为唤醒路径的面板渲染载荷，`deliver` 为投递语义
     /// （无条件推送，语义见 `deliver_plugin_session`）。
+    ///
+    /// 在持有 `active_session` 写锁期间复核可选版本门控与插件启用状态，保证状态写入与代际计算原子一致；
+    /// 锁顺序遵循 `active_session` → `search_state` → `parameter_snapshot`（与 `apply_session_reset_locked` 一致）。
+    /// 返回：成功提交（含投影未变）时返回当前权威代际 `Some(generation)`；被门控或禁用拦截时返回 `None`。
     fn enter_session_inner(
         &self,
         owner: SessionOwner,
         content: Option<PluginPanelContent>,
         deliver: bool,
-    ) {
+        gate: Option<&QueryRevisionGate>,
+        search_sub_state: Option<SearchSubState>,
+        snapshot: Option<ParameterSnapshot>,
+    ) -> Option<u64> {
         debug_assert!(
             content.is_none() || matches!(owner, SessionOwner::Plugin(_)),
             "面板渲染载荷只属于插件会话"
         );
         let mut session = self.active_session.write();
-        let changed = session.owner != owner;
-        if !changed && !deliver {
-            return;
+        if let Some(gate) = gate
+            && !gate.is_current()
+        {
+            return None;
         }
+        if let SessionOwner::Plugin(ref identity) = owner
+            && !self.is_plugin_enabled(&identity.plugin_id)
+        {
+            return None;
+        }
+        if let Some(sub_state) = search_sub_state {
+            *self.search_state.write() = sub_state;
+        }
+        if let Some(snap) = snapshot {
+            *self.parameter_snapshot.lock() = snap;
+        }
+        let changed = session.owner != owner;
         // 代际随会话投影写入递增（单一数据源：ActiveSession.generation）。
         let generation = if changed {
-            session.generation + 1
+            let next = session.generation + 1;
+            *session = ActiveSession {
+                generation: next,
+                owner: owner.clone(),
+            };
+            next
         } else {
             session.generation
         };
-        if changed {
-            *session = ActiveSession {
-                generation,
-                owner: owner.clone(),
-            };
-        }
+        let should_push = changed || deliver;
         drop(session);
-        self.push_session_state(generation, &owner, content);
+        if should_push {
+            self.push_session_state(generation, &owner, content);
+        }
+        Some(generation)
     }
 
     /// 按会话代际、归属与可选面板载荷构造强类型 `SessionStateEvent`。
@@ -874,12 +960,11 @@ impl SessionDispatcher {
             SessionDispatcherError::PluginError(e.to_string())
         })?;
 
-        // 提交门控：查询期间若有更新的同域请求进入后端，本唤醒已过期，
-        // 丢弃结果返回 Ok(None)（不写会话、不清空新查询动态触发缓存）。
-        if self.is_query_stale(Some(&gate)) {
+        // 提交门控：查询期间若有更新的同域请求进入后端或插件已被禁用/注销，
+        // 丢弃结果返回 Ok(None)（不写快照、不进入会话、不显示窗口）。
+        if self.is_query_stale(Some(&gate)) || !self.is_plugin_enabled(plugin_id) {
             return Ok(None);
         }
-        *self.parameter_snapshot.lock() = snapshot;
 
         let (view, normalized_panel_type, content) = match response {
             QueryResponse::CustomPanel {
@@ -927,11 +1012,6 @@ impl SessionDispatcher {
                 )));
             }
         };
-        info!(
-            target = plugin_id,
-            presentation = view.as_str(),
-            "唤醒插件会话"
-        );
         // 独立面板（PluginView::Immersive）隐藏搜索栏、使用 route_query_panel 交互，
         // 保留按 trigger_keywords 推导的镜像模型，不写入 InputMatch::Locked 以免劫持 route_query_ui。
         let trigger_keywords = meta
@@ -940,15 +1020,31 @@ impl SessionDispatcher {
             .unwrap_or_default();
         let input_match =
             (!trigger_keywords.is_empty()).then_some(InputMatch::Keywords { trigger_keywords });
-        self.deliver_plugin_session(
-            PluginIdentity {
-                plugin_id: plugin_id.to_string(),
-                view,
-                input_match,
-            },
-            content,
+        if self
+            .deliver_plugin_session_gated(
+                PluginIdentity {
+                    plugin_id: plugin_id.to_string(),
+                    view,
+                    input_match,
+                },
+                content,
+                &gate,
+                Some(snapshot),
+            )
+            .is_none()
+        {
+            return Ok(None);
+        }
+        info!(
+            target = plugin_id,
+            presentation = view.as_str(),
+            "唤醒插件会话"
         );
         self.clear_active_dynamic_triggers();
+        // 显示窗口前再次复核门控与启用态，防止提交瞬间被禁用或新请求抢占后误弹出窗口。
+        if !gate.is_current() || !self.is_plugin_enabled(plugin_id) {
+            return Ok(None);
+        }
         // 成功唤醒后统一确保窗口可见（热键与候选项确认两条唤醒路径共用；
         // show_window 幂等，窗口已可见时无副作用）。
         host_api.show_window().await;

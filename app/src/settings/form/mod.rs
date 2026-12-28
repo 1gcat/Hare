@@ -24,16 +24,16 @@ use hare_core::core::config::models::{ComponentInfo, ComponentSchema};
 use hare_core::core::host::Host as _;
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
-use hare_plugin_api::common::ImageUtils;
 use hare_plugin_api::config::{
     ComponentType, DataActionBinding, DetailActionDef, EffectActionBinding, FieldAction,
-    FieldUiMetadata, ModelPickerFilter, PathMode, SchemaKind, SchemaNode, WidgetHint,
+    FieldUiMetadata, ModelPickerFilter, PathMode, SchemaKind, SchemaNode, SettingsContribution,
+    WidgetHint,
 };
 use hare_plugin_api::services::model::ModelService as _;
 use serde_json::{Value, json};
 
 use crate::hotkey::{RecordedHotkeyOutcome, record_hotkey_keystroke};
-use crate::search::decode_icon;
+use crate::search::{decode_icon, decode_image_bytes};
 use crate::theme;
 
 use super::model_picker::{
@@ -209,6 +209,280 @@ pub(super) enum TextKind {
     Color,
 }
 
+/// 单组件启用状态切换串行槽位（单在途写盘 + 最新目标值合并）。
+///
+/// 仅限 `ComponentEnabledQueue` 内部使用，确保同一组件的快速连点按序落盘并收敛至最终用户操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ComponentEnabledSlot {
+    /// 当前正在后台 `set_enabled_async` 执行中的目标启用态。
+    in_flight: bool,
+    /// 在途期间新到达的最新目标启用态（后写覆写前写）；无排队时为 `None`。
+    pending: Option<bool>,
+}
+
+/// 单次 `set_enabled_async` 完成后串行队列返回的下一步动作。
+///
+/// 仅限 `settings::form` 内部与单元测试使用。
+#[derive(Debug, PartialEq, Eq)]
+enum EnabledFinishAction {
+    /// 在途期间仍有新目标值排队：立即串行派发下一条 `set_enabled_async`。
+    DispatchNext {
+        /// 排队合并后的最新目标启用态。
+        next_enabled: bool,
+        /// 前序已完成请求若失败则携带其错误信息用于弹错提示（回滚推迟到队列收敛后）。
+        prior_error: Option<String>,
+    },
+    /// 队列已清空且最后一次写盘成功。
+    IdleSucceeded,
+    /// 队列已清空且最后一次写盘失败，需要按后端权威状态回滚并弹错提示。
+    IdleFailed {
+        /// 失败原因文本。
+        error: String,
+    },
+}
+
+/// 按组件粒度隔离的启用状态串行持久化队列（每组件最多 1 个在途写盘 + 1 个合并槽）。
+///
+/// 仅限 `ComponentForm` 内部使用，避免在 UI 线程同步阻塞写盘或后台并发乱序覆盖。
+#[derive(Debug, Default)]
+struct ComponentEnabledQueue {
+    /// 按 `component_id` 索引的在途与排队槽位。
+    slots: HashMap<String, ComponentEnabledSlot>,
+}
+
+impl ComponentEnabledQueue {
+    /// 入队一次启用状态切换；若该组件当前空闲则占槽并返回 `true`（立即派发），否则合并覆写 `pending` 并返回 `false`。
+    ///
+    /// 参数：`component_id` - 组件 ID；`enabled` - 目标启用状态。
+    /// 返回：`true` 表示调用方应立即派发异步写盘，`false` 表示已合并进排队槽。
+    fn enqueue(&mut self, component_id: &str, enabled: bool) -> bool {
+        if let Some(slot) = self.slots.get_mut(component_id) {
+            slot.pending = Some(enabled);
+            return false;
+        }
+        self.slots.insert(
+            component_id.to_string(),
+            ComponentEnabledSlot {
+                in_flight: enabled,
+                pending: None,
+            },
+        );
+        true
+    }
+
+    /// 在途 `set_enabled_async` 完成后推进该组件队列状态，返回下一步串行派发或收敛/回滚动作。
+    ///
+    /// 参数：`component_id` - 组件 ID；`result` - 本次异步写盘结果。
+    /// 返回：`EnabledFinishAction`。
+    fn on_finish(&mut self, component_id: &str, result: Result<(), String>) -> EnabledFinishAction {
+        if let Some(slot) = self.slots.get_mut(component_id) {
+            if let Some(next_enabled) = slot.pending.take() {
+                slot.in_flight = next_enabled;
+                return EnabledFinishAction::DispatchNext {
+                    next_enabled,
+                    prior_error: result.err(),
+                };
+            }
+            self.slots.remove(component_id);
+        }
+        match result {
+            Ok(()) => EnabledFinishAction::IdleSucceeded,
+            Err(error) => EnabledFinishAction::IdleFailed { error },
+        }
+    }
+
+    /// 读取指定组件当前尚未收敛的乐观目标启用态（有排队值优先取排队值，否则取在途值）。
+    ///
+    /// 参数：`component_id` - 组件 ID。
+    /// 返回：组件在队列中时返回 `Some(目标启用态)`，空闲返回 `None`。
+    fn desired_enabled(&self, component_id: &str) -> Option<bool> {
+        self.slots
+            .get(component_id)
+            .map(|slot| slot.pending.unwrap_or(slot.in_flight))
+    }
+
+    /// 在从 `ConfigManager` 全量刷新组件列表后，重放其余仍在途组件的乐观启用态以防界面闪烁。
+    ///
+    /// 参数：`components` - 从后端刚读取的可变组件列表。
+    fn apply_optimistic(&self, components: &mut [ComponentInfo]) {
+        if self.slots.is_empty() {
+            return;
+        }
+        for item in components {
+            if let Some(desired) = self.desired_enabled(&item.component_id) {
+                item.enabled = desired;
+            }
+        }
+    }
+}
+
+/// 组件表单串行持久化队列中的单条写盘请求。
+///
+/// 仅限 `settings::form` 内部使用，绑定目标组件、剥离瞬态字段后的快照、单调递增修订号及可选冲刷目标。
+#[derive(Debug, Clone)]
+struct QueuedFormSaveRequest {
+    /// 目标组件 ID。
+    component_id: String,
+    /// 剥离 transient 字段后待写入 `ConfigManager` 的配置快照。
+    values: Value,
+    /// 组件配置契约快照（供保存完成后重新剥离草稿 transient 字段校验脏态）。
+    contribution: SettingsContribution,
+    /// 是否属于 `CommitPolicy::ImmediateAllowed` 即时保存组件。
+    is_immediate: bool,
+    /// 单调递增保存修订号（由 `ComponentForm::save_revision` 分配）。
+    save_revision: u64,
+    /// 发起本次保存时的表单加载代际（`load_component` / `reset` / `discard` 时递增）。
+    load_epoch: u64,
+    /// 若由关窗/退出子页冲刷发起，携带 `(目标, 发起时 immediate_revision)`；普通保存为 `None`。
+    flush: Option<(FlushTarget, u64)>,
+}
+
+/// 单组件表单串行保存槽位（单在途请求 + 最新快照合并槽 + 最近成功值追踪）。
+///
+/// 仅限 `FormPersistQueue` 内部使用。
+#[derive(Debug)]
+struct FormPersistSlot {
+    /// 当前正在后台 `apply_settings` 执行中的请求。
+    in_flight: QueuedFormSaveRequest,
+    /// 在途期间新到达的最新待写盘请求（后写覆写前写）；空闲时为 `None`。
+    pending: Option<QueuedFormSaveRequest>,
+    /// 本轮连续串行写盘期间前序已成功落盘的快照（供后续合并请求失败时避免陈旧回滚）。
+    last_succeeded_values: Option<Value>,
+}
+
+/// 单次后台 `apply_settings` 完成后组件表单串行队列返回的下一步动作。
+///
+/// 仅限 `settings::form` 内部与单元测试使用。
+#[derive(Debug)]
+enum FormPersistFinishAction {
+    /// 在途期间仍有更新快照排队：立即按顺序发出合并后的下一条写盘请求。
+    DispatchNext {
+        /// 刚刚完成的前一次请求。
+        completed: QueuedFormSaveRequest,
+        /// 排队合并后的最新待写盘请求。
+        next: QueuedFormSaveRequest,
+        /// 前序已完成请求若失败则携带错误信息用于弹错提示。
+        prior_error: Option<String>,
+    },
+    /// 队列已清空且最后一次写盘成功。
+    IdleSucceeded {
+        /// 本次成功完成的请求快照。
+        completed: QueuedFormSaveRequest,
+    },
+    /// 队列已清空且最后一次写盘失败。
+    IdleFailed {
+        /// 本次失败的请求快照。
+        completed: QueuedFormSaveRequest,
+        /// 失败原因文本。
+        error: String,
+        /// 若同一批次前序写盘曾成功落盘，携带其准确已保存值以免 `saved` 停留在过旧快照。
+        last_succeeded_values: Option<Value>,
+    },
+    /// 队列中无匹配在途记录（防御性兜底）。
+    Unexpected,
+}
+
+/// 按组件粒度隔离的表单串行持久化队列（每组件单在途 + 最新快照合并槽 + 最新修订号索引）。
+///
+/// 仅限 `ComponentForm` 内部使用，镜像 `ModelsPersistQueue` 模式：保证任意时刻同一组件最多
+/// 只有 1 个 `apply_settings` 任务在后台执行，消除连续即时保存/手动保存竞态乱序。
+#[derive(Debug, Default)]
+struct FormPersistQueue {
+    /// 按 `component_id` 索引的活跃保存槽位。
+    slots: HashMap<String, FormPersistSlot>,
+    /// 按 `component_id` 记录最近一次入队的单调递增 `save_revision`。
+    latest_revisions: HashMap<String, u64>,
+}
+
+impl FormPersistQueue {
+    /// 指定组件当前是否存在在途或排队待发的写盘请求。
+    ///
+    /// 参数：`component_id` - 组件 ID。
+    /// 返回：存在在途或排队请求返回 `true`，否则返回 `false`。
+    fn is_busy(&self, component_id: &str) -> bool {
+        self.slots.contains_key(component_id)
+    }
+
+    /// 读取指定组件最近一次入队的 `save_revision`。
+    ///
+    /// 参数：`component_id` - 组件 ID。
+    /// 返回：最近入队修订号；从未保存过返回 `None`。
+    fn latest_revision(&self, component_id: &str) -> Option<u64> {
+        self.latest_revisions.get(component_id).copied()
+    }
+
+    /// 丢弃指定组件尚未发出的排队快照（保留已在途请求确保其回调成对收敛）。
+    ///
+    /// 参数：`component_id` - 组件 ID。
+    fn cancel_pending(&mut self, component_id: &str) {
+        if let Some(slot) = self.slots.get_mut(component_id) {
+            slot.pending = None;
+        }
+    }
+
+    /// 入队一条写盘请求；该组件空闲时占槽并返回请求用于立即派发，忙碌时覆写 `pending` 槽并返回 `None`。
+    ///
+    /// 参数：`req` - 待入队的保存请求。
+    /// 返回：空闲时返回 `Some(req)` 立即派发；忙碌时返回 `None`。
+    fn enqueue(&mut self, req: QueuedFormSaveRequest) -> Option<QueuedFormSaveRequest> {
+        let component_id = req.component_id.clone();
+        self.latest_revisions
+            .insert(component_id.clone(), req.save_revision);
+        if let Some(slot) = self.slots.get_mut(&component_id) {
+            slot.pending = Some(req);
+            return None;
+        }
+        let to_dispatch = req.clone();
+        self.slots.insert(
+            component_id,
+            FormPersistSlot {
+                in_flight: req,
+                pending: None,
+                last_succeeded_values: None,
+            },
+        );
+        Some(to_dispatch)
+    }
+
+    /// 在途写盘任务结束时推进该组件队列状态，返回下一步串行派发、空闲成功或空闲失败动作。
+    ///
+    /// 参数：`component_id` - 组件 ID；`result` - 本次后台 `apply_settings` 执行结果。
+    /// 返回：`FormPersistFinishAction`。
+    fn on_finish(
+        &mut self,
+        component_id: &str,
+        result: Result<(), String>,
+    ) -> FormPersistFinishAction {
+        let Some(slot) = self.slots.get_mut(component_id) else {
+            return FormPersistFinishAction::Unexpected;
+        };
+        if let Some(next) = slot.pending.take() {
+            let completed = std::mem::replace(&mut slot.in_flight, next.clone());
+            if result.is_ok() {
+                slot.last_succeeded_values = Some(completed.values.clone());
+            }
+            return FormPersistFinishAction::DispatchNext {
+                completed,
+                next,
+                prior_error: result.err(),
+            };
+        }
+        let Some(slot) = self.slots.remove(component_id) else {
+            return FormPersistFinishAction::Unexpected;
+        };
+        match result {
+            Ok(()) => FormPersistFinishAction::IdleSucceeded {
+                completed: slot.in_flight,
+            },
+            Err(error) => FormPersistFinishAction::IdleFailed {
+                completed: slot.in_flight,
+                error,
+                last_succeeded_values: slot.last_succeeded_values,
+            },
+        }
+    }
+}
+
 /// 通用 Schema 表单编辑器状态与搜索管道主从外壳状态（仅限 `settings` 模块使用）。
 pub(in crate::settings) struct ComponentForm {
     /// 内核状态引用（供加载配置、动作执行、即时保存落盘与弃稿重载使用）。
@@ -273,6 +547,8 @@ pub(in crate::settings) struct ComponentForm {
     pub(super) model_selects: HashMap<String, Entity<SelectState<SearchableVec<ModelPickerItem>>>>,
     /// 原生模型池下拉选择器的字段路径与过滤条件索引（供模型池变更时就地刷新）。
     pub(super) model_select_filters: HashMap<String, (FieldPath, ModelPickerFilter)>,
+    /// 原生模型池下拉选择器当前选值的健康状态缓存（与 `model_selects` 同步创建、更新和清理，避免每帧重查模型池）。
+    pub(super) model_select_health: HashMap<String, ModelSelectionHealth>,
     /// 已解码的图片预览缓存。
     pub(super) images: HashMap<String, Arc<Image>>,
     /// 正在加载的图片预览路径键集合。
@@ -291,6 +567,14 @@ pub(in crate::settings) struct ComponentForm {
     pub(super) reset_armed: bool,
     /// 即时保存防抖递增修订号（用于丢弃过时防抖和刷新后校验一致性）。
     pub(in crate::settings) immediate_revision: u64,
+    /// 表单异步保存单调递增修订号（配合 `persist_queue` 防止陈旧写盘回调覆盖状态）。
+    save_revision: u64,
+    /// 当前组件表单加载代际（切换组件、弃稿重载或重置时递增，隔离旧组件在途保存回调）。
+    load_epoch: u64,
+    /// 按组件粒度的表单串行持久化队列（单在途 + 最新快照合并槽）。
+    persist_queue: FormPersistQueue,
+    /// 按组件粒度的启用状态切换串行队列（单在途 + 最新目标值合并槽）。
+    enabled_queue: ComponentEnabledQueue,
 }
 
 impl ComponentForm {
@@ -331,6 +615,7 @@ impl ComponentForm {
             select_states: HashMap::new(),
             model_selects: HashMap::new(),
             model_select_filters: HashMap::new(),
+            model_select_health: HashMap::new(),
             images: HashMap::new(),
             image_loading: HashSet::new(),
             image_attempted: HashSet::new(),
@@ -340,6 +625,10 @@ impl ComponentForm {
             dirty: false,
             reset_armed: false,
             immediate_revision: 0,
+            save_revision: 0,
+            load_epoch: 0,
+            persist_queue: FormPersistQueue::default(),
+            enabled_queue: ComponentEnabledQueue::default(),
         }
     }
 
@@ -385,20 +674,48 @@ impl ComponentForm {
         dismissed
     }
 
+    /// 判断指定组件是否存在尚未收敛的在途或排队异步保存任务。
+    ///
+    /// 参数：`component_id` - 组件 ID。
+    /// 返回：存在在途或排队保存任务返回 `true`，否则返回 `false`。
+    pub(in crate::settings) fn is_save_in_flight(&self, component_id: &str) -> bool {
+        self.persist_queue.is_busy(component_id)
+    }
+
+    /// 将当前在途或排队的组件启用状态乐观值重放到刷新后的组件列表，避免外部事件引发开关回弹闪烁。
+    ///
+    /// 参数：`components` - 刚从 `ConfigManager` 读取的组件列表。
+    pub(in crate::settings) fn apply_optimistic_enabled(&self, components: &mut [ComponentInfo]) {
+        self.enabled_queue.apply_optimistic(components);
+    }
+
+    /// 清空所有持有 `field_subscriptions` 订阅的输入与选择器实体缓存及其订阅句柄。
+    ///
+    /// 在切换组件、增删数组条目或重置编辑态时统一调用，防止清理订阅后残留失去事件监听的孤儿控件。
+    pub(super) fn clear_subscribed_widgets(&mut self) {
+        self.inputs.clear();
+        self.color_pickers.clear();
+        self.invalid_fields.clear();
+        self.detail_search_inputs.clear();
+        self.font_selects.clear();
+        self.select_states.clear();
+        self.model_selects.clear();
+        self.model_select_filters.clear();
+        self.model_select_health.clear();
+        self.field_subscriptions.clear();
+    }
+
     /// 清空当前组件表单关联的草稿、输入控件缓存与非法颜色标记（不改变页面与导航归属）。
     pub(in crate::settings) fn clear_editor_state(&mut self) {
         self.hotkey_recording = None;
         self.draft = json!({});
         self.saved = json!({});
-        self.inputs.clear();
-        self.color_pickers.clear();
-        self.invalid_fields.clear();
+        self.clear_subscribed_widgets();
         self.search_inputs.clear();
         self.tag_inputs.clear();
         self.data_options.clear();
         self.data_options_attempted.clear();
         self.search_results.clear();
-        self.detail_search_inputs.clear();
         self.detail_previews.clear();
         self.detail_loading.clear();
         self.detail_errors.clear();
@@ -407,21 +724,17 @@ impl ComponentForm {
         self.fonts.clear();
         self.fonts_attempted.clear();
         self.font_errors.clear();
-        self.font_selects.clear();
-        self.select_states.clear();
-        self.model_selects.clear();
-        self.model_select_filters.clear();
         self.images.clear();
         self.image_loading.clear();
         self.image_attempted.clear();
         self.image_errors.clear();
-        self.field_subscriptions.clear();
         self.dirty = false;
         self.reset_armed = false;
     }
 
     /// 清空插件原生 schema 子页上下文与表单编辑态。
     pub(in crate::settings) fn clear_plugin_subpage_state(&mut self) {
+        self.load_epoch = self.load_epoch.wrapping_add(1);
         self.plugin_component_scope = None;
         self.selected_component = None;
         self.schema = None;
@@ -437,6 +750,7 @@ impl ComponentForm {
         cx: &mut Context<SettingsShell>,
     ) {
         self.immediate_revision = self.immediate_revision.wrapping_add(1);
+        self.load_epoch = self.load_epoch.wrapping_add(1);
         let Some(component_id) = self.selected_component.clone() else {
             return;
         };
@@ -714,11 +1028,14 @@ impl ComponentForm {
         }
     }
 
-    /// 发起异步保存并在指定即时冲刷目标时等待落盘成功后通知外壳关闭或退出子页。
+    /// 发起按组件串行化的异步保存，并在指定即时冲刷目标时等待最新修订落盘成功后通知外壳关闭或退出子页。
+    ///
+    /// 通过 `FormPersistQueue` 保证同一组件任意时刻最多仅有 1 个 `apply_settings` 在途，
+    /// 在途期间的后续保存会合并覆写待发槽位并在前序落盘完成后立即串行排空。
     ///
     /// 参数：`flush` - 若由关窗/退出子页冲刷触发，携带 `(目标, 发起时防抖修订号)`；
     /// `window`/`cx` - GPUI 上下文。
-    /// 返回：`Ok(())` 表示已提交或无 schema 可提交；存在非法颜色输入时返回错误 i18n key。
+    /// 返回：`Ok(())` 表示已入队或无 schema 可提交；存在非法输入时返回错误 i18n key。
     pub(in crate::settings) fn submit_save_with_flush(
         &mut self,
         flush: Option<(FlushTarget, u64)>,
@@ -731,82 +1048,57 @@ impl ComponentForm {
             return Ok(());
         };
         let component_id = schema.component_id.clone();
-        let id_for_view = component_id.clone();
-        let config = self.state.get_config_manager();
         let contribution = schema.contribution.clone();
         let is_immediate = schema::is_immediate(&contribution);
         let values = contribution.strip_transient(self.draft.clone());
-        let saved_values = values.clone();
-        let contribution_for_done = contribution.clone();
+        self.save_revision = self.save_revision.wrapping_add(1);
+        let req = QueuedFormSaveRequest {
+            component_id,
+            values,
+            contribution,
+            is_immediate,
+            save_revision: self.save_revision,
+            load_epoch: self.load_epoch,
+            flush,
+        };
+        if let Some(to_dispatch) = self.persist_queue.enqueue(req) {
+            self.dispatch_save_request(to_dispatch, window, cx);
+        }
+        Ok(())
+    }
+
+    /// 将单条队列保存请求派发到 `hare_core::runtime::spawn` 执行 `ConfigManager::apply_settings`。
+    ///
+    /// 参数：`req` - 当前占槽的保存请求；`window`/`cx` - GPUI 上下文。
+    fn dispatch_save_request(
+        &self,
+        req: QueuedFormSaveRequest,
+        window: &mut Window,
+        cx: &mut Context<SettingsShell>,
+    ) {
+        let config = self.state.get_config_manager();
+        let component_id = req.component_id.clone();
+        let values = req.values;
         let (sender, receiver) = oneshot::channel();
         runtime::spawn(async move {
-            let _ = sender.send(config.apply_settings(&component_id, values).await);
+            let result = config
+                .apply_settings(&component_id, values)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
         });
+        let component_id_for_finish = req.component_id;
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let same_component =
-                    this.form.selected_component.as_deref() == Some(id_for_view.as_str());
-                if !same_component {
-                    return;
-                }
-                let save_succeeded = match result {
-                    Ok(Ok(())) => {
-                        this.form.saved = saved_values;
-                        this.form.dirty = contribution_for_done
-                            .strip_transient(this.form.draft.clone())
-                            != this.form.saved;
-                        true
-                    }
-                    Ok(Err(error)) => {
-                        let title = this.tr("settings.saveFailed");
-                        this.push_settings_error_toast(
-                            "form-save",
-                            &title,
-                            &error.to_string(),
-                            window,
-                            cx,
-                        );
-                        false
-                    }
-                    Err(_) => {
-                        let title = this.tr("settings.saveFailed");
-                        this.push_settings_error_toast("form-save", &title, &title, window, cx);
-                        false
-                    }
+                let mapped = match result {
+                    Ok(inner) => inner,
+                    Err(_) => Err(this.tr("settings.saveFailed")),
                 };
-                let action = resolve_post_flush_action(
-                    save_succeeded,
-                    this.page() == Page::Component && same_component,
-                    flush.is_some_and(|(_, revision)| this.form.immediate_revision == revision),
-                    !this.form.dirty && this.form.invalid_fields.is_empty(),
-                    this.form.plugin_component_scope.is_some(),
-                    flush.map(|(target, _)| target),
-                );
-                match action {
-                    PostFlushAction::HideWindow => {
-                        this.host.hide_settings_window();
-                    }
-                    PostFlushAction::ExitPluginSubpage => {
-                        this.exit_plugin_component_subpage_now(window, cx);
-                    }
-                    PostFlushAction::StayOpen => {
-                        if save_succeeded && !is_immediate {
-                            this.push_settings_success_toast(
-                                "form-save-ok",
-                                None,
-                                this.tr("settings.saveSuccess"),
-                                window,
-                                cx,
-                            );
-                        }
-                    }
-                }
-                cx.notify();
+                this.handle_form_save_finished(&component_id_for_finish, mapped, window, cx);
             });
         })
         .detach();
-        Ok(())
     }
 }
 
@@ -883,6 +1175,9 @@ impl SettingsSubView for ComponentForm {
     fn discard(&mut self, window: &mut Window, cx: &mut Context<SettingsShell>) {
         self.hotkey_recording = None;
         self.immediate_revision = self.immediate_revision.wrapping_add(1);
+        if let Some(component_id) = self.selected_component.clone() {
+            self.persist_queue.cancel_pending(&component_id);
+        }
         self.load_component(window, cx);
     }
 }
@@ -930,7 +1225,108 @@ impl SettingsShell {
         self.form.pipeline_flow_expanded
     }
 
-    /// 设置指定组件的启用状态；成功时开关与列表项实时反馈，失败时弹常驻错误通知。
+    /// 推进组件表单串行保存队列的完成回调：有排队快照时立即串行派发，空闲且组件与修订号一致时更新 `saved`/`dirty` 并执行冲刷收尾。
+    ///
+    /// 参数：`component_id` - 完成保存的组件 ID；`result` - 后台 `apply_settings` 执行结果；`window`/`cx` - GPUI 上下文。
+    fn handle_form_save_finished(
+        &mut self,
+        component_id: &str,
+        result: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.form.persist_queue.on_finish(component_id, result) {
+            FormPersistFinishAction::DispatchNext {
+                completed,
+                next,
+                prior_error,
+            } => {
+                let still_active = self.form.selected_component.as_deref()
+                    == Some(completed.component_id.as_str())
+                    && self.form.load_epoch == completed.load_epoch;
+                if still_active && let Some(error) = prior_error {
+                    let title = self.tr("settings.saveFailed");
+                    self.push_settings_error_toast("form-save", &title, &error, window, cx);
+                }
+                self.form.dispatch_save_request(next, window, cx);
+                cx.notify();
+            }
+            FormPersistFinishAction::IdleSucceeded { completed } => {
+                let same_component = self.form.selected_component.as_deref()
+                    == Some(completed.component_id.as_str());
+                let same_epoch = self.form.load_epoch == completed.load_epoch;
+                let latest_matches = self
+                    .form
+                    .persist_queue
+                    .latest_revision(&completed.component_id)
+                    == Some(completed.save_revision);
+                if !same_component || !same_epoch || !latest_matches {
+                    return;
+                }
+                self.form.saved = completed.values;
+                self.form.dirty = completed
+                    .contribution
+                    .strip_transient(self.form.draft.clone())
+                    != self.form.saved;
+                let action = resolve_post_flush_action(
+                    true,
+                    self.page() == Page::Component && same_component,
+                    completed
+                        .flush
+                        .is_some_and(|(_, revision)| self.form.immediate_revision == revision),
+                    !self.form.dirty && self.form.invalid_fields.is_empty(),
+                    self.form.plugin_component_scope.is_some(),
+                    completed.flush.map(|(target, _)| target),
+                );
+                match action {
+                    PostFlushAction::HideWindow => {
+                        self.host.hide_settings_window();
+                    }
+                    PostFlushAction::ExitPluginSubpage => {
+                        self.exit_plugin_component_subpage_now(window, cx);
+                    }
+                    PostFlushAction::StayOpen => {
+                        if !completed.is_immediate {
+                            self.push_settings_success_toast(
+                                "form-save-ok",
+                                None,
+                                self.tr("settings.saveSuccess"),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            FormPersistFinishAction::IdleFailed {
+                completed,
+                error,
+                last_succeeded_values,
+            } => {
+                let same_component = self.form.selected_component.as_deref()
+                    == Some(completed.component_id.as_str());
+                let same_epoch = self.form.load_epoch == completed.load_epoch;
+                if !same_component || !same_epoch {
+                    return;
+                }
+                if let Some(last_saved) = last_succeeded_values {
+                    self.form.saved = last_saved;
+                    self.form.dirty = completed
+                        .contribution
+                        .strip_transient(self.form.draft.clone())
+                        != self.form.saved;
+                }
+                let title = self.tr("settings.saveFailed");
+                self.push_settings_error_toast("form-save", &title, &error, window, cx);
+                cx.notify();
+            }
+            FormPersistFinishAction::Unexpected => {}
+        }
+    }
+
+    /// 设置指定组件的启用状态；乐观更新界面并经 `set_enabled_async` 按组件串行落盘，失败时回滚并弹常驻错误通知。
+    ///
     /// 参数：`component_id` - 组件 id；`enabled` - 目标状态；`window`/`cx` - GPUI 上下文。
     /// 返回：无。
     pub(super) fn set_component_enabled(
@@ -940,24 +1336,84 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let config = self.state.get_config_manager();
-        if let Err(error) = config.set_enabled(component_id, enabled) {
-            let title = self.tr("settings.toggleFailed");
-            self.push_settings_error_toast(
-                format!("toggle-comp-{component_id}"),
-                &title,
-                &error.to_string(),
-                window,
-                cx,
-            );
-        } else if let Some(item) = self
+        if let Some(item) = self
             .components
             .iter_mut()
             .find(|item| item.component_id == component_id)
         {
             item.enabled = enabled;
         }
+        if self.form.enabled_queue.enqueue(component_id, enabled) {
+            self.dispatch_component_enabled(component_id.to_string(), enabled, window, cx);
+        }
         cx.notify();
+    }
+
+    /// 派发单次异步组件启用状态落盘任务，并在完成后推进串行队列、同步互斥状态或在失败时回滚弹错。
+    ///
+    /// 参数：`component_id` - 目标组件 ID；`enabled` - 本次写盘目标状态；`window`/`cx` - GPUI 上下文。
+    fn dispatch_component_enabled(
+        &self,
+        component_id: String,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let config = self.state.get_config_manager();
+        let id_for_task = component_id.clone();
+        let (sender, receiver) = oneshot::channel();
+        runtime::spawn(async move {
+            let result = config
+                .set_enabled_async(&id_for_task, enabled)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let mapped = match result {
+                    Ok(inner) => inner,
+                    Err(_) => Err(this.tr("settings.toggleFailed")),
+                };
+                match this.form.enabled_queue.on_finish(&component_id, mapped) {
+                    EnabledFinishAction::DispatchNext {
+                        next_enabled,
+                        prior_error,
+                    } => {
+                        if let Some(error) = prior_error {
+                            let title = this.tr("settings.toggleFailed");
+                            this.push_settings_error_toast(
+                                format!("toggle-comp-{component_id}"),
+                                &title,
+                                &error,
+                                window,
+                                cx,
+                            );
+                        }
+                        this.dispatch_component_enabled(component_id, next_enabled, window, cx);
+                    }
+                    EnabledFinishAction::IdleSucceeded => {
+                        this.components = this.state.get_config_manager().get_all_components();
+                        this.form.apply_optimistic_enabled(&mut this.components);
+                    }
+                    EnabledFinishAction::IdleFailed { error } => {
+                        this.components = this.state.get_config_manager().get_all_components();
+                        this.form.apply_optimistic_enabled(&mut this.components);
+                        let title = this.tr("settings.toggleFailed");
+                        this.push_settings_error_toast(
+                            format!("toggle-comp-{component_id}"),
+                            &title,
+                            &error,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 当前组件 id。
@@ -1108,30 +1564,12 @@ impl SettingsShell {
         self.form.tag_inputs.remove(key);
     }
 
-    /// 切换组件启用状态；成功时由开关与状态标签直接呈现，失败时弹常驻错误通知。
+    /// 切换组件启用状态；乐观更新界面并异步串行落盘，失败时回滚并弹常驻错误通知。
     pub(super) fn toggle_enabled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(component) = self.component_info().cloned() else {
             return;
         };
-        let enabled = !component.enabled;
-        let config = self.state.get_config_manager();
-        if let Err(error) = config.set_enabled(&component.component_id, enabled) {
-            let title = self.tr("settings.toggleFailed");
-            self.push_settings_error_toast(
-                format!("toggle-comp-{}", component.component_id),
-                &title,
-                &error.to_string(),
-                window,
-                cx,
-            );
-        } else if let Some(item) = self
-            .components
-            .iter_mut()
-            .find(|item| item.component_id == component.component_id)
-        {
-            item.enabled = enabled;
-        }
-        cx.notify();
+        self.set_component_enabled(&component.component_id, !component.enabled, window, cx);
     }
 
     /// 保存当前组件设置。
@@ -1180,6 +1618,8 @@ impl SettingsShell {
             return;
         };
         let component_id = schema.component_id.clone();
+        self.form.persist_queue.cancel_pending(&component_id);
+        self.form.load_epoch = self.form.load_epoch.wrapping_add(1);
         let id_for_view = component_id.clone();
         let config = self.state.get_config_manager();
         let (sender, receiver) = oneshot::channel();
@@ -1353,13 +1793,7 @@ impl SettingsShell {
             return;
         }
         values.push(schema::default_value(item_schema));
-        self.form.inputs.clear();
-        self.form.color_pickers.clear();
-        self.form.invalid_fields.clear();
-        self.form.select_states.clear();
-        self.form.model_selects.clear();
-        self.form.model_select_filters.clear();
-        self.form.field_subscriptions.clear();
+        self.form.clear_subscribed_widgets();
         self.set_value(path, Value::Array(values), window, cx);
         self.prepare_inputs(window, cx);
     }
@@ -1384,13 +1818,7 @@ impl SettingsShell {
         if values.try_remove(index).is_none() {
             return;
         }
-        self.form.inputs.clear();
-        self.form.color_pickers.clear();
-        self.form.invalid_fields.clear();
-        self.form.select_states.clear();
-        self.form.model_selects.clear();
-        self.form.model_select_filters.clear();
-        self.form.field_subscriptions.clear();
+        self.form.clear_subscribed_widgets();
         self.set_value(path, Value::Array(values), window, cx);
         self.prepare_inputs(window, cx);
     }
@@ -2326,7 +2754,7 @@ impl SettingsShell {
         });
     }
 
-    /// 取或创建原生模型池下拉选择器，并返回当前选值相对于实时模型池的健康状态。
+    /// 取或创建原生模型池下拉选择器，并返回缓存的健康状态（命中缓存时零模型池查询与重算）。
     ///
     /// 参数：`path` - 字段路径；`filter` - 字段声明的模型过滤条件；`read_only` - 是否只读；`window`/`cx` - GPUI 上下文。
     /// 返回：`(SelectState 实体句柄, 当前健康状态)`。
@@ -2342,6 +2770,15 @@ impl SettingsShell {
         ModelSelectionHealth,
     ) {
         let key = path_id(path);
+        if let Some(state) = self.form.model_selects.get(&key) {
+            let cached_health = self
+                .form
+                .model_select_health
+                .get(&key)
+                .copied()
+                .unwrap_or(ModelSelectionHealth::Unset);
+            return (state.clone(), cached_health);
+        }
         let models = self.state.get_model_manager().list_models();
         let current = self
             .value(path)
@@ -2350,9 +2787,6 @@ impl SettingsShell {
             .to_string();
         let labels = ModelPickerLabels::from_state(&self.state);
         let (items, health) = build_model_picker_items(&models, &current, filter, &labels);
-        if let Some(state) = self.form.model_selects.get(&key) {
-            return (state.clone(), health);
-        }
         let searchable = !read_only;
         let state = cx.new(|cx| {
             let state = SelectState::new(SearchableVec::new(items), None, window, cx);
@@ -2380,11 +2814,12 @@ impl SettingsShell {
         self.form.model_selects.insert(key.clone(), state.clone());
         self.form
             .model_select_filters
-            .insert(key, (path.to_vec(), filter.clone()));
+            .insert(key.clone(), (path.to_vec(), filter.clone()));
+        self.form.model_select_health.insert(key, health);
         (state, health)
     }
 
-    /// 响应模型池变更事件（`MODEL_CONFIG_ID`），就地刷新当前表单中全部 `WidgetHint::Model` 选择器。
+    /// 响应模型池变更事件（`MODEL_CONFIG_ID`），就地刷新当前表单中全部 `WidgetHint::Model` 选择器及其健康状态缓存。
     ///
     /// 参数：`window`/`cx` - GPUI 上下文。
     pub(in crate::settings) fn refresh_form_model_pickers(
@@ -2398,23 +2833,26 @@ impl SettingsShell {
         }
     }
 
-    /// 就地同步单个 `WidgetHint::Model` 选择器的实时模型池选项与选中值。
-    fn sync_single_model_select(&self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// 就地同步单个 `WidgetHint::Model` 选择器的实时模型池选项、选中值与健康状态缓存。
+    fn sync_single_model_select(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(select) = self.form.model_selects.get(key).cloned() else {
             return;
         };
-        let Some((path, filter)) = self.form.model_select_filters.get(key) else {
+        let Some((path, filter)) = self.form.model_select_filters.get(key).cloned() else {
             return;
         };
         let models = self.state.get_model_manager().list_models();
         let current = self
-            .value(path)
+            .value(&path)
             .and_then(Value::as_str)
             .unwrap_or_default()
             .trim()
             .to_string();
         let labels = ModelPickerLabels::from_state(&self.state);
-        let (items, _) = build_model_picker_items(&models, &current, filter, &labels);
+        let (items, health) = build_model_picker_items(&models, &current, &filter, &labels);
+        self.form
+            .model_select_health
+            .insert(key.to_string(), health);
         select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(items), window, cx);
             if current.is_empty() {
@@ -2425,7 +2863,10 @@ impl SettingsShell {
         });
     }
 
-    /// 确保图片预览已开始加载。
+    /// 确保图片预览已开始异步加载：
+    /// - `data:` URL 经 `runtime::spawn_blocking` 解码，避免大图阻塞 UI 线程；
+    /// - 宿主资源 ID 在后台直接调用 `decode_image_bytes` 解码原始字节（零 Base64 往返）；
+    /// - 回填缓存前校验当前选中组件与目标字段值未变化，丢弃陈旧回调。
     pub(super) fn ensure_image(
         &mut self,
         path: &[Segment],
@@ -2441,38 +2882,76 @@ impl SettingsShell {
         {
             return;
         }
-        self.form.image_attempted.insert(key.clone());
-        if value.starts_with("data:") {
-            if let Some(image) = decode_icon(value) {
-                self.form.images.insert(key, image);
-            }
+        let Some(expected_component_id) = self.form.selected_component.clone() else {
             return;
-        }
+        };
+        self.form.image_attempted.insert(key.clone());
         if value.starts_with("http://") || value.starts_with("https://") {
             return;
         }
+        let path_owned = path.to_vec();
+        let expected_value = value.to_string();
         self.form.image_loading.insert(key.clone());
+
+        if value.starts_with("data:") {
+            let data_url = expected_value.clone();
+            let (sender, receiver) = oneshot::channel();
+            runtime::spawn_blocking(move || {
+                let _ = sender.send(decode_icon(&data_url));
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let result = receiver.await;
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    if !should_apply_loaded_image(
+                        this.form.selected_component.as_deref(),
+                        &expected_component_id,
+                        this.value(&path_owned),
+                        &expected_value,
+                    ) {
+                        return;
+                    }
+                    this.form.image_loading.remove(&key);
+                    if let Ok(Some(image)) = result {
+                        this.form.image_errors.remove(&key);
+                        this.form.images.insert(key, image);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let handle = self.state.get_core_handle();
-        let resource_id = value.to_string();
+        let resource_id = expected_value.clone();
         let (sender, receiver) = oneshot::channel();
         runtime::spawn(async move {
             let result = handle
                 .resource_get(&resource_id)
                 .await
+                .map(decode_image_bytes)
                 .map_err(|error| error.to_string());
             let _ = sender.send(result);
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
             let _ = this.update_in(cx, |this, _window, cx| {
+                if !should_apply_loaded_image(
+                    this.form.selected_component.as_deref(),
+                    &expected_component_id,
+                    this.value(&path_owned),
+                    &expected_value,
+                ) {
+                    return;
+                }
                 this.form.image_loading.remove(&key);
                 match result {
-                    Ok(Ok(bytes)) => {
+                    Ok(Ok(Some(image))) => {
                         this.form.image_errors.remove(&key);
-                        let data_url = ImageUtils::to_data_url(&bytes);
-                        if let Some(image) = decode_icon(&data_url) {
-                            this.form.images.insert(key, image);
-                        }
+                        this.form.images.insert(key, image);
+                    }
+                    Ok(Ok(None)) => {
+                        this.form.image_errors.remove(&key);
                     }
                     Ok(Err(error)) => {
                         this.form.image_errors.insert(key, error);
@@ -2847,6 +3326,10 @@ impl SettingsShell {
             }
         }
         self.set_value(path, value, window, cx);
+        let key = path_id(path);
+        if self.form.model_selects.contains_key(&key) {
+            self.sync_single_model_select(&key, window, cx);
+        }
     }
 
     /// 为动作追加的数组条目创建输入框。
@@ -3063,6 +3546,21 @@ impl Render for DetailOverrideDialogView {
     }
 }
 
+/// 校验异步图片加载回调返回时，视图是否仍停留在发起请求时的组件且目标字段值未发生变更。
+///
+/// 参数：`current_component` - 当前选中组件 ID；`expected_component` - 发起加载时的组件 ID；
+/// `current_value` - 当前表单草稿中该路径的字段 JSON 值；`expected_value` - 发起加载时的字段文本值。
+/// 返回：组件与字段值均一致时返回 `true`，否则返回 `false`（丢弃陈旧回调结果）。
+fn should_apply_loaded_image(
+    current_component: Option<&str>,
+    expected_component: &str,
+    current_value: Option<&Value>,
+    expected_value: &str,
+) -> bool {
+    current_component == Some(expected_component)
+        && current_value.map(value_text).as_deref() == Some(expected_value)
+}
+
 /// 标准化 `detail_action` 覆盖匹配键：去首尾空白、移除非协议末尾 `/`，并转小写（与 `BookmarkSource::normalize_url` 一致）。
 ///
 /// 参数：`raw` - 原始键值字符串。
@@ -3075,6 +3573,36 @@ pub(super) fn normalize_detail_match_key(raw: &str) -> String {
         trimmed
     };
     trimmed.to_lowercase()
+}
+
+/// 将 `detail_action` 覆盖数组按标准化 `match_key` 预建 O(1) 哈希索引（保留同键首次出现记录）。
+///
+/// 参数：`overrides` - 覆盖条目 JSON 切片；`match_key` - 匹配字段名（如 `"url"`）。
+/// 返回：`标准化键 -> (excluded, 非空 custom_title)` 映射表。
+pub(super) fn build_detail_override_index(
+    overrides: &[Value],
+    match_key: &str,
+) -> HashMap<String, (bool, Option<String>)> {
+    let mut index = HashMap::with_capacity(overrides.len());
+    for entry in overrides {
+        let Some(entry_key) = entry.get(match_key).and_then(Value::as_str) else {
+            continue;
+        };
+        let normalized = normalize_detail_match_key(entry_key);
+        index.entry(normalized).or_insert_with(|| {
+            let excluded = entry
+                .get("excluded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let custom_title = entry
+                .get("custom_title")
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty())
+                .map(str::to_string);
+            (excluded, custom_title)
+        });
+    }
+    index
 }
 
 /// 在覆盖数组中按标准化 `match_key` 查找匹配项。
@@ -4777,6 +5305,15 @@ mod tests {
                 shell.load_component(window, cx);
             });
             window.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .form
+                    .model_select_health
+                    .get("model_id")
+                    .copied(),
+                Some(crate::settings::model_picker::ModelSelectionHealth::EmptyPool),
+                "空池首次渲染后应缓存 EmptyPool 健康状态"
+            );
             assert!(
                 window.try_find("settings-model-model_id").is_none(),
                 "模型池为空时不应渲染死灰禁用的下拉框"
@@ -4820,6 +5357,15 @@ mod tests {
         .expect("render unavailable model widget");
 
         cx.update_window(window, |_, window, cx| {
+            assert_eq!(
+                view.read(cx)
+                    .form
+                    .model_select_health
+                    .get("model_id")
+                    .copied(),
+                Some(crate::settings::model_picker::ModelSelectionHealth::Unavailable),
+                "失效模型首次渲染后应缓存 Unavailable 健康状态"
+            );
             assert!(
                 window.try_find("settings-model-hint-model_id").is_some(),
                 "指向已删除模型时应显示失效警示条"
@@ -4909,6 +5455,454 @@ mod tests {
             assert_eq!(view.read(cx).category(), Category::Models);
         })
         .expect("click goto models");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn component_enabled_queue_serializes_coalesces_and_preserves_optimistic_state() {
+        use super::{ComponentEnabledQueue, EnabledFinishAction};
+
+        let mut queue = ComponentEnabledQueue::default();
+
+        // 组件 A 连续三次快速切换：仅首次立即派发，后两次合并覆写 pending 槽
+        assert!(queue.enqueue("comp-a", false));
+        assert!(!queue.enqueue("comp-a", true));
+        assert!(!queue.enqueue("comp-a", false));
+        // 不同组件 B 独立入队，互不阻塞
+        assert!(queue.enqueue("comp-b", true));
+
+        let mut list = vec![
+            mock_core_component("comp-a", 1),
+            mock_core_component("comp-b", 2),
+        ];
+        list[0].enabled = true;
+        list[1].enabled = false;
+        queue.apply_optimistic(&mut list);
+        assert!(!list[0].enabled, "应保留组件 A 最新排队目标 false");
+        assert!(list[1].enabled, "应保留组件 B 在途目标 true");
+
+        // 组件 A 首条完成失败，但有排队目标：立即派发合并后的最新目标并携带前序错误
+        assert_eq!(
+            queue.on_finish("comp-a", Err("io busy".into())),
+            EnabledFinishAction::DispatchNext {
+                next_enabled: false,
+                prior_error: Some("io busy".into()),
+            }
+        );
+        // 组件 A 第二条成功：队列空闲并释放槽位
+        assert_eq!(
+            queue.on_finish("comp-a", Ok(())),
+            EnabledFinishAction::IdleSucceeded
+        );
+        assert_eq!(queue.desired_enabled("comp-a"), None);
+
+        // 组件 B 失败且无排队：返回 IdleFailed 并释放槽位供回滚
+        assert_eq!(
+            queue.on_finish("comp-b", Err("fsync failed".into())),
+            EnabledFinishAction::IdleFailed {
+                error: "fsync failed".into(),
+            }
+        );
+        assert_eq!(queue.desired_enabled("comp-b"), None);
+    }
+
+    #[test]
+    fn form_persist_queue_serializes_per_component_coalesces_and_tracks_last_succeeded() {
+        use hare_plugin_api::config::SettingsContribution;
+
+        use super::{
+            FlushTarget, FormPersistFinishAction, FormPersistQueue, QueuedFormSaveRequest,
+        };
+
+        let contrib = SettingsContribution::from_entries(Vec::new()).expect("empty contribution");
+        let make_req = |cid: &str, v: i32, rev: u64, flush: Option<(FlushTarget, u64)>| {
+            QueuedFormSaveRequest {
+                component_id: cid.to_string(),
+                values: json!({ "v": v }),
+                contribution: contrib.clone(),
+                is_immediate: true,
+                save_revision: rev,
+                load_epoch: 1,
+                flush,
+            }
+        };
+
+        let mut queue = FormPersistQueue::default();
+        // 组件 A 首条立即派发，后续两条合并为 rev=3（跳过 rev=2）
+        let first = queue
+            .enqueue(make_req("comp-a", 1, 1, None))
+            .expect("first save should dispatch immediately");
+        assert_eq!(first.save_revision, 1);
+        assert!(queue.enqueue(make_req("comp-a", 2, 2, None)).is_none());
+        assert!(
+            queue
+                .enqueue(make_req(
+                    "comp-a",
+                    3,
+                    3,
+                    Some((FlushTarget::CloseWindow, 9))
+                ))
+                .is_none()
+        );
+        assert_eq!(queue.latest_revision("comp-a"), Some(3));
+        assert!(queue.is_busy("comp-a"));
+
+        // 组件 B 独立立即派发，不受组件 A 阻塞
+        let comp_b = queue
+            .enqueue(make_req("comp-b", 10, 4, None))
+            .expect("independent component should dispatch immediately");
+        assert_eq!(comp_b.save_revision, 4);
+
+        // 组件 A 首条成功 -> 立即串行派发合并后的 rev=3
+        match queue.on_finish("comp-a", Ok(())) {
+            FormPersistFinishAction::DispatchNext {
+                completed,
+                next,
+                prior_error,
+            } => {
+                assert_eq!(completed.save_revision, 1);
+                assert_eq!(next.save_revision, 3);
+                assert_eq!(next.values, json!({ "v": 3 }));
+                assert_eq!(next.flush, Some((FlushTarget::CloseWindow, 9)));
+                assert!(prior_error.is_none());
+            }
+            other => panic!("期望 DispatchNext，实际: {other:?}"),
+        }
+
+        // 组件 A 的 rev=3 失败 -> 必须携带前序已落盘快照 v=1，避免 saved 陈旧回滚
+        match queue.on_finish("comp-a", Err("validation failed".into())) {
+            FormPersistFinishAction::IdleFailed {
+                completed,
+                error,
+                last_succeeded_values,
+            } => {
+                assert_eq!(completed.save_revision, 3);
+                assert_eq!(error, "validation failed");
+                assert_eq!(last_succeeded_values, Some(json!({ "v": 1 })));
+            }
+            other => panic!("期望 IdleFailed，实际: {other:?}"),
+        }
+        assert!(!queue.is_busy("comp-a"));
+
+        // 组件 B 在途期间调用 cancel_pending：丢弃排队快照，保留在途完成收敛
+        assert!(queue.enqueue(make_req("comp-b", 11, 5, None)).is_none());
+        queue.cancel_pending("comp-b");
+        match queue.on_finish("comp-b", Ok(())) {
+            FormPersistFinishAction::IdleSucceeded { completed } => {
+                assert_eq!(completed.save_revision, 4);
+                assert_eq!(queue.latest_revision("comp-b"), Some(5));
+            }
+            other => panic!("期望 IdleSucceeded，实际: {other:?}"),
+        }
+        assert!(!queue.is_busy("comp-b"));
+    }
+
+    #[test]
+    fn should_apply_loaded_image_rejects_component_switch_or_value_change() {
+        use super::should_apply_loaded_image;
+
+        let current_val = json!("res-icon-1");
+        let changed_val = json!("res-icon-2");
+        let empty_val = json!("");
+
+        assert!(should_apply_loaded_image(
+            Some("appearance-config"),
+            "appearance-config",
+            Some(&current_val),
+            "res-icon-1"
+        ));
+        assert!(!should_apply_loaded_image(
+            Some("other-config"),
+            "appearance-config",
+            Some(&current_val),
+            "res-icon-1"
+        ));
+        assert!(!should_apply_loaded_image(
+            None,
+            "appearance-config",
+            Some(&current_val),
+            "res-icon-1"
+        ));
+        assert!(!should_apply_loaded_image(
+            Some("appearance-config"),
+            "appearance-config",
+            Some(&changed_val),
+            "res-icon-1"
+        ));
+        assert!(!should_apply_loaded_image(
+            Some("appearance-config"),
+            "appearance-config",
+            Some(&empty_val),
+            "res-icon-1"
+        ));
+        assert!(!should_apply_loaded_image(
+            Some("appearance-config"),
+            "appearance-config",
+            None,
+            "res-icon-1"
+        ));
+    }
+
+    #[test]
+    fn build_detail_override_index_normalizes_keys_and_preserves_first_match() {
+        use super::{build_detail_override_index, normalize_detail_match_key};
+
+        let overrides = vec![
+            json!({
+                "url": "https://Example.COM/Docs/",
+                "excluded": true,
+                "custom_title": "文档首页"
+            }),
+            // 同标准化键的重复条目应忽略，保持与 find_detail_override 首次命中一致
+            json!({
+                "url": "https://example.com/docs",
+                "excluded": false,
+                "custom_title": "不应覆盖"
+            }),
+            json!({
+                "url": "https://rust-lang.org/",
+                "excluded": false,
+                "custom_title": ""
+            }),
+            json!({
+                "other_field": "ignored"
+            }),
+        ];
+        let index = build_detail_override_index(&overrides, "url");
+        assert_eq!(index.len(), 2);
+        assert_eq!(
+            index.get(&normalize_detail_match_key("https://example.com/docs")),
+            Some(&(true, Some("文档首页".to_string())))
+        );
+        assert_eq!(
+            index.get(&normalize_detail_match_key("https://RUST-LANG.ORG")),
+            Some(&(false, None))
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn array_item_add_and_remove_clear_detail_search_inputs_and_font_selects(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::data_source::bookmark_source::BookmarkSource;
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::runtime;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::config::SchemaKind;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::storage::storage_service::StorageService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use super::Segment;
+        use crate::host::GpuiHost;
+        use crate::settings::shell::{Category, SettingsShell};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-form-array-subs-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService) as Arc<dyn StorageService>)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build HostApi"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        let bookmark_handle = host_api.register("bookmark-source", Default::default());
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+
+        let cm = Arc::new(ConfigManager::new(dir.clone()));
+        runtime::block_on(async {
+            cm.register(Arc::new(BookmarkSource::new(bookmark_handle)))
+                .await
+                .expect("register BookmarkSource");
+            cm.apply_settings(
+                "bookmark-source",
+                json!({
+                    "sources": [
+                        {
+                            "name": "Chrome",
+                            "bookmarks_path": "",
+                            "enabled": true
+                        }
+                    ],
+                    "overrides": []
+                }),
+            )
+            .await
+            .expect("seed bookmark-source settings");
+        });
+        state.set_config_manager(cm);
+
+        cx.executor().allow_parking();
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(960.), px(640.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| SettingsShell::new(state.clone(), host.clone(), None, window, cx))
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                shell.select_category(Category::Pipeline, window, cx);
+                shell.form.selected_component = Some("bookmark-source".into());
+                shell.load_component(window, cx);
+
+                let sources_path = vec![Segment::Key("sources".into())];
+                let item_schema = match &shell
+                    .form
+                    .schema
+                    .as_ref()
+                    .expect("schema loaded")
+                    .contribution
+                    .properties["sources"]
+                    .kind
+                {
+                    SchemaKind::Array { items, .. } => (**items).clone(),
+                    other => panic!("期望 sources 为数组 schema，实际: {other:?}"),
+                };
+
+                let detail_id_before_add = shell
+                    .form
+                    .detail_search_inputs
+                    .get("sources")
+                    .expect("detail_search_inputs 应在 load_component 时创建")
+                    .entity_id();
+                let font_source = ("bookmark-source".to_string(), "list_fonts".to_string());
+                shell
+                    .form
+                    .fonts
+                    .insert(font_source.clone(), vec!["Inter".to_string()]);
+                let _ = shell.font_select(
+                    &[Segment::Key("sample_font".into())],
+                    &font_source,
+                    "",
+                    false,
+                    window,
+                    cx,
+                );
+                assert!(shell.form.font_selects.contains_key("sample_font"));
+
+                // 添加数组元素时必须清空 font_selects 并重建带有效订阅的新 detail_search_inputs
+                shell.add_array_item(&sources_path, &item_schema, None, window, cx);
+                assert!(
+                    shell.form.font_selects.is_empty(),
+                    "add_array_item 清理订阅后必须同步清空 font_selects"
+                );
+                let detail_id_after_add = shell
+                    .form
+                    .detail_search_inputs
+                    .get("sources")
+                    .expect("prepare_inputs 应重建 detail_search_inputs")
+                    .entity_id();
+                assert_ne!(
+                    detail_id_after_add, detail_id_before_add,
+                    "add_array_item 必须先清空旧 detail_search_inputs 再以新订阅重建"
+                );
+
+                // 删除数组元素时同样必须清空 font_selects 并重建 detail_search_inputs
+                let _ = shell.font_select(
+                    &[Segment::Key("sample_font".into())],
+                    &font_source,
+                    "",
+                    false,
+                    window,
+                    cx,
+                );
+                assert!(shell.form.font_selects.contains_key("sample_font"));
+
+                shell.remove_array_item(&sources_path, 1, None, window, cx);
+                assert!(
+                    shell.form.font_selects.is_empty(),
+                    "remove_array_item 清理订阅后必须同步清空 font_selects"
+                );
+                let detail_id_after_remove = shell
+                    .form
+                    .detail_search_inputs
+                    .get("sources")
+                    .expect("prepare_inputs 应重建 detail_search_inputs")
+                    .entity_id();
+                assert_ne!(
+                    detail_id_after_remove, detail_id_after_add,
+                    "remove_array_item 必须先清空旧 detail_search_inputs 再以新订阅重建"
+                );
+            });
+        })
+        .expect("verify array add/remove clears detail_search_inputs and font_selects");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

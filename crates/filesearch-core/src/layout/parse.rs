@@ -260,6 +260,16 @@ pub enum LayoutWalkError {
         /// Total buffer length.
         len: usize,
     },
+    /// 文件条目累计引用的流条目数超过缓冲区物理容纳上限（存在共享流链畸形放大）。
+    #[error("file entries list {count} streams, but a {len}-byte buffer holds at most {max}")]
+    TooManyStreams {
+        /// 已累计解析的流条目数。
+        count: usize,
+        /// 缓冲区按固定流条目头大小最多可容纳的流条目数。
+        max: usize,
+        /// 原始缓冲区总字节数。
+        len: usize,
+    },
 }
 
 // ------------------------------------------------------------------------
@@ -385,7 +395,9 @@ pub fn walk_layout_buffer(buf: &[u8]) -> Result<Vec<LayoutFile>, LayoutWalkError
     }
     let mut files = Vec::with_capacity(count.min(4096) as usize);
     let max_names = buf.len() / size_of::<RawNameEntry>();
+    let max_streams = buf.len() / size_of::<RawStreamEntry>();
     let mut names = 0usize;
+    let mut streams = 0usize;
     let mut entry_off = follow_offset(
         buf,
         0,
@@ -397,7 +409,7 @@ pub fn walk_layout_buffer(buf: &[u8]) -> Result<Vec<LayoutFile>, LayoutWalkError
         let entry: RawFileEntry = read_struct(buf, entry_off, "FILE_LAYOUT_ENTRY")?;
         // Checked per file: one chain cannot exceed `max_names` on its own,
         // because each hop advances at least one name entry.
-        let file = parse_file(buf, entry_off, &entry)?;
+        let file = parse_file(buf, entry_off, &entry, &mut streams, max_streams)?;
         names += file.names.len();
         if names > max_names {
             return Err(LayoutWalkError::TooManyNames {
@@ -427,6 +439,8 @@ fn parse_file(
     buf: &[u8],
     entry_off: usize,
     entry: &RawFileEntry,
+    streams: &mut usize,
+    max_streams: usize,
 ) -> Result<LayoutFile, LayoutWalkError> {
     let attributes = entry.file_attributes.get();
     let is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
@@ -469,14 +483,16 @@ fn parse_file(
                 name_len as usize,
                 "FILE_LAYOUT_NAME_ENTRY.FileName",
             )?;
-            let units: Vec<u16> = name_bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&pair| u16::from_le_bytes(pair))
-                .collect();
+            let units_len = name_bytes.len() / 2;
+            let mut unit_buf = [0u16; MAX_NAME_UTF16_BYTES / 2];
+            for (dst, &pair) in unit_buf[..units_len]
+                .iter_mut()
+                .zip(name_bytes.as_chunks::<2>().0)
+            {
+                *dst = u16::from_le_bytes(pair);
+            }
             let mut name = Vec::with_capacity(name_bytes.len());
-            let name_lossy = wtf8::from_utf16(&units, &mut name);
+            let name_lossy = wtf8::from_utf16(&unit_buf[..units_len], &mut name);
             let flags = raw.flags.get();
             names.push(LayoutName {
                 parent_frn: Frn(raw.parent_file_reference_number.get()),
@@ -546,6 +562,14 @@ fn parse_file(
             "FILE_LAYOUT_ENTRY.FirstStreamOffset",
         )?;
         loop {
+            *streams += 1;
+            if *streams > max_streams {
+                return Err(LayoutWalkError::TooManyStreams {
+                    count: *streams,
+                    max: max_streams,
+                    len: buf.len(),
+                });
+            }
             let raw: RawStreamEntry = read_struct(buf, stream_off, "STREAM_LAYOUT_ENTRY")?;
             let id_len = raw.stream_identifier_length.get();
             if !id_len.is_multiple_of(2) {
@@ -1078,6 +1102,37 @@ mod tests {
                 count: 12,
                 max: 11,
                 len: 280,
+            })
+        );
+    }
+
+    #[test]
+    fn file_entries_sharing_one_stream_chain_error() {
+        let bare = |frn| LayoutFileFixture {
+            frn,
+            attributes: 0x20,
+            names: vec![],
+            info: None,
+            streams: vec![],
+        };
+        let streamed = LayoutFileFixture {
+            streams: vec![LayoutStreamFixture::unnamed_data(128); 3],
+            ..bare(4)
+        };
+        // 4 条文件记录位于 16、56、96、136，最后一个条目的 3 个 48 字节流从 176 起，
+        // 缓冲区总长 320 字节，物理上最多容纳 320 / 48 = 6 个流条目；4 个条目共享同一 3 流链将累计访问 12 次。
+        let mut buf = build_layout_buffer(&[bare(1), bare(2), bare(3), streamed]);
+        let max_streams = buf.len() / size_of::<RawStreamEntry>();
+        for entry in [16, 56, 96] {
+            // `FirstStreamOffset` 位于 FILE_LAYOUT_ENTRY 偏移 +28 字节处。
+            patch_u32(&mut buf, entry + 28, (176 - entry) as u32);
+        }
+        assert_eq!(
+            walk_layout_buffer(&buf),
+            Err(LayoutWalkError::TooManyStreams {
+                count: max_streams + 1,
+                max: max_streams,
+                len: buf.len(),
             })
         );
     }

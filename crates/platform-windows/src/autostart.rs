@@ -286,7 +286,28 @@ impl WindowsAutoStartManager {
             .replace("${WORKDIR}", &working_dir_escaped)
     }
 
-    /// 获取当前用户标识（优先使用 SID，回退到域名\\用户名）
+    /// 将可选域名与用户名格式化为 `DOMAIN\username`（无域名或域名为空时返回用户名）。
+    /// 参数：`domain` - 可选 Windows 域名；`username` - 当前用户名。
+    /// 返回：用于任务计划 XML 的用户标识字符串。
+    fn format_domain_user(domain: Option<&str>, username: &str) -> String {
+        match domain {
+            Some(d) if !d.is_empty() => format!(r"{d}\{username}"),
+            _ => username.to_string(),
+        }
+    }
+
+    /// 同步查询任务计划程序或注册表启动项是否已启用（供 `spawn_blocking` 调用）。
+    /// 参数：`task_name` - 启动任务名称。
+    /// 返回：任一方式已启用返回 `true`，否则返回 `false`。
+    fn is_enabled_sync(&self, task_name: &str) -> bool {
+        let task_enabled = self
+            .is_enabled_via_task_scheduler(task_name)
+            .unwrap_or(false);
+        let reg_enabled = self.is_enabled_via_registry(task_name).unwrap_or(false);
+        task_enabled || reg_enabled
+    }
+
+    /// 获取当前用户标识（优先使用 SID，回退到域名\用户名）
     fn current_user_id() -> String {
         let output = Command::new("whoami")
             .args(["/user", "/fo", "csv", "/nh"])
@@ -310,63 +331,81 @@ impl WindowsAutoStartManager {
 
         let username = whoami::username().unwrap_or_else(|_| "unknown_user".to_string());
         let domain = std::env::var("USERDOMAIN").ok();
-        match domain {
-            Some(ref d) if !d.is_empty() => format!(r"{}\\{}", d, username),
-            _ => username,
-        }
+        Self::format_domain_user(domain.as_deref(), &username)
     }
 }
 
 #[async_trait]
 impl AutoStartManager for WindowsAutoStartManager {
     async fn enable(&self, task_name: &str, exe_path: &str) -> Result<(), HostApiError> {
-        match self.enable_via_task_scheduler(task_name, exe_path) {
-            Ok(_) => {
-                let _ = self.disable_via_registry(task_name);
-                Ok(())
+        let task_name = task_name.to_string();
+        let exe_path = exe_path.to_string();
+        tokio::task::spawn_blocking(move || {
+            let manager = WindowsAutoStartManager;
+            match manager.enable_via_task_scheduler(&task_name, &exe_path) {
+                Ok(_) => {
+                    let _ = manager.disable_via_registry(&task_name);
+                    Ok(())
+                }
+                Err(e) => {
+                    warn!("任务计划程序设置失败: {}。尝试使用注册表方式...", e);
+                    let _ = manager.disable_via_task_scheduler(&task_name);
+                    manager.enable_via_registry(&task_name, &exe_path)
+                }
             }
-            Err(e) => {
-                warn!("任务计划程序设置失败: {}。尝试使用注册表方式...", e);
-                let _ = self.disable_via_task_scheduler(task_name);
-                self.enable_via_registry(task_name, exe_path)
-            }
-        }
+        })
+        .await
+        .map_err(|e| HostApiError::AutoStartFailed {
+            reason: format!("启用自启动任务异常终止: {e}"),
+        })?
     }
 
     async fn disable(&self, task_name: &str) -> Result<(), HostApiError> {
-        let mut errors = Vec::new();
+        let task_name = task_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let manager = WindowsAutoStartManager;
+            let mut errors = Vec::new();
 
-        if self
-            .is_enabled_via_task_scheduler(task_name)
-            .unwrap_or(false)
-            && let Err(e) = self.disable_via_task_scheduler(task_name)
-        {
-            warn!("禁用任务计划程序失败: {}", e);
-            errors.push(format!("任务计划程序: {}", e));
-        }
+            if manager
+                .is_enabled_via_task_scheduler(&task_name)
+                .unwrap_or(false)
+                && let Err(e) = manager.disable_via_task_scheduler(&task_name)
+            {
+                warn!("禁用任务计划程序失败: {}", e);
+                errors.push(format!("任务计划程序: {}", e));
+            }
 
-        if let Err(e) = self.disable_via_registry(task_name) {
-            warn!("禁用注册表启动项失败: {}", e);
-            errors.push(format!("注册表: {}", e));
-        }
+            if let Err(e) = manager.disable_via_registry(&task_name) {
+                warn!("禁用注册表启动项失败: {}", e);
+                errors.push(format!("注册表: {}", e));
+            }
 
-        if errors.is_empty() {
-            Ok(())
-        } else if self.is_enabled(task_name).await.unwrap_or(true) {
-            Err(HostApiError::AutoStartFailed {
-                reason: format!("无法完全禁用自动启动: {}", errors.join("; ")),
-            })
-        } else {
-            Ok(())
-        }
+            if errors.is_empty() {
+                Ok(())
+            } else if manager.is_enabled_sync(&task_name) {
+                Err(HostApiError::AutoStartFailed {
+                    reason: format!("无法完全禁用自动启动: {}", errors.join("; ")),
+                })
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .map_err(|e| HostApiError::AutoStartFailed {
+            reason: format!("禁用自启动任务异常终止: {e}"),
+        })?
     }
 
     async fn is_enabled(&self, task_name: &str) -> Result<bool, HostApiError> {
-        let task_enabled = self
-            .is_enabled_via_task_scheduler(task_name)
-            .unwrap_or(false);
-        let reg_enabled = self.is_enabled_via_registry(task_name).unwrap_or(false);
-        Ok(task_enabled || reg_enabled)
+        let task_name = task_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let manager = WindowsAutoStartManager;
+            Ok(manager.is_enabled_sync(&task_name))
+        })
+        .await
+        .map_err(|e| HostApiError::AutoStartFailed {
+            reason: format!("查询自启动状态任务异常终止: {e}"),
+        })?
     }
 
     fn default_task_name(&self) -> String {
@@ -437,6 +476,23 @@ mod tests {
         assert_eq!(
             WindowsAutoStartManager::decode_with_codepage(&bytes, 1252),
             "Task échou"
+        );
+    }
+
+    /// 域名与用户名拼接必须仅使用单个反斜杠（`DOMAIN\user`），不能因原始字符串误拼出双反斜杠。
+    #[test]
+    fn test_format_domain_user_uses_single_backslash() {
+        assert_eq!(
+            WindowsAutoStartManager::format_domain_user(Some("CORP"), "alice"),
+            r"CORP\alice"
+        );
+        assert_eq!(
+            WindowsAutoStartManager::format_domain_user(Some(""), "alice"),
+            "alice"
+        );
+        assert_eq!(
+            WindowsAutoStartManager::format_domain_user(None, "alice"),
+            "alice"
         );
     }
 }

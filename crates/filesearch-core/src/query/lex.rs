@@ -43,7 +43,7 @@
 //! for the operators after them. `no-!:` makes the `!` of the term it
 //! prefixes literal, and `?no-!:` of every term after it.
 
-use super::parse::{Kind, QueryError};
+use super::parse::{Kind, MAX_QUERY_BYTES, QueryError};
 use crate::types::{SortDir, SortKey, SortSpec};
 use crate::wtf8::encode_code_point;
 
@@ -873,8 +873,21 @@ pub(super) struct Lexed {
     pub(super) explicit_sort: Option<SortSpec>,
 }
 
-/// Reads `input` into tokens.
+/// 将原始查询字符串切分为词法令牌，并先校验字节长度不超过 [`MAX_QUERY_BYTES`]。
+///
+/// 入参：`input` 为原始查询文本。
+/// 返回：词法分析结果 [`Lexed`]。
+/// 错误：当查询长度超过 [`MAX_QUERY_BYTES`] 或存在非法语法结构时返回 [`QueryError`]。
 pub(super) fn lex(input: &str) -> Result<Lexed, QueryError> {
+    if input.len() > MAX_QUERY_BYTES {
+        return Err(QueryError::Malformed {
+            what: "query",
+            detail: format!(
+                "query is {} bytes; a query may be at most {MAX_QUERY_BYTES} bytes",
+                input.len()
+            ),
+        });
+    }
     let mut lexer = Lexer {
         chars: input.chars().collect(),
         at: 0,

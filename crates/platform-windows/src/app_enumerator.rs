@@ -1,5 +1,5 @@
 use crate::com_guard::ComGuard;
-use crate::utils::get_u16_vec;
+use crate::utils::{get_u16_vec, pwstr_to_owned_and_free};
 use async_trait::async_trait;
 use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::services::app::{AppEnumerator, AppInfo};
@@ -69,11 +69,10 @@ impl WindowsAppEnumerator {
             None => return String::new(),
         };
 
-        // 按照预设的分辨率顺序检查缩放后的图标文件
+        // 按照预设的分辨率顺序检查缩放后的图标文件（scales 已自带前后点号，例如 `.scale-400.`）
         for scale in &scales {
-            let new_stem = format!("{}{}.", stem, scale);
             let mut new_path = PathBuf::from(parent);
-            new_path.push(format!("{}.{}", new_stem, extension));
+            new_path.push(format!("{stem}{scale}{extension}"));
 
             if new_path.exists() {
                 return new_path.to_string_lossy().into_owned();
@@ -357,7 +356,7 @@ impl WindowsAppEnumerator {
 
                 // Get Display Name
                 let short_name = match shell_item.GetDisplayName(SIGDN_NORMALDISPLAY) {
-                    Ok(name) => match name.to_string() {
+                    Ok(name) => match pwstr_to_owned_and_free(name) {
                         Ok(s) => s,
                         Err(e) => {
                             warn!("转换显示名称失败: {}", e);
@@ -484,6 +483,34 @@ mod tests {
                 "Windows Terminal"
             ),
             vec!["windowsterminal"]
+        );
+    }
+
+    /// UWP 图标快速路径应拼出单个点号的缩放文件名（如 `Logo.scale-400.png`）并按优先级命中。
+    #[test]
+    fn validate_icon_path_matches_preset_scales_without_triple_dot() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let scale_200 = dir.path().join("Square44x44Logo.scale-200.png");
+        let scale_400 = dir.path().join("Square44x44Logo.scale-400.png");
+        std::fs::write(&scale_200, b"placeholder").expect("写入 scale-200 占位文件失败");
+        std::fs::write(&scale_400, b"placeholder").expect("写入 scale-400 占位文件失败");
+
+        let base_logo = dir.path().join("Square44x44Logo.png");
+        let selected =
+            WindowsAppEnumerator::validate_icon_path(base_logo.to_string_lossy().into_owned());
+        assert_eq!(
+            selected,
+            scale_400.to_string_lossy().as_ref(),
+            "应优先命中 .scale-400.png 而非错误的三点文件名"
+        );
+
+        std::fs::remove_file(&scale_400).expect("删除 scale-400 失败");
+        let selected_fallback_scale =
+            WindowsAppEnumerator::validate_icon_path(base_logo.to_string_lossy().into_owned());
+        assert_eq!(
+            selected_fallback_scale,
+            scale_200.to_string_lossy().as_ref(),
+            "移除 scale-400 后应回退命中 .scale-200.png"
         );
     }
 }

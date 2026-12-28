@@ -1,8 +1,13 @@
 use crate::services::storage::storage_error::StorageError;
 use crate::services::storage::storage_service::StorageService;
 use async_trait::async_trait;
+use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::debug;
+
+/// 原子上传临时文件单调序列号，确保同目录并发写入时临时文件名互不冲突。
+static TEMP_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 本地文件系统存储服务。
 /// 将文件存储到本地目录，使用 tokio::fs 实现（跨平台）。
@@ -23,47 +28,60 @@ impl LocalStorageService {
 
 #[async_trait]
 impl StorageService for LocalStorageService {
-    /// 将数据上传到本地文件系统。
-    /// 在目标目录下创建文件并写入数据，自动创建父目录。
+    /// 将数据原子上传到本地文件系统：先写入目标同目录唯一临时文件再重命名替换，失败时清理临时文件。
     async fn upload(&self, file_name: &str, data: &[u8]) -> Result<(), StorageError> {
         let target_path = self.target_dir.join(file_name);
+        let parent = target_path.parent().unwrap_or(self.target_dir.as_path());
 
         // 确保父目录存在
-        if let Some(parent) = target_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+        tokio::fs::create_dir_all(parent).await?;
+
+        let seq = TEMP_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stem = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload");
+        let temp_path = parent.join(format!(".{stem}.tmp.{}.{seq}", std::process::id()));
+
+        if let Err(e) = tokio::fs::write(&temp_path, data).await {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(StorageError::UploadFailed {
+                file: file_name.to_string(),
+                reason: format!("写入临时文件失败: {}", e),
+            });
         }
 
-        tokio::fs::write(&target_path, data)
-            .await
-            .map_err(|e| StorageError::UploadFailed {
+        if let Err(e) = tokio::fs::rename(&temp_path, &target_path).await {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(StorageError::UploadFailed {
                 file: file_name.to_string(),
-                reason: format!("写入文件失败: {}", e),
-            })?;
+                reason: format!("原子替换目标文件失败: {}", e),
+            });
+        }
 
         debug!("本地上传完成: {}", file_name);
         Ok(())
     }
 
     /// 从本地文件系统下载数据。
-    /// 文件不存在时返回 Ok(None)。
+    /// 文件不存在时直接匹配 `ErrorKind::NotFound` 返回 `Ok(None)`，避免同步 `exists()` 阻塞与 TOCTOU。
     async fn download(&self, file_name: &str) -> Result<Option<Vec<u8>>, StorageError> {
         let target_path = self.target_dir.join(file_name);
 
-        if !target_path.exists() {
-            debug!("本地文件不存在: {}", file_name);
-            return Ok(None);
+        match tokio::fs::read(&target_path).await {
+            Ok(data) => {
+                debug!("本地下载完成: {}, {} bytes", file_name, data.len());
+                Ok(Some(data))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                debug!("本地文件不存在: {}", file_name);
+                Ok(None)
+            }
+            Err(e) => Err(StorageError::DownloadFailed {
+                file: file_name.to_string(),
+                reason: format!("读取文件失败: {}", e),
+            }),
         }
-
-        let data =
-            tokio::fs::read(&target_path)
-                .await
-                .map_err(|e| StorageError::DownloadFailed {
-                    file: file_name.to_string(),
-                    reason: format!("读取文件失败: {}", e),
-                })?;
-
-        debug!("本地下载完成: {}, {} bytes", file_name, data.len());
-        Ok(Some(data))
     }
 
     /// 获取本地存储的目标目录路径。
@@ -71,36 +89,38 @@ impl StorageService for LocalStorageService {
         self.target_dir.to_str().unwrap_or(".").to_string()
     }
 
-    /// 从本地文件系统删除文件。
+    /// 从本地文件系统删除文件（文件不存在时匹配 `ErrorKind::NotFound` 幂等返回 `Ok(())`）。
     async fn delete(&self, file_name: &str) -> Result<(), StorageError> {
         let target_path = self.target_dir.join(file_name);
-        if !target_path.exists() {
-            debug!("本地文件不存在，跳过删除: {}", file_name);
-            return Ok(());
-        }
-        tokio::fs::remove_file(&target_path)
-            .await
-            .map_err(|e| StorageError::DeleteFailed {
+        match tokio::fs::remove_file(&target_path).await {
+            Ok(()) => {
+                debug!("本地删除完成: {}", file_name);
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                debug!("本地文件不存在，跳过删除: {}", file_name);
+                Ok(())
+            }
+            Err(e) => Err(StorageError::DeleteFailed {
                 file: file_name.to_string(),
                 reason: format!("删除文件失败: {}", e),
-            })?;
-        debug!("本地删除完成: {}", file_name);
-        Ok(())
+            }),
+        }
     }
 
-    /// 列出本地目录中指定前缀下的所有文件。
+    /// 列出本地目录中指定前缀下的所有文件（目录不存在时匹配 `ErrorKind::NotFound` 返回空列表）。
     async fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         let target_dir = self.target_dir.join(prefix);
-        if !target_dir.exists() {
-            return Ok(Vec::new());
-        }
-        let mut entries =
-            tokio::fs::read_dir(&target_dir)
-                .await
-                .map_err(|e| StorageError::ListFailed {
+        let mut entries = match tokio::fs::read_dir(&target_dir).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(StorageError::ListFailed {
                     prefix: prefix.to_string(),
                     reason: format!("读取目录失败: {}", e),
-                })?;
+                });
+            }
+        };
         let mut files = Vec::new();
         while let Some(entry) =
             entries
@@ -241,5 +261,22 @@ mod tests {
             dir.path().to_str().unwrap(),
             "target_dir_path 应返回存储目标目录"
         );
+    }
+
+    /// 验证原子覆盖写入后内容完全更新且目录中无残留临时文件。
+    #[tokio::test]
+    async fn upload_atomically_replaces_existing_file_without_leaving_temp_files() {
+        let (service, dir) = temp_service();
+        service.upload("state.json", b"v1").await.unwrap();
+        service.upload("state.json", b"v2-longer").await.unwrap();
+
+        let content = service.download("state.json").await.unwrap();
+        assert_eq!(content.as_deref(), Some(b"v2-longer".as_slice()));
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["state.json".to_string()]);
     }
 }

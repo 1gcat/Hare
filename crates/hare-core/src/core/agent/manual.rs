@@ -90,12 +90,51 @@ pub struct ManualHit {
     pub score: u32,
 }
 
+/// 附带预转小写检索字段的说明书条目，避免每次即时关键词检索重复分配小写字符串。
+///
+/// 仅限本文件内 `SettingsManual` 使用。
+struct IndexedManualField {
+    /// 原始字段说明条目。
+    field: ManualField,
+    /// 预转小写的字段 key。
+    key_lower: String,
+    /// 预转小写的字段标签。
+    label_lower: String,
+    /// 预转小写的字段说明。
+    description_lower: String,
+    /// 预转小写的字段补充说明。
+    note_lower: String,
+    /// 预转小写的所属组件显示名。
+    component_name_lower: String,
+}
+
+impl IndexedManualField {
+    /// 基于原始 `ManualField` 预计算全部检索用小写副本。
+    /// 参数：`field` - 字段说明条目。
+    /// 返回：带预计算小写索引的 `IndexedManualField`。
+    fn new(field: ManualField) -> Self {
+        let key_lower = field.key.to_lowercase();
+        let label_lower = field.label.to_lowercase();
+        let description_lower = field.description.to_lowercase();
+        let note_lower = field.note.to_lowercase();
+        let component_name_lower = field.component_name.to_lowercase();
+        Self {
+            field,
+            key_lower,
+            label_lower,
+            description_lower,
+            note_lower,
+            component_name_lower,
+        }
+    }
+}
+
 /// 设置说明书：组件与字段的扁平清单。
 pub struct SettingsManual {
     /// 组件条目（保持注册顺序）。
     components: Vec<ManualComponent>,
-    /// 字段条目（保持组件内 schema 顺序）。
-    fields: Vec<ManualField>,
+    /// 字段条目及预转小写检索索引（保持组件内 schema 顺序）。
+    fields: Vec<IndexedManualField>,
 }
 
 impl SettingsManual {
@@ -133,7 +172,7 @@ impl SettingsManual {
                     "组件 {} 的说明书字段 key 重复",
                     info.component_id
                 );
-                fields.extend(component_fields);
+                fields.extend(component_fields.into_iter().map(IndexedManualField::new));
             }
             components.push(ManualComponent {
                 id: info.component_id,
@@ -163,6 +202,7 @@ impl SettingsManual {
             let fields: Vec<&ManualField> = self
                 .fields
                 .iter()
+                .map(|entry| &entry.field)
                 .filter(|field| field.component_id == component.id)
                 .collect();
             // 前端 showGroupTabs 只在顶层非隐藏字段分成多组时才渲染 tab；单组会平铺，
@@ -212,14 +252,14 @@ impl SettingsManual {
         let mut hits: Vec<ManualHit> = self
             .fields
             .iter()
-            .filter(|field| !field.hidden_in_settings)
-            .filter_map(|field| {
-                let score = field_score(field, &needle)?;
+            .filter(|entry| !entry.field.hidden_in_settings)
+            .filter_map(|entry| {
+                let score = field_score(entry, &needle)?;
                 Some(ManualHit {
-                    component_id: field.component_id.clone(),
-                    component_name: field.component_name.clone(),
-                    field_key: field.key.clone(),
-                    label: field.label.clone(),
+                    component_id: entry.field.component_id.clone(),
+                    component_name: entry.field.component_name.clone(),
+                    field_key: entry.field.key.clone(),
+                    label: entry.field.label.clone(),
                     score,
                 })
             })
@@ -243,7 +283,7 @@ impl SettingsManual {
     pub fn has_field(&self, component_id: &str, field_key: &str) -> bool {
         self.fields
             .iter()
-            .any(|field| field.component_id == component_id && field.key == field_key)
+            .any(|entry| entry.field.component_id == component_id && entry.field.key == field_key)
     }
 
     /// 组件显示名；未知组件返回 None。
@@ -258,21 +298,25 @@ impl SettingsManual {
     pub fn field_label(&self, component_id: &str, field_key: &str) -> Option<&str> {
         self.fields
             .iter()
-            .find(|field| field.component_id == component_id && field.key == field_key)
-            .map(|field| field.label.as_str())
+            .find(|entry| entry.field.component_id == component_id && entry.field.key == field_key)
+            .map(|entry| entry.field.label.as_str())
     }
 
     /// 判断指定字段在说明书中是否标记为只读。
     pub fn field_is_read_only(&self, component_id: &str, field_key: &str) -> bool {
-        self.fields.iter().any(|field| {
-            field.component_id == component_id && field.key == field_key && field.read_only
+        self.fields.iter().any(|entry| {
+            entry.field.component_id == component_id
+                && entry.field.key == field_key
+                && entry.field.read_only
         })
     }
 
     /// 判断指定字段在说明书中是否标记为敏感字段。
     pub fn field_is_sensitive(&self, component_id: &str, field_key: &str) -> bool {
-        self.fields.iter().any(|field| {
-            field.component_id == component_id && field.key == field_key && field.sensitive
+        self.fields.iter().any(|entry| {
+            entry.field.component_id == component_id
+                && entry.field.key == field_key
+                && entry.field.sensitive
         })
     }
 
@@ -283,8 +327,8 @@ impl SettingsManual {
     pub fn sensitive_keys(&self) -> Vec<&str> {
         self.fields
             .iter()
-            .filter(|field| field.sensitive)
-            .map(|field| field.key.as_str())
+            .filter(|entry| entry.field.sensitive)
+            .map(|entry| entry.field.key.as_str())
             .collect()
     }
 
@@ -295,8 +339,8 @@ impl SettingsManual {
     pub fn sensitive_keys_for(&self, component_id: &str) -> Vec<&str> {
         self.fields
             .iter()
-            .filter(|field| field.component_id == component_id && field.sensitive)
-            .map(|field| field.key.as_str())
+            .filter(|entry| entry.field.component_id == component_id && entry.field.sensitive)
+            .map(|entry| entry.field.key.as_str())
             .collect()
     }
 }
@@ -460,9 +504,12 @@ fn enum_label(
 
 #[cfg(test)]
 impl SettingsManual {
-    /// 测试专用构造：绕过 schema 读取直接给定条目。
+    /// 测试专用构造：绕过 schema 读取直接给定条目并建立预转小写检索索引。
     pub fn from_parts(components: Vec<ManualComponent>, fields: Vec<ManualField>) -> Self {
-        Self { components, fields }
+        Self {
+            components,
+            fields: fields.into_iter().map(IndexedManualField::new).collect(),
+        }
     }
 }
 
@@ -505,30 +552,30 @@ impl ManualField {
 
 /// 字段匹配得分：key 精确 > key 前缀 > key 包含 > 标签 > 说明 > 补充 > 组件名；无关返回 None。
 ///
+/// 使用构建期预转小写的字段索引完成匹配，检索热路径零字符串分配。
 /// 补充说明参与匹配：它常是用户唯一会搜的字眼（如「立即生效」「重启」「小号字」）。
-/// 参数：`field` - 字段条目；`needle` - 已去空白并转小写的查询词。
+/// 参数：`entry` - 附带预转小写索引的字段条目；`needle` - 已去空白并转小写的查询词。
 /// 返回：命中时返回正得分，否则返回 `None`。
-fn field_score(field: &ManualField, needle: &str) -> Option<u32> {
-    let key = field.key.to_lowercase();
-    if key == needle {
+fn field_score(entry: &IndexedManualField, needle: &str) -> Option<u32> {
+    if entry.key_lower == needle {
         return Some(100);
     }
-    if key.starts_with(needle) {
+    if entry.key_lower.starts_with(needle) {
         return Some(90);
     }
-    if key.contains(needle) {
+    if entry.key_lower.contains(needle) {
         return Some(70);
     }
-    if field.label.to_lowercase().contains(needle) {
+    if entry.label_lower.contains(needle) {
         return Some(50);
     }
-    if field.description.to_lowercase().contains(needle) {
+    if entry.description_lower.contains(needle) {
         return Some(30);
     }
-    if field.note.to_lowercase().contains(needle) {
+    if entry.note_lower.contains(needle) {
         return Some(25);
     }
-    if field.component_name.to_lowercase().contains(needle) {
+    if entry.component_name_lower.contains(needle) {
         return Some(20);
     }
     None

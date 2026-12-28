@@ -55,6 +55,116 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 /// Win32 错误码：服务已在运行（用于幂等启动）。
 const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
+/// Win32 错误码：文件不存在（`ERROR_FILE_NOT_FOUND`）。
+const ERROR_FILE_NOT_FOUND_WIN: u32 = 2;
+/// Win32 错误码：路径不存在（`ERROR_PATH_NOT_FOUND`）。
+const ERROR_PATH_NOT_FOUND_WIN: u32 = 3;
+
+/// 判断 [`filesearch_winfs::WinfsError`] 是否表示文件或目录尚不存在。
+fn is_winfs_not_found(err: &filesearch_winfs::WinfsError) -> bool {
+    matches!(
+        err.win32_code(),
+        Some(ERROR_FILE_NOT_FOUND_WIN | ERROR_PATH_NOT_FOUND_WIN)
+    )
+}
+
+/// 仅当服务已在 SCM 注册且 `data_dir` 与 `service.json` 均归属 `LocalSystem`/`Administrators` 时，
+/// 才读取并信任既有 `service.json` 元数据（供 `install` 降级保护判断，防止普通用户预建恶意 `service.json` 阻断安装）。
+///
+/// 参数：
+/// - `service_exists`：SCM 中是否已存在 `HareFileSearch` 服务；
+/// - `data_dir`：受保护数据目录路径；
+/// - `meta_path`：`service.json` 路径；
+/// - `force`：是否允许忽略损坏或无法校验的元数据；
+/// - `verify_owner`：校验路径是否归属特权账户的回调。
+///
+/// 返回：可信既有元数据（缺失、服务未注册或非特权属主时返回 `Ok(None)`）。
+fn load_trusted_service_meta_for_install<F>(
+    service_exists: bool,
+    data_dir: &Path,
+    meta_path: &Path,
+    force: bool,
+    mut verify_owner: F,
+) -> Result<Option<ServiceMeta>>
+where
+    F: FnMut(&Path) -> std::result::Result<bool, filesearch_winfs::WinfsError>,
+{
+    if !service_exists {
+        if meta_path.exists() {
+            tracing::warn!(
+                path = %meta_path.display(),
+                "ignoring pre-existing service.json because HareFileSearch is not registered in SCM"
+            );
+        }
+        return Ok(None);
+    }
+
+    for (label, path) in [("data_dir", data_dir), ("service.json", meta_path)] {
+        match verify_owner(path) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(
+                    target = label,
+                    path = %path.display(),
+                    "ignoring untrusted service.json not owned by LocalSystem or Administrators"
+                );
+                return Ok(None);
+            }
+            Err(e) if is_winfs_not_found(&e) => return Ok(None),
+            Err(e) if force => {
+                tracing::warn!(
+                    target = label,
+                    path = %path.display(),
+                    error = %e,
+                    "ignoring service.json owner check failure because --force was set"
+                );
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(anyhow::Error::new(e))
+                    .with_context(|| format!("verifying owner of {}", path.display()));
+            }
+        }
+    }
+
+    match read_service_meta_at(meta_path) {
+        Ok(meta) => Ok(meta),
+        Err(e) if force => {
+            tracing::warn!(error = %e, "ignoring unreadable service.json because --force was set");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// 对原子改名替换操作执行瞬时锁冲突重试（可注入底层改名回调以支持单元测试）。
+///
+/// 参数：`from` 为暂存文件路径；`to` 为目标路径；`max_retries` 为最大额外重试次数；
+/// `retry_delay` 为每次重试间隔；`rename_fn` 为底层改名操作。
+/// 返回：成功返回 `Ok(())`；非瞬时错误或重试耗尽返回最后一次 `std::io::Error`。
+fn rename_with_transient_retry_with<M>(
+    from: &Path,
+    to: &Path,
+    max_retries: usize,
+    retry_delay: Duration,
+    mut rename_fn: M,
+) -> std::io::Result<()>
+where
+    M: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    for attempt in 0..=max_retries {
+        match rename_fn(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_lock_error(&e) && attempt < max_retries => {
+                if !retry_delay.is_zero() {
+                    std::thread::sleep(retry_delay);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("retry loop always returns before exiting")
+}
 
 /// 构造向 SCM 注册服务时使用的 [`ServiceInfo`]（无子命令参数启动直接进入 [`run`]）。
 ///
@@ -352,32 +462,14 @@ pub(crate) fn install(owner: ServiceOwner, silent: bool, force: bool) -> Result<
     let data_base = trusted_known_base(&data_dir)?.to_path_buf();
     let meta_path = data_dir.join("service.json");
 
-    // 1. 先检查路径无重解析点与降级保护，再停止已有服务或改动磁盘文件。
-    ensure_ancestors_no_reparse_if_exists(&data_base, &meta_path)?;
-    let existing_meta = match read_service_meta_at(&meta_path) {
-        Ok(meta) => meta,
-        Err(e) if force => {
-            tracing::warn!(error = %e, "ignoring unreadable service.json because --force was set");
-            None
-        }
-        Err(e) => return Err(e),
-    };
-    let current_version = env!("CARGO_PKG_VERSION");
-    service_meta::check_upgrade_allowed(existing_meta.as_ref(), current_version, force)?;
-
-    // 2. 创建并安全检查 ProgramFiles 安装目录与 ProgramData 受保护数据目录。
-    ensure_directory_tree_no_reparse(&install_dir)?;
-    filesearch_winfs::ensure_privileged_data_dir(&data_dir)
-        .context("hardening privileged ProgramData directory")?;
-
-    // 3. 打开 SCM 并停止旧实例（若当前可执行文件与安装目标不同）。
+    // 1. 先打开 SCM 查询服务是否实际存在，再在验证路径无重解析点及特权属主后执行降级保护，
+    // 避免普通用户在首次安装前预建恶意 `service.json` 造成拒绝服务。
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
     )
     .context("opening Windows Service Control Manager (elevation required)")?;
 
-    let current = std::env::current_exe().context("resolving current hare-fs-daemon.exe path")?;
     let access = ServiceAccess::CHANGE_CONFIG
         | ServiceAccess::START
         | ServiceAccess::STOP
@@ -392,6 +484,27 @@ pub(crate) fn install(owner: ServiceOwner, silent: bool, force: bool) -> Result<
         }
         Err(e) => return Err(e).context("opening existing HareFileSearch service"),
     };
+
+    ensure_ancestors_no_reparse_if_exists(&data_base, &meta_path)?;
+    let existing_meta = load_trusted_service_meta_for_install(
+        existing_service.is_some(),
+        &data_dir,
+        &meta_path,
+        force,
+        filesearch_winfs::verify_path_owner_is_privileged,
+    )?;
+    let current_version = env!("CARGO_PKG_VERSION");
+    service_meta::check_upgrade_allowed(existing_meta.as_ref(), current_version, force)?;
+
+    // 2. 创建并加固 ProgramFiles 安装目录、ProgramData 受保护数据目录与 snapshots 子目录。
+    ensure_directory_tree_no_reparse(&install_dir)?;
+    filesearch_winfs::ensure_privileged_data_dir(&data_dir)
+        .context("hardening privileged ProgramData directory")?;
+    crate::bootstrap::ensure_daemon_snapshot_dir()
+        .context("hardening privileged snapshot directory")?;
+
+    // 3. 若当前可执行文件与安装目标不同，则停止旧实例并原子替换二进制。
+    let current = std::env::current_exe().context("resolving current hare-fs-daemon.exe path")?;
 
     if !same_file(&current, &installed) {
         if let Some(service) = &existing_service {
@@ -458,7 +571,7 @@ pub(crate) fn install(owner: ServiceOwner, silent: bool, force: bool) -> Result<
     Ok(())
 }
 
-/// 将 `from` 原子复制覆盖至 `to`：先写同目录 `.exe.new` 再替换，保证失败不损毁旧二进制。
+/// 将 `from` 原子复制覆盖至 `to`：先写同目录 `.exe.new` 再带瞬时锁退避重试替换，保证失败不损毁旧二进制。
 fn copy_binary(from: &Path, to: &Path) -> Result<()> {
     let dir = to
         .parent()
@@ -467,16 +580,22 @@ fn copy_binary(from: &Path, to: &Path) -> Result<()> {
     let staged = staged_path(to);
     std::fs::copy(from, &staged)
         .with_context(|| format!("staging hare-fs-daemon.exe at {}", staged.display()))?;
-    std::fs::rename(&staged, to)
-        .with_context(|| {
-            format!(
-                "replacing {} (is an existing hare-fs-daemon.exe still running?)",
-                to.display()
-            )
-        })
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&staged);
-        })
+    rename_with_transient_retry_with(
+        &staged,
+        to,
+        REMOVE_MAX_RETRIES,
+        REMOVE_RETRY_DELAY,
+        |src, dst| std::fs::rename(src, dst),
+    )
+    .with_context(|| {
+        format!(
+            "replacing {} (is an existing hare-fs-daemon.exe still running?)",
+            to.display()
+        )
+    })
+    .inspect_err(|_| {
+        let _ = std::fs::remove_file(&staged);
+    })
 }
 
 /// 停止并卸载 `HareFileSearch` 服务，按需检查 `--only-if-owner`，并清理登记表及双目录残留。
@@ -518,17 +637,13 @@ pub(crate) fn uninstall(
         .context("resolving protected ProgramFiles daemon path")?;
 
     ensure_ancestors_no_reparse_if_exists(&data_base, &meta_path)?;
-    let existing_meta = match read_service_meta_at(&meta_path) {
-        Ok(meta) => meta,
-        Err(e) if only_if_owner.is_none() => {
-            tracing::warn!(
-                error = %e,
-                "ignoring unreadable service.json during unconditional uninstall"
-            );
-            None
-        }
-        Err(e) => return Err(e),
-    };
+    let existing_meta = load_trusted_service_meta_for_install(
+        true,
+        &data_dir,
+        &meta_path,
+        only_if_owner.is_none(),
+        filesearch_winfs::verify_path_owner_is_privileged,
+    )?;
 
     if !service_meta::should_uninstall(existing_meta.as_ref(), only_if_owner) {
         let actual_owner = existing_meta
@@ -1168,10 +1283,10 @@ impl Write for RotatingFileWriter {
 mod tests {
     use super::{
         PENDING_HEARTBEAT, PENDING_WAIT_HINT, RemoveOutcome, copy_binary,
-        ensure_ancestors_no_reparse_if_exists, remove_file_with_retry_or_defer,
-        remove_file_with_retry_or_defer_with, remove_installed_files,
-        remove_privileged_data_dir_under, retired_path, same_file, service_exit_code, staged_path,
-        stop_pending, wait_for_engine,
+        ensure_ancestors_no_reparse_if_exists, load_trusted_service_meta_for_install,
+        remove_file_with_retry_or_defer, remove_file_with_retry_or_defer_with,
+        remove_installed_files, remove_privileged_data_dir_under, rename_with_transient_retry_with,
+        retired_path, same_file, service_exit_code, staged_path, stop_pending, wait_for_engine,
     };
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
@@ -1514,5 +1629,115 @@ mod tests {
 
         assert!(!archive_log_path(&locked_path, 1).exists());
         assert_eq!(std::fs::read_to_string(&locked_path).unwrap(), "fresh");
+    }
+
+    #[test]
+    fn install_ignores_attacker_service_json_when_scm_missing_or_owner_unprivileged() {
+        let scratch = Scratch::new("meta-trust");
+        let data_dir = scratch.0.join("FileSearch");
+        std::fs::create_dir(&data_dir).expect("create data_dir");
+        let meta_path = data_dir.join("service.json");
+        std::fs::write(
+            &meta_path,
+            r#"{"installed_by":"installer","version":"99.99.99","protocol_version":1}"#,
+        )
+        .expect("write spoofed service.json");
+
+        // 1. 服务尚未在 SCM 注册：即使存在伪造高版本 service.json 也必须忽略，不得阻断安装。
+        let meta_no_svc =
+            load_trusted_service_meta_for_install(false, &data_dir, &meta_path, false, |_| {
+                panic!("owner check not needed when service does not exist in SCM")
+            })
+            .expect("must succeed without SCM service");
+        assert!(meta_no_svc.is_none());
+        assert!(
+            crate::service_meta::check_upgrade_allowed(meta_no_svc.as_ref(), "1.0.0", false)
+                .is_ok()
+        );
+
+        // 2. 服务存在但 data_dir 或 service.json 属主非特权账户：忽略伪造元数据。
+        let meta_untrusted_file =
+            load_trusted_service_meta_for_install(true, &data_dir, &meta_path, false, |p| {
+                Ok(p == data_dir)
+            })
+            .expect("untrusted service.json must be ignored");
+        assert!(meta_untrusted_file.is_none());
+
+        let meta_untrusted_dir =
+            load_trusted_service_meta_for_install(true, &data_dir, &meta_path, false, |_| {
+                Ok(false)
+            })
+            .expect("untrusted data_dir must be ignored");
+        assert!(meta_untrusted_dir.is_none());
+
+        // 3. 服务存在且 data_dir 与 service.json 均为特权属主：正常加载并执行降级保护。
+        let meta_trusted =
+            load_trusted_service_meta_for_install(true, &data_dir, &meta_path, false, |_| Ok(true))
+                .expect("trusted service.json must load")
+                .expect("expected Some(ServiceMeta)");
+        assert_eq!(meta_trusted.version, "99.99.99");
+        assert!(
+            crate::service_meta::check_upgrade_allowed(Some(&meta_trusted), "1.0.0", false)
+                .is_err()
+        );
+        assert!(
+            crate::service_meta::check_upgrade_allowed(Some(&meta_trusted), "1.0.0", true).is_ok()
+        );
+    }
+
+    #[test]
+    fn copy_binary_retries_transient_rename_locks_and_cleans_staged_on_failure() {
+        let scratch = Scratch::new("copy-binary-retry");
+        let src = scratch.0.join("src.exe");
+        let dst = scratch.0.join("dst.exe");
+        std::fs::write(&src, b"v2").expect("write src");
+        std::fs::write(&dst, b"v1").expect("write dst");
+
+        // 1. 确定性重试验证：前 3 次返回 ERROR_SHARING_VIOLATION (32)，第 4 次成功。
+        let mut attempts = 0usize;
+        rename_with_transient_retry_with(&src, &dst, 5, Duration::from_millis(1), |from, to| {
+            attempts += 1;
+            if attempts <= 3 {
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                std::fs::rename(from, to)
+            }
+        })
+        .expect("transient sharing violation should succeed on retry");
+        assert_eq!(attempts, 4);
+        assert_eq!(std::fs::read(&dst).expect("read dst"), b"v2");
+
+        // 2. 非瞬时错误（如 NotFound）不等待、不重试，立即失败。
+        let mut non_transient_attempts = 0usize;
+        let err =
+            rename_with_transient_retry_with(&src, &dst, 5, Duration::from_millis(1), |_, _| {
+                non_transient_attempts += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+            })
+            .expect_err("non-transient error must fail immediately");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(non_transient_attempts, 1);
+
+        // 3. 真实 Win32 共享锁（仅 FILE_SHARE_READ，无 FILE_SHARE_DELETE）在 120ms 后释放，copy_binary 重试成功。
+        let from_live = scratch.0.join("built-live.exe");
+        let to_live = scratch.0.join("installed-live.exe");
+        std::fs::write(&from_live, b"new-binary").expect("write from_live");
+        std::fs::write(&to_live, b"old-binary").expect("write to_live");
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&to_live)
+            .expect("open lock handle");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(locked);
+        });
+        copy_binary(&from_live, &to_live).expect("copy_binary must succeed after transient lock");
+        releaser.join().expect("join releaser");
+        assert_eq!(
+            std::fs::read(&to_live).expect("read to_live"),
+            b"new-binary"
+        );
+        assert!(!staged_path(&to_live).exists());
     }
 }

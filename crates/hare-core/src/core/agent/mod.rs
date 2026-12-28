@@ -30,6 +30,7 @@ pub use history::{
     AssistantHistoryMessage, AssistantMessageRole,
 };
 pub use manual::{ComponentNavigation, ManualHit, SettingsManual};
+pub(crate) use service::AgentManualCache;
 pub use service::{
     AgentService, AgentTurnEvent, AgentTurnHandle, AgentTurnRequest, AssistantHistorySnapshot,
     TerminalPersistOutcome, should_persist_cancelled_answer, unsaved_message_from_terminal_event,

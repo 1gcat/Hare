@@ -43,6 +43,21 @@ pub type FocusEventHandler = Arc<dyn Fn(FocusEvent) + Send + Sync>;
 const MAX_EARLY_TIMERS: usize = 256;
 /// 早到定时器事件保留窗口，超时后自动淘汰。
 const EARLY_TIMER_TTL: Duration = Duration::from_secs(30);
+/// 单条模型流式对话在插件侧的有界缓冲容量，防止慢消费者引发无界内存增长。
+pub(crate) const MODEL_STREAM_BUFFER_CAPACITY: usize = 256;
+
+/// 模型流因消费滞后导致有界缓冲满时的取消回调类型（用于触发 `host/model.stream_cancel`）。
+pub(crate) type ModelStreamCancelCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// 模型流式对话路由登记项：持有有界通道发送端与溢出取消回调。
+///
+/// 使用范围：仅限 `events.rs` 与 `host_proxy.rs` 内部使用。
+struct ModelStreamEntry {
+    /// 投递至 `ModelChatStream` 的有界通道发送端。
+    tx: mpsc::Sender<ModelStreamChunk>,
+    /// 当有界通道已满时触发的远端取消回调，通知宿主中止上游 LLM 流释放资源。
+    on_overflow_cancel: ModelStreamCancelCallback,
+}
 
 /// 定时器登记项。
 /// 仅本模块内使用，由 register_timer 写入、dispatch / unregister_timer 消费。
@@ -121,9 +136,8 @@ static INSTALLATION_SUBS: LazyLock<DashMap<String, InstallationEventHandler>> =
     LazyLock::new(DashMap::new);
 /// 窗口焦点订阅表（插件内订阅 ID → 处理函数）。
 static FOCUS_SUBS: LazyLock<DashMap<String, FocusEventHandler>> = LazyLock::new(DashMap::new);
-/// 模型流式对话分片路由表（`stream_id` → 对应 `ModelChatStream` 通道发送端）。
-static MODEL_STREAMS: LazyLock<DashMap<String, mpsc::UnboundedSender<ModelStreamChunk>>> =
-    LazyLock::new(DashMap::new);
+/// 模型流式对话分片路由表（`stream_id` → 有界通道发送端与溢出取消回调）。
+static MODEL_STREAMS: LazyLock<DashMap<String, ModelStreamEntry>> = LazyLock::new(DashMap::new);
 
 /// 在途定时器注册守卫：标记当前存在未完成登记的 `set_timeout`/`set_interval` RPC。
 pub(crate) struct TimerRegGuard;
@@ -224,13 +238,22 @@ pub(crate) fn unregister_focus(id: &str) {
     FOCUS_SUBS.remove(id);
 }
 
-/// 登记模型流式对话的分片接收通道（必须在发起 `host/model.stream_chat` RPC 之前调用，防止首片早到丢失）。
-/// 参数：`stream_id` - 本次流式对话唯一标识；`tx` - 分片推送通道发送端。
+/// 登记模型流式对话的有界分片接收通道与溢出取消回调（必须在发起 `host/model.stream_chat` RPC 之前调用，防止首片早到丢失）。
+///
+/// 参数：`stream_id` - 本次流式对话唯一标识；`tx` - 有界分片推送通道发送端；
+///       `on_overflow_cancel` - 消费滞后触发通道满时向宿主发送 `host/model.stream_cancel` 的回调。
 pub(crate) fn register_model_stream(
     stream_id: String,
-    tx: mpsc::UnboundedSender<ModelStreamChunk>,
+    tx: mpsc::Sender<ModelStreamChunk>,
+    on_overflow_cancel: ModelStreamCancelCallback,
 ) {
-    MODEL_STREAMS.insert(stream_id, tx);
+    MODEL_STREAMS.insert(
+        stream_id,
+        ModelStreamEntry {
+            tx,
+            on_overflow_cancel,
+        },
+    );
 }
 
 /// 注销模型流式对话分片通道（流结束、主动取消、启动失败回滚或 Drop 清理时调用）。
@@ -324,23 +347,45 @@ pub(crate) fn dispatch(method: &str, params: Option<&RawValue>) -> bool {
             }
             true
         }
-        // 模型流式分片：按 stream_id 投递；终结分片（Done/Error）或接收端已关闭时立即清理注册表。
+        // 模型流式分片：按 stream_id 非阻塞投递至有界通道；
+        // 终结分片（Done/Error）、接收端已关闭或消费滞后导致通道满时立即注销流，
+        // 并在满队溢出时触发远端 `host/model.stream_cancel` 释放宿主上游 LLM 资源。
         event::MODEL_STREAM_CHUNK => {
             if let Ok(p) = parse_raw::<ModelStreamChunkEvent>(params) {
                 let is_terminal = matches!(
                     p.chunk,
                     ModelStreamChunk::Done { .. } | ModelStreamChunk::Error(_)
                 );
-                let tx = if is_terminal {
-                    MODEL_STREAMS.remove(&p.stream_id).map(|(_, tx)| tx)
+                let entry = if is_terminal {
+                    MODEL_STREAMS.remove(&p.stream_id).map(|(_, e)| e)
                 } else {
-                    MODEL_STREAMS.get(&p.stream_id).map(|e| e.value().clone())
+                    MODEL_STREAMS.get(&p.stream_id).map(|e| ModelStreamEntry {
+                        tx: e.tx.clone(),
+                        on_overflow_cancel: Arc::clone(&e.on_overflow_cancel),
+                    })
                 };
-                if let Some(tx) = tx
-                    && tx.send(p.chunk).is_err()
-                    && !is_terminal
-                {
-                    MODEL_STREAMS.remove(&p.stream_id);
+                if let Some(entry) = entry {
+                    match entry.tx.try_send(p.chunk) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            tracing::warn!(
+                                stream_id = %p.stream_id,
+                                capacity = MODEL_STREAM_BUFFER_CAPACITY,
+                                "模型流式分片消费滞后触发有界通道溢出，注销流并通知宿主取消上游生成"
+                            );
+                            if !is_terminal {
+                                MODEL_STREAMS.remove(&p.stream_id);
+                            }
+                            let cancel_cb = entry.on_overflow_cancel;
+                            let sid = p.stream_id.clone();
+                            guard_call("model_stream_overflow", &sid, move || cancel_cb());
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            if !is_terminal {
+                                MODEL_STREAMS.remove(&p.stream_id);
+                            }
+                        }
+                    }
                 }
             }
             true
@@ -443,5 +488,58 @@ mod tests {
 
         unregister_installation("sub-a");
         assert!(!INSTALLATION_SUBS.contains_key("sub-a"));
+    }
+
+    /// 验证模型流有界通道溢出时自动注销流、关闭接收端并触发远端取消回调。
+    #[test]
+    fn model_stream_overflow_removes_stream_and_invokes_cancel_callback() {
+        let (tx, mut rx) = mpsc::channel(MODEL_STREAM_BUFFER_CAPACITY);
+        let cancel_hits = Arc::new(AtomicU64::new(0));
+        let cancel_hits_cb = Arc::clone(&cancel_hits);
+        let sid = "test-overflow-stream".to_string();
+
+        register_model_stream(
+            sid.clone(),
+            tx,
+            Arc::new(move || {
+                cancel_hits_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        // 塞满 256 个槽位不消费，此时仍在线且未触发取消
+        for i in 0..MODEL_STREAM_BUFFER_CAPACITY {
+            let payload = to_raw(&ModelStreamChunkEvent {
+                stream_id: sid.clone(),
+                chunk: ModelStreamChunk::Delta(format!("c{i}")),
+            })
+            .unwrap();
+            assert!(dispatch(event::MODEL_STREAM_CHUNK, Some(payload.as_ref())));
+        }
+        assert!(has_model_stream(&sid));
+        assert_eq!(cancel_hits.load(Ordering::SeqCst), 0);
+
+        // 第 257 条分片触发 TrySendError::Full -> 注销流并回调取消
+        let overflow_payload = to_raw(&ModelStreamChunkEvent {
+            stream_id: sid.clone(),
+            chunk: ModelStreamChunk::Delta("overflow".into()),
+        })
+        .unwrap();
+        assert!(dispatch(
+            event::MODEL_STREAM_CHUNK,
+            Some(overflow_payload.as_ref())
+        ));
+        assert!(!has_model_stream(&sid));
+        assert_eq!(cancel_hits.load(Ordering::SeqCst), 1);
+
+        // 消费完已缓冲的 256 条后通道自然关闭返回 Disconnected
+        let mut received = 0usize;
+        while rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, MODEL_STREAM_BUFFER_CAPACITY);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
     }
 }

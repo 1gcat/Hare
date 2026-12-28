@@ -1,6 +1,6 @@
 use crate::core::agent::{
-    AgentActionProposal, AgentAppAction, AgentHistoryStore, AgentPluginSummary, AgentService,
-    apply_settings_patch,
+    AgentActionProposal, AgentAppAction, AgentHistoryStore, AgentManualCache, AgentPluginSummary,
+    AgentService, apply_settings_patch,
 };
 use crate::core::cli_token::CliToken;
 use crate::core::config::exclusion_settings::{
@@ -46,6 +46,8 @@ pub struct AppState {
     model_manager: Arc<ModelManager>,
     /// 问 AI 多会话历史持久化存储
     agent_history: RwLock<Option<Arc<AgentHistoryStore>>>,
+    /// 问 AI 设置说明书进程内共享缓存（跨 `agent_service()` 调用复用，替换配置/语言管理器时清空）。
+    agent_manual_cache: Arc<AgentManualCache>,
     /// 版本检查与自动更新状态机（单一权威）
     updater: RwLock<Arc<UpdateManager>>,
 }
@@ -74,6 +76,7 @@ impl AppState {
             i18n_manager: RwLock::new(None),
             model_manager: Arc::new(ModelManager::new()),
             agent_history: RwLock::new(None),
+            agent_manual_cache: Arc::new(AgentManualCache::default()),
             updater: RwLock::new(Arc::new(UpdateManager::new())),
         }
     }
@@ -97,6 +100,7 @@ impl AppState {
 
     pub fn set_config_manager(&self, config_manager: Arc<ConfigManager>) {
         *self.config_manager.write() = Some(config_manager);
+        self.agent_manual_cache.clear();
     }
 
     /// 隐藏候选项：经 `SessionDispatcher` 校验候选世代并推导规则后，原子写入 `exclusion-config`。
@@ -158,7 +162,7 @@ impl AppState {
         let cm = self
             .try_get_config_manager()
             .ok_or_else(|| ConfigError::ApplyFailed("ConfigManager 未初始化".to_string()))?;
-        cm.set_enabled(plugin_id, enabled)?;
+        cm.set_enabled_async(plugin_id, enabled).await?;
         self.session_dispatcher
             .set_plugin_enabled(plugin_id, enabled);
         self.session_dispatcher.refresh_candidates().await;
@@ -339,6 +343,7 @@ impl AppState {
 
     pub fn set_i18n_manager(&self, i18n_manager: Arc<I18nManager>) {
         *self.i18n_manager.write() = Some(i18n_manager);
+        self.agent_manual_cache.clear();
     }
 
     /// 获取模型管理器。
@@ -360,16 +365,17 @@ impl AppState {
         *self.agent_history.write() = Some(store);
     }
 
-    /// 获取问 AI 会话服务（封装非阻塞历史持久化与流式问答编排）。
+    /// 获取问 AI 会话服务（封装非阻塞历史持久化、共享说明书缓存与流式问答编排）。
     ///
-    /// 返回：绑定当前历史存储、模型管理器、配置管理器、翻译服务与核心句柄的 `AgentService`。
+    /// 返回：绑定当前历史存储、模型管理器、配置管理器、翻译服务、核心句柄与共享说明书缓存的 `AgentService`。
     pub fn agent_service(&self) -> AgentService {
-        AgentService::new(
+        AgentService::with_manual_cache(
             self.get_agent_history_store(),
             self.get_model_manager(),
             self.get_config_manager(),
             self.get_i18n_manager(),
             self.get_core_handle(),
+            self.agent_manual_cache.clone(),
         )
     }
 
@@ -451,7 +457,8 @@ impl AppState {
                     let cm = self
                         .try_get_config_manager()
                         .ok_or_else(|| "ConfigManager 未初始化".to_string())?;
-                    cm.set_enabled(component_id, *enabled)
+                    cm.set_enabled_async(component_id, *enabled)
+                        .await
                         .map_err(|error| error.to_string())?;
                     self.session_dispatcher.refresh_candidates().await;
                     Ok(())

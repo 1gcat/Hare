@@ -3,10 +3,11 @@
 use hare_plugin_api::services::ParameterSnapshot;
 use hare_plugin_api::services::parameter::template_parser::TemplateParser;
 use hare_plugin_api::{
-    CandidateId, ExecutionContext, ExecutionError, ExecutionTarget, PanelInteraction,
-    PluginContext, PluginKind, PluginMode, TriggerActionBehavior,
+    CachedCandidateData, CandidateId, ExecutionContext, ExecutionError, ExecutionTarget,
+    PanelInteraction, PluginContext, PluginKind, PluginMode, TriggerActionBehavior,
 };
 use serde_json::Value;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tracing::info;
 
@@ -256,36 +257,47 @@ impl SessionDispatcher {
                             }
                         }
                         SearchSubState::Search => {
+                            // 单次读锁克隆候选快照并立即校验世代，杜绝参数面板裁决与执行之间的跨锁 TOCTOU。
+                            let cached = self.cached_candidates.read().clone();
+                            if candidate_generation != 0
+                                && cached.generation() != candidate_generation
+                            {
+                                return Err(SessionDispatcherError::ExecutionError(format!(
+                                    "候选缓存已刷新（世代 {} != {}），请重试",
+                                    cached.generation(),
+                                    candidate_generation
+                                )));
+                            }
                             // 参数缺失的裁决留在后端：候选项需要参数但用户未提供 → 引导进入参数面板。
-                            let (user_arg_count, is_plugin_candidate) = {
-                                let cc = self.cached_candidates.read();
-                                cc.get_candidate(candidate_id)
-                                    .map(|c| {
-                                        (
-                                            TemplateParser::count_user_args(c.target.payload()),
-                                            matches!(c.target, ExecutionTarget::Plugin(_)),
-                                        )
-                                    })
-                                    .unwrap_or((0, false))
-                            };
+                            let (user_arg_count, is_plugin_candidate) = cached
+                                .get_candidate(candidate_id)
+                                .map(|c| {
+                                    (
+                                        TemplateParser::count_user_args(c.target.payload()),
+                                        matches!(c.target, ExecutionTarget::Plugin(_)),
+                                    )
+                                })
+                                .unwrap_or((0, false));
                             if user_arg_count > 0 && user_args.is_empty() {
-                                // 参数面板是默认搜索的子形态：子状态自持写入，投影形态自声明；
+                                // 参数面板是默认搜索的子形态：子状态与投影在同一次写锁内原子提交；
                                 // 同时推进查询版本，使此前尚未返回的在途 UI 查询过期，避免覆写参数面板态。
                                 self.query_revision.fetch_add(1, Ordering::AcqRel);
-                                *self.search_state.write() =
-                                    SearchSubState::ParamPanel { candidate_id };
-                                self.enter_host_session(HostView::ParamPanel);
+                                let generation = self.enter_host_session_with_sub_state(
+                                    HostView::ParamPanel,
+                                    SearchSubState::ParamPanel { candidate_id },
+                                );
                                 self.clear_active_dynamic_triggers();
                                 return Ok(RoutedConfirm {
                                     outcome: ConfirmOutcome::EnterParamPanel {
                                         candidate_id,
                                         user_arg_count,
                                     },
-                                    generation: self.current_generation(),
+                                    generation,
                                 });
                             }
                             match self
-                                .execute_candidate(
+                                .execute_candidate_from_cache(
+                                    cached,
                                     candidate_id,
                                     candidate_generation,
                                     &action_id,
@@ -428,7 +440,7 @@ impl SessionDispatcher {
                         }
                         *self.parameter_snapshot.lock() = snapshot;
                         // 锁入后使此前尚未返回的默认搜索在途查询过期，避免覆写插件会话
-                        self.query_revision.fetch_add(1, Ordering::Relaxed);
+                        self.query_revision.fetch_add(1, Ordering::AcqRel);
                         let identity = PluginIdentity {
                             plugin_id: plugin_id.clone(),
                             view: PluginView::Panel,
@@ -448,7 +460,13 @@ impl SessionDispatcher {
                             self.initial_placeholder_for(&plugin_id, &initial_input);
                         let refresh_on_hotkey_change =
                             self.refresh_on_hotkey_change_for(&plugin_id);
-                        self.deliver_plugin_session(identity.clone(), None);
+                        let Some(generation) = self.deliver_plugin_session(identity.clone(), None)
+                        else {
+                            return Err(SessionDispatcherError::InvalidState(format!(
+                                "动态触发插件在进入会话前已禁用或注销: {}",
+                                plugin_id
+                            )));
+                        };
                         self.feedback_store().record_confirm(
                             &plugin_id,
                             &rule_id,
@@ -469,7 +487,7 @@ impl SessionDispatcher {
                                 initial_panel_data: initial_panel_data.map(Box::new),
                                 refresh_on_hotkey_change,
                             },
-                            generation: self.current_generation(),
+                            generation,
                         })
                     }
                     PluginMode::Panel => {
@@ -607,8 +625,9 @@ impl SessionDispatcher {
             .is_ok()
     }
 
-    /// 执行候选项：构造执行上下文 → 记录搜索行为 → 解析执行器 → 执行（含失败回退）。
-    /// 参数：candidate_id - 候选项 ID；action_id - 动作 ID；query_text - 发起确认时的查询文本；
+    /// 执行候选项：单次读锁快照缓存后委托 `execute_candidate_from_cache` 完成校验、记录与执行。
+    /// 参数：candidate_id - 候选项 ID；candidate_generation - 前端观测到的候选缓存世代；
+    ///       action_id - 动作 ID；query_text - 发起确认时的查询文本；
     ///       user_args - 用户参数（行内参数/参数面板场景）。
     /// 返回：Ok(()) 或执行错误。
     pub(super) async fn execute_candidate(
@@ -619,33 +638,53 @@ impl SessionDispatcher {
         query_text: &str,
         user_args: &[String],
     ) -> Result<(), ConfirmError> {
+        let cached = self.cached_candidates.read().clone();
+        self.execute_candidate_from_cache(
+            cached,
+            candidate_id,
+            candidate_generation,
+            action_id,
+            query_text,
+            user_args,
+        )
+        .await
+    }
+
+    /// 基于调用方已单次持锁克隆的 `CachedCandidateData` 快照执行候选项，
+    /// 保证世代校验、候选查找与搜索行为记录读取完全一致的快照（零跨锁 TOCTOU）。
+    ///
+    /// 参数：`cached` - 单次读锁克隆的候选缓存快照；`candidate_id` - 候选项 ID；
+    ///       `candidate_generation` - 期望缓存世代（0 表示跳过世代校验）；
+    ///       `action_id` - 动作 ID；`query_text` - 查询文本；`user_args` - 用户参数列表。
+    /// 返回：`Ok(())` 或 [`ConfirmError`]。
+    async fn execute_candidate_from_cache(
+        &self,
+        cached: Arc<CachedCandidateData>,
+        candidate_id: CandidateId,
+        candidate_generation: u64,
+        action_id: &str,
+        query_text: &str,
+        user_args: &[String],
+    ) -> Result<(), ConfirmError> {
         // 候选世代校验：缓存刷新（60s 定时/安装监控/配置变更）后 id 重排，
         // 旧世代确认载荷可能指向错误候选，直接拒绝。
-        {
-            let cached = self.cached_candidates.read();
-            if candidate_generation != 0 && cached.generation() != candidate_generation {
-                return Err(ConfirmError(format!(
-                    "候选缓存已刷新（世代 {} != {}），请重试",
-                    cached.generation(),
-                    candidate_generation
-                )));
-            }
+        if candidate_generation != 0 && cached.generation() != candidate_generation {
+            return Err(ConfirmError(format!(
+                "候选缓存已刷新（世代 {} != {}），请重试",
+                cached.generation(),
+                candidate_generation
+            )));
         }
-        // 候选快照后释放锁（record 对远端增强器经 RPC，不跨 await 持锁）
-        let (exec_ctx, candidate_snapshot) = {
-            let cached = self.cached_candidates.read();
-            let candidate = cached
-                .get_candidate(candidate_id)
-                .ok_or_else(|| ConfirmError(format!("候选项未找到: id={}", candidate_id)))?;
-            let snapshot = self.parameter_snapshot.lock().clone();
-            let exec_ctx = ExecutionContext {
-                target: candidate.target.clone(),
-                display_name: candidate.name.clone(),
-                user_args: user_args.to_vec(),
-                parameter_snapshot: snapshot,
-                locale: self.current_locale(),
-            };
-            (exec_ctx, cached.clone())
+        let candidate = cached
+            .get_candidate(candidate_id)
+            .ok_or_else(|| ConfirmError(format!("候选项未找到: id={}", candidate_id)))?;
+        let snapshot = self.parameter_snapshot.lock().clone();
+        let exec_ctx = ExecutionContext {
+            target: candidate.target.clone(),
+            display_name: candidate.name.clone(),
+            user_args: user_args.to_vec(),
+            parameter_snapshot: snapshot,
+            locale: self.current_locale(),
         };
         // 记录搜索行为：通知式 fire-and-forget（远端增强器 record RPC 超时 2s×N，
         // 不阻塞执行器解析与执行；失败仅告警，见 RemoteComponent::record）。
@@ -656,13 +695,16 @@ impl SessionDispatcher {
         if let Some(pipeline) = pipeline {
             let query_text = query_text.to_string();
             let flusher = self.runtime_state_flusher.read().clone();
-            let index = candidate_snapshot.shared_index();
+            let index = cached.shared_index();
             crate::runtime::spawn(async move {
                 pipeline.record(candidate_id, &index, &query_text).await;
-                // 记录后立即落盘组件运行态（启动历史/查询亲和），与用户配置分离，
-                // 避免重启后统计归零；未注入回调（CLI 场景）时跳过。
+                // 记录后在阻塞线程池落盘组件运行态（启动历史/查询亲和），避免同步文件 I/O 阻塞 Tokio 工作线程；
+                // 未注入回调（CLI 场景）时跳过。
                 if let Some(flusher) = flusher {
-                    flusher();
+                    let _ = crate::runtime::spawn_blocking(move || {
+                        flusher();
+                    })
+                    .await;
                 }
             });
         }

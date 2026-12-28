@@ -12,5 +12,5 @@ mod view;
 
 pub use metrics::Metrics;
 pub use model::Mode;
-pub(crate) use model::{FILE_SEARCH_SVG, decode_icon};
+pub(crate) use model::{FILE_SEARCH_SVG, decode_icon, decode_image_bytes};
 pub use view::SearchView;

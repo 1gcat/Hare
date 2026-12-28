@@ -19,7 +19,7 @@ use filesearch_core::proto::{
     validate_handshake,
 };
 use filesearch_core::query::{DateOrder, LocalClock, parse_query_at};
-use filesearch_core::ranking::{compare_explicit_hits, compare_relevance_hits};
+use filesearch_core::ranking::{sort_merged_explicit_hits_with_keys, sort_merged_relevance_hits};
 use filesearch_core::types::SortSpec;
 use filesearch_core::{QueryExecError, QuerySpec};
 use filesearch_winfs::{PIPE_NAME, PipeSecurity, TimeZone, create_hardened_pipe_sd};
@@ -38,6 +38,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// `connect()` 意外失败后的短暂退避间隔，防止错误紧循环打满 CPU。
 const CONNECT_RETRY_PAUSE: Duration = Duration::from_millis(10);
+/// 管道监听实例重建失败后的退避下限（50 ms）。
+const RECREATE_BACKOFF_MIN: Duration = Duration::from_millis(50);
+/// 管道监听实例重建失败后的退避上限（1 s）。
+const RECREATE_BACKOFF_MAX: Duration = Duration::from_secs(1);
 /// 连接异常与限流拒绝日志的节流周期，抑制日志泛洪。
 const WARN_EVERY: Duration = Duration::from_secs(60);
 /// 当命名管道名被其它进程临时占用时，重试抢占首个实例的轮询间隔。
@@ -46,6 +50,8 @@ const CLAIM_RETRY_EVERY: Duration = Duration::from_secs(2);
 const PER_VOLUME_BUDGET: Duration = Duration::from_secs(3);
 /// 跨多卷单次查询的总时间上限（6 秒，严格低于客户端 10 秒 `RPC_REQUEST_TIMEOUT`，留足序列化与 IPC 余量）。
 const TOTAL_QUERY_BUDGET: Duration = Duration::from_secs(6);
+/// 服务端强制执行的单次查询命中条目硬上限，防止无界查询撑爆内存或触发超限帧。
+const MAX_QUERY_LIMIT: u32 = 10_000;
 /// 全量重扫请求（`RescanReq`）之间的最小冷却时间（60 秒）。
 const RESCAN_COOLDOWN: Duration = Duration::from_secs(60);
 /// 单条管道读取缓冲区大小（16 KiB）。
@@ -359,7 +365,7 @@ async fn accept_loop(
     listen_ctrl_c: bool,
 ) -> Result<()> {
     let mut ready = Some(ready);
-    let Some((mut server, security)) = claim_first_instance(
+    let Some((mut server, mut security)) = claim_first_instance(
         pipe_name,
         security,
         &mut shutdown,
@@ -377,6 +383,7 @@ async fn accept_loop(
     let conn_limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connect_failures = Throttle::new(WARN_EVERY);
     let mut dropped_clients = Throttle::new(WARN_EVERY);
+    let mut recreate_failures = Throttle::new(WARN_EVERY);
     let mut flush = tokio::time::interval(WARN_EVERY);
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tracing::info!(pipe = pipe_name, "filesearch pipe server listening");
@@ -388,12 +395,52 @@ async fn accept_loop(
                     if let Some(failures) = connect_failures.hit(Instant::now()) {
                         tracing::warn!(error = %e, failures, "pipe connect failed; still listening");
                     }
-                    server = create_instance(pipe_name, &security, false)?;
-                    tokio::time::sleep(CONNECT_RETRY_PAUSE).await;
+                    drop(server);
+                    let Some((next, next_security)) = recreate_instance_with_backoff(
+                        pipe_name,
+                        security,
+                        &mut shutdown,
+                        listen_ctrl_c,
+                        &mut recreate_failures,
+                    )
+                    .await?
+                    else {
+                        log_counted(
+                            &mut connect_failures,
+                            &mut dropped_clients,
+                            &mut recreate_failures,
+                        );
+                        return Ok(());
+                    };
+                    server = next;
+                    security = next_security;
+                    tokio::select! {
+                        () = tokio::time::sleep(CONNECT_RETRY_PAUSE) => {}
+                        _ = tokio::signal::ctrl_c(), if listen_ctrl_c => {
+                            log_counted(
+                                &mut connect_failures,
+                                &mut dropped_clients,
+                                &mut recreate_failures,
+                            );
+                            tracing::info!("Ctrl+C received; shutting down pipe server");
+                            return Ok(());
+                        }
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                log_counted(
+                                    &mut connect_failures,
+                                    &mut dropped_clients,
+                                    &mut recreate_failures,
+                                );
+                                tracing::info!("stop signal received; shutting down pipe server");
+                                return Ok(());
+                            }
+                        }
+                    }
                     continue;
                 }
                 let connected = server;
-                server = create_instance(pipe_name, &security, false)?;
+                // 先派发已建立连接的客户端任务，再重建下一个监听实例，避免瞬时重建退避阻塞当前活跃连接。
                 match Arc::clone(&conn_limit).try_acquire_owned() {
                     Ok(permit) => {
                         let shared = Arc::clone(&shared);
@@ -416,18 +463,48 @@ async fn accept_loop(
                         drop(connected);
                     }
                 }
+                let Some((next, next_security)) = recreate_instance_with_backoff(
+                    pipe_name,
+                    security,
+                    &mut shutdown,
+                    listen_ctrl_c,
+                    &mut recreate_failures,
+                )
+                .await?
+                else {
+                    log_counted(
+                        &mut connect_failures,
+                        &mut dropped_clients,
+                        &mut recreate_failures,
+                    );
+                    return Ok(());
+                };
+                server = next;
+                security = next_security;
             }
             _ = flush.tick() => {
-                log_counted(&mut connect_failures, &mut dropped_clients);
+                log_counted(
+                    &mut connect_failures,
+                    &mut dropped_clients,
+                    &mut recreate_failures,
+                );
             }
             _ = tokio::signal::ctrl_c(), if listen_ctrl_c => {
-                log_counted(&mut connect_failures, &mut dropped_clients);
+                log_counted(
+                    &mut connect_failures,
+                    &mut dropped_clients,
+                    &mut recreate_failures,
+                );
                 tracing::info!("Ctrl+C received; shutting down pipe server");
                 return Ok(());
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    log_counted(&mut connect_failures, &mut dropped_clients);
+                    log_counted(
+                        &mut connect_failures,
+                        &mut dropped_clients,
+                        &mut recreate_failures,
+                    );
                     tracing::info!("stop signal received; shutting down pipe server");
                     return Ok(());
                 }
@@ -437,7 +514,11 @@ async fn accept_loop(
 }
 
 /// 刷新并打印接收循环积累的节流警告计数。
-fn log_counted(connect_failures: &mut Throttle, dropped_clients: &mut Throttle) {
+fn log_counted(
+    connect_failures: &mut Throttle,
+    dropped_clients: &mut Throttle,
+    recreate_failures: &mut Throttle,
+) {
     let now = Instant::now();
     if let Some(failures) = connect_failures.flush(now) {
         tracing::warn!(failures, "pipe connect failed; still listening");
@@ -448,6 +529,63 @@ fn log_counted(connect_failures: &mut Throttle, dropped_clients: &mut Throttle) 
             dropped,
             "connection limit reached; dropping clients"
         );
+    }
+    if let Some(failures) = recreate_failures.flush(now) {
+        tracing::warn!(failures, "pipe recreate failed; retried with backoff");
+    }
+}
+
+/// 在单次监听实例消费或失败后，以有界指数退避（50 ms .. 1 s）重建下一个命名管道服务端实例。
+///
+/// 期间持续响应 `shutdown` 与可选 `Ctrl+C` 信号，确保瞬时 `CreateNamedPipeW` 失败永不终止接收循环。
+/// 参数：
+/// - `pipe_name`：命名管道全路径；
+/// - `security`：加固安全描述符封装；
+/// - `shutdown`：停机信号接收端；
+/// - `listen_ctrl_c`：是否监听控制台 `Ctrl+C`；
+/// - `failures`：节流日志计数器，抑制高频重建失败日志泛洪。
+///
+/// 返回：成功重建返回 `Ok(Some((server, security)))`；收到停机或 `Ctrl+C` 信号返回 `Ok(None)`。
+async fn recreate_instance_with_backoff(
+    pipe_name: &str,
+    security: PipeSecurity,
+    shutdown: &mut watch::Receiver<bool>,
+    listen_ctrl_c: bool,
+    failures: &mut Throttle,
+) -> Result<Option<(NamedPipeServer, PipeSecurity)>> {
+    let mut backoff = RECREATE_BACKOFF_MIN;
+    loop {
+        if *shutdown.borrow() {
+            return Ok(None);
+        }
+        match create_instance(pipe_name, &security, false) {
+            Ok(server) => return Ok(Some((server, security))),
+            Err(e) => {
+                if let Some(count) = failures.hit(Instant::now()) {
+                    tracing::warn!(
+                        pipe = pipe_name,
+                        error = %e,
+                        failures = count,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "recreating pipe instance failed; retrying with backoff"
+                    );
+                }
+            }
+        }
+        tokio::select! {
+            () = tokio::time::sleep(backoff) => {}
+            _ = tokio::signal::ctrl_c(), if listen_ctrl_c => {
+                tracing::info!("Ctrl+C received while recreating pipe instance; shutting down");
+                return Ok(None);
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    tracing::info!("stop signal received while recreating pipe instance; shutting down");
+                    return Ok(None);
+                }
+            }
+        }
+        backoff = (backoff * 2).min(RECREATE_BACKOFF_MAX);
     }
 }
 
@@ -742,9 +880,45 @@ fn map_proto_error_code(err: &ProtoError) -> ProtoErrorCode {
     }
 }
 
+/// 从服务端待发消息中提取关联的 `query_id`（仅查询响应或错误响应携带）。
+///
+/// 参数：`msg` 为待编码的服务端消息。
+/// 返回：对应的客户端 `query_id`；非查询类消息返回 `None`。
+fn server_message_query_id(msg: &ServerMessage) -> Option<u64> {
+    match msg {
+        ServerMessage::Query(resp) => Some(resp.query_id),
+        ServerMessage::Error(err) => err.query_id,
+        ServerMessage::Handshake(_) | ServerMessage::Status(_) | ServerMessage::Rescan(_) => None,
+    }
+}
+
+/// 将 [`ServerMessage`] 编码为线协议字节帧；若帧体超过 [`filesearch_core::proto::MAX_FRAME_SIZE`]，
+/// 自动改写为紧凑的 [`ProtoErrorCode::FrameTooLarge`] 错误响应帧，避免断开健康客户端连接。
+///
+/// 参数：`msg` 为待发送的服务端消息。
+/// 返回：可直接写入管道的完整二进制帧；仅在非超限序列化失败时返回错误。
+fn encode_server_message_or_too_large(msg: &ServerMessage) -> Result<Vec<u8>> {
+    match encode_server_frame(msg) {
+        Ok(bytes) => Ok(bytes),
+        Err(ProtoError::FrameTooLarge { size, max }) => {
+            let fallback = ServerMessage::Error(ErrorResp {
+                code: ProtoErrorCode::FrameTooLarge,
+                query_id: server_message_query_id(msg),
+                message: format!(
+                    "response frame size {size} bytes exceeds protocol limit {max} bytes"
+                ),
+            });
+            encode_server_frame(&fallback).context("encoding FrameTooLarge fallback error frame")
+        }
+        Err(e) => Err(e).context("encoding ServerMessage frame"),
+    }
+}
+
 /// 编码单条 [`ServerMessage`] 并按 [`WRITE_TIMEOUT`] 写回命名管道客户端。
+///
+/// 若响应体超限则自动回写 [`ProtoErrorCode::FrameTooLarge`] 错误帧并保持连接存活。
 async fn write_server_message(server: &mut NamedPipeServer, msg: &ServerMessage) -> Result<()> {
-    let bytes = encode_server_frame(msg).context("encoding ServerMessage frame")?;
+    let bytes = encode_server_message_or_too_large(msg)?;
     tokio::time::timeout(WRITE_TIMEOUT, server.write_all(&bytes))
         .await
         .map_err(|_| anyhow::anyhow!("client stopped reading pipe within write timeout"))??;
@@ -876,10 +1050,11 @@ fn execute_query_blocking(
 
     let started = Instant::now();
     let clock = MachineClock::read();
+    let effective_limit = req.limit.unwrap_or(MAX_QUERY_LIMIT).min(MAX_QUERY_LIMIT);
     let spec = QuerySpec {
         raw_query: req.raw_query,
         offset: 0,
-        limit: req.limit,
+        limit: Some(effective_limit),
         sort_mode: req.sort_mode,
         fallback_sort: SortSpec::default(),
         match_case: false,
@@ -934,6 +1109,7 @@ fn execute_query_blocking(
         .or_else(|| (spec.sort_mode == SortMode::Explicit).then_some(spec.fallback_sort));
 
     let mut merged_hits: Vec<SearchHit> = Vec::new();
+    let mut merged_sort_keys: Vec<u64> = Vec::new();
     let mut total_matched = 0u64;
     let mut incomplete = false;
 
@@ -958,6 +1134,9 @@ fn execute_query_blocking(
             Ok(slice) => {
                 total_matched = total_matched.saturating_add(slice.total_matched);
                 incomplete |= slice.incomplete;
+                if !slice.sort_keys.is_empty() {
+                    merged_sort_keys.extend(slice.sort_keys);
+                }
                 merged_hits.extend(slice.hits);
             }
             Err(QueryExecError::Parse(e)) => {
@@ -976,9 +1155,9 @@ fn execute_query_blocking(
     }
 
     if let Some(sort_spec) = explicit_sort {
-        merged_hits.sort_unstable_by(|a, b| compare_explicit_hits(a, b, sort_spec));
+        sort_merged_explicit_hits_with_keys(&mut merged_hits, &merged_sort_keys, sort_spec);
     } else {
-        merged_hits.sort_unstable_by(compare_relevance_hits);
+        sort_merged_relevance_hits(&mut merged_hits);
     }
 
     if let Some(limit) = spec.limit {
@@ -1012,14 +1191,46 @@ fn elapsed_us(started: Instant) -> u64 {
 mod tests {
     use super::*;
     use filesearch_core::proto::{
-        CancelReq, HandshakeReq, StatusReq, decode_server_payload, encode_client_frame,
+        CancelReq, HandshakeReq, MAX_FRAME_SIZE, StatusReq, decode_server_payload,
+        encode_client_frame,
     };
     use filesearch_core::{CompactName, EntryId, EntryRecord, IndexStore, VolumeKey, VolumeStatus};
+    use std::os::windows::io::IntoRawHandle;
     use std::sync::atomic::AtomicUsize;
-    use tokio::net::windows::named_pipe::ClientOptions;
+    use tokio::net::windows::named_pipe::NamedPipeClient;
+
+    /// 通过 `open_hardened_pipe_client_raw` + `NamedPipeClient::from_raw_handle` 建立测试管道连接。
+    ///
+    /// 在非提权测试进程下，前一个连接关闭后 `accept_loop` 会在旧实例释放后以退避重建下一个实例，
+    /// 因此对瞬时 `ERROR_FILE_NOT_FOUND` (2) 与 `ERROR_PIPE_BUSY` (231) 执行有界重试。
+    async fn open_test_pipe_client(pipe_name: &str) -> NamedPipeClient {
+        const ERROR_FILE_NOT_FOUND_WIN: u32 = 2;
+        const ERROR_PIPE_BUSY_WIN: u32 = 231;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match filesearch_winfs::open_hardened_pipe_client_raw(pipe_name) {
+                Ok(owned) => {
+                    // SAFETY: `owned` 是由 `open_hardened_pipe_client_raw` 以 `FILE_FLAG_OVERLAPPED`
+                    // 打开的客户端命名管道有效句柄，此处经 `into_raw_handle()` 完整移交 Tokio 管理。
+                    return unsafe { NamedPipeClient::from_raw_handle(owned.into_raw_handle()) }
+                        .expect("wrap hardened pipe client handle");
+                }
+                Err(e)
+                    if matches!(
+                        e.win32_code(),
+                        Some(ERROR_FILE_NOT_FOUND_WIN | ERROR_PIPE_BUSY_WIN)
+                    ) && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("connect test pipe {pipe_name} failed: {e}"),
+            }
+        }
+    }
 
     async fn read_next_server_msg(
-        client: &mut tokio::net::windows::named_pipe::NamedPipeClient,
+        client: &mut NamedPipeClient,
         decoder: &mut FrameDecoder,
     ) -> ServerMessage {
         let mut buf = [0u8; 8192];
@@ -1100,9 +1311,7 @@ mod tests {
 
         ready_rx.await.expect("server failed before ready");
 
-        let mut client = ClientOptions::new()
-            .open(&pipe_name)
-            .expect("connect test pipe");
+        let mut client = open_test_pipe_client(&pipe_name).await;
         let mut decoder = FrameDecoder::new();
 
         let handshake_bytes = encode_client_frame(&ClientMessage::Handshake(HandshakeReq {
@@ -1211,9 +1420,7 @@ mod tests {
 
         ready_rx.await.expect("server failed before ready");
 
-        let mut client = ClientOptions::new()
-            .open(&pipe_name)
-            .expect("connect test pipe");
+        let mut client = open_test_pipe_client(&pipe_name).await;
         let mut decoder = FrameDecoder::new();
         let mut entered_rx = entered_rx;
 
@@ -1290,9 +1497,7 @@ mod tests {
 
         ready_rx.await.expect("server failed before ready");
 
-        let mut client = ClientOptions::new()
-            .open(&pipe_name)
-            .expect("connect test pipe");
+        let mut client = open_test_pipe_client(&pipe_name).await;
         let mut decoder = FrameDecoder::new();
 
         // StatusReq
@@ -1351,9 +1556,7 @@ mod tests {
         drop(client);
 
         // 第二个连接测试不兼容握手版本 -> accepted = false 并断开
-        let mut bad_client = ClientOptions::new()
-            .open(&pipe_name)
-            .expect("connect bad client");
+        let mut bad_client = open_test_pipe_client(&pipe_name).await;
         let mut bad_decoder = FrameDecoder::new();
         let bad_hs = encode_client_frame(&ClientMessage::Handshake(HandshakeReq {
             client_version: PROTOCOL_VERSION + 1,
@@ -1447,7 +1650,7 @@ mod tests {
         });
 
         ready_rx.await.expect("server ready");
-        let mut client = ClientOptions::new().open(&pipe_name).expect("open pipe");
+        let mut client = open_test_pipe_client(&pipe_name).await;
         let mut decoder = FrameDecoder::new();
 
         let hs = encode_client_frame(&ClientMessage::Handshake(HandshakeReq {
@@ -1600,9 +1803,7 @@ mod tests {
         });
 
         ready_rx.await.expect("server failed before ready");
-        let mut client = ClientOptions::new()
-            .open(&pipe_name)
-            .expect("connect test pipe");
+        let mut client = open_test_pipe_client(&pipe_name).await;
         let mut decoder = FrameDecoder::new();
 
         // 1. 发起阻塞中的 q1，待其进入阻塞线程后再连续排队 q2 与 q3
@@ -1710,5 +1911,183 @@ mod tests {
             .await
             .expect("server task panicked")
             .expect("server exited with error");
+    }
+
+    #[test]
+    fn execute_query_blocking_clamps_none_and_oversized_limit_to_max_query_limit() {
+        let total_files = MAX_QUERY_LIMIT + 5;
+        let mut store = IndexStore::new();
+        let key = VolumeKey::from_bytes([0xCD; 16]);
+        let mut records = Vec::with_capacity(total_files as usize + 1);
+        records.push(EntryRecord {
+            entry_id: EntryId(5),
+            parent_id: EntryId(0),
+            name: CompactName::from_utf8(""),
+            is_dir: true,
+            size: None,
+            modified_ft: None,
+            attributes: None,
+        });
+        for i in 0..total_files {
+            records.push(EntryRecord {
+                entry_id: EntryId(100 + u64::from(i)),
+                parent_id: EntryId(5),
+                name: CompactName::from_utf8(format!("f{i}.txt")),
+                is_dir: false,
+                size: Some(1),
+                modified_ft: None,
+                attributes: None,
+            });
+        }
+        store.apply_bootstrap(key, r"C:\", EntryId(5), &records, None);
+        let volumes = VolumeRegistry::from_index_store(store).current();
+        let cancel = AtomicBool::new(false);
+
+        // limit = None 必须被钳位到 MAX_QUERY_LIMIT
+        let resp_none = execute_query_blocking(
+            &volumes,
+            QueryReq {
+                query_id: 1,
+                raw_query: ".txt".to_string(),
+                limit: None,
+                sort_mode: SortMode::Explicit,
+                enable_pinyin: false,
+            },
+            &cancel,
+        );
+        match resp_none {
+            ServerMessage::Query(q) => {
+                assert_eq!(q.hits.len(), MAX_QUERY_LIMIT as usize);
+                assert_eq!(q.total_matched, u64::from(total_files));
+            }
+            other => panic!("expected Query response, got {other:?}"),
+        }
+
+        // limit = Some(u32::MAX) 同样必须被钳位到 MAX_QUERY_LIMIT
+        let resp_huge = execute_query_blocking(
+            &volumes,
+            QueryReq {
+                query_id: 2,
+                raw_query: ".txt".to_string(),
+                limit: Some(u32::MAX),
+                sort_mode: SortMode::Explicit,
+                enable_pinyin: false,
+            },
+            &cancel,
+        );
+        match resp_huge {
+            ServerMessage::Query(q) => {
+                assert_eq!(q.hits.len(), MAX_QUERY_LIMIT as usize);
+                assert_eq!(q.total_matched, u64::from(total_files));
+            }
+            other => panic!("expected Query response, got {other:?}"),
+        }
+
+        // 显式小 limit（如 5）保持原值
+        let resp_small = execute_query_blocking(
+            &volumes,
+            QueryReq {
+                query_id: 3,
+                raw_query: ".txt".to_string(),
+                limit: Some(5),
+                sort_mode: SortMode::Explicit,
+                enable_pinyin: false,
+            },
+            &cancel,
+        );
+        match resp_small {
+            ServerMessage::Query(q) => {
+                assert_eq!(q.hits.len(), 5);
+                assert_eq!(q.total_matched, u64::from(total_files));
+            }
+            other => panic!("expected Query response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn write_server_message_sends_frame_too_large_error_without_dropping_connection() {
+        let pipe_name = unique_test_pipe("frame-too-large");
+        let security = create_hardened_pipe_sd().expect("pipe sd");
+        let mut server = create_instance(&pipe_name, &security, true).expect("create pipe");
+
+        let connect_task = tokio::spawn(async move {
+            server.connect().await.expect("accept client");
+            let oversized = ServerMessage::Query(QueryResp {
+                query_id: 77,
+                hits: vec![SearchHit {
+                    path: "A".repeat(MAX_FRAME_SIZE as usize + 1024),
+                    name: "huge.bin".to_string(),
+                    is_dir: false,
+                    size: None,
+                    modified_ft: None,
+                    match_score: 0,
+                    matched_via_pinyin: false,
+                }],
+                total_matched: 1,
+                incomplete: false,
+                elapsed_us: 1,
+            });
+            write_server_message(&mut server, &oversized)
+                .await
+                .expect("FrameTooLarge must send compact error without dropping connection");
+
+            // 随后在同一连接上继续发送正常消息，验证管道连接仍健康存活。
+            let followup = ServerMessage::Status(StatusResp {
+                protocol_version: PROTOCOL_VERSION,
+                volumes: Vec::new(),
+                total_entries: 0,
+            });
+            write_server_message(&mut server, &followup)
+                .await
+                .expect("follow-up message on same pipe must succeed");
+        });
+
+        let mut client = open_test_pipe_client(&pipe_name).await;
+        let mut decoder = FrameDecoder::new();
+
+        match read_next_server_msg(&mut client, &mut decoder).await {
+            ServerMessage::Error(err) => {
+                assert_eq!(err.code, ProtoErrorCode::FrameTooLarge);
+                assert_eq!(err.query_id, Some(77));
+            }
+            other => panic!("expected FrameTooLarge ErrorResp, got {other:?}"),
+        }
+
+        match read_next_server_msg(&mut client, &mut decoder).await {
+            ServerMessage::Status(st) => {
+                assert_eq!(st.protocol_version, PROTOCOL_VERSION);
+            }
+            other => panic!("expected follow-up StatusResp on same connection, got {other:?}"),
+        }
+
+        connect_task.await.expect("server task panicked");
+    }
+
+    #[tokio::test]
+    async fn recreate_instance_with_backoff_exits_cleanly_on_shutdown_when_create_fails() {
+        let security = create_hardened_pipe_sd().expect("pipe sd");
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let mut failures = Throttle::new(WARN_EVERY);
+
+        // 非法管道名会持续导致 create_instance 失败，验证不会以 Err 终止而是退避并在 shutdown 时返回 Ok(None)。
+        let invalid_pipe_name = "invalid-not-a-pipe-path";
+        let killer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = shutdown_tx.send(true);
+        });
+
+        let outcome = recreate_instance_with_backoff(
+            invalid_pipe_name,
+            security,
+            &mut shutdown_rx,
+            false,
+            &mut failures,
+        )
+        .await
+        .expect(
+            "recreate_instance_with_backoff must not fail on transient/persistent create errors",
+        );
+        assert!(outcome.is_none(), "expected Ok(None) on shutdown");
+        killer.await.expect("killer task");
     }
 }

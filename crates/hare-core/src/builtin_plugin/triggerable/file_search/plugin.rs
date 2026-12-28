@@ -1286,9 +1286,10 @@ impl Plugin for FileSearchPlugin {
             )
         };
 
+        let preempt = ctx.query_channel == QueryChannel::Ui;
         match self
             .backend
-            .query(term, fetch_limit, sort_mode, enable_pinyin)
+            .query(term, fetch_limit, sort_mode, enable_pinyin, preempt)
             .await
         {
             BackendQueryOutcome::Results {

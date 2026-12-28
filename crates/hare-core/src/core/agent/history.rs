@@ -19,6 +19,9 @@ const HISTORY_VERSION: u32 = 1;
 /// 历史会话保留上限；超出后优先淘汰未置顶且最旧的会话。
 const MAX_CONVERSATIONS: usize = 100;
 
+/// 单个会话内允许保留的最大消息条数；超出后按时间正序淘汰最早消息，防止单会话无限膨胀。
+const MAX_MESSAGES_PER_CONVERSATION: usize = 200;
+
 /// 首条提问自动生成会话标题的最大字符数。
 const AUTO_TITLE_MAX_CHARS: usize = 32;
 
@@ -193,13 +196,17 @@ impl AgentHistoryStore {
         Ok(Some(result))
     }
 
-    /// 列出历史会话摘要，按 `pinned DESC, updated_at DESC` 排序。
+    /// 单次持读锁同时返回匹配关键词的会话摘要列表与历史会话总数，消除分次加锁 TOCTOU 与冗余全量排序。
     ///
     /// 参数：`query` - 搜索关键词；非空时对标题与消息正文执行大小写不敏感子串过滤。
-    /// 返回：满足过滤条件的会话摘要列表。
-    pub fn list_summaries(&self, query: &str) -> Vec<AssistantConversationSummary> {
+    /// 返回：`(按 pinned DESC, updated_at DESC 排列的匹配摘要列表, 历史存储中的会话总条数)`。
+    pub fn list_summaries_with_total(
+        &self,
+        query: &str,
+    ) -> (Vec<AssistantConversationSummary>, usize) {
         let needle = query.trim().to_lowercase();
         let data = self.data.read();
+        let total_count = data.conversations.len();
         let mut matched: Vec<(usize, &AssistantConversation)> = data
             .conversations
             .iter()
@@ -212,7 +219,7 @@ impl AgentHistoryStore {
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
                 .then_with(|| idx_b.cmp(idx_a))
         });
-        matched
+        let summaries = matched
             .into_iter()
             .map(|(_, conv)| AssistantConversationSummary {
                 id: conv.id.clone(),
@@ -221,7 +228,16 @@ impl AgentHistoryStore {
                 updated_at: conv.updated_at,
                 message_count: conv.messages.len(),
             })
-            .collect()
+            .collect();
+        (summaries, total_count)
+    }
+
+    /// 列出历史会话摘要，按 `pinned DESC, updated_at DESC` 排序。
+    ///
+    /// 参数：`query` - 搜索关键词；非空时对标题与消息正文执行大小写不敏感子串过滤。
+    /// 返回：满足过滤条件的会话摘要列表。
+    pub fn list_summaries(&self, query: &str) -> Vec<AssistantConversationSummary> {
+        self.list_summaries_with_total(query).0
     }
 
     /// 按会话 id 读取完整会话详情。
@@ -270,6 +286,7 @@ impl AgentHistoryStore {
                     }
                     conv.updated_at = now.max(conv.updated_at);
                     conv.messages.push(msg);
+                    trim_messages_to_cap(&mut conv.messages);
                     next.conversations.push(conv.clone());
                     conv
                 } else {
@@ -329,6 +346,7 @@ impl AgentHistoryStore {
             let mut conv = next.conversations.remove(idx);
             conv.updated_at = now.max(conv.updated_at);
             conv.messages.push(msg);
+            trim_messages_to_cap(&mut conv.messages);
             next.conversations.push(conv.clone());
             Some((next, conv))
         })
@@ -460,6 +478,16 @@ fn matches_query(conv: &AssistantConversation, needle: &str) -> bool {
     conv.messages
         .iter()
         .any(|m| m.content.to_lowercase().contains(needle))
+}
+
+/// 当单个会话内的消息条数超过 `MAX_MESSAGES_PER_CONVERSATION` 时裁剪最早的多余消息。
+/// 参数：`messages` - 按时间正序排列的会话消息列表。
+/// 返回：无。
+fn trim_messages_to_cap(messages: &mut Vec<AssistantHistoryMessage>) {
+    if messages.len() > MAX_MESSAGES_PER_CONVERSATION {
+        let excess = messages.len() - MAX_MESSAGES_PER_CONVERSATION;
+        messages.drain(..excess);
+    }
 }
 
 /// 当会话数超过 `max_len` 时，按 `(pinned ASC, updated_at ASC)` 淘汰多余条数。
@@ -1054,5 +1082,50 @@ mod tests {
         assert_eq!(summary_len, 1);
         assert!(has_conv);
         assert_eq!(history_len, 1);
+    }
+
+    /// 回归测试 [H-25]：`list_summaries_with_total` 单次持锁返回过滤结果与总条数，
+    /// 且单会话追加超过 `MAX_MESSAGES_PER_CONVERSATION` 条消息时自动裁剪最旧消息。
+    #[test]
+    fn list_summaries_with_total_and_per_conversation_message_cap() {
+        let store = AgentHistoryStore::in_memory();
+        let (_, id1) = store.append_user_message(None, "alpha-0").unwrap();
+        let (_, _id2) = store.append_user_message(None, "beta-only").unwrap();
+
+        let (matched, total) = store.list_summaries_with_total("alpha");
+        assert_eq!(total, 2);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, id1);
+
+        for idx in 1..=(MAX_MESSAGES_PER_CONVERSATION + 25) {
+            if idx % 2 == 0 {
+                store
+                    .append_user_message(Some(&id1), &format!("msg-{idx}"))
+                    .unwrap();
+            } else {
+                store
+                    .append_assistant_message(
+                        &id1,
+                        format!("msg-{idx}"),
+                        Vec::new(),
+                        Vec::new(),
+                        false,
+                        false,
+                    )
+                    .unwrap();
+            }
+        }
+
+        let conv = store.get(&id1).expect("目标会话应存在");
+        assert_eq!(conv.messages.len(), MAX_MESSAGES_PER_CONVERSATION);
+        assert_eq!(
+            conv.messages.first().map(|m| m.content.as_str()),
+            Some("msg-26"),
+            "超出上限后应淘汰最早的 26 条消息"
+        );
+        assert_eq!(
+            conv.messages.last().map(|m| m.content.as_str()),
+            Some("msg-225")
+        );
     }
 }

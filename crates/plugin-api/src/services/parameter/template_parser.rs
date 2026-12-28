@@ -38,14 +38,13 @@ impl TemplateParser {
 
         while i < chars.len() {
             if chars[i] == '{' {
-                // 找到左大括号，先保存之前的文本
-                if i > text_start {
-                    let text: String = chars[text_start..i].iter().collect();
-                    placeholders.push(Placeholder::Text(text));
-                }
-
-                // 查找右大括号
+                // 查找右大括号；仅在匹配到完整占位符时切出前置文本，避免未闭合 '{' 重复输出文本
                 if let Some(end) = Self::find_closing_brace(&chars, i) {
+                    if i > text_start {
+                        let text: String = chars[text_start..i].iter().collect();
+                        placeholders.push(Placeholder::Text(text));
+                    }
+
                     let content: String = chars[i + 1..end].iter().collect();
 
                     let placeholder = if content.is_empty() {
@@ -207,5 +206,26 @@ mod tests {
         let placeholders = TemplateParser::parse("cmd /c echo {} --flag");
         assert_eq!(placeholders.len(), 3);
         assert_eq!(placeholders[2], Placeholder::Text(" --flag".to_string()));
+    }
+
+    /// 未闭合左大括号必须按普通文本保留，不得重复输出前置文本片段。
+    #[test]
+    fn test_parse_unclosed_braces_do_not_duplicate_text() {
+        assert_eq!(
+            TemplateParser::parse("echo hello {world"),
+            vec![Placeholder::Text("echo hello {world".to_string())]
+        );
+        assert_eq!(
+            TemplateParser::parse("a {b {c"),
+            vec![Placeholder::Text("a {b {c".to_string())]
+        );
+        assert_eq!(
+            TemplateParser::parse("run {clip} {unclosed"),
+            vec![
+                Placeholder::Text("run ".to_string()),
+                Placeholder::System(SystemParameter::Clipboard),
+                Placeholder::Text(" {unclosed".to_string()),
+            ]
+        );
     }
 }

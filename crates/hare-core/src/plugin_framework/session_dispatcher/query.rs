@@ -207,7 +207,7 @@ impl SessionDispatcher {
         }
         debug!(
             query_revision = gate.revision(),
-            latest_query_revision = self.query_revision.load(Ordering::Relaxed),
+            latest_query_revision = self.query_revision.load(Ordering::Acquire),
             site = "route",
             "查询过期，丢弃查询结果"
         );
@@ -505,13 +505,19 @@ impl SessionDispatcher {
         }
     }
 
-    /// 提交最近一次 UI 查询的动态触发解析表（仅 `route_query_ui` 调用，CLI/Panel 只读路径绝不调用）。
-    fn commit_active_dynamic_triggers(
+    /// 在持有 `active_dynamic_triggers` 写锁期间复核 `gate.is_current()` 后提交动态触发解析表，
+    /// 使用会话投影提交时返回的权威 `generation`，防止旧查询迟到覆盖更新查询的动态触发项（仅 `route_query_ui` 调用）。
+    fn commit_active_dynamic_triggers_gated(
         &self,
         generation: u64,
         snapshot: Option<DynamicTriggerSnapshot>,
+        gate: &QueryRevisionGate,
     ) {
-        let next = match snapshot {
+        let mut table = self.active_dynamic_triggers.write();
+        if !gate.is_current() {
+            return;
+        }
+        *table = match snapshot {
             Some(snap) => DynamicTriggerTable {
                 generation,
                 raw_query: snap.raw_query,
@@ -520,7 +526,6 @@ impl SessionDispatcher {
             },
             None => DynamicTriggerTable::default(),
         };
-        *self.active_dynamic_triggers.write() = next;
     }
 
     /// 查询求值：锁入会话（UI 通道）→ 显式插件直调（面板通道）→ 触发词路由 → 默认搜索 + 第一候选项并行求值。
@@ -815,8 +820,12 @@ impl SessionDispatcher {
     }
 
     /// 组装路由响应：`current == false`（过期/未就绪）时 `evaluate_query` 已给出空响应；
-    /// 会话代际与归属照常回填（过期丢弃仍回填插件 id，供 Inspector 归属可观测）。
-    fn routed_from(&self, evaluated: EvaluatedQuery) -> RoutedQuery {
+    /// 会话代际优先使用 `committed_generation`（与本次投影提交锁内原子绑定），否则读取当前代际。
+    fn routed_from(
+        &self,
+        evaluated: EvaluatedQuery,
+        committed_generation: Option<u64>,
+    ) -> RoutedQuery {
         let (panel_type, interaction, input_match, refresh_on_hotkey_change) = if evaluated.current
         {
             if let Some(ref plugin_id) = evaluated.owner {
@@ -849,7 +858,7 @@ impl SessionDispatcher {
         };
         RoutedQuery {
             response: evaluated.response,
-            generation: self.current_generation(),
+            generation: committed_generation.unwrap_or_else(|| self.current_generation()),
             plugin_id: evaluated.owner,
             panel_type,
             interaction,
@@ -909,8 +918,14 @@ impl SessionDispatcher {
     }
 
     /// 按求值结果写入会话投影 —— 查询链路上唯一允许改写会话状态的函数。
-    /// 调用方保证仅在 `evaluated.current == true` 时调用（过期/未就绪不写投影）。
-    fn apply_session_projection(&self, evaluated: &EvaluatedQuery) {
+    ///
+    /// 在持有 `active_session` 写锁期间复核 `gate.is_current()`（插件会话同时复核启用状态），
+    /// 返回本次投影提交对应的权威代际 `Some(generation)`；若提交瞬间已被取代或插件禁用则返回 `None`。
+    fn apply_session_projection(
+        &self,
+        evaluated: &EvaluatedQuery,
+        gate: &QueryRevisionGate,
+    ) -> Option<u64> {
         if let Some(plugin_id) = &evaluated.owner {
             // 展示形态：keep_search_bar 决定行内/全页面；非面板响应按行内形态进入。
             let view = match &evaluated.response {
@@ -926,27 +941,26 @@ impl SessionDispatcher {
                 _ => PluginView::Panel,
             };
             // 插件面板命中即进入插件会话投影：投递语义（无条件推送，语义见 deliver_plugin_session）。
-            self.deliver_plugin_session(
+            return self.deliver_plugin_session_gated(
                 PluginIdentity {
                     plugin_id: plugin_id.clone(),
                     view,
                     input_match: evaluated.match_model.clone(),
                 },
                 None,
+                gate,
+                None,
             );
-            return;
         }
         match &evaluated.response {
-            QueryResponse::InlineParam { candidate_id, .. } => {
-                *self.search_state.write() = SearchSubState::InlineParam {
+            QueryResponse::InlineParam { candidate_id, .. } => self.enter_host_session_gated(
+                HostView::InlineParam,
+                SearchSubState::InlineParam {
                     candidate_id: *candidate_id,
-                };
-                self.enter_host_session(HostView::InlineParam);
-            }
-            _ => {
-                *self.search_state.write() = SearchSubState::Search;
-                self.enter_host_session(HostView::Search);
-            }
+                },
+                gate,
+            ),
+            _ => self.enter_host_session_gated(HostView::Search, SearchSubState::Search, gate),
         }
     }
 
@@ -989,12 +1003,21 @@ impl SessionDispatcher {
         let mut evaluated = self
             .evaluate_query(trace_id, query, QueryChannel::Ui, None, Some(&gate))
             .await?;
-        if evaluated.current {
-            self.apply_session_projection(&evaluated);
-            let snapshot = evaluated.dynamic_triggers.take();
-            self.commit_active_dynamic_triggers(self.current_generation(), snapshot);
-        }
-        let routed = self.routed_from(evaluated);
+        let committed_generation = if evaluated.current {
+            if let Some(generation) = self.apply_session_projection(&evaluated, &gate) {
+                let snapshot = evaluated.dynamic_triggers.take();
+                self.commit_active_dynamic_triggers_gated(generation, snapshot, &gate);
+                Some(generation)
+            } else {
+                // 提交瞬间已被更新查询、会话重置或插件禁用取代：退化为空响应，避免前端误渲染过期结果。
+                evaluated.current = false;
+                evaluated.response = QueryResponse::Empty;
+                None
+            }
+        } else {
+            None
+        };
+        let routed = self.routed_from(evaluated, committed_generation);
         self.record_ui_query_telemetry(trace_id, &query.raw_query, query_started, &routed);
         Ok(routed)
     }
@@ -1011,7 +1034,7 @@ impl SessionDispatcher {
         let evaluated = self
             .evaluate_query(trace_id, query, QueryChannel::Cli, None, None)
             .await?;
-        Ok(self.routed_from(evaluated))
+        Ok(self.routed_from(evaluated, None))
     }
 
     /// 面板查询入口（面板内 bridge_query 显式指定插件）——只读辅助路径，
@@ -1027,7 +1050,7 @@ impl SessionDispatcher {
         let evaluated = self
             .evaluate_query(trace_id, query, QueryChannel::Panel, Some(plugin_id), None)
             .await?;
-        Ok(self.routed_from(evaluated))
+        Ok(self.routed_from(evaluated, None))
     }
 }
 

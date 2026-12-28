@@ -6,10 +6,13 @@
 //! - 支持从已加载磁盘快照 [`VolumeIndex`] 线性重建映射，以及 $O(1)$ 子树重命名与级联删除（无孤儿残留）。
 
 #[cfg(windows)]
+use filesearch_core::fold::fold_exact;
+#[cfg(windows)]
 use filesearch_core::wtf8;
 use filesearch_core::{CompactName, EntryId, VolumeIndex};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ffi::OsStr;
+use std::sync::Arc;
 
 /// 本地目录卷根节点的固定合成 [`EntryId`]。
 pub const ROOT_ENTRY_ID: EntryId = EntryId(1);
@@ -52,11 +55,26 @@ pub fn os_str_to_compact_name(os: &OsStr) -> CompactName {
 pub fn fold_key_component(raw: &[u8]) -> Box<[u8]> {
     #[cfg(windows)]
     {
-        filesearch_core::fold::fold_exact(raw).into_boxed_slice()
+        fold_exact(raw).into_boxed_slice()
     }
     #[cfg(not(windows))]
     {
         raw.to_vec().into_boxed_slice()
+    }
+}
+
+/// 将原始名字节序列折叠为共享引用计数键，供 [`IdMap`] 在节点本体与父目录子表之间零拷贝共用。
+///
+/// 入参：`raw` 为原始文件名字节切片。
+/// 返回：按平台规则规范化后的 `Arc<[u8]>` 共享键。
+fn fold_key_arc(raw: &[u8]) -> Arc<[u8]> {
+    #[cfg(windows)]
+    {
+        Arc::from(fold_exact(raw))
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::from(raw)
     }
 }
 
@@ -67,14 +85,18 @@ pub fn fold_os_component(os: &OsStr) -> Box<[u8]> {
 }
 
 /// 单个目录或文件在双向映射中的节点元数据。
+///
+/// 仅限本文件（`id_map.rs`）内使用；采用共享 `Arc<[u8]>` 与按需盒装子表降低大量文件场景的内存开销。
 #[derive(Debug)]
 struct EntryNode {
     /// 父目录合成标识；根目录为 `EntryId(0)`。
     parent_id: EntryId,
-    /// 当前节点自身已按平台规则折叠后的名字键。
-    folded_name: Box<[u8]>,
-    /// 直接子节点映射表（`folded_name -> child EntryId`）；文件节点保持空表以零堆分配。
-    children: FxHashMap<Box<[u8]>, EntryId>,
+    /// 当前节点自身已按平台规则折叠后的共享名字键（与父目录子表键共用同一份引用计数内存）。
+    folded_name: Arc<[u8]>,
+    /// 直接子节点映射表（`folded_name -> child EntryId`）；仅当目录存在子节点时按需堆分配，文件节点保持 `None`。
+    children: Option<Box<FxHashMap<Arc<[u8]>, EntryId>>>,
+    /// 标记该目录是否已完成完整子项遍历；仅由乱序子事件或 Modify 隐式补建的目录为 `false`。
+    children_walked: bool,
 }
 
 /// 确保相对路径就绪后返回的新建祖先目录条目记录 `(parent_id, entry_id, name)`。
@@ -121,8 +143,9 @@ impl IdMap {
             root_id,
             EntryNode {
                 parent_id: EntryId(0),
-                folded_name: Box::default(),
-                children: FxHashMap::default(),
+                folded_name: Arc::from([] as [u8; 0]),
+                children: None,
+                children_walked: true,
             },
         );
         let next_id = root_id.as_raw().saturating_add(1).max(2);
@@ -163,7 +186,7 @@ impl IdMap {
                 }
                 let view = index.entry(child_idx);
                 let eid = EntryId(view.frn().0);
-                let folded = fold_key_component(view.name());
+                let folded = fold_key_arc(view.name());
                 if folded.is_empty() {
                     continue;
                 }
@@ -172,12 +195,16 @@ impl IdMap {
                     eid,
                     EntryNode {
                         parent_id,
-                        folded_name: folded.clone(),
-                        children: FxHashMap::default(),
+                        folded_name: Arc::clone(&folded),
+                        children: None,
+                        children_walked: true,
                     },
                 );
                 if let Some(parent_node) = map.nodes.get_mut(&parent_id) {
-                    parent_node.children.insert(folded, eid);
+                    parent_node
+                        .children
+                        .get_or_insert_with(|| Box::new(FxHashMap::default()))
+                        .insert(folded, eid);
                 }
                 stack.push((child_idx, eid));
             }
@@ -236,7 +263,8 @@ impl IdMap {
         let folded = fold_key_component(raw_name);
         self.nodes
             .get(&parent_id)
-            .and_then(|parent| parent.children.get(folded.as_ref()).copied())
+            .and_then(|parent| parent.children.as_ref())
+            .and_then(|children| children.get(folded.as_ref()).copied())
     }
 
     /// 按相对组件切片从根目录逐级查找 [`EntryId`]。
@@ -248,10 +276,30 @@ impl IdMap {
                 .nodes
                 .get(&cur)?
                 .children
+                .as_ref()?
                 .get(folded.as_ref())
                 .copied()?;
         }
         Some(cur)
+    }
+
+    /// 判断指定目录节点是否已经完成完整子项扫描（用于识别乱序事件隐式创建的未扫描目录）。
+    ///
+    /// 入参：`entry_id` 为目标条目合成标识。
+    /// 返回：节点存在且已标记完成子项扫描时返回 `true`，否则返回 `false`。
+    pub fn is_children_walked(&self, entry_id: EntryId) -> bool {
+        self.nodes
+            .get(&entry_id)
+            .is_some_and(|node| node.children_walked)
+    }
+
+    /// 将指定节点标记为已完成完整子项扫描，防止后续重复触发子树递归遍历。
+    ///
+    /// 入参：`entry_id` 为目标目录条目合成标识；若节点不存在则静默忽略。
+    pub fn mark_children_walked(&mut self, entry_id: EntryId) {
+        if let Some(node) = self.nodes.get_mut(&entry_id) {
+            node.children_walked = true;
+        }
     }
 
     /// 按 `(parent_id, raw_name)` 获取或分配 [`EntryId`]，并返回 `(entry_id, newly_inserted)`。
@@ -265,11 +313,12 @@ impl IdMap {
         if raw_name.is_empty() || !self.nodes.contains_key(&parent_id) {
             return None;
         }
-        let folded = fold_key_component(raw_name);
+        let folded = fold_key_arc(raw_name);
         if let Some(existing) = self
             .nodes
             .get(&parent_id)
-            .and_then(|parent| parent.children.get(folded.as_ref()).copied())
+            .and_then(|parent| parent.children.as_ref())
+            .and_then(|children| children.get(folded.as_ref()).copied())
         {
             return Some((existing, false));
         }
@@ -279,14 +328,16 @@ impl IdMap {
             new_id,
             EntryNode {
                 parent_id,
-                folded_name: folded.clone(),
-                children: FxHashMap::default(),
+                folded_name: Arc::clone(&folded),
+                children: None,
+                children_walked: false,
             },
         );
         self.nodes
             .get_mut(&parent_id)
             .expect("checked parent exists")
             .children
+            .get_or_insert_with(|| Box::new(FxHashMap::default()))
             .insert(folded, new_id);
         Some((new_id, true))
     }
@@ -353,12 +404,13 @@ impl IdMap {
             return None;
         }
 
-        let new_folded = fold_key_component(new_raw_name);
+        let new_folded = fold_key_arc(new_raw_name);
         let mut overwritten = Vec::new();
         if let Some(existing_target) = self
             .nodes
             .get(&new_parent_id)
-            .and_then(|p| p.children.get(new_folded.as_ref()).copied())
+            .and_then(|p| p.children.as_ref())
+            .and_then(|children| children.get(new_folded.as_ref()).copied())
             && existing_target != entry_id
         {
             overwritten = self.remove_subtree(existing_target);
@@ -366,21 +418,28 @@ impl IdMap {
 
         let (old_parent_id, old_folded) = {
             let node = self.nodes.get(&entry_id)?;
-            (node.parent_id, node.folded_name.clone())
+            (node.parent_id, Arc::clone(&node.folded_name))
         };
 
         if let Some(old_parent) = self.nodes.get_mut(&old_parent_id)
-            && old_parent.children.get(old_folded.as_ref()) == Some(&entry_id)
+            && let Some(children) = old_parent.children.as_mut()
+            && children.get(old_folded.as_ref()) == Some(&entry_id)
         {
-            old_parent.children.remove(old_folded.as_ref());
+            children.remove(old_folded.as_ref());
+            if children.is_empty() {
+                old_parent.children = None;
+            }
         }
 
         if let Some(node) = self.nodes.get_mut(&entry_id) {
             node.parent_id = new_parent_id;
-            node.folded_name = new_folded.clone();
+            node.folded_name = Arc::clone(&new_folded);
         }
         if let Some(new_parent) = self.nodes.get_mut(&new_parent_id) {
-            new_parent.children.insert(new_folded, entry_id);
+            new_parent
+                .children
+                .get_or_insert_with(|| Box::new(FxHashMap::default()))
+                .insert(new_folded, entry_id);
         }
 
         Some(overwritten)
@@ -419,15 +478,21 @@ impl IdMap {
             return Vec::new();
         };
         if let Some(parent) = self.nodes.get_mut(&target.parent_id)
-            && parent.children.get(target.folded_name.as_ref()) == Some(&entry_id)
+            && let Some(children) = parent.children.as_mut()
+            && children.get(target.folded_name.as_ref()) == Some(&entry_id)
         {
-            parent.children.remove(target.folded_name.as_ref());
+            children.remove(target.folded_name.as_ref());
+            if children.is_empty() {
+                parent.children = None;
+            }
         }
 
         let mut post_order = Vec::new();
         let mut stack: Vec<(EntryId, bool)> = Vec::new();
-        for child_id in target.children.into_values() {
-            stack.push((child_id, false));
+        if let Some(children) = target.children {
+            for child_id in children.into_values() {
+                stack.push((child_id, false));
+            }
         }
 
         while let Some((cur_id, visited)) = stack.pop() {
@@ -435,7 +500,11 @@ impl IdMap {
                 self.nodes.remove(&cur_id);
                 post_order.push(cur_id);
             } else if let Some(node) = self.nodes.get(&cur_id) {
-                let children: Vec<EntryId> = node.children.values().copied().collect();
+                let children: Vec<EntryId> = node
+                    .children
+                    .as_ref()
+                    .map(|c| c.values().copied().collect())
+                    .unwrap_or_default();
                 stack.push((cur_id, true));
                 for c in children {
                     stack.push((c, false));
@@ -594,5 +663,38 @@ mod tests {
         // 新分配 ID 仍高于孤儿条目最大序号，避免与索引内残留 FRN 碰撞。
         let (fresh_id, _) = map.get_or_insert_child(EntryId(5), b"fresh.txt").unwrap();
         assert!(fresh_id.as_raw() > 51);
+    }
+
+    #[test]
+    fn id_map_shares_arc_folded_names_allocates_children_lazily_and_tracks_walked_state() {
+        let mut map = IdMap::new(ROOT_ENTRY_ID);
+        assert!(map.is_children_walked(ROOT_ENTRY_ID));
+        assert!(map.nodes[&ROOT_ENTRY_ID].children.is_none());
+
+        let (dir_id, _) = map.get_or_insert_child(ROOT_ENTRY_ID, b"SubDir").unwrap();
+        assert!(!map.is_children_walked(dir_id));
+        assert!(map.nodes[&dir_id].children.is_none());
+
+        // 父节点子表键与子节点 folded_name 共享同一份 Arc 堆内存。
+        let parent_key = map.nodes[&ROOT_ENTRY_ID]
+            .children
+            .as_ref()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+        assert!(Arc::ptr_eq(parent_key, &map.nodes[&dir_id].folded_name));
+
+        let (file_id, _) = map.get_or_insert_child(dir_id, b"leaf.txt").unwrap();
+        assert!(map.nodes[&dir_id].children.is_some());
+        assert!(map.nodes[&file_id].children.is_none());
+
+        map.mark_children_walked(dir_id);
+        assert!(map.is_children_walked(dir_id));
+
+        // 移除最后一个子节点后，父目录自动释放空子节点表。
+        let removed = map.remove_subtree(file_id);
+        assert_eq!(removed, vec![file_id]);
+        assert!(map.nodes[&dir_id].children.is_none());
     }
 }

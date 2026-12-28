@@ -228,6 +228,17 @@ async fn activate_electron_tray_by_process(process_name: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// 将 `PROCESSENTRY32W::szExeFile` 固定宽字符数组按首个 NUL 截断并转为小写。
+///
+/// `Process32NextW` 复用同一结构体时仅覆写到新进程名的 NUL 终止符，
+/// 缓冲区后段可能残留上一条更长进程名的字符，必须在首个 `0u16` 处截断。
+/// 参数：`buf` - 进程条目的 UTF-16 文件名缓冲区。
+/// 返回：首个 NUL 之前内容转换后的小写字符串。
+fn decode_process_exe_name(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).to_lowercase()
+}
+
 /// 同步扫描托盘图标记录与进程窗口并投递激活消息，供 `spawn_blocking` 调用。
 fn trigger_electron_tray_sync(process_name: &str) -> Option<u32> {
     let target_name = std::path::Path::new(process_name)
@@ -275,9 +286,7 @@ fn trigger_electron_tray_sync(process_name: &str) -> Option<u32> {
     let mut target_window = None;
     if unsafe { Process32FirstW(snapshot, &mut process) }.is_ok() {
         loop {
-            let executable_name = String::from_utf16_lossy(&process.szExeFile)
-                .trim_end_matches('\0')
-                .to_lowercase();
+            let executable_name = decode_process_exe_name(&process.szExeFile);
             if executable_name == target_name {
                 let mut data = ElectronTrayWindowData {
                     process_id: process.th32ProcessID,
@@ -396,9 +405,7 @@ fn get_window_by_process_name(process_name: &str) -> Option<HWND> {
 
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {
-                let proc_name_lower = String::from_utf16_lossy(&entry.szExeFile)
-                    .trim_end_matches('\0')
-                    .to_lowercase();
+                let proc_name_lower = decode_process_exe_name(&entry.szExeFile);
                 let process_name_lower = process_name.to_lowercase();
                 if proc_name_lower == process_name_lower {
                     let process_id = entry.th32ProcessID;
@@ -506,4 +513,22 @@ fn get_all_windows() -> Vec<(HWND, String)> {
     }
 
     data.windows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_process_exe_name;
+
+    /// 复用 `PROCESSENTRY32W` 缓冲区导致 NUL 后残留旧进程名字符时，应只解码首个 NUL 之前的部分。
+    #[test]
+    fn decode_process_exe_name_stops_at_first_nul() {
+        let dirty: Vec<u16> = "QQ.exe\0ndexer.exe\0\0".encode_utf16().collect();
+        assert_eq!(decode_process_exe_name(&dirty), "qq.exe");
+
+        let no_nul: Vec<u16> = "Code.EXE".encode_utf16().collect();
+        assert_eq!(decode_process_exe_name(&no_nul), "code.exe");
+
+        let leading_nul: Vec<u16> = "\0stale.exe".encode_utf16().collect();
+        assert_eq!(decode_process_exe_name(&leading_nul), "");
+    }
 }

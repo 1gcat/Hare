@@ -91,13 +91,16 @@ pub use journal::{
 #[cfg(windows)]
 pub use known_folders::{
     ensure_privileged_data_dir, program_data_root, program_files_daemon_path, program_files_root,
+    verify_path_owner_is_privileged,
 };
 #[cfg(windows)]
 pub use links::link_paths;
 #[cfg(windows)]
 pub use pages::{PAGE_BYTES, PAGES_ALIGN, decommit_tail, map_pages, unmap_pages};
 #[cfg(windows)]
-pub use pipe_sd::{PIPE_SDDL, PipeSecurity, create_hardened_pipe_sd};
+pub use pipe_sd::{
+    PIPE_SDDL, PipeSecurity, create_hardened_pipe_sd, open_hardened_pipe_client_raw,
+};
 #[cfg(windows)]
 pub use pipe_trust::verify_server_owner_is_privileged;
 #[cfg(windows)]

@@ -114,6 +114,67 @@ impl Subscriptions {
     }
 }
 
+/// 事件订阅预占位提交结果（仅限本文件 `host_handler.rs` 内使用）。
+///
+/// 区分同代际提交成功、跨代际需安全注销回调与已被新代际同名订阅覆盖三种结局，
+/// 防止旧代际回滚误删新代际已生效的回调。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscriptionCommitResult {
+    /// 同代际且推送通道在线，订阅 ID 已写入活跃集合。
+    Committed,
+    /// 通道已关闭或代际已推进，且活跃集合中不存在新代际同名订阅，可安全注销回调。
+    StaleNeedUnregister,
+    /// 通道代际已推进且新代际已重新登记同名订阅，严禁调用 `unregister_*_callback` 误删新回调。
+    StaleSupersededByNewer,
+}
+
+/// 事件订阅注册预占位 RAII 守卫（仅限本文件 `host_handler.rs` 内使用）。
+///
+/// 镜像 `TimerReservationGuard`：确保任意提前返回、panic 或 Future 取消时稳定回滚 `pending_*` 计数；
+/// 并携带预占位时的单调通道 `reg_gen`，在提交阶段精确识别跨 `detach` / `attach` 的过期注册。
+struct SubscriptionReservationGuard<'a> {
+    /// 指向所属处理器 `sink_state` 互斥锁的引用。
+    sink_state: &'a Mutex<SinkState>,
+    /// 本次预占位所属的事件订阅族。
+    family: SubscriptionFamily,
+    /// 预占位发生时观测到的单调推送通道代际号。
+    reg_gen: u64,
+    /// 守卫是否仍持有未结算的预占位（调用 `finish` 后置 `false`）。
+    armed: bool,
+}
+
+impl SubscriptionReservationGuard<'_> {
+    /// 消费守卫并结算预占位：扣减对应事件族 `pending` 计数，仅当通道代际匹配且通道在线时提交 `sub_id`。
+    ///
+    /// 参数：`sub_id` - 插件内订阅 ID。
+    /// 返回：提交或回滚策略 [`SubscriptionCommitResult`]。
+    fn finish(mut self, sub_id: String) -> SubscriptionCommitResult {
+        self.armed = false;
+        let mut state = self.sink_state.lock();
+        let valid = state.generation == self.reg_gen && state.event_sink.is_some();
+        let (set, pending) = state.subscriptions.family_mut(self.family);
+        *pending = pending.saturating_sub(1);
+        if valid {
+            set.insert(sub_id);
+            SubscriptionCommitResult::Committed
+        } else if set.contains(&sub_id) {
+            SubscriptionCommitResult::StaleSupersededByNewer
+        } else {
+            SubscriptionCommitResult::StaleNeedUnregister
+        }
+    }
+}
+
+impl Drop for SubscriptionReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.sink_state.lock();
+            let (_, pending) = state.subscriptions.family_mut(self.family);
+            *pending = pending.saturating_sub(1);
+        }
+    }
+}
+
 /// 单个插件的活跃定时器配额状态（仅限本文件 `host_handler.rs` 内使用）。
 ///
 /// 由 `SinkState` 同一把短锁守护，防止创建、一次性触发、取消与 `detach_event_sink` 间计数漂移。
@@ -538,14 +599,14 @@ impl PluginHostCallHandler {
         }
     }
 
-    /// 在短锁内校验推送通道与事件族订阅配额（每族 ≤ 16）并增加预占位计数。
+    /// 在短锁内校验推送通道与事件族订阅配额（每族 ≤ 16）并登记 RAII 预占位守卫。
     /// 参数：`family` - 事件订阅族；`sub_id` - 插件内订阅 ID。
-    /// 返回：已注入且未超限时返回 `(sink, generation)`；否则返回 `PLUGIN_ERROR` 或 `QUOTA_EXCEEDED`。
+    /// 返回：已注入且未超限时返回 `(sink, guard)`；否则返回 `PLUGIN_ERROR` 或 `QUOTA_EXCEEDED`。
     fn reserve_subscription(
         &self,
         family: SubscriptionFamily,
         sub_id: &str,
-    ) -> Result<(Arc<dyn PluginEventSink>, u64), JsonRpcError> {
+    ) -> Result<(Arc<dyn PluginEventSink>, SubscriptionReservationGuard<'_>), JsonRpcError> {
         let mut state = self.sink_state.lock();
         let sink = state.event_sink.clone().ok_or_else(|| {
             JsonRpcError::new(codes::PLUGIN_ERROR, "事件推送通道未就绪（插件进程未运行）")
@@ -561,26 +622,16 @@ impl PluginHostCallHandler {
             ));
         }
         *pending = pending.saturating_add(1);
-        Ok((sink, reg_gen))
-    }
-
-    /// 提交事件订阅注册：扣减预占位并在通道代际仍一致时写入集合。
-    /// 参数：`family` - 事件族；`reg_gen` - 注册前代际；`sub_id` - 订阅 ID。
-    /// 返回：`true` 表示成功提交；`false` 表示期间通道已失效，调用方需立即注销回调。
-    fn commit_subscription(
-        &self,
-        family: SubscriptionFamily,
-        reg_gen: u64,
-        sub_id: String,
-    ) -> bool {
-        let mut state = self.sink_state.lock();
-        let valid = state.generation == reg_gen && state.event_sink.is_some();
-        let (set, pending) = state.subscriptions.family_mut(family);
-        *pending = pending.saturating_sub(1);
-        if valid {
-            set.insert(sub_id);
-        }
-        valid
+        drop(state);
+        Ok((
+            sink,
+            SubscriptionReservationGuard {
+                sink_state: &self.sink_state,
+                family,
+                reg_gen,
+                armed: true,
+            },
+        ))
     }
 
     /// 退订指定事件族的订阅 ID。
@@ -856,6 +907,7 @@ impl HostCallHandler for PluginHostCallHandler {
                 Ok(None)
             }
             host::RESOURCE_UPLOAD => {
+                self.require_permission(PluginPermission::PathExternal, method)?;
                 let p: ResourceUploadParams = parse_raw(params_ref)
                     .map_err(|e| JsonRpcError::new(codes::INVALID_PARAMS, e.to_string()))?;
                 let result = handle
@@ -1025,8 +1077,7 @@ impl HostCallHandler for PluginHostCallHandler {
                 self.require_permission(PluginPermission::Events, method)?;
                 let p: HotkeySubscribeParams = parse_raw(params_ref)
                     .map_err(|e| JsonRpcError::new(codes::INVALID_PARAMS, e.to_string()))?;
-                let (sink, reg_gen) =
-                    self.reserve_subscription(SubscriptionFamily::Hotkey, &p.id)?;
+                let (sink, guard) = self.reserve_subscription(SubscriptionFamily::Hotkey, &p.id)?;
                 let sub_id = p.id.clone();
                 let callback: HotkeyCallback = Arc::new(move |ev: HotkeyEvent| {
                     match to_raw(&HotkeyEventParams {
@@ -1038,14 +1089,20 @@ impl HostCallHandler for PluginHostCallHandler {
                     }
                 });
                 handle.register_hotkey_callback(&p.id, p.filter, callback);
-                if !self.commit_subscription(SubscriptionFamily::Hotkey, reg_gen, p.id.clone()) {
-                    handle.unregister_hotkey_callback(&p.id);
-                    return Err(JsonRpcError::new(
+                match guard.finish(p.id.clone()) {
+                    SubscriptionCommitResult::Committed => Ok(None),
+                    SubscriptionCommitResult::StaleNeedUnregister => {
+                        handle.unregister_hotkey_callback(&p.id);
+                        Err(JsonRpcError::new(
+                            codes::PLUGIN_ERROR,
+                            "事件推送通道在订阅注册期间已关闭",
+                        ))
+                    }
+                    SubscriptionCommitResult::StaleSupersededByNewer => Err(JsonRpcError::new(
                         codes::PLUGIN_ERROR,
                         "事件推送通道在订阅注册期间已关闭",
-                    ));
+                    )),
                 }
-                Ok(None)
             }
             host::HOTKEY_UNSUBSCRIBE => {
                 let p: HotkeyUnsubscribeParams = parse_raw(params_ref)
@@ -1058,7 +1115,7 @@ impl HostCallHandler for PluginHostCallHandler {
                 self.require_permission(PluginPermission::Events, method)?;
                 let p: InstallationSubscribeParams = parse_raw(params_ref)
                     .map_err(|e| JsonRpcError::new(codes::INVALID_PARAMS, e.to_string()))?;
-                let (sink, reg_gen) =
+                let (sink, guard) =
                     self.reserve_subscription(SubscriptionFamily::Installation, &p.id)?;
                 let sub_id = p.id.clone();
                 let callback: InstallationCallback = Arc::new(move |ev: InstallationEvent| {
@@ -1071,18 +1128,20 @@ impl HostCallHandler for PluginHostCallHandler {
                     }
                 });
                 handle.register_installation_callback(&p.id, callback);
-                if !self.commit_subscription(
-                    SubscriptionFamily::Installation,
-                    reg_gen,
-                    p.id.clone(),
-                ) {
-                    handle.unregister_installation_callback(&p.id);
-                    return Err(JsonRpcError::new(
+                match guard.finish(p.id.clone()) {
+                    SubscriptionCommitResult::Committed => Ok(None),
+                    SubscriptionCommitResult::StaleNeedUnregister => {
+                        handle.unregister_installation_callback(&p.id);
+                        Err(JsonRpcError::new(
+                            codes::PLUGIN_ERROR,
+                            "事件推送通道在订阅注册期间已关闭",
+                        ))
+                    }
+                    SubscriptionCommitResult::StaleSupersededByNewer => Err(JsonRpcError::new(
                         codes::PLUGIN_ERROR,
                         "事件推送通道在订阅注册期间已关闭",
-                    ));
+                    )),
                 }
-                Ok(None)
             }
             host::INSTALLATION_UNSUBSCRIBE => {
                 let p: InstallationUnsubscribeParams = parse_raw(params_ref)
@@ -1095,8 +1154,7 @@ impl HostCallHandler for PluginHostCallHandler {
                 self.require_permission(PluginPermission::Events, method)?;
                 let p: FocusSubscribeParams = parse_raw(params_ref)
                     .map_err(|e| JsonRpcError::new(codes::INVALID_PARAMS, e.to_string()))?;
-                let (sink, reg_gen) =
-                    self.reserve_subscription(SubscriptionFamily::Focus, &p.id)?;
+                let (sink, guard) = self.reserve_subscription(SubscriptionFamily::Focus, &p.id)?;
                 let sub_id = p.id.clone();
                 let callback: FocusCallback = Arc::new(move |ev: FocusEvent| {
                     match to_raw(&FocusEventParams {
@@ -1108,14 +1166,20 @@ impl HostCallHandler for PluginHostCallHandler {
                     }
                 });
                 handle.register_focus_callback(&p.id, callback);
-                if !self.commit_subscription(SubscriptionFamily::Focus, reg_gen, p.id.clone()) {
-                    handle.unregister_focus_callback(&p.id);
-                    return Err(JsonRpcError::new(
+                match guard.finish(p.id.clone()) {
+                    SubscriptionCommitResult::Committed => Ok(None),
+                    SubscriptionCommitResult::StaleNeedUnregister => {
+                        handle.unregister_focus_callback(&p.id);
+                        Err(JsonRpcError::new(
+                            codes::PLUGIN_ERROR,
+                            "事件推送通道在订阅注册期间已关闭",
+                        ))
+                    }
+                    SubscriptionCommitResult::StaleSupersededByNewer => Err(JsonRpcError::new(
                         codes::PLUGIN_ERROR,
                         "事件推送通道在订阅注册期间已关闭",
-                    ));
+                    )),
                 }
-                Ok(None)
             }
             host::FOCUS_UNSUBSCRIBE => {
                 let p: FocusUnsubscribeParams = parse_raw(params_ref)
@@ -1420,16 +1484,19 @@ impl HostCallHandler for PluginHostCallHandler {
     }
 
     /// 推送通道失效（进程卸载/崩溃）：清空通道、递增代际号、中止全部活跃模型流、
-    /// 注销该插件的订阅回调，并有界（1s）等待取消其全部定时器完成（在 `HostApi::unregister` 之前调用）。
+    /// 注销该插件的订阅回调（保留在途 `pending_*` 计数交由各自 RAII 守卫结算），
+    /// 并有界（1s）等待取消其全部定时器完成（在 `HostApi::unregister` 之前调用）。
     async fn detach_event_sink(&self) {
-        let (subs, streams) = {
+        let (hotkey_subs, installation_subs, focus_subs, streams) = {
             let mut state = self.sink_state.lock();
             state.event_sink = None;
             state.generation = state.generation.wrapping_add(1);
             state.timers.active.clear();
             state.timers.early_fired.clear();
             (
-                std::mem::take(&mut state.subscriptions),
+                std::mem::take(&mut state.subscriptions.hotkey),
+                std::mem::take(&mut state.subscriptions.installation),
+                std::mem::take(&mut state.subscriptions.focus),
                 std::mem::take(&mut state.active_model_streams),
             )
         };
@@ -1439,13 +1506,13 @@ impl HostCallHandler for PluginHostCallHandler {
         let Some(handle) = self.host_api.get_plugin_handle(&self.plugin_id) else {
             return;
         };
-        for id in subs.hotkey {
+        for id in hotkey_subs {
             handle.unregister_hotkey_callback(&id);
         }
-        for id in subs.installation {
+        for id in installation_subs {
             handle.unregister_installation_callback(&id);
         }
-        for id in subs.focus {
+        for id in focus_subs {
             handle.unregister_focus_callback(&id);
         }
         // 有界等待取消该插件的全部定时器，避免与重启新实例或卸载清理产生竞态。
@@ -2123,6 +2190,15 @@ mod tests {
                 })
                 .unwrap(),
             ),
+            (
+                host::RESOURCE_UPLOAD,
+                serde_json::to_value(ResourceUploadParams {
+                    resource_id: "denied-upload".into(),
+                    file_path: "secret.bin".into(),
+                    max_size: None,
+                })
+                .unwrap(),
+            ),
         ];
 
         for (method, payload) in denied_calls {
@@ -2411,7 +2487,7 @@ mod tests {
             notifications: parking_lot::Mutex::new(Vec::new()),
         });
         let (api, handler) = test_handler_with_paths(
-            HashSet::new(),
+            HashSet::from([PluginPermission::PathExternal]),
             None,
             Some(rec_host.clone()),
             None,
@@ -3283,6 +3359,87 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(handler.sink_state.lock().active_model_streams.is_empty());
+
+        api.unregister("com.test.timer");
+    }
+
+    #[tokio::test]
+    async fn subscription_reservation_guard_preserves_pending_across_detach_and_protects_newer_generation()
+     {
+        let (api, handler) =
+            test_handler_with(HashSet::from([PluginPermission::Events]), None, None, None);
+        handler.attach_event_sink(Arc::new(NoopSink));
+
+        // 1. 预占位后未提交即 Drop：自动回滚 pending_hotkey
+        {
+            let (_sink, _dropped_guard) = handler
+                .reserve_subscription(SubscriptionFamily::Hotkey, "drop-sub")
+                .expect("reserve ok");
+            assert_eq!(handler.sink_state.lock().subscriptions.pending_hotkey, 1);
+        }
+        assert_eq!(handler.sink_state.lock().subscriptions.pending_hotkey, 0);
+
+        // 2. 旧代际在途预占位跨越 detach -> attach -> 新代际同名订阅：
+        //    - detach 不得清零 pending_hotkey；
+        //    - 旧守卫 finish 返回 StaleSupersededByNewer，绝不误删新代际同名订阅；
+        //    - 结算后 pending_hotkey 归零。
+        let (_old_sink, old_guard) = handler
+            .reserve_subscription(SubscriptionFamily::Hotkey, "shared-sub")
+            .expect("old reserve ok");
+        assert_eq!(handler.sink_state.lock().subscriptions.pending_hotkey, 1);
+
+        handler.detach_event_sink().await;
+        assert_eq!(
+            handler.sink_state.lock().subscriptions.pending_hotkey,
+            1,
+            "detach_event_sink 不得清零在途 pending 计数"
+        );
+
+        handler.attach_event_sink(Arc::new(NoopSink));
+        let (_new_sink, new_guard) = handler
+            .reserve_subscription(SubscriptionFamily::Hotkey, "shared-sub")
+            .expect("new reserve ok");
+        assert_eq!(handler.sink_state.lock().subscriptions.pending_hotkey, 2);
+        assert_eq!(
+            new_guard.finish("shared-sub".to_string()),
+            SubscriptionCommitResult::Committed
+        );
+        assert_eq!(handler.sink_state.lock().subscriptions.pending_hotkey, 1);
+        assert!(
+            handler
+                .sink_state
+                .lock()
+                .subscriptions
+                .hotkey
+                .contains("shared-sub")
+        );
+
+        assert_eq!(
+            old_guard.finish("shared-sub".to_string()),
+            SubscriptionCommitResult::StaleSupersededByNewer,
+            "旧代际过期订阅遇到新代际同名订阅时必须返回 StaleSupersededByNewer 以禁止误删新回调"
+        );
+        assert_eq!(handler.sink_state.lock().subscriptions.pending_hotkey, 0);
+        assert!(
+            handler
+                .sink_state
+                .lock()
+                .subscriptions
+                .hotkey
+                .contains("shared-sub"),
+            "新代际同名订阅必须完好保留"
+        );
+
+        // 3. 若无新代际同名订阅，旧代际过期结算返回 StaleNeedUnregister 以提示清理回调
+        let (_old2_sink, old2_guard) = handler
+            .reserve_subscription(SubscriptionFamily::Focus, "orphan-sub")
+            .expect("old2 reserve ok");
+        handler.detach_event_sink().await;
+        assert_eq!(
+            old2_guard.finish("orphan-sub".to_string()),
+            SubscriptionCommitResult::StaleNeedUnregister
+        );
+        assert_eq!(handler.sink_state.lock().subscriptions.pending_focus, 0);
 
         api.unregister("com.test.timer");
     }

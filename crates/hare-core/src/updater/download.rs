@@ -172,6 +172,10 @@ where
     })
     .await;
 
+    if cancel.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+
     let final_path = update_dir.join(&asset.name);
     let path_for_verify = final_path.clone();
     let expected_size = asset.size;
@@ -181,16 +185,17 @@ where
     })
     .await
     .unwrap_or(false);
+
+    if cancel.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+
     if cache_valid {
         on_progress(DownloadProgress {
             downloaded_bytes: asset.size,
             total_bytes: Some(asset.size),
         });
         return Ok(final_path);
-    }
-
-    if cancel.is_cancelled() {
-        return Err(DownloadError::Cancelled);
     }
 
     let user_agent = format!("Hare/{}", env!("CARGO_PKG_VERSION"));
@@ -225,7 +230,7 @@ where
     let mut stream = response.bytes_stream();
     let mut hasher = Sha256::new();
     let mut downloaded_bytes: u64 = 0;
-    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    let mut last_emit: Option<Instant> = None;
     let mut last_percent: u64 = 0;
 
     loop {
@@ -271,8 +276,10 @@ where
         hasher.update(&chunk_item);
 
         let percent = downloaded_bytes.saturating_mul(100) / asset.size.max(1);
-        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL || percent > last_percent {
-            last_emit = Instant::now();
+        let should_emit = last_emit.is_none_or(|prev| prev.elapsed() >= PROGRESS_EMIT_INTERVAL)
+            || percent > last_percent;
+        if should_emit {
+            last_emit = Some(Instant::now());
             last_percent = percent;
             on_progress(DownloadProgress {
                 downloaded_bytes,
@@ -316,9 +323,10 @@ where
         remove_part_best_effort(&part_path).await;
         return Err(DownloadError::Io(err.to_string()));
     }
-    tokio::fs::rename(&part_path, &final_path)
-        .await
-        .map_err(|err| DownloadError::Io(err.to_string()))?;
+    if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
+        remove_part_best_effort(&part_path).await;
+        return Err(DownloadError::Io(err.to_string()));
+    }
 
     Ok(final_path)
 }
@@ -617,5 +625,33 @@ mod tests {
         assert!(matches!(err, DownloadError::Cancelled));
         assert!(!dir.path().join(format!("{}.part", asset.name)).exists());
         server.abort();
+    }
+
+    /// 回归测试 [M-18]：即便命中有效本地缓存，若取消令牌已触发仍必须返回 `DownloadError::Cancelled`。
+    #[tokio::test]
+    async fn download_verified_installer_honors_cancel_even_on_valid_cache_hit() {
+        let payload = b"cached-installer-bytes".to_vec();
+        let dir = tempfile::tempdir().unwrap();
+        let asset = InstallerAsset {
+            name: "Hare-0.2.0-windows-x64-setup.exe".to_string(),
+            download_url: "http://127.0.0.1:1/unused.exe".to_string(),
+            size: payload.len() as u64,
+            sha256: sha256_hex(&payload),
+        };
+        std::fs::write(dir.path().join(&asset.name), &payload).unwrap();
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = download_verified_installer(
+            &reqwest::Client::new(),
+            &asset,
+            dir.path(),
+            cancel,
+            |_| {},
+        )
+        .await
+        .expect_err("取消令牌已触发时命中缓存也必须返回 Cancelled");
+        assert!(matches!(err, DownloadError::Cancelled));
     }
 }

@@ -387,6 +387,7 @@ impl UpdateManager {
         if !self.install_kind.supports_auto_install() {
             return;
         }
+        let cancel = CancellationToken::new();
         let (release, asset) = {
             let mut guard = self.state.write();
             let candidate = match &*guard {
@@ -403,6 +404,9 @@ impl UpdateManager {
             let Some(asset) = release.installer_asset.clone() else {
                 return;
             };
+            // 在释放 state 写锁前安装取消令牌（严格遵守 state -> download_cancel 锁序），
+            // 消除切换到 Downloading 态后 cancel_download 观测不到令牌的空窗。
+            *self.download_cancel.lock() = Some(cancel.clone());
             *guard = UpdateState::Downloading {
                 release: release.clone(),
                 downloaded_bytes: 0,
@@ -411,8 +415,6 @@ impl UpdateManager {
             (release, asset)
         };
 
-        let cancel = CancellationToken::new();
-        *self.download_cancel.lock() = Some(cancel.clone());
         state.get_host().emit_update_state_changed();
 
         let manager = self.clone();

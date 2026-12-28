@@ -9,11 +9,11 @@ use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigActionDef, ConfigError, Configurable, SettingDefinition,
 };
 use hare_plugin_api::{
-    ActionExecutor, CachedCandidateData, CandidateId, CandidateIndex, CandidateMatchOutcome,
-    CandidateMatchRequest, DataSource, ExecutionContext, ExecutionError, KeywordInjector,
-    KeywordInputSource, KeywordOptimizer, PanelInteraction, Plugin, PluginContext, PluginError,
-    PluginHandle, PluginMetadata, Query, QueryResponse, ResultAction, ScoreBooster, ScoreDetail,
-    ScoreDetailKind, ScoredCandidate, SearchCandidate, SearchEngine, TargetType,
+    ActionExecutor, CachedCandidateData, CandidateId, CandidateIndex, CandidateIndexEntry,
+    CandidateMatchOutcome, CandidateMatchRequest, DataSource, ExecutionContext, ExecutionError,
+    KeywordInjector, KeywordInputSource, KeywordOptimizer, PanelInteraction, Plugin, PluginContext,
+    PluginError, PluginHandle, PluginMetadata, Query, QueryResponse, ResultAction, ScoreBooster,
+    ScoreDetail, ScoreDetailKind, ScoredCandidate, SearchCandidate, SearchEngine, TargetType,
     keyword_trigger_match,
 };
 use parking_lot::RwLock;
@@ -57,8 +57,169 @@ const BOOSTER_RECORD_TIMEOUT: Duration = Duration::from_secs(2);
 /// `KeywordOptimizer::optimize_batch` 与 `KeywordInjector::inject_keywords_batch` 的单批 RPC 条数上限。
 pub const KEYWORD_BATCH_CHUNK_SIZE: usize = 256;
 
+/// `KeywordInjector::inject_keywords_batch` 的单批序列化字节预算（8 MiB，远低于 16 MiB `MAX_FRAME_SIZE`）。
+const KEYWORD_INJECT_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// 单批关键词优化 / 注入 RPC 超时时长。
 const KEYWORD_BATCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `plugin/sync_candidates` 借用版出站参数，避免分片推送时深度克隆候选索引切片。
+///
+/// 使用范围：仅限 `RemoteComponent::send_sync_candidates_locked` 序列化出站，字段名与 `SyncCandidatesParams` 严格一致。
+#[derive(Serialize)]
+struct SyncCandidatesParamsRef<'a> {
+    /// 候选索引版本号（全局单调递增序列，与 `CandidateIndex.version` 对齐）。
+    #[serde(rename = "version")]
+    version: u64,
+    /// 当前分片从 0 开始的序号。
+    #[serde(rename = "chunkIndex")]
+    chunk_index: u32,
+    /// 本次同步的总分片数（至少为 1）。
+    #[serde(rename = "totalChunks")]
+    total_chunks: u32,
+    /// 本分片携带的轻量化候选索引条目切片。
+    #[serde(rename = "entries")]
+    entries: &'a [CandidateIndexEntry],
+}
+
+/// `plugin/booster_boost` 借用版出站参数，消除热路径增强时的双重 `Vec<ScoredCandidate>` 深拷贝。
+///
+/// 使用范围：仅限 `RemoteComponent::boost` 序列化出站，字段名与 `BoosterBoostParams` 严格一致。
+#[derive(Serialize)]
+struct BoosterBoostParamsRef<'a> {
+    /// 目标 `ScoreBooster` 组件 ID。
+    #[serde(rename = "componentId")]
+    component_id: &'a str,
+    /// 宿主当前 `CandidateIndex` 版本号。
+    #[serde(rename = "cacheVersion")]
+    cache_version: u64,
+    /// 引擎计算出的当前分数切片。
+    #[serde(rename = "scored")]
+    scored: &'a [ScoredCandidate],
+    /// 用户查询词。
+    #[serde(rename = "query")]
+    query: &'a str,
+}
+
+/// `plugin/keyword_optimize_batch` 借用版出站参数，避免分片拷贝关键词字符串列表。
+///
+/// 使用范围：仅限 `RemoteComponent::optimize_batch` 序列化出站，字段名与 `KeywordOptimizeBatchParams` 严格一致。
+#[derive(Serialize)]
+struct KeywordOptimizeBatchParamsRef<'a> {
+    /// 目标 `KeywordOptimizer` 组件 ID。
+    #[serde(rename = "componentId")]
+    component_id: &'a str,
+    /// 待批量优化的关键词切片。
+    #[serde(rename = "keywords")]
+    keywords: &'a [String],
+}
+
+/// `plugin/keyword_inject_batch` 借用版出站参数，避免分片深拷贝完整候选项（含大图标字节）。
+///
+/// 使用范围：仅限 `RemoteComponent::inject_keywords_batch` 序列化出站，字段名与 `KeywordInjectBatchParams` 严格一致。
+#[derive(Serialize)]
+struct KeywordInjectBatchParamsRef<'a> {
+    /// 目标 `KeywordInjector` 组件 ID。
+    #[serde(rename = "componentId")]
+    component_id: &'a str,
+    /// 待注入关键词的候选项切片。
+    #[serde(rename = "candidates")]
+    candidates: &'a [SearchCandidate],
+}
+
+/// 仅统计字节长度的零分配写入器，用于高效测量候选项 JSON 序列化字节预算。
+///
+/// 使用范围：仅限本文件内 `serialized_json_len`。
+struct ByteCountWriter(usize);
+
+impl std::io::Write for ByteCountWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 零堆分配计算任意可序列化值的紧凑 JSON 字节长度。
+///
+/// 参数：`value` - 待测量的可序列化引用。
+/// 返回：紧凑 JSON 字节数；序列化失败时返回 `usize::MAX`。
+fn serialized_json_len<T: Serialize + ?Sized>(value: &T) -> usize {
+    let mut counter = ByteCountWriter(0);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// `inject_keywords_batch` 分片计划项：表示一个可安全发送的连续切片或单个超限需跳过的候选项。
+///
+/// 使用范围：仅限本文件内 `plan_inject_batches` 与 `RemoteComponent::inject_keywords_batch`。
+#[derive(Debug, PartialEq, Eq)]
+enum InjectBatchStep {
+    /// 连续候选项切片区间（条数 `<= max_items` 且序列化体积 `<= max_bytes`）。
+    Send(std::ops::Range<usize>),
+    /// 单个候选项自身序列化体积即超过预算，跳过发送以保护跨进程传输管道。
+    SkipOversized {
+        /// 超限候选项在输入切片中的位置下标。
+        index: usize,
+        /// 该候选项序列化后的 JSON 字节数。
+        bytes: usize,
+    },
+}
+
+/// 按条数上限与序列化字节预算拆分候选项批量注入分片计划（保序、零克隆）。
+///
+/// 参数：`candidates` - 输入候选项切片；`max_items` - 单批最大条数；`max_bytes` - 单批最大序列化字节数。
+/// 返回：覆盖全部输入下标的有序分片计划序列。
+fn plan_inject_batches(
+    candidates: &[SearchCandidate],
+    max_items: usize,
+    max_bytes: usize,
+) -> Vec<InjectBatchStep> {
+    let max_items = max_items.max(1);
+    let mut steps = Vec::new();
+    let mut batch_start: Option<usize> = None;
+    let mut batch_bytes: usize = 0;
+
+    for (idx, candidate) in candidates.iter().enumerate() {
+        // 额外计入 1 字节 JSON 数组逗号分隔符开销
+        let item_bytes = serialized_json_len(candidate).saturating_add(1);
+        if item_bytes > max_bytes {
+            if let Some(start) = batch_start.take() {
+                steps.push(InjectBatchStep::Send(start..idx));
+                batch_bytes = 0;
+            }
+            steps.push(InjectBatchStep::SkipOversized {
+                index: idx,
+                bytes: item_bytes,
+            });
+            continue;
+        }
+
+        if let Some(start) = batch_start {
+            let current_count = idx - start;
+            if current_count >= max_items || batch_bytes.saturating_add(item_bytes) > max_bytes {
+                steps.push(InjectBatchStep::Send(start..idx));
+                batch_start = Some(idx);
+                batch_bytes = item_bytes;
+            } else {
+                batch_bytes = batch_bytes.saturating_add(item_bytes);
+            }
+        } else {
+            batch_start = Some(idx);
+            batch_bytes = item_bytes;
+        }
+    }
+
+    if let Some(start) = batch_start {
+        steps.push(InjectBatchStep::Send(start..candidates.len()));
+    }
+    steps
+}
 
 /// 远端 `calculate_scores` / `booster_boost` 响应条目的宽容反序列化投影。
 ///
@@ -874,11 +1035,11 @@ impl RemoteComponent {
             self.client
                 .call::<_, serde_json::Value>(
                     plugin_methods::SYNC_CANDIDATES,
-                    SyncCandidatesParams {
+                    SyncCandidatesParamsRef {
                         version: index.version,
                         chunk_index: 0,
                         total_chunks: 1,
-                        entries: Vec::new(),
+                        entries: &[],
                     },
                     SYNC_CANDIDATES_TIMEOUT,
                 )
@@ -890,11 +1051,11 @@ impl RemoteComponent {
                 self.client
                     .call::<_, serde_json::Value>(
                         plugin_methods::SYNC_CANDIDATES,
-                        SyncCandidatesParams {
+                        SyncCandidatesParamsRef {
                             version: index.version,
                             chunk_index: chunk_idx as u32,
                             total_chunks,
-                            entries: entries.to_vec(),
+                            entries,
                         },
                         SYNC_CANDIDATES_TIMEOUT,
                     )
@@ -1194,18 +1355,18 @@ impl ScoreBooster for RemoteComponent {
             "RemoteComponent {} is not a ScoreBooster but boost() was called",
             self.core.component_id()
         );
-        let snapshot_scored = candidates.clone();
+        let scored_slice: &[ScoredCandidate] = candidates.as_slice();
         let result = self
             .call_with_cache_resync::<_, Vec<WireScoredCandidate>>(
                 index,
                 self.search_rpc_timeout,
                 true,
                 plugin_methods::BOOSTER_BOOST,
-                || BoosterBoostParams {
-                    component_id: self.core.component_id().to_string(),
+                || BoosterBoostParamsRef {
+                    component_id: self.core.component_id(),
                     cache_version: index.version,
-                    scored: snapshot_scored.clone(),
-                    query: query.to_string(),
+                    scored: scored_slice,
+                    query,
                 },
             )
             .await;
@@ -1274,9 +1435,9 @@ impl KeywordOptimizer for RemoteComponent {
             let batch = self
                 .call_keyword_batch_chunk(
                     plugin_methods::KEYWORD_OPTIMIZE_BATCH,
-                    KeywordOptimizeBatchParams {
-                        component_id: self.core.component_id().to_string(),
-                        keywords: chunk.to_vec(),
+                    KeywordOptimizeBatchParamsRef {
+                        component_id: self.core.component_id(),
+                        keywords: chunk,
                     },
                     chunk.len(),
                     "KeywordOptimizer optimize_batch",
@@ -1351,19 +1512,38 @@ impl KeywordInjector for RemoteComponent {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(candidates.len());
-        for chunk in candidates.chunks(KEYWORD_BATCH_CHUNK_SIZE) {
-            let batch = self
-                .call_keyword_batch_chunk(
-                    plugin_methods::KEYWORD_INJECT_BATCH,
-                    KeywordInjectBatchParams {
-                        component_id: self.core.component_id().to_string(),
-                        candidates: chunk.to_vec(),
-                    },
-                    chunk.len(),
-                    "KeywordInjector inject_keywords_batch",
-                )
-                .await;
-            out.extend(batch);
+        for step in plan_inject_batches(
+            candidates,
+            KEYWORD_BATCH_CHUNK_SIZE,
+            KEYWORD_INJECT_BATCH_MAX_BYTES,
+        ) {
+            match step {
+                InjectBatchStep::Send(range) => {
+                    let chunk = &candidates[range];
+                    let batch = self
+                        .call_keyword_batch_chunk(
+                            plugin_methods::KEYWORD_INJECT_BATCH,
+                            KeywordInjectBatchParamsRef {
+                                component_id: self.core.component_id(),
+                                candidates: chunk,
+                            },
+                            chunk.len(),
+                            "KeywordInjector inject_keywords_batch",
+                        )
+                        .await;
+                    out.extend(batch);
+                }
+                InjectBatchStep::SkipOversized { index, bytes } => {
+                    tracing::warn!(
+                        component_id = self.core.component_id(),
+                        candidate_index = index,
+                        bytes = bytes,
+                        limit = KEYWORD_INJECT_BATCH_MAX_BYTES,
+                        "单个候选项序列化体积超过批量注入帧预算，跳过该候选项以保护跨进程传输"
+                    );
+                    out.push(Vec::new());
+                }
+            }
         }
         out
     }
@@ -3181,5 +3361,127 @@ mod tests {
         assert!(res2[256..].iter().all(|v| v.is_empty()));
 
         server.await.unwrap();
+    }
+
+    /// 借用版出站参数结构体序列化后的 JSON 必须与 `plugin-protocol` 对应 owned 结构体字节级等价。
+    #[test]
+    fn borrowing_param_structs_match_protocol_wire_format() {
+        use hare_plugin_api::{ExecutionTarget, services::IconRequest};
+
+        let entry = CandidateIndexEntry {
+            id: 7,
+            name: "Calc".into(),
+            target: ExecutionTarget::Path("C:\\calc.exe".into()),
+            keywords: vec!["calc".into()],
+            bias: 1.5,
+        };
+        let sync_owned = SyncCandidatesParams {
+            version: 42,
+            chunk_index: 1,
+            total_chunks: 3,
+            entries: vec![entry.clone()],
+        };
+        let sync_ref = SyncCandidatesParamsRef {
+            version: 42,
+            chunk_index: 1,
+            total_chunks: 3,
+            entries: std::slice::from_ref(&entry),
+        };
+        assert_eq!(
+            serde_json::to_value(&sync_ref).unwrap(),
+            serde_json::to_value(&sync_owned).unwrap()
+        );
+
+        let scored = vec![ScoredCandidate {
+            candidate_id: 7,
+            score: 88.5,
+            detailed_score: Vec::new(),
+        }];
+        let boost_owned = BoosterBoostParams {
+            component_id: "b1".into(),
+            cache_version: 42,
+            scored: scored.clone(),
+            query: "ca".into(),
+        };
+        let boost_ref = BoosterBoostParamsRef {
+            component_id: "b1",
+            cache_version: 42,
+            scored: &scored,
+            query: "ca",
+        };
+        assert_eq!(
+            serde_json::to_value(&boost_ref).unwrap(),
+            serde_json::to_value(&boost_owned).unwrap()
+        );
+
+        let keywords = vec!["foo".to_string(), "bar".to_string()];
+        let opt_owned = KeywordOptimizeBatchParams {
+            component_id: "opt1".into(),
+            keywords: keywords.clone(),
+        };
+        let opt_ref = KeywordOptimizeBatchParamsRef {
+            component_id: "opt1",
+            keywords: &keywords,
+        };
+        assert_eq!(
+            serde_json::to_value(&opt_ref).unwrap(),
+            serde_json::to_value(&opt_owned).unwrap()
+        );
+
+        let cand = SearchCandidate {
+            id: 1,
+            name: "Item".into(),
+            icon: IconRequest::Path("C:\\item.png".into()),
+            target: ExecutionTarget::Path("C:\\item.exe".into()),
+            keywords: vec!["item".into()],
+            bias: 0.0,
+            trigger_keywords: Vec::new(),
+        };
+        let inj_owned = KeywordInjectBatchParams {
+            component_id: "inj1".into(),
+            candidates: vec![cand.clone()],
+        };
+        let inj_ref = KeywordInjectBatchParamsRef {
+            component_id: "inj1",
+            candidates: std::slice::from_ref(&cand),
+        };
+        assert_eq!(
+            serde_json::to_value(&inj_ref).unwrap(),
+            serde_json::to_value(&inj_owned).unwrap()
+        );
+    }
+
+    /// `plan_inject_batches` 必须同时遵守单批条数与序列化字节预算，并跳过单个超限候选项而不打断邻近批次。
+    #[test]
+    fn plan_inject_batches_splits_by_byte_budget_and_skips_oversized_items() {
+        use hare_plugin_api::{ExecutionTarget, services::IconRequest};
+
+        let make_cand = |id: u64, payload_len: usize| SearchCandidate {
+            id,
+            name: format!("Item-{id}"),
+            icon: IconRequest::Data("A".repeat(payload_len)),
+            target: ExecutionTarget::Path("C:\\x.exe".into()),
+            keywords: Vec::new(),
+            bias: 0.0,
+            trigger_keywords: Vec::new(),
+        };
+
+        let candidates = vec![
+            make_cand(1, 300),
+            make_cand(2, 300),
+            make_cand(3, 2_000), // 单个即超预算
+            make_cand(4, 300),
+            make_cand(5, 300),
+        ];
+
+        // 预算设为 1000 字节：每条 ~450 字节最多 2 条一批；下标 2 超过 1000 字节必须跳过
+        let steps = plan_inject_batches(&candidates, 256, 1_000);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0], InjectBatchStep::Send(0..2));
+        assert!(matches!(
+            steps[1],
+            InjectBatchStep::SkipOversized { index: 2, .. }
+        ));
+        assert_eq!(steps[2], InjectBatchStep::Send(3..5));
     }
 }

@@ -153,6 +153,9 @@ pub struct PluginHostManager {
     pub(crate) installed_watcher: parking_lot::Mutex<Option<notify::RecommendedWatcher>>,
     /// 每次加载插件时保存重启上下文，崩溃后可重新拉起。
     restart_contexts: Arc<DashMap<String, Arc<PluginRestartContext>>>,
+    /// 在途加载/握手取消令牌表：在 `spawn_with_policy_hook` 之前登记、退出时经 RAII 守卫移除，
+    /// 使 `unload`/`stop`/`rollback_failed_load`/`shutdown_all` 能立即打断阻塞中的 `plugin/initialize`。
+    active_cancel_tokens: DashMap<String, CancellationToken>,
     /// 按 `plugin_id` 粒度的异步操作锁：串行化同一插件的 load/unload/handle_crash，
     /// 允许不同插件并发加载、卸载与恢复。
     plugin_op_locks: DashMap<String, Arc<AsyncMutex<()>>>,
@@ -170,6 +173,23 @@ pub struct PluginHostManager {
     /// 自引用 Weak：供后台 `crash_loop` 在需要时临时升级为 `Arc<Self>`，
     /// 避免强引用环阻止 `PluginHostManager` 被释放。
     self_arc: OnceLock<Weak<Self>>,
+}
+
+/// 在途加载取消令牌 RAII 清理守卫：确保 `load_under_lock` 无论成功、失败还是被取消，
+/// 退出作用域时均从 `active_cancel_tokens` 移除登记，避免过期令牌滞留。
+///
+/// 使用范围：仅限 `PluginHostManager::load_under_lock`。
+struct ActiveCancelTokenGuard<'a> {
+    /// 指向管理器 `active_cancel_tokens` 的引用。
+    map: &'a DashMap<String, CancellationToken>,
+    /// 对应的插件 ID。
+    plugin_id: String,
+}
+
+impl Drop for ActiveCancelTokenGuard<'_> {
+    fn drop(&mut self) {
+        self.map.remove(&self.plugin_id);
+    }
 }
 
 /// 插件加载操作错误类型。
@@ -208,6 +228,7 @@ impl PluginHostManager {
             installed_cache,
             installed_watcher: parking_lot::Mutex::new(None),
             restart_contexts: Arc::new(DashMap::new()),
+            active_cancel_tokens: DashMap::new(),
             plugin_op_locks: DashMap::new(),
             registry_commit_lock: SyncMutex::new(()),
             shutdown_token: CancellationToken::new(),
@@ -235,6 +256,18 @@ impl PluginHostManager {
         if !self.processes.contains_key(plugin_id)
             && let Some(ctx) = self.restart_contexts.get(plugin_id)
         {
+            ctx.cancel_token.cancel();
+        }
+    }
+
+    /// 取消指定插件的在途加载握手令牌与已登记的重启上下文令牌。
+    ///
+    /// 参数：`plugin_id` - 目标插件 ID。
+    fn cancel_plugin_tokens(&self, plugin_id: &str) {
+        if let Some(token) = self.active_cancel_tokens.get(plugin_id) {
+            token.cancel();
+        }
+        if let Some(ctx) = self.restart_contexts.get(plugin_id) {
             ctx.cancel_token.cancel();
         }
     }
@@ -362,6 +395,18 @@ impl PluginHostManager {
         let cancel_token = parent_cancel_token
             .unwrap_or(&self.shutdown_token)
             .child_token();
+
+        // 在 spawn_with_policy_hook 之前登记活跃取消令牌，确保并发 unload/stop/shutdown_all
+        // 可立即打断 30s 超时的 plugin/initialize 握手；RAII 守卫在退出时自动移除。
+        self.active_cancel_tokens
+            .insert(plugin_id.clone(), cancel_token.clone());
+        let _active_cancel_guard = ActiveCancelTokenGuard {
+            map: &self.active_cancel_tokens,
+            plugin_id: plugin_id.clone(),
+        };
+        if self.shutdown_token.is_cancelled() || cancel_token.is_cancelled() {
+            return Err(PluginLoadError::Protocol(ProtocolError::TransportClosed));
+        }
 
         // 在操作锁内注册宿主句柄，避免与并发崩溃回调注销句柄发生竞态。
         host_call_handler.prepare_host_handle();
@@ -546,10 +591,8 @@ impl PluginHostManager {
         plugin_id: &str,
     ) -> Result<Option<PluginRegistration>, PluginLoadError> {
         info!("Unloading plugin {}", plugin_id);
-        // 先打断可能正在休眠的崩溃退避或重启握手，再获取操作锁
-        if let Some(ctx) = self.restart_contexts.get(plugin_id) {
-            ctx.cancel_token.cancel();
-        }
+        // 先打断可能正在休眠的崩溃退避或在途 plugin/initialize 握手，再获取操作锁
+        self.cancel_plugin_tokens(plugin_id);
         let op_lock = self.op_lock_for(plugin_id);
         let _op_guard = op_lock.lock().await;
         let removed = self
@@ -577,9 +620,7 @@ impl PluginHostManager {
         plugin_id: &str,
     ) -> Result<Option<PluginRegistration>, PluginLoadError> {
         info!("Stopping plugin {}", plugin_id);
-        if let Some(ctx) = self.restart_contexts.get(plugin_id) {
-            ctx.cancel_token.cancel();
-        }
+        self.cancel_plugin_tokens(plugin_id);
         let op_lock = self.op_lock_for(plugin_id);
         let _op_guard = op_lock.lock().await;
         let removed = self
@@ -606,9 +647,7 @@ impl PluginHostManager {
             reason = %reason,
             "事务化加载失败，立即关停子进程并清理重启上下文"
         );
-        if let Some(ctx) = self.restart_contexts.get(plugin_id) {
-            ctx.cancel_token.cancel();
-        }
+        self.cancel_plugin_tokens(plugin_id);
         let op_lock = self.op_lock_for(plugin_id);
         let _op_guard = op_lock.lock().await;
         let removed = self
@@ -666,6 +705,14 @@ impl PluginHostManager {
             timeout
         );
         self.shutdown_token.cancel();
+        let active_tokens: Vec<CancellationToken> = self
+            .active_cancel_tokens
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
+        for token in active_tokens {
+            token.cancel();
+        }
         let ctxs: Vec<Arc<PluginRestartContext>> = self
             .restart_contexts
             .iter()
@@ -680,6 +727,9 @@ impl PluginHostManager {
             ids.insert(e.key().clone());
         }
         for e in self.restart_contexts.iter() {
+            ids.insert(e.key().clone());
+        }
+        for e in self.active_cancel_tokens.iter() {
             ids.insert(e.key().clone());
         }
         for e in self.plugin_op_locks.iter() {
@@ -1944,5 +1994,70 @@ provides = ["data_source"]
                 .expect("Windows 无扩展名命令应自动匹配 .exe");
             assert_eq!(resolved_fallback, exe_path.canonicalize().unwrap());
         }
+    }
+
+    /// 验证 `active_cancel_tokens` 在握手期即可被 `unload`/`stop`/`rollback_failed_load`/`shutdown_all`
+    /// 立即取消，且 RAII 守卫退出作用域后自动清理。
+    #[tokio::test]
+    async fn active_cancel_tokens_interrupt_inflight_handshake_and_cleanup_on_drop() {
+        use super::{ActiveCancelTokenGuard, PluginHostManager};
+        use tokio_util::sync::CancellationToken;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let mgr = PluginHostManager::new(
+            root.path().join("plugins"),
+            root.path().join("data"),
+            root.path().join("logs"),
+        );
+
+        // 1. 模拟在途 plugin/initialize（持有 op_lock 且尚未写入 restart_contexts）
+        let plugin_id = "com.example.slow-init";
+        let op_lock = mgr.op_lock_for(plugin_id);
+        let guard = op_lock.lock().await;
+        let token = CancellationToken::new();
+        mgr.active_cancel_tokens
+            .insert(plugin_id.to_string(), token.clone());
+
+        let mgr_unload = mgr.clone();
+        let unload_task = tokio::spawn(async move { mgr_unload.unload(plugin_id).await });
+
+        // unload 必须在等待 op_lock 前即取消 active_cancel_tokens 中的令牌
+        tokio::time::timeout(Duration::from_secs(1), token.cancelled())
+            .await
+            .expect("unload 必须立即取消在途握手的 active_cancel_tokens");
+        mgr.active_cancel_tokens.remove(plugin_id);
+        drop(guard);
+        unload_task.await.unwrap().unwrap();
+
+        // 2. 验证 stop / rollback_failed_load / shutdown_all 及 RAII 清理守卫
+        for (pid, mode) in [
+            ("com.example.stop-init", "stop"),
+            ("com.example.rollback-init", "rollback"),
+            ("com.example.shutdown-init", "shutdown"),
+        ] {
+            let tok = CancellationToken::new();
+            mgr.active_cancel_tokens
+                .insert(pid.to_string(), tok.clone());
+            let _raii = ActiveCancelTokenGuard {
+                map: &mgr.active_cancel_tokens,
+                plugin_id: pid.to_string(),
+            };
+            match mode {
+                "stop" => {
+                    let _ = mgr.stop(pid).await;
+                }
+                "rollback" => {
+                    let _ = mgr.rollback_failed_load(pid, "init failed").await;
+                }
+                _ => {
+                    mgr.shutdown_all(Duration::from_millis(50)).await;
+                }
+            }
+            assert!(tok.is_cancelled(), "{mode} 必须取消 active_cancel_tokens");
+        }
+        assert!(
+            mgr.active_cancel_tokens.is_empty(),
+            "RAII 守卫析构后 active_cancel_tokens 必须清空"
+        );
     }
 }

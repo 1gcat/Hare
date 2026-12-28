@@ -186,11 +186,15 @@ impl SearchEngine for StandardSearchModel {
         let stats = self.corpus_stats(index);
         let mut scorer = QueryScorer::new(query, &stats, k1, b);
         log_corpus_stats(query, &scorer, &stats);
-        index
-            .entries
-            .iter()
-            .map(|candidate| scorer.score(candidate))
-            .collect()
+        let mut scored = Vec::with_capacity(index.entries.len());
+        for (idx, candidate) in index.entries.iter().enumerate() {
+            scored.push(scorer.score(candidate));
+            // 每处理 256 个候选项让出合作式预算，防止大索引打分长时间独占 Tokio 工作线程。
+            if (idx + 1) & 255 == 0 {
+                tokio::task::consume_budget().await;
+            }
+        }
+        scored
     }
 }
 
@@ -274,10 +278,28 @@ impl TermCounts {
     }
 }
 
+/// 单个候选项当前最优关键词的数值评分分解（仅限本文件 `QueryScorer::score` 内部使用）。
+///
+/// 在关键词循环内仅记录轻量数值，避免为每个落选关键词重复分配 `Vec<ScoreDetail>` 与 `String`，
+/// 仅在胜出关键词确定后一次性构造评分明细。
+#[derive(Clone, Copy)]
+struct BestMatchComponents {
+    /// 最短编辑距离基础分。
+    edit_distance_score: f64,
+    /// 长度比率 log2 调整乘数。
+    length_ratio_adjustment: f64,
+    /// 输入超长时的动态溢出惩罚乘数。
+    overflow_penalty: f64,
+    /// BM25 bigram 子集匹配分。
+    bm25_subset_score: f64,
+    /// KMP 首字符连续匹配与子串包含分。
+    kmp_score: f64,
+}
+
 /// 单次查询的打分上下文：查询项权重、语料统计、BM25 参数与复用缓冲。
 ///
 /// 仅限本文件内使用，在 `calculate_scores` 中按查询构建一次，随后逐个候选项复用：
-/// 查询项 idf 与查询长度只算一次，逐 keyword 只做一次字符窗扫描。
+/// 查询项 idf、查询字符切片与编辑距离 DP 缓冲只分配一次，消除热路径逐关键词堆分配。
 struct QueryScorer<'a> {
     /// 候选缓存对应的语料统计（df / N / avgdl）。
     stats: &'a CorpusStats,
@@ -287,7 +309,9 @@ struct QueryScorer<'a> {
     ideal: f64,
     /// 查询字符数（长度比率与子集分量纲归一化用）。
     input_len: usize,
-    /// 查询词原文（编辑距离与 KMP 用）。
+    /// 预切分的查询字符列表（供编辑距离与首字符匹配复用）。
+    input_chars: Vec<char>,
+    /// 查询词原文（子串包含检查用）。
     query: &'a str,
     /// BM25 词频饱和系数 k1。
     k1: f64,
@@ -295,10 +319,16 @@ struct QueryScorer<'a> {
     b: f64,
     /// 词频计数缓冲（跨 keyword 复用）。
     counts: TermCounts,
+    /// 复用缓冲：当前待比较关键词的字符列表。
+    compare_chars: Vec<char>,
+    /// 复用缓冲：最短编辑距离动态规划上一行。
+    dp_prev: Vec<i32>,
+    /// 复用缓冲：最短编辑距离动态规划当前行。
+    dp_curr: Vec<i32>,
 }
 
 impl<'a> QueryScorer<'a> {
-    /// 构建查询上下文：查询项权重只算一次，供全部候选复用。
+    /// 构建查询上下文：查询项权重、字符切片与 DP 缓冲只分配一次，供全部候选复用。
     fn new(query: &'a str, stats: &'a CorpusStats, k1: f64, b: f64) -> Self {
         let mut weights: HashMap<u64, f64> = HashMap::new();
         let mut ideal = 0.0;
@@ -310,16 +340,75 @@ impl<'a> QueryScorer<'a> {
             weights.insert(term, weight);
             ideal += weight;
         });
+        let input_chars: Vec<char> = query.chars().collect();
+        let input_len = input_chars.len();
         Self {
             stats,
             weights,
             ideal,
-            input_len: query.chars().count(),
+            input_len,
+            input_chars,
             query,
             k1,
             b,
             counts: TermCounts::new(),
+            compare_chars: Vec::new(),
+            dp_prev: vec![0i32; input_len + 1],
+            dp_curr: vec![0i32; input_len + 1],
         }
+    }
+
+    /// 复用内部字符与 DP 缓冲计算 `self.compare_chars` 某后缀与 `self.input_chars` 的最短编辑距离加权分。
+    ///
+    /// 返回：基于最短编辑距离的加权基础分（查询为空时返回 1.0）。
+    fn shortest_edit_dis_from_compare(&mut self) -> f64 {
+        let n = self.input_chars.len();
+        if n == 0 {
+            return 1.0;
+        }
+        let m = self.compare_chars.len();
+
+        for (j, value) in self.dp_prev.iter_mut().enumerate() {
+            *value = j as i32;
+        }
+        let mut min_operations = n as i32;
+
+        for i in 1..=m {
+            self.dp_curr[0] = 0;
+            let cmp_ch = self.compare_chars[i - 1];
+            for j in 1..=n {
+                let cost = i32::from(cmp_ch != self.input_chars[j - 1]);
+                self.dp_curr[j] = (self.dp_prev[j - 1] + cost)
+                    .min(self.dp_prev[j] + 1)
+                    .min(self.dp_curr[j - 1] + 1);
+            }
+            if self.dp_curr[n] < min_operations {
+                min_operations = self.dp_curr[n];
+            }
+            std::mem::swap(&mut self.dp_prev, &mut self.dp_curr);
+        }
+
+        let value = 1.0 - (min_operations as f64 / n as f64);
+        adjust_score_log2(n as f64) * (3.0 * value - 2.0).exp()
+    }
+
+    /// 计算首字符连续匹配长度与子串包含匹配的加和分数（复用 `self.compare_chars` 与 `self.input_chars`）。
+    ///
+    /// 参数：`compare_name` - 目标关键词原串（用于子串包含判定）。
+    /// 返回：首字符匹配分 + 子串匹配分。
+    fn kmp_from_compare(&self, compare_name: &str) -> f64 {
+        let mut ret: f64 = 0.0;
+        for (&c1, &c2) in self.compare_chars.iter().zip(self.input_chars.iter()) {
+            if c1 == c2 {
+                ret += 1.0;
+            } else {
+                break;
+            }
+        }
+        if compare_name.contains(self.query) {
+            ret += self.input_len as f64;
+        }
+        ret
     }
 
     /// 计算单个候选项的匹配分数，生成带明细的 ScoredCandidate
@@ -331,11 +420,13 @@ impl<'a> QueryScorer<'a> {
     /// * 候选项取其全部 keyword 的最高分；所有 keyword 都被容错门过滤时只保留固定偏移
     fn score(&mut self, candidate: &CandidateIndexEntry) -> ScoredCandidate {
         let mut best_score: f64 = -10000.0;
-        let mut best_details: Vec<ScoreDetail> = Vec::new();
+        let mut best_components: Option<BestMatchComponents> = None;
 
         for keyword in &candidate.keywords {
             let input_len = self.input_len;
-            let target_len = keyword.chars().count();
+            self.compare_chars.clear();
+            self.compare_chars.extend(keyword.chars());
+            let target_len = self.compare_chars.len();
 
             // 条件容错：短关键字（<=2字符）严格匹配，长关键字允许多打1字符
             let tolerance = if target_len <= 2 { 0 } else { 1 };
@@ -343,17 +434,8 @@ impl<'a> QueryScorer<'a> {
                 continue;
             }
 
-            let mut details: Vec<ScoreDetail> = Vec::new();
-
             // 1. 最短编辑距离基础分
-            let edit_distance_score = shortest_edit_dis(keyword, self.query);
-            details.push(ScoreDetail {
-                score: edit_distance_score,
-                weight: 1.0,
-                description: "编辑距离基础分".to_string(),
-                kind: ScoreDetailKind::Add,
-            });
-
+            let edit_distance_score = self.shortest_edit_dis_from_compare();
             let mut score = edit_distance_score;
 
             // 2. 长度比率调整
@@ -367,12 +449,6 @@ impl<'a> QueryScorer<'a> {
             };
             let length_ratio_adjustment = adjust_score_log2(ratio);
             score *= length_ratio_adjustment;
-            details.push(ScoreDetail {
-                score: length_ratio_adjustment,
-                weight: 1.0,
-                description: "长度比率调整".to_string(),
-                kind: ScoreDetailKind::Multiply,
-            });
 
             // 3. 动态溢出惩罚
             let overflow_penalty = if input_len > target_len {
@@ -383,34 +459,63 @@ impl<'a> QueryScorer<'a> {
             } else {
                 1.0
             };
-            details.push(ScoreDetail {
-                score: overflow_penalty,
-                weight: 1.0,
-                description: "溢出惩罚".to_string(),
-                kind: ScoreDetailKind::Multiply,
-            });
 
             // 4. BM25 子集匹配分（命中 bigram 的稀有度加权，取代旧的字符多重集计数）
             let bm25_subset_score = self.subset_score(keyword);
             score += bm25_subset_score;
+
+            // 5. KMP 首字符+子串匹配分
+            let kmp_score = self.kmp_from_compare(keyword);
+            score += kmp_score;
+
+            // 6. 固定偏移
+            score += candidate.bias;
+
+            if score > best_score {
+                best_score = score;
+                best_components = Some(BestMatchComponents {
+                    edit_distance_score,
+                    length_ratio_adjustment,
+                    overflow_penalty,
+                    bm25_subset_score,
+                    kmp_score,
+                });
+            }
+        }
+
+        // 仅在胜出关键词确定后一次性构造评分明细；若无任何 keyword 匹配，仅保留 bias
+        let best_details = if let Some(best) = best_components {
+            let mut details = Vec::with_capacity(6);
             details.push(ScoreDetail {
-                score: bm25_subset_score,
+                score: best.edit_distance_score,
+                weight: 1.0,
+                description: "编辑距离基础分".to_string(),
+                kind: ScoreDetailKind::Add,
+            });
+            details.push(ScoreDetail {
+                score: best.length_ratio_adjustment,
+                weight: 1.0,
+                description: "长度比率调整".to_string(),
+                kind: ScoreDetailKind::Multiply,
+            });
+            details.push(ScoreDetail {
+                score: best.overflow_penalty,
+                weight: 1.0,
+                description: "溢出惩罚".to_string(),
+                kind: ScoreDetailKind::Multiply,
+            });
+            details.push(ScoreDetail {
+                score: best.bm25_subset_score,
                 weight: 1.0,
                 description: "BM25子集分".to_string(),
                 kind: ScoreDetailKind::Add,
             });
-
-            // 5. KMP 首字符+子串匹配分
-            let kmp_score = kmp(keyword, self.query);
-            score += kmp_score;
             details.push(ScoreDetail {
-                score: kmp_score,
+                score: best.kmp_score,
                 weight: 1.0,
                 description: "KMP匹配分".to_string(),
                 kind: ScoreDetailKind::Add,
             });
-
-            // 6. 固定偏移
             if candidate.bias.abs() > f64::EPSILON {
                 details.push(ScoreDetail {
                     score: candidate.bias,
@@ -419,24 +524,16 @@ impl<'a> QueryScorer<'a> {
                     kind: ScoreDetailKind::Add,
                 });
             }
-            score += candidate.bias;
-
-            if score > best_score {
-                best_score = score;
-                best_details = details;
-            }
-        }
-
-        // 如果没有任何 keyword 匹配（best_score 仍为初始值），仅保留 bias
-        if best_score <= -10000.0 {
+            details
+        } else {
             best_score = candidate.bias;
-            best_details = vec![ScoreDetail {
+            vec![ScoreDetail {
                 score: candidate.bias,
                 weight: 1.0,
                 description: "固定偏移(无匹配)".to_string(),
                 kind: ScoreDetailKind::Add,
-            }];
-        }
+            }]
+        };
 
         ScoredCandidate {
             candidate_id: candidate.id,
@@ -602,85 +699,6 @@ fn term_label(term: u64) -> String {
     let left = char::from_u32((term >> 32) as u32).unwrap_or('?');
     let right = char::from_u32((term & 0xFFFF_FFFF) as u32).unwrap_or('?');
     format!("{}{}", render(left), render(right))
-}
-
-/// 权重计算最短编辑距离
-///
-/// 计算 `compare_name` 的某个后缀与 `input_name` 的最短编辑距离，
-/// 并将距离转换为分数（距离越小分数越高）。
-///
-/// # Arguments
-/// * `compare_name` - 目标字符串
-/// * `input_name` - 用户输入字符串
-///
-/// # Returns
-/// * 基于最短编辑距离的加权分数
-fn shortest_edit_dis(compare_name: &str, input_name: &str) -> f64 {
-    let compare_chars: Vec<char> = compare_name.chars().collect();
-    let input_chars: Vec<char> = input_name.chars().collect();
-    let m = compare_chars.len();
-    let n = input_chars.len();
-
-    if n == 0 {
-        return 1.0;
-    }
-
-    let mut prev = vec![0i32; n + 1];
-    let mut current = vec![0i32; n + 1];
-    let mut min_operations = n as i32;
-
-    for (j, value) in prev.iter_mut().enumerate() {
-        *value = j as i32;
-    }
-
-    for i in 1..=m {
-        current[0] = 0;
-        for j in 1..=n {
-            let cost = if compare_chars[i - 1] == input_chars[j - 1] {
-                0
-            } else {
-                1
-            };
-            current[j] = (prev[j - 1] + cost)
-                .min(prev[j] + 1)
-                .min(current[j - 1] + 1);
-        }
-        if current[n] < min_operations {
-            min_operations = current[n];
-        }
-        std::mem::swap(&mut prev, &mut current);
-    }
-
-    let value = 1.0 - (min_operations as f64 / n as f64);
-    adjust_score_log2(n as f64) * (3.0 * value - 2.0).exp()
-}
-
-/// KMP 首字符 + 子串匹配
-///
-/// 计算首字符串连续匹配长度与子串包含匹配的加和分数。
-///
-/// # Arguments
-/// * `compare_name` - 目标字符串
-/// * `input_name` - 用户输入字符串
-///
-/// # Returns
-/// * 首字符匹配分 + 子串匹配分
-fn kmp(compare_name: &str, input_name: &str) -> f64 {
-    let mut ret: f64 = 0.0;
-
-    for (c1, c2) in compare_name.chars().zip(input_name.chars()) {
-        if c1 == c2 {
-            ret += 1.0;
-        } else {
-            break;
-        }
-    }
-
-    if compare_name.contains(input_name) {
-        ret += input_name.chars().count() as f64;
-    }
-
-    ret
 }
 
 use crate::plugin_framework::builtin_registry::SearchEngineEntry;
@@ -951,6 +969,40 @@ mod tests {
         assert_eq!(
             cached.as_ref().expect("缓存应已填充").version,
             newest.version
+        );
+    }
+
+    /// 复用缓冲在多关键词与大批量（>256）候选下产出一致分数与明细项，不遗留上轮脏状态。
+    #[tokio::test]
+    async fn scorer_scratch_reuse_and_large_batch_scoring_are_consistent() {
+        let model = StandardSearchModel::new();
+        let mut data = CachedCandidateData::new();
+        for i in 0..300 {
+            data.add_candidate(search_candidate(
+                &format!("App {i}"),
+                &[&format!("app-{i}"), &format!("应用{i}")],
+            ));
+        }
+        let mut target = search_candidate("Visual Studio Code", &["vsc", "visual studio code"]);
+        target.bias = 2.5;
+        data.add_candidate(target);
+
+        let index = data.to_index();
+        let results = model.calculate_scores(&index, "visual").await;
+        assert_eq!(results.len(), 301);
+
+        let vscode = results.last().expect("vscode result");
+        assert!(vscode.score.is_finite());
+        assert_eq!(
+            vscode.detailed_score.len(),
+            6,
+            "带非零 bias 的胜出候选应一次性生成 6 条明细"
+        );
+        assert!(
+            vscode
+                .detailed_score
+                .iter()
+                .any(|d| d.description == "固定偏移" && (d.score - 2.5).abs() < f64::EPSILON)
         );
     }
 }

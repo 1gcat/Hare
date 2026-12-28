@@ -231,6 +231,8 @@ pub fn pack_package_with_options(
     let (manifest, _warnings) = validate_package_content(&content, true, has_cargo_manifest)?;
     let plugin_id = manifest.plugin.id;
     let version = manifest.plugin.version;
+    let cmd_rel = normalize_manifest_rel_path(&manifest.runtime.command)
+        .map_err(|e| anyhow::anyhow!("runtime.command 非法: {e}"))?;
     let default_name = format!("{plugin_id}-{version}.zip");
     let out_path = match out {
         Some(p) => p.to_path_buf(),
@@ -277,11 +279,13 @@ pub fn pack_package_with_options(
         let base_options =
             SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for (rel_slash, abs_path) in &files {
-            let entry_options = if injected_key.as_deref() == Some(rel_slash.as_str()) {
-                base_options.unix_permissions(0o755)
-            } else {
-                base_options
-            };
+            let entry_options = entry_zip_options(
+                base_options,
+                rel_slash,
+                abs_path,
+                &cmd_rel,
+                injected_key.as_deref(),
+            );
             writer
                 .start_file(rel_slash, entry_options)
                 .with_context(|| format!("写入 zip 条目失败: {rel_slash}"))?;
@@ -1048,6 +1052,46 @@ fn collect_pack_files(
 fn normalize_manifest_rel_path(raw: &str) -> Result<String> {
     let safe_rel = validate_relative_package_path(raw).map_err(anyhow::Error::msg)?;
     Ok(path_to_slash(&safe_rel))
+}
+
+/// 为单个 zip 打包条目构造权限选项：
+/// - 凡匹配 `manifest.runtime.command`（含 `--build` 注入产物或无扩展名清单对应的 `.exe`），均统一设置 `0o755`；
+/// - 在 Unix 平台下对其他具备可执行位的文件保留源元数据中的权限位。
+///
+/// 参数：`base` - 基础 zip 条目选项；`rel_slash` - 条目规范相对路径；`abs_path` - 源磁盘路径；
+///       `cmd_rel` - 规范化后的 `manifest.runtime.command`；`injected_key` - `--build` 注入条目的相对路径（若有）。
+/// 返回：附带合适 Unix 权限位的 `SimpleFileOptions`。
+fn entry_zip_options(
+    base: SimpleFileOptions,
+    rel_slash: &str,
+    abs_path: &Path,
+    cmd_rel: &str,
+    injected_key: Option<&str>,
+) -> SimpleFileOptions {
+    let is_command = injected_key == Some(rel_slash)
+        || rel_slash.eq_ignore_ascii_case(cmd_rel)
+        || (!cmd_rel.to_ascii_lowercase().ends_with(".exe")
+            && rel_slash.eq_ignore_ascii_case(&format!("{cmd_rel}.exe")));
+    if is_command {
+        // 显式写入 System::Unix，确保在 Windows 上打包的 zip 在 Linux/macOS 解压时
+        // 不会因默认 System::Dos 丢弃 0o755 可执行权限位。
+        return base.system(zip::System::Unix).unix_permissions(0o755);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(abs_path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o111 != 0 {
+                return base.system(zip::System::Unix).unix_permissions(mode);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = abs_path;
+
+    base
 }
 
 /// 判断规范相对路径是否位于 `i18n/` 目录下。
@@ -1958,5 +2002,60 @@ allow = ["root_access"]
             !temp.path().join("local-bad").exists(),
             "failed scaffold should not create target directory"
         );
+    }
+
+    /// 未使用 `--build` 直接打包已编译目录时，`manifest.runtime.command` 对应 zip 条目也必须带有 `0o755` 可执行权限。
+    #[test]
+    fn pack_without_build_sets_executable_unix_permissions_on_runtime_command() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let plugin_dir = temp.path().join("demo-plugin");
+        std::fs::create_dir_all(plugin_dir.join("bin")).expect("create bin dir");
+        std::fs::write(
+            plugin_dir.join("manifest.toml"),
+            r#"
+[plugin]
+id = "com.example.perm-test"
+name = "Perm Test"
+version = "1.0.0"
+protocolVersion = "3.0"
+description = "permission test"
+author = "tester"
+supportedOs = ["windows", "linux"]
+mode = "inline"
+triggerKeywords = ["pt"]
+priority = 100
+
+[runtime]
+command = "./bin/perm-plugin"
+
+[components]
+provides = ["plugin"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(plugin_dir.join("bin").join("perm-plugin"), b"fake-elf").expect("write bin");
+
+        let out_zip = temp.path().join("perm-test.zip");
+        pack_package(&plugin_dir, Some(&out_zip)).expect("pack without --build should succeed");
+
+        let file = std::fs::File::open(&out_zip).expect("open output zip");
+        let mut archive = ZipArchive::new(file).expect("read output zip");
+
+        let bin_entry = archive
+            .by_name("bin/perm-plugin")
+            .expect("bin/perm-plugin entry exists");
+        let bin_mode = bin_entry
+            .unix_mode()
+            .expect("command entry must have unix_mode")
+            & 0o777;
+        assert_eq!(bin_mode, 0o755, "runtime.command 必须写入 0o755 可执行权限");
+        drop(bin_entry);
+
+        let manifest_entry = archive
+            .by_name("manifest.toml")
+            .expect("manifest.toml entry exists");
+        if let Some(m) = manifest_entry.unix_mode() {
+            assert_eq!(m & 0o111, 0, "manifest.toml 不应带有可执行位");
+        }
     }
 }

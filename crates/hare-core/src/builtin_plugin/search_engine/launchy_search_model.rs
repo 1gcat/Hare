@@ -70,24 +70,80 @@ impl SearchEngine for LaunchySearchModel {
     /// # Returns
     /// * 按原始数据排列的 `ScoredCandidate` 列表
     async fn calculate_scores(&self, index: &CandidateIndex, query: &str) -> Vec<ScoredCandidate> {
+        let mut ctx = LaunchyQueryContext::new(query);
         index
             .entries
             .iter()
-            .map(|candidate| calculate_launchy_score(candidate, query))
+            .map(|candidate| calculate_launchy_score(candidate, &mut ctx))
             .collect()
     }
+}
+
+/// Launchy 单次查询的预计算上下文与复用缓冲（仅限本文件内使用）。
+///
+/// 每次查询仅小写化与字符切分一次，并跨关键词复用字符计数表，消除逐关键词重复堆分配，
+/// 同时按 Unicode 字符数进行位置惩罚与子集匹配，正确支持中文/CJK 输入。
+struct LaunchyQueryContext {
+    /// 小写化后的用户输入。
+    user_lower: String,
+    /// 小写化后的用户输入字符列表。
+    user_chars: Vec<char>,
+    /// 跨关键词复用的字符频次统计缓冲。
+    char_counts: HashMap<char, usize>,
+}
+
+impl LaunchyQueryContext {
+    /// 预计算单次查询的小写串与字符切片。
+    ///
+    /// 参数：`user_input` - 原始用户查询字符串。
+    /// 返回：可跨全部候选项复用的 `LaunchyQueryContext`。
+    fn new(user_input: &str) -> Self {
+        let user_lower = user_input.to_lowercase();
+        let user_chars: Vec<char> = user_lower.chars().collect();
+        Self {
+            user_lower,
+            user_chars,
+            char_counts: HashMap::new(),
+        }
+    }
+}
+
+/// 单个候选项当前最优关键词的 Launchy 匹配档位（仅限本文件内使用）。
+#[derive(Clone, Copy)]
+enum LaunchyBestMatch {
+    /// 精确匹配（大小写不敏感）。
+    Exact {
+        /// 名称长度加成。
+        length_bonus: f64,
+    },
+    /// 连续子串匹配（携带按字符位置计算的位置惩罚与长度加成）。
+    Contiguous {
+        /// 字符位置惩罚值（非负）。
+        position_penalty: f64,
+        /// 名称长度加成。
+        length_bonus: f64,
+    },
+    /// 字符多重集子集匹配（支持中文/CJK 与大小写不敏感）。
+    Subset {
+        /// 名称长度加成。
+        length_bonus: f64,
+    },
 }
 
 /// 计算单个候选项的 Launchy 匹配分数
 ///
 /// # Arguments
 /// * `candidate` - 轻量化候选索引条目
-/// * `user_input` - 用户输入的搜索字符串
-fn calculate_launchy_score(candidate: &CandidateIndexEntry, user_input: &str) -> ScoredCandidate {
-    let mut best_score: f64 = -1.0;
-    let mut best_details: Vec<ScoreDetail> = Vec::new();
+/// * `ctx` - 预计算的单次查询上下文与复用缓冲
+fn calculate_launchy_score(
+    candidate: &CandidateIndexEntry,
+    ctx: &mut LaunchyQueryContext,
+) -> ScoredCandidate {
+    const EXACT_MATCH_BASE_SCORE: f64 = 100_000.0;
+    const CONTIGUOUS_MATCH_BASE_SCORE: f64 = 10_000.0;
+    const SUBSET_MATCH_BASE_SCORE: f64 = 1_000.0;
 
-    if user_input.is_empty() {
+    if ctx.user_chars.is_empty() {
         return ScoredCandidate {
             candidate_id: candidate.id,
             score: 0.0,
@@ -100,90 +156,131 @@ fn calculate_launchy_score(candidate: &CandidateIndexEntry, user_input: &str) ->
         };
     }
 
+    let user_char_count = ctx.user_chars.len();
+    let mut best_score: f64 = -1.0;
+    let mut best_match: Option<LaunchyBestMatch> = None;
+
     for keyword in &candidate.keywords {
-        let mut current_score = -1.0;
-        let mut details: Vec<ScoreDetail> = Vec::new();
+        let keyword_lower = keyword.to_lowercase();
+        let keyword_char_len = keyword_lower.chars().count();
+        let length_bonus = 10.0 / (keyword_char_len as f64 + 1.0);
 
-        if keyword.eq_ignore_ascii_case(user_input) {
-            const EXACT_MATCH_BASE_SCORE: f64 = 100_000.0;
-            current_score = EXACT_MATCH_BASE_SCORE;
-            details.push(ScoreDetail {
-                score: EXACT_MATCH_BASE_SCORE,
-                weight: 1.0,
-                description: "精确匹配".to_string(),
-                kind: ScoreDetailKind::Add,
-            });
-        } else if let Some(start_index) = keyword.to_lowercase().find(&user_input.to_lowercase()) {
-            const CONTIGUOUS_MATCH_BASE_SCORE: f64 = 10_000.0;
-            let position_penalty = (start_index as f64) * 10.0;
-            current_score = CONTIGUOUS_MATCH_BASE_SCORE - position_penalty;
-            details.push(ScoreDetail {
-                score: CONTIGUOUS_MATCH_BASE_SCORE,
-                weight: 1.0,
-                description: "连续子串匹配".to_string(),
-                kind: ScoreDetailKind::Add,
-            });
-            details.push(ScoreDetail {
-                score: -position_penalty,
-                weight: 1.0,
-                description: "位置惩罚".to_string(),
-                kind: ScoreDetailKind::Add,
-            });
+        let candidate_match = if keyword_lower == ctx.user_lower {
+            Some((
+                EXACT_MATCH_BASE_SCORE + length_bonus,
+                LaunchyBestMatch::Exact { length_bonus },
+            ))
+        } else if let Some(start_byte) = keyword_lower.find(&ctx.user_lower) {
+            let char_pos = keyword_lower[..start_byte].chars().count();
+            let position_penalty = (char_pos as f64) * 10.0;
+            Some((
+                CONTIGUOUS_MATCH_BASE_SCORE - position_penalty + length_bonus,
+                LaunchyBestMatch::Contiguous {
+                    position_penalty,
+                    length_bonus,
+                },
+            ))
         } else {
-            let mut compare_chars = HashMap::with_capacity(keyword.len());
-
-            for c in keyword.chars() {
-                *compare_chars.entry(c).or_insert(0) += 1;
+            ctx.char_counts.clear();
+            for c in keyword_lower.chars() {
+                *ctx.char_counts.entry(c).or_insert(0) += 1;
             }
 
-            let mut result = 0;
-            for c in user_input.chars() {
-                if let Some(count) = compare_chars.get_mut(&c)
+            let mut matched = 0usize;
+            for &c in &ctx.user_chars {
+                if let Some(count) = ctx.char_counts.get_mut(&c)
                     && *count > 0
                 {
-                    result += 1;
+                    matched += 1;
                     *count -= 1;
                 }
             }
 
-            if result == user_input.len() {
-                const SUBSET_MATCH_BASE_SCORE: f64 = 1_000.0;
-                current_score = SUBSET_MATCH_BASE_SCORE;
-                details.push(ScoreDetail {
-                    score: SUBSET_MATCH_BASE_SCORE,
-                    weight: 1.0,
-                    description: "子集匹配".to_string(),
-                    kind: ScoreDetailKind::Add,
-                });
+            if matched == user_char_count {
+                Some((
+                    SUBSET_MATCH_BASE_SCORE + length_bonus,
+                    LaunchyBestMatch::Subset { length_bonus },
+                ))
+            } else {
+                None
             }
-        }
+        };
 
-        if current_score > -1.0 {
-            let length_bonus = 10.0 / (keyword.len() as f64 + 1.0);
-            current_score += length_bonus;
-            details.push(ScoreDetail {
+        if let Some((current_score, matched_kind)) = candidate_match
+            && current_score > best_score
+        {
+            best_score = current_score;
+            best_match = Some(matched_kind);
+        }
+    }
+
+    let mut best_details = match best_match {
+        Some(LaunchyBestMatch::Exact { length_bonus }) => vec![
+            ScoreDetail {
+                score: EXACT_MATCH_BASE_SCORE,
+                weight: 1.0,
+                description: "精确匹配".to_string(),
+                kind: ScoreDetailKind::Add,
+            },
+            ScoreDetail {
                 score: length_bonus,
                 weight: 1.0,
                 description: "名称长度加成".to_string(),
                 kind: ScoreDetailKind::Add,
-            });
+            },
+        ],
+        Some(LaunchyBestMatch::Contiguous {
+            position_penalty,
+            length_bonus,
+        }) => vec![
+            ScoreDetail {
+                score: CONTIGUOUS_MATCH_BASE_SCORE,
+                weight: 1.0,
+                description: "连续子串匹配".to_string(),
+                kind: ScoreDetailKind::Add,
+            },
+            ScoreDetail {
+                score: -position_penalty,
+                weight: 1.0,
+                description: "位置惩罚".to_string(),
+                kind: ScoreDetailKind::Add,
+            },
+            ScoreDetail {
+                score: length_bonus,
+                weight: 1.0,
+                description: "名称长度加成".to_string(),
+                kind: ScoreDetailKind::Add,
+            },
+        ],
+        Some(LaunchyBestMatch::Subset { length_bonus }) => vec![
+            ScoreDetail {
+                score: SUBSET_MATCH_BASE_SCORE,
+                weight: 1.0,
+                description: "子集匹配".to_string(),
+                kind: ScoreDetailKind::Add,
+            },
+            ScoreDetail {
+                score: length_bonus,
+                weight: 1.0,
+                description: "名称长度加成".to_string(),
+                kind: ScoreDetailKind::Add,
+            },
+        ],
+        None => {
+            return ScoredCandidate {
+                candidate_id: candidate.id,
+                score: candidate.bias,
+                detailed_score: vec![ScoreDetail {
+                    score: candidate.bias,
+                    weight: 1.0,
+                    description: "固定偏移(无匹配)".to_string(),
+                    kind: ScoreDetailKind::Add,
+                }],
+            };
         }
+    };
 
-        if current_score > best_score {
-            best_score = current_score;
-            best_details = details;
-        }
-    }
-
-    if best_score <= -1.0 {
-        best_score = candidate.bias;
-        best_details = vec![ScoreDetail {
-            score: candidate.bias,
-            weight: 1.0,
-            description: "固定偏移(无匹配)".to_string(),
-            kind: ScoreDetailKind::Add,
-        }];
-    } else if candidate.bias.abs() > f64::EPSILON {
+    if candidate.bias.abs() > f64::EPSILON {
         best_details.push(ScoreDetail {
             score: candidate.bias,
             weight: 1.0,
@@ -214,5 +311,86 @@ pub(crate) fn build_launchy_search_model() -> (Arc<dyn Configurable>, Arc<dyn Se
         component_id: "launchy-search-model",
         priority: 10,
         factory: build_launchy_search_model,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hare_plugin_api::{CandidateIndex, ExecutionTarget};
+
+    fn entry(id: u64, keywords: &[&str]) -> CandidateIndexEntry {
+        CandidateIndexEntry {
+            id,
+            name: keywords.first().copied().unwrap_or_default().to_string(),
+            target: ExecutionTarget::Path(format!("app-{id}.exe")),
+            keywords: keywords.iter().map(|k| k.to_string()).collect(),
+            bias: 0.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn cjk_subset_and_substring_use_char_counts_and_char_offsets() {
+        let model = LaunchySearchModel::new();
+        let index = CandidateIndex {
+            version: 1,
+            entries: vec![
+                entry(1, &["微信支付"]),
+                entry(2, &["系统设置"]),
+                entry(3, &["Visual Studio"]),
+            ],
+        };
+
+        // 1. 中文非连续子集匹配："微付" 必须命中 "微信支付"（旧实现按字节长度 6 != 2 会漏匹配）
+        let subset_scores = model.calculate_scores(&index, "微付").await;
+        assert!(
+            subset_scores[0].score >= 1_000.0,
+            "中文子集匹配应命中 1000+ 档位，实际: {}",
+            subset_scores[0].score
+        );
+        assert!(
+            subset_scores[0]
+                .detailed_score
+                .iter()
+                .any(|d| d.description == "子集匹配")
+        );
+
+        // 2. 中文子串位置惩罚按字符索引计算："设置" 在 "系统设置" 中字符偏移为 2（惩罚 -20.0 而非字节偏移 -60.0）
+        let sub_scores = model.calculate_scores(&index, "设置").await;
+        let penalty = sub_scores[1]
+            .detailed_score
+            .iter()
+            .find(|d| d.description == "位置惩罚")
+            .expect("子串匹配应含位置惩罚明细");
+        assert!(
+            (penalty.score - (-20.0)).abs() < 1e-6,
+            "中文子串位置惩罚应按字符偏移 2 计算为 -20.0，实际: {}",
+            penalty.score
+        );
+
+        // 3. 大小写不敏感子集匹配："VS" 命中 "Visual Studio"
+        let case_scores = model.calculate_scores(&index, "VS").await;
+        assert!(
+            case_scores[2].score >= 1_000.0,
+            "大小写不敏感子集匹配应命中 1000+ 档位，实际: {}",
+            case_scores[2].score
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_outranks_substring_which_outranks_subset() {
+        let model = LaunchySearchModel::new();
+        let index = CandidateIndex {
+            version: 1,
+            entries: vec![
+                entry(1, &["微信"]),
+                entry(2, &["打开微信"]),
+                entry(3, &["微电脑信息"]),
+            ],
+        };
+        let scores = model.calculate_scores(&index, "微信").await;
+        assert!(scores[0].score > scores[1].score);
+        assert!(scores[1].score > scores[2].score);
+        assert!(scores[2].score >= 1_000.0);
     }
 }

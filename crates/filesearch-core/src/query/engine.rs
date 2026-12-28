@@ -23,8 +23,14 @@ use super::related::Worked;
 use crate::index::store::NamePair;
 use crate::index::volume::{MAX_PATH_HOPS, PathStatus};
 use crate::index::{NameId, VolumeIndex};
+use crate::pinyin::{NamePinyinSidecar, is_pinyin_eligible_term};
 use crate::proto::{SearchHit, SortMode};
+use crate::ranking::{
+    NameBaseScoreInput, current_filetime_u64, finish_launcher_score, score_launcher_name_base,
+    stem_before_dot,
+};
 use crate::types::{EntryIdx, Frn, NIL, SortDir, SortKey, SortSpec};
+use crate::wtf8::to_string_lossy;
 use memchr::memmem;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -75,6 +81,9 @@ pub struct QueryOutput {
     pub incomplete: bool,
     /// 执行耗时（微秒）。
     pub elapsed_us: u64,
+    /// 扩展列显式排序（`DateCreated`/`DateAccessed`/`Attributes`/`DateRecentlyChanged`）下与 `hits`
+    /// 一一对应的进程内数值排序键（不进入线协议 [`SearchHit`]）；其他排序模式下为空。
+    pub sort_keys: Vec<u64>,
 }
 
 /// 高层查询解析或执行阶段的显式错误。
@@ -98,6 +107,40 @@ pub(crate) struct VolumeQuerySlice {
     pub(crate) total_matched: u64,
     /// 本卷扫描是否触及超时预算上限。
     pub(crate) timed_out: bool,
+    /// 扩展列显式排序下与 `hits` 一一对应的跨卷预编码数值排序键；非扩展列排序时为空。
+    pub(crate) sort_keys: Vec<u64>,
+}
+
+/// 触发并行启动器相关性打分的候选数量阈值。
+const PARALLEL_SCORE_MIN: usize = 4_096;
+
+/// 触发并行启动器相关性排序的候选数量阈值（与 [`order_top`] 保持一致）。
+const PARALLEL_REL_SORT_MIN: usize = 100_000;
+
+/// 相关性排位键低 24 位中用于记录 `matched_via_pinyin` 标志的位偏移（其余 23 位存折叠名长度）。
+const REL_KEY_PINYIN_BIT: u32 = 23;
+
+/// 相关性排位键低 23 位折叠名长度掩码（上限 8 MiB，远大于 NTFS 最大文件名长度）。
+const REL_KEY_NAME_LEN_MASK: usize = (1 << REL_KEY_PINYIN_BIT) - 1;
+
+/// 打包启动器相关性排位键（数值越小越靠前）。
+///
+/// 布局：高 32 位为 `u32::MAX - score`，24..32 位为目录深度，23 位为 `via_pinyin`（由于拼音分数与字面分数
+/// 存在严格区间间隔，同分时 `via_pinyin` 必然一致，绝不影响排序顺序），低 23 位为折叠名字节长度。
+#[inline]
+fn pack_relevance_key(score: u32, depth: u8, via_pinyin: bool, folded_len: u64) -> u64 {
+    (u64::from(u32::MAX - score) << 32)
+        | (u64::from(depth) << 24)
+        | (u64::from(via_pinyin) << REL_KEY_PINYIN_BIT)
+        | folded_len
+}
+
+/// 从已打包的相关性排位键还原 `(score, matched_via_pinyin)`，避免页面物化阶段重复判定拼音命中。
+#[inline]
+fn unpack_relevance_key(key: u64) -> (u32, bool) {
+    let score = u32::MAX - (key >> 32) as u32;
+    let via_pinyin = ((key >> REL_KEY_PINYIN_BIT) & 1) != 0;
+    (score, via_pinyin)
 }
 
 /// 在单卷上基于已解析查询执行检索，统一处理相关性排序与显式 `sort:` 排序。
@@ -137,31 +180,43 @@ pub(crate) fn execute_volume_query(
             fast: true,
             disk: None,
         };
+        let emit_sort_keys = sort_column(sort_spec.key).is_some();
         let res = page_refs_with_compiled(index, parsed, &compiled, page);
         return match res {
             Ok(RefOutcome { total, refs, .. }) => {
                 let mut rel_buf = Vec::new();
                 let mut scratch = Scratch::default();
                 let mut folders = None;
-                let hits = refs
-                    .iter()
-                    .filter_map(|r| {
-                        let matched_via_pinyin = compiled.use_pinyin
-                            && is_hit_matched_via_pinyin(
-                                index,
-                                parsed,
-                                &compiled,
-                                r.idx,
-                                &mut folders,
-                                &mut scratch,
-                            );
+                let mut hits = Vec::with_capacity(refs.len());
+                let mut sort_keys = if emit_sort_keys {
+                    Vec::with_capacity(refs.len())
+                } else {
+                    Vec::new()
+                };
+                for r in &refs {
+                    let matched_via_pinyin = compiled.use_pinyin
+                        && is_hit_matched_via_pinyin(
+                            index,
+                            parsed,
+                            &compiled,
+                            r.idx,
+                            &mut folders,
+                            &mut scratch,
+                        );
+                    if let Some(hit) =
                         build_search_hit(index, r.idx, 0, matched_via_pinyin, &mut rel_buf)
-                    })
-                    .collect();
+                    {
+                        hits.push(hit);
+                        if emit_sort_keys {
+                            sort_keys.push(column_key(index, r.idx, sort_spec, None));
+                        }
+                    }
+                }
                 Ok(VolumeQuerySlice {
                     hits,
                     total_matched: total,
                     timed_out: false,
+                    sort_keys,
                 })
             }
             Err(Stopped) => {
@@ -172,40 +227,19 @@ pub(crate) fn execute_volume_query(
                         hits: Vec::new(),
                         total_matched: 0,
                         timed_out: true,
+                        sort_keys: Vec::new(),
                     })
                 }
             }
         };
     }
 
-    // 第 1/3 阶段启动器相关性模式：扫描全部匹配候选并在名称/深度/拼音分层上原地打分，仅对最终页面构建完整路径。
+    // 启动器相关性模式：优先走按唯一 NameId 去重 + 多核并行有界 Top-K 路径；其余场景走通用扫描 + 并行缓存打分。
     let scope = match compiled.source {
         Some(Source::Subtree(dir)) => Some(dir),
         _ => None,
     }
     .filter(|&s| s != index.root());
-    let mut candidates = scan(index, parsed, &compiled, scope);
-    if budget.spent() {
-        return if cancel.load(Ordering::Relaxed) {
-            Err(QueryExecError::Cancelled)
-        } else {
-            Ok(VolumeQuerySlice {
-                hits: Vec::new(),
-                total_matched: 0,
-                timed_out: true,
-            })
-        };
-    }
-
-    let total_matched = candidates.len() as u64;
-    let (start, end) = page_bounds(candidates.len(), offset, limit);
-    if start >= end {
-        return Ok(VolumeQuerySlice {
-            hits: Vec::new(),
-            total_matched,
-            timed_out: false,
-        });
-    }
 
     let joined_term = join_name_terms(&parsed.name_terms);
     let wildcard_hint = if parsed.name_terms.is_empty() {
@@ -217,22 +251,54 @@ pub(crate) fn execute_volume_query(
     } else {
         None
     };
-
-    let now_ft = crate::ranking::current_filetime_u64();
-    let mut score_scratch = Scratch::default();
-    let mut score_folders = None;
+    let wildcard_finder = wildcard_hint.as_deref().map(memmem::Finder::new);
+    let now_ft = current_filetime_u64();
     let pinyin_sidecar = compiled.pinyin_sidecar(index);
     let score_ctx = RelevanceScoreContext {
         index,
         parsed,
         compiled: &compiled,
         joined_term: joined_term.as_deref(),
-        wildcard_hint: wildcard_hint.as_deref(),
+        wildcard_finder: wildcard_finder.as_ref(),
         pinyin_sidecar,
         now_ft,
         cancel,
         budget,
     };
+
+    if let Some(limit) = limit
+        && relevance_top_k_applies(index, parsed, &compiled, scope, offset, Some(limit))
+    {
+        return relevance_top_k(&score_ctx, offset, limit);
+    }
+
+    let mut candidates = scan(index, parsed, &compiled, scope);
+    if budget.spent() {
+        return if cancel.load(Ordering::Relaxed) {
+            Err(QueryExecError::Cancelled)
+        } else {
+            Ok(VolumeQuerySlice {
+                hits: Vec::new(),
+                total_matched: 0,
+                timed_out: true,
+                sort_keys: Vec::new(),
+            })
+        };
+    }
+
+    let total_matched = candidates.len() as u64;
+    let (start, end) = page_bounds(candidates.len(), offset, limit);
+    if start >= end {
+        return Ok(VolumeQuerySlice {
+            hits: Vec::new(),
+            total_matched,
+            timed_out: false,
+            sort_keys: Vec::new(),
+        });
+    }
+
+    let mut score_scratch = Scratch::default();
+    let mut score_folders = None;
     let (scored_len, timed_out) = score_relevance_candidates(
         &score_ctx,
         &mut candidates,
@@ -248,36 +314,17 @@ pub(crate) fn execute_volume_query(
             hits: Vec::new(),
             total_matched,
             timed_out,
+            sort_keys: Vec::new(),
         });
     }
 
-    let cmp_rel = |a: &Candidate, b: &Candidate| {
-        a.key
-            .cmp(&b.key)
-            .then_with(|| index.folded_name(a.idx).cmp(index.folded_name(b.idx)))
-            .then_with(|| a.idx.cmp(&b.idx))
-    };
-    if end < candidates.len() {
-        candidates.select_nth_unstable_by(end - 1, cmp_rel);
-        candidates[..end].sort_unstable_by(cmp_rel);
-    } else {
-        candidates.sort_unstable_by(cmp_rel);
-    }
+    order_relevance_top(index, &mut candidates, end);
 
     let mut rel_buf = Vec::new();
     let hits = candidates[start..end]
         .iter()
         .filter_map(|c| {
-            let score = u32::MAX - (c.key >> 32) as u32;
-            let matched_via_pinyin = compiled.use_pinyin
-                && is_hit_matched_via_pinyin(
-                    index,
-                    parsed,
-                    &compiled,
-                    c.idx,
-                    &mut score_folders,
-                    &mut score_scratch,
-                );
+            let (score, matched_via_pinyin) = unpack_relevance_key(c.key);
             build_search_hit(index, c.idx, score, matched_via_pinyin, &mut rel_buf)
         })
         .collect();
@@ -286,23 +333,255 @@ pub(crate) fn execute_volume_query(
         hits,
         total_matched,
         timed_out,
+        sort_keys: Vec::new(),
     })
 }
 
-/// 启动器相关性打分循环只读输入上下文，仅限 [`score_relevance_candidates`] 内部复用。
+/// 判断启动器相关性查询是否满足多核有界 Top-K 快路径条件（避免先收集海量候选再串行打分）。
+fn relevance_top_k_applies(
+    index: &VolumeIndex,
+    parsed: &ParsedQuery,
+    compiled: &CompiledQuery<'_>,
+    scope: Option<EntryIdx>,
+    offset: u32,
+    limit: Option<u32>,
+) -> bool {
+    limit.is_some_and(|l| (offset as usize).saturating_add(l as usize) <= TOP_K_MAX)
+        && scope.is_none()
+        && compiled.source.is_none()
+        && !compiled.needles(parsed).is_empty()
+        && compiled.volume_admits
+        && !compiled.tests_paths()
+        && !index.may_have_unpresentable()
+}
+
+/// 启动器相关性候选比较器（确定性全序：`key` 升序 → 折叠名升序 → `EntryIdx` 升序）。
+#[inline]
+fn cmp_relevance_candidate(
+    index: &VolumeIndex,
+    a: &Candidate,
+    b: &Candidate,
+) -> core::cmp::Ordering {
+    a.key
+        .cmp(&b.key)
+        .then_with(|| index.folded_name(a.idx).cmp(index.folded_name(b.idx)))
+        .then_with(|| a.idx.cmp(&b.idx))
+}
+
+/// 将 `candidates[..end]` 整理为启动器相关性最优的 `end` 条并排序；大候选集使用 Rayon 并行排序。
+fn order_relevance_top(index: &VolumeIndex, candidates: &mut [Candidate], end: usize) {
+    use rayon::slice::ParallelSliceMut;
+    if end == 0 {
+        return;
+    }
+    let cmp_rel = |a: &Candidate, b: &Candidate| cmp_relevance_candidate(index, a, b);
+    if end < candidates.len() {
+        candidates.select_nth_unstable_by(end - 1, cmp_rel);
+        if end >= PARALLEL_REL_SORT_MIN {
+            candidates[..end].par_sort_unstable_by(cmp_rel);
+        } else {
+            candidates[..end].sort_unstable_by(cmp_rel);
+        }
+    } else if candidates.len() >= PARALLEL_REL_SORT_MIN {
+        candidates.par_sort_unstable_by(cmp_rel);
+    } else {
+        candidates.sort_unstable_by(cmp_rel);
+    }
+}
+
+/// 多核有界 Top-K 启动器相关性检索路径：按 `NameId` 分块并行匹配并缓存名称基分与目录深度，
+/// 每线程仅维护至多 `2 * (offset + limit)` 条最优候选，消除大候选集分配与串行超时截断。
+fn relevance_top_k(
+    ctx: &RelevanceScoreContext<'_>,
+    offset: u32,
+    limit: u32,
+) -> Result<VolumeQuerySlice, QueryExecError> {
+    use rayon::prelude::*;
+
+    if ctx.budget.check() {
+        return if ctx.cancel.load(Ordering::Relaxed) {
+            Err(QueryExecError::Cancelled)
+        } else {
+            Ok(VolumeQuerySlice {
+                hits: Vec::new(),
+                total_matched: 0,
+                timed_out: true,
+                sort_keys: Vec::new(),
+            })
+        };
+    }
+
+    let index = ctx.index;
+    let parsed = ctx.parsed;
+    let compiled = ctx.compiled;
+    let needles = compiled.needles(parsed);
+    let want = (offset as usize).saturating_add(limit as usize);
+    let names = index.name_count();
+    let per = chunk_words(names);
+    let chunks = names.div_ceil(per * 64);
+    let expr_entry_has_pinyin = compiled.use_pinyin
+        && compiled
+            .expr_entry
+            .as_ref()
+            .is_some_and(CNode::has_pinyin_name);
+
+    let bests: Vec<Mutex<Best>> = (0..chunks.min(name_threads()).max(1))
+        .map(|_| {
+            Mutex::new(Best {
+                kept: Vec::with_capacity((2 * want).min(BEST_ROOM)),
+                cutoff: None,
+            })
+        })
+        .collect();
+
+    let cmp = |a: &Candidate, b: &Candidate| cmp_relevance_candidate(index, a, b);
+    let scan_chunk = |i: usize| -> u64 {
+        let slot = rayon::current_thread_index().unwrap_or(0) % bests.len();
+        let mut best = bests[slot].lock().unwrap_or_else(PoisonError::into_inner);
+        let Best { kept, cutoff } = &mut *best;
+        let mut scratch = Scratch::default();
+        let mut scope_memo = FxHashMap::default();
+        let mut dir_paths = FxHashMap::default();
+        let mut depth_memo: FxHashMap<EntryIdx, u8> = FxHashMap::default();
+        let mut no_folders = None;
+        let mut watch = Watch::new(compiled.budget);
+        let mut count = 0u64;
+        let ids = chunk_ids(i, per, names);
+        let mut seen = compiled.needs_dedup(parsed).then(|| Seen::for_ids(&ids));
+
+        let mut hit = |id: NameId| {
+            if let Some(seen) = seen.as_mut()
+                && !seen.first(id)
+            {
+                return;
+            }
+            if !compiled.prefilter_decides_name
+                && (watch.tick() || !name_matches(index, parsed, compiled, id, &mut scratch))
+            {
+                return;
+            }
+            let mut cached = evaluate_name_for_relevance(ctx, id, &mut scratch);
+            for idx in index.name_chain(id) {
+                if index.is_synthetic(idx) {
+                    continue;
+                }
+                let Some(mut c) = evaluate(
+                    index,
+                    parsed,
+                    compiled,
+                    idx,
+                    None,
+                    &mut scope_memo,
+                    &mut dir_paths,
+                    &mut no_folders,
+                    true,
+                    &mut scratch,
+                ) else {
+                    continue;
+                };
+                count += 1;
+                if want == 0 {
+                    continue;
+                }
+                let via_pinyin = resolve_entry_via_pinyin(
+                    ctx,
+                    idx,
+                    cached.via_pinyin_name,
+                    expr_entry_has_pinyin,
+                    &mut no_folders,
+                    &mut scratch,
+                );
+                let entry = index.entry(idx);
+                let name_base = cached.base_score(ctx, id, entry.is_dir(), via_pinyin);
+                let depth = entry_depth_memo(index, idx, &mut depth_memo);
+                let score =
+                    finish_launcher_score(name_base, u32::from(depth), entry.mtime(), ctx.now_ft)
+                        .round()
+                        .clamp(0.0, f64::from(u32::MAX)) as u32;
+                c.key = pack_relevance_key(score, depth, via_pinyin, cached.folded_len);
+                if kept.len() == 2 * want {
+                    kept.select_nth_unstable_by(want - 1, cmp);
+                    kept.truncate(want);
+                    *cutoff = Some(kept[want - 1]);
+                }
+                if cutoff.is_some_and(|cut| cmp(&c, &cut).is_gt()) {
+                    continue;
+                }
+                kept.push(c);
+            }
+        };
+        for needle in needles {
+            for_each_needle_hit_in(index, compiled, needle, ids.clone(), &mut hit);
+        }
+        count
+    };
+
+    let total_matched = on_name_pool(chunks, || (0..chunks).into_par_iter().map(scan_chunk).sum());
+    if compiled.budget.spent() {
+        return if ctx.cancel.load(Ordering::Relaxed) {
+            Err(QueryExecError::Cancelled)
+        } else {
+            Ok(VolumeQuerySlice {
+                hits: Vec::new(),
+                total_matched: 0,
+                timed_out: true,
+                sort_keys: Vec::new(),
+            })
+        };
+    }
+
+    let bests: Vec<Best> = bests
+        .into_iter()
+        .map(|best| best.into_inner().unwrap_or_else(PoisonError::into_inner))
+        .collect();
+    let mut kept: Vec<Candidate> = Vec::with_capacity(bests.iter().map(|b| b.kept.len()).sum());
+    for best in &bests {
+        kept.extend_from_slice(&best.kept);
+    }
+    drop(bests);
+
+    let (start, end) = page_bounds(kept.len(), offset, Some(limit));
+    if start >= end {
+        return Ok(VolumeQuerySlice {
+            hits: Vec::new(),
+            total_matched,
+            timed_out: false,
+            sort_keys: Vec::new(),
+        });
+    }
+    order_relevance_top(index, &mut kept, end);
+
+    let mut rel_buf = Vec::new();
+    let hits = kept[start..end]
+        .iter()
+        .filter_map(|c| {
+            let (score, matched_via_pinyin) = unpack_relevance_key(c.key);
+            build_search_hit(index, c.idx, score, matched_via_pinyin, &mut rel_buf)
+        })
+        .collect();
+
+    Ok(VolumeQuerySlice {
+        hits,
+        total_matched,
+        timed_out: false,
+        sort_keys: Vec::new(),
+    })
+}
+
+/// 启动器相关性打分循环只读输入上下文，仅限本文件内打分路径复用。
 struct RelevanceScoreContext<'a> {
     /// 目标卷索引引用。
     index: &'a VolumeIndex,
     /// 已解析查询树。
     parsed: &'a ParsedQuery,
-    /// 已编译匹配器。
+    /// 已编译匹配器（持有预构建 `name_finders`）。
     compiled: &'a CompiledQuery<'a>,
     /// 以空格拼接的多词名称串。
     joined_term: Option<&'a [u8]>,
-    /// 无普通词时从通配符提取的最长字面提示。
-    wildcard_hint: Option<&'a [u8]>,
+    /// 无普通词时从通配符提取的最长字面提示预构建查找器。
+    wildcard_finder: Option<&'a memmem::Finder<'a>>,
     /// 启用拼音时按需挂载的中文拼音侧表。
-    pinyin_sidecar: Option<&'a crate::pinyin::NamePinyinSidecar>,
+    pinyin_sidecar: Option<&'a NamePinyinSidecar>,
     /// 当前 UTC FILETIME（100 ns 刻）。
     now_ft: u64,
     /// 外部查询取消原子令牌。
@@ -311,16 +590,190 @@ struct RelevanceScoreContext<'a> {
     budget: &'a Budget<'a>,
 }
 
-/// 在启动器相关性排序阶段为全部扫描候选逐项计算排位键，并每 1,024 项检查一次取消与预算超时。
+/// 单个唯一 `NameId` 在相关性打分阶段缓存的名称级求值与基分状态，仅限本文件内部使用。
+#[derive(Clone, Copy)]
+struct CachedNameEval {
+    /// 名称级谓词是否仅经拼音侧表命中。
+    via_pinyin_name: bool,
+    /// `is_dir = false, via_pinyin = false` 的缓存基分。
+    file_literal: Option<f64>,
+    /// `is_dir = true, via_pinyin = false` 的缓存基分。
+    dir_literal: Option<f64>,
+    /// `is_dir = false, via_pinyin = true` 的缓存基分。
+    file_pinyin: Option<f64>,
+    /// `is_dir = true, via_pinyin = true` 的缓存基分。
+    dir_pinyin: Option<f64>,
+    /// 折叠文件名字节长度（封顶 [`REL_KEY_NAME_LEN_MASK`]）。
+    folded_len: u64,
+}
+
+impl CachedNameEval {
+    /// 按 `(is_dir, via_pinyin)` 懒加载并缓存名称级相关性基分（同一 `NameId` 重复文件名零重复评分）。
+    #[inline]
+    fn base_score(
+        &mut self,
+        ctx: &RelevanceScoreContext<'_>,
+        id: NameId,
+        is_dir: bool,
+        via_pinyin: bool,
+    ) -> f64 {
+        let slot = match (is_dir, via_pinyin) {
+            (false, false) => &mut self.file_literal,
+            (true, false) => &mut self.dir_literal,
+            (false, true) => &mut self.file_pinyin,
+            (true, true) => &mut self.dir_pinyin,
+        };
+        if let Some(cached) = *slot {
+            return cached;
+        }
+        let computed = compute_name_base_score(ctx, id, is_dir, via_pinyin);
+        *slot = Some(computed);
+        computed
+    }
+}
+
+/// 为唯一 `NameId` 执行一次名称级拼音归因并初始化 [`CachedNameEval`]。
+fn evaluate_name_for_relevance(
+    ctx: &RelevanceScoreContext<'_>,
+    id: NameId,
+    scratch: &mut Scratch,
+) -> CachedNameEval {
+    let via_pinyin_name = if ctx.compiled.use_pinyin
+        && !ctx.compiled.budget.spent()
+        && !ctx.index.name_raw(id).is_ascii()
+        && (!ctx.compiled.name_finders.is_empty() || ctx.compiled.expr_name.is_some())
+    {
+        !name_matches_with_pinyin::<true>(ctx.index, ctx.parsed, ctx.compiled, id, scratch, None)
+            && !ctx.compiled.budget.spent()
+    } else {
+        false
+    };
+    let folded_len = ctx.index.name_folded(id).len().min(REL_KEY_NAME_LEN_MASK) as u64;
+    CachedNameEval {
+        via_pinyin_name,
+        file_literal: None,
+        dir_literal: None,
+        file_pinyin: None,
+        dir_pinyin: None,
+        folded_len,
+    }
+}
+
+/// 结合名称级缓存与可选条目级表达式判定最终 `matched_via_pinyin`。
+#[inline]
+fn resolve_entry_via_pinyin(
+    ctx: &RelevanceScoreContext<'_>,
+    idx: EntryIdx,
+    via_pinyin_name: bool,
+    expr_entry_has_pinyin: bool,
+    folders: &mut Option<FolderPaths>,
+    scratch: &mut Scratch,
+) -> bool {
+    if via_pinyin_name {
+        return true;
+    }
+    if !expr_entry_has_pinyin || ctx.compiled.budget.spent() {
+        return false;
+    }
+    let id = ctx.index.name_id(idx);
+    if ctx.index.name_raw(id).is_ascii() {
+        return false;
+    }
+    if let Some(e) = &ctx.compiled.expr_entry {
+        if ctx.compiled.expr_paths && folders.is_none() {
+            *folders = Some(FolderPaths::new(
+                ctx.index,
+                &ctx.compiled.prefix,
+                !ctx.parsed.match_case,
+                &ctx.compiled.raw_prefix,
+            ));
+        }
+        if !entry_expr_matches(
+            e,
+            ctx.index,
+            idx,
+            ctx.parsed.match_case,
+            ctx.compiled.budget,
+            folders,
+            scratch,
+            None,
+        ) {
+            return !ctx.compiled.budget.spent();
+        }
+    }
+    false
+}
+
+/// 计算指定唯一 `NameId` 在 `(is_dir, via_pinyin)` 下的名称级相关性基分（复用预构建 `memmem::Finder`）。
+fn compute_name_base_score(
+    ctx: &RelevanceScoreContext<'_>,
+    id: NameId,
+    is_dir: bool,
+    via_pinyin: bool,
+) -> f64 {
+    let raw_name = ctx.index.name_raw(id);
+    let match_hay = if ctx.parsed.match_case {
+        raw_name
+    } else {
+        ctx.index.name_folded(id)
+    };
+    let terms = &ctx.parsed.name_terms;
+    let pinyin_subtier = if via_pinyin
+        && let Some(sidecar) = ctx.pinyin_sidecar
+        && !terms.is_empty()
+        && let Some((full, init)) = sidecar.entry_slices(id)
+    {
+        let full_stem = stem_before_dot(full, is_dir);
+        let init_stem = stem_before_dot(init, is_dir);
+        let exact_target = ctx.joined_term.unwrap_or(&terms[0]);
+        if full == exact_target
+            || full_stem == exact_target
+            || init == exact_target
+            || init_stem == exact_target
+        {
+            2
+        } else if !terms[0].is_empty()
+            && (full.starts_with(&terms[0]) || init.starts_with(&terms[0]))
+        {
+            1
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    score_launcher_name_base(&NameBaseScoreInput {
+        raw_name,
+        match_hay,
+        is_dir,
+        matched_via_pinyin: via_pinyin,
+        pinyin_subtier,
+        term_finders: &ctx.compiled.name_finders,
+        joined_term: ctx.joined_term,
+        wildcard_finder: ctx.wildcard_finder,
+    })
+}
+
+/// 在单切片上执行启动器相关性打分（使用 `NameId` 缓存与父目录深度记忆化）。
 ///
-/// 返回：`Ok((scored_len, timed_out))` 表示已完成打分的前缀长度与是否触及预算上限；
-/// 若外部取消标记已置位，立即返回 `Err(QueryExecError::Cancelled)`。
-fn score_relevance_candidates(
+/// 返回：`Ok((scored_len, timed_out))`；若被取消则立即返回 `Err(QueryExecError::Cancelled)`。
+fn score_relevance_slice(
     ctx: &RelevanceScoreContext<'_>,
     candidates: &mut [Candidate],
     score_folders: &mut Option<FolderPaths>,
     score_scratch: &mut Scratch,
 ) -> Result<(usize, bool), QueryExecError> {
+    let index = ctx.index;
+    let expr_entry_has_pinyin = ctx.compiled.use_pinyin
+        && ctx
+            .compiled
+            .expr_entry
+            .as_ref()
+            .is_some_and(CNode::has_pinyin_name);
+    let mut depth_memo: FxHashMap<EntryIdx, u8> = FxHashMap::default();
+    let mut name_cache: FxHashMap<NameId, CachedNameEval> = FxHashMap::default();
+
     for (i, cand) in candidates.iter_mut().enumerate() {
         if (i & 1023) == 0 && ctx.budget.check() {
             if ctx.cancel.load(Ordering::Relaxed) {
@@ -328,27 +781,85 @@ fn score_relevance_candidates(
             }
             return Ok((i, true));
         }
-        let via_pinyin = ctx.compiled.use_pinyin
-            && is_hit_matched_via_pinyin(
-                ctx.index,
-                ctx.parsed,
-                ctx.compiled,
-                cand.idx,
-                score_folders,
-                score_scratch,
-            );
-        let (score, depth) = score_baseline_relevance(
-            ctx.index,
+        let id = index.name_id(cand.idx);
+        let cached = name_cache
+            .entry(id)
+            .or_insert_with(|| evaluate_name_for_relevance(ctx, id, score_scratch));
+        let via_pinyin = resolve_entry_via_pinyin(
+            ctx,
             cand.idx,
-            ctx.parsed,
-            ctx.joined_term,
-            ctx.wildcard_hint,
-            via_pinyin.then_some(ctx.pinyin_sidecar).flatten(),
-            ctx.now_ft,
+            cached.via_pinyin_name,
+            expr_entry_has_pinyin,
+            score_folders,
+            score_scratch,
         );
-        let name_len = ctx.index.folded_name(cand.idx).len().min(0xFF_FFFF) as u64;
-        // 打包降序排位键（0 最优）：高 32 位存 (u32::MAX - score)，其后 8 位存深度，低 24 位存名字长度。
-        cand.key = (u64::from(u32::MAX - score) << 32) | (u64::from(depth) << 24) | name_len;
+        let entry = index.entry(cand.idx);
+        let name_base = cached.base_score(ctx, id, entry.is_dir(), via_pinyin);
+        let depth = entry_depth_memo(index, cand.idx, &mut depth_memo);
+        let score = finish_launcher_score(name_base, u32::from(depth), entry.mtime(), ctx.now_ft)
+            .round()
+            .clamp(0.0, f64::from(u32::MAX)) as u32;
+        cand.key = pack_relevance_key(score, depth, via_pinyin, cached.folded_len);
+    }
+    Ok((candidates.len(), false))
+}
+
+/// 在启动器相关性排序阶段为全部扫描候选计算排位键，按规模自动选择单核或 Rayon 分块并行打分，
+/// 并每 1,024 项检查一次取消与预算超时。
+///
+/// 返回：`Ok((scored_len, timed_out))` 表示已完成打分并紧实至前缀的候选数与是否触及预算上限；
+/// 若外部取消标记已置位，立即返回 `Err(QueryExecError::Cancelled)`。
+fn score_relevance_candidates(
+    ctx: &RelevanceScoreContext<'_>,
+    candidates: &mut [Candidate],
+    score_folders: &mut Option<FolderPaths>,
+    score_scratch: &mut Scratch,
+) -> Result<(usize, bool), QueryExecError> {
+    use rayon::prelude::*;
+
+    if candidates.len() < PARALLEL_SCORE_MIN {
+        return score_relevance_slice(ctx, candidates, score_folders, score_scratch);
+    }
+
+    let threads = name_threads().max(1);
+    let chunk_size = candidates.len().div_ceil(threads * 4).max(1024);
+    let chunks = candidates.len().div_ceil(chunk_size);
+    let cancelled = AtomicBool::new(false);
+    let timed_out = AtomicBool::new(false);
+
+    on_name_pool(chunks, || {
+        candidates.par_chunks_mut(chunk_size).for_each(|chunk| {
+            let mut local_folders = None;
+            let mut local_scratch = Scratch::default();
+            match score_relevance_slice(ctx, chunk, &mut local_folders, &mut local_scratch) {
+                Ok((scored, chunk_timed_out)) => {
+                    if chunk_timed_out {
+                        timed_out.store(true, Ordering::Relaxed);
+                        for unscored in &mut chunk[scored..] {
+                            unscored.key = u64::MAX;
+                        }
+                    }
+                }
+                Err(QueryExecError::Cancelled) => {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                Err(QueryExecError::Parse(_)) => unreachable!("scoring does not parse"),
+            }
+        });
+    });
+
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(QueryExecError::Cancelled);
+    }
+    if timed_out.load(Ordering::Relaxed) {
+        let mut write = 0usize;
+        for read in 0..candidates.len() {
+            if candidates[read].key != u64::MAX {
+                candidates[write] = candidates[read];
+                write += 1;
+            }
+        }
+        return Ok((write, true));
     }
     Ok((candidates.len(), false))
 }
@@ -379,9 +890,9 @@ fn build_search_hit(
     if index.path_of_with_sep(idx, sep, rel_buf) != PathStatus::Ok {
         return None;
     }
-    let rel_str = crate::wtf8::to_string_lossy(rel_buf);
+    let rel_str = to_string_lossy(rel_buf);
     let path = join_mount_path(index.mount_prefix(), &rel_str);
-    let name = crate::wtf8::to_string_lossy(entry.name());
+    let name = to_string_lossy(entry.name());
     Some(SearchHit {
         path,
         name,
@@ -433,80 +944,41 @@ fn join_name_terms(terms: &[Vec<u8>]) -> Option<Vec<u8>> {
     }
 }
 
-/// 计算启动器相关性分数与条目深度（委托 [`crate::ranking::score_launcher_entry`] 统一执行 5 级分层评分）。
+/// 计算并按父目录记忆化条目相对于卷根的目录深度（根直属子项为 0，每深一层加 1，上限封顶 255）。
 ///
-/// 当 `pinyin_match` 为 `Some(sidecar)` 时表示该候选仅通过拼音侧表命中，附加拼音精确/前缀子层权重。
-fn score_baseline_relevance(
-    index: &VolumeIndex,
-    idx: EntryIdx,
-    parsed: &ParsedQuery,
-    joined_term: Option<&[u8]>,
-    wildcard_hint: Option<&[u8]>,
-    pinyin_match: Option<&crate::pinyin::NamePinyinSidecar>,
-    now_ft: u64,
-) -> (u32, u8) {
-    let entry = index.entry(idx);
-    let raw_name = entry.name();
-    let match_hay = if parsed.match_case {
-        raw_name
-    } else {
-        index.folded_name(idx)
-    };
-    let terms = &parsed.name_terms;
-
-    let pinyin_subtier = if let Some(sidecar) = pinyin_match {
-        if !terms.is_empty()
-            && let Some((full, init)) = sidecar.entry_slices(index.name_id(idx))
-        {
-            let full_stem = crate::ranking::stem_before_dot(full, entry.is_dir());
-            let init_stem = crate::ranking::stem_before_dot(init, entry.is_dir());
-            let exact_target = joined_term.unwrap_or(&terms[0]);
-            if full == exact_target
-                || full_stem == exact_target
-                || init == exact_target
-                || init_stem == exact_target
-            {
-                2
-            } else if !terms[0].is_empty()
-                && (full.starts_with(&terms[0]) || init.starts_with(&terms[0]))
-            {
-                1
-            } else {
-                0
-            }
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-
-    let depth = entry_depth(index, idx);
-    let term_slices: SmallVec<[&[u8]; 8]> = terms.iter().map(Vec::as_slice).collect();
-    let score = crate::ranking::score_launcher_entry(&crate::ranking::ScoreInput {
-        raw_name,
-        match_hay,
-        is_dir: entry.is_dir(),
-        depth: u32::from(depth),
-        modified_ft: entry.mtime(),
-        matched_via_pinyin: pinyin_match.is_some(),
-        pinyin_subtier,
-        terms: &term_slices,
-        joined_term,
-        wildcard_hint,
-        now_ft,
-    });
-    (score.round().clamp(0.0, f64::from(u32::MAX)) as u32, depth)
-}
-
-/// 计算条目相对于卷根的目录深度（根直属子项为 0，每深一层加 1，上限封顶 255 防止环路越界）。
-fn entry_depth(index: &VolumeIndex, idx: EntryIdx) -> u8 {
-    let mut depth = 0u8;
-    let mut cur = index.entry(idx).parent();
+/// 入参：`index` 为卷索引，`idx` 为目标条目，`memo` 为父目录深度记忆表。
+/// 返回：条目目录深度；遇到环路或超深链时封顶返回 `255`。
+fn entry_depth_memo(index: &VolumeIndex, idx: EntryIdx, memo: &mut FxHashMap<EntryIdx, u8>) -> u8 {
+    let parent = index.entry(idx).parent();
     let root = index.root();
-    while cur != NIL && cur != root && depth < 255 {
-        depth = depth.saturating_add(1);
+    if parent == NIL || parent == root {
+        return 0;
+    }
+    if let Some(&cached) = memo.get(&parent) {
+        return cached;
+    }
+    let mut chain: SmallVec<[EntryIdx; 32]> = SmallVec::new();
+    let mut cur = parent;
+    let base = loop {
+        if cur == NIL || cur == root {
+            break Some(0u8);
+        }
+        if let Some(&cached) = memo.get(&cur) {
+            break Some(cached);
+        }
+        chain.push(cur);
+        if chain.len() >= 255 {
+            break None;
+        }
         cur = index.entry(cur).parent();
+    };
+    let Some(mut depth) = base else {
+        memo.insert(parent, 255);
+        return 255;
+    };
+    for &dir in chain.iter().rev() {
+        depth = depth.saturating_add(1);
+        memo.insert(dir, depth);
     }
     depth
 }
@@ -851,7 +1323,7 @@ impl<'a> CompiledQuery<'a> {
             && (parsed
                 .name_terms
                 .iter()
-                .any(|t| crate::pinyin::is_pinyin_eligible_term(t.as_slice()))
+                .any(|t| is_pinyin_eligible_term(t.as_slice()))
                 || parsed
                     .expr
                     .as_ref()
@@ -932,11 +1404,7 @@ impl<'a> CompiledQuery<'a> {
     #[inline]
     fn needs_dedup(&self, parsed: &ParsedQuery) -> bool {
         let needles = self.needles(parsed);
-        needles.len() > 1
-            || (self.use_pinyin
-                && needles
-                    .iter()
-                    .any(|n| crate::pinyin::is_pinyin_eligible_term(n)))
+        needles.len() > 1 || (self.use_pinyin && needles.iter().any(|n| is_pinyin_eligible_term(n)))
     }
 
     /// Whether a candidate's full path has anything left to decide.
@@ -1478,7 +1946,7 @@ fn name_matches_with_pinyin<const EXTRA: bool>(
     {
         compiled.name_finders.iter().all(|f| {
             f.find(hay).is_some()
-                || (crate::pinyin::is_pinyin_eligible_term(f.needle()) && sidecar.matches_id(id, f))
+                || (is_pinyin_eligible_term(f.needle()) && sidecar.matches_id(id, f))
         })
     } else {
         compiled.name_finders.iter().all(|f| f.find(hay).is_some())
@@ -1657,7 +2125,7 @@ fn for_each_needle_hit_in(
     mut f: impl FnMut(NameId),
 ) {
     for_each_prefilter_hit_in(index, needle, ids.clone(), &mut f);
-    if compiled.use_pinyin && crate::pinyin::is_pinyin_eligible_term(needle) {
+    if compiled.use_pinyin && is_pinyin_eligible_term(needle) {
         index.pinyin_sidecar().for_each_hit_in(needle, ids, f);
     }
 }
@@ -3019,28 +3487,34 @@ pub fn extension_key(folded_name: &[u8], is_dir: bool) -> u64 {
 /// size, a file not read yet or a folder while folder sizes are off, comes
 /// after every entry with one, whichever way the sort runs. The engine and the daemon's
 /// merge of several volumes key by this one function.
+///
+/// 对所有输入（含 `Some(u64::MAX)`）无 panic 且保证任意已知值都不与 `None` 碰撞。
 pub fn size_key(size: Option<u64>, dir: SortDir) -> u64 {
-    // The index stores an unknown size as `u64::MAX`, so a known one is below.
     unknown_last(size, dir)
 }
 
 /// The key a date sort in direction `dir` orders an entry of `mtime` by:
 /// the mtime as a `u64` in the same order, an unknown one last, as in
 /// [`size_key`].
+///
+/// 对所有输入（含 `Some(i64::MIN)`）使用饱和减法归一化，无 panic 且不与 `None` 碰撞。
 pub fn mtime_key(mtime: Option<i64>, dir: SortDir) -> u64 {
-    // Flipping the sign bit orders an `i64` as a `u64`. The index stores an
-    // unknown date as `i64::MIN`, so a known one maps to 1 or more, and one
-    // less keeps it below `u64::MAX`.
-    unknown_last(mtime.map(|t| ((t as u64) ^ (1 << 63)) - 1), dir)
+    // 翻转符号位将 i64 映射为升序 u64；索引保留 i64::MIN 作为未知哨兵，对外部传入的
+    // Some(i64::MIN) 使用 saturating_sub(1) 归一化到 0，避免调试下溢与 None 碰撞。
+    unknown_last(
+        mtime.map(|t| ((t as u64) ^ (1 << 63)).saturating_sub(1)),
+        dir,
+    )
 }
 
-/// `known`, below `u64::MAX`, as a key that orders like it, or for no value
-/// the key that sorts last in `dir`: the largest ascending, and the smallest
-/// descending, since [`cmp_candidate`] reverses a descending comparison.
+/// 将已知键归一化到 `0..=u64::MAX - 1` 并在任意排序方向下将 `None` 排到末尾。
+///
+/// 入参：`known` 为可选数值键，`dir` 为排序方向。
+/// 返回：与 [`cmp_candidate`] 降序翻转语义兼容的 `u64` 排序键，绝不发生整数溢出且 `Some` 与 `None` 永不碰撞。
 pub(crate) fn unknown_last(known: Option<u64>, dir: SortDir) -> u64 {
     match (known, dir) {
-        (Some(k), SortDir::Asc) => k,
-        (Some(k), SortDir::Desc) => k + 1,
+        (Some(k), SortDir::Asc) => k.min(u64::MAX - 1),
+        (Some(k), SortDir::Desc) => k.min(u64::MAX - 1) + 1,
         (None, SortDir::Asc) => u64::MAX,
         (None, SortDir::Desc) => 0,
     }
@@ -4739,6 +5213,19 @@ mod tests {
             assert!(
                 dates.iter().all(|&p| p < place(mtime_key(None, dir))),
                 "{dir:?}"
+            );
+            // 极端边界值 Some(u64::MAX) 与 Some(i64::MIN) 在两种方向下均无 panic 且严格排在 None 之前。
+            assert!(
+                place(size_key(Some(u64::MAX), dir)) < place(size_key(None, dir)),
+                "Some(u64::MAX) must stay strictly before None in {dir:?}"
+            );
+            assert!(
+                place(mtime_key(Some(i64::MIN), dir)) < place(mtime_key(None, dir)),
+                "Some(i64::MIN) must stay strictly before None in {dir:?}"
+            );
+            assert!(
+                place(mtime_key(Some(i64::MIN), dir)) <= place(mtime_key(Some(i64::MIN + 1), dir))
+                    || dir == SortDir::Desc
             );
         }
     }
@@ -10959,7 +11446,7 @@ mod tests {
             parsed: &parsed,
             compiled: &compiled,
             joined_term: Some(b"report"),
-            wildcard_hint: None,
+            wildcard_finder: None,
             pinyin_sidecar: None,
             now_ft: 0,
             cancel: &cancel_flag,
@@ -10979,7 +11466,7 @@ mod tests {
             parsed: &parsed,
             compiled: &compiled,
             joined_term: Some(b"report"),
-            wildcard_hint: None,
+            wildcard_finder: None,
             pinyin_sidecar: None,
             now_ft: 0,
             cancel: &no_cancel,
@@ -10997,5 +11484,124 @@ mod tests {
 
         // 3. page_bounds 在大 offset + 大 limit 时使用饱和加法不发生整数溢出。
         assert_eq!(page_bounds(100, u32::MAX, Some(u32::MAX)), (100, 100));
+    }
+
+    #[test]
+    fn relevance_top_k_and_parallel_scoring_match_serial_ranking_with_duplicates_and_pinyin() {
+        use crate::query::UtcClock;
+        use crate::source::{CompactName, EntryId, EntryRecord};
+
+        let root_id = EntryId(0x0005_0000_0000_0005);
+        let mut idx = VolumeIndex::with_root(root_id);
+        idx.set_mount_prefix(r"C:\");
+
+        let mut records = Vec::new();
+        records.push(EntryRecord {
+            entry_id: root_id,
+            parent_id: EntryId(0),
+            name: CompactName::from_utf8(""),
+            is_dir: true,
+            size: None,
+            modified_ft: None,
+            attributes: None,
+        });
+
+        // 构造多层目录与大量重复文件名（覆盖 > PARALLEL_SCORE_MIN 触发并行打分路径与 Top-K 路径）。
+        let mut next_id = 100u64;
+        let mut dirs = Vec::new();
+        for d in 0..50u64 {
+            let dir_id = EntryId(next_id);
+            next_id += 1;
+            let parent = if d == 0 {
+                root_id
+            } else if d % 3 == 0 {
+                dirs[(d as usize) / 3]
+            } else {
+                root_id
+            };
+            dirs.push(dir_id);
+            records.push(EntryRecord {
+                entry_id: dir_id,
+                parent_id: parent,
+                name: CompactName::from_utf8(format!("dir_{d:02}")),
+                is_dir: true,
+                size: None,
+                modified_ft: Some(133_800_000_000_000_000),
+                attributes: None,
+            });
+        }
+
+        let dup_names = [
+            "bg.txt",
+            "bg_notes.txt",
+            "my_bg_doc.txt",
+            "superBgReport.txt",
+            "xbgx.txt",
+            "报告.pdf",
+            "年度报告.pdf",
+        ];
+        for i in 0..5_000usize {
+            let dir_id = dirs[i % dirs.len()];
+            let name = dup_names[i % dup_names.len()];
+            records.push(EntryRecord {
+                entry_id: EntryId(next_id),
+                parent_id: dir_id,
+                name: CompactName::from_utf8(name),
+                is_dir: false,
+                size: Some((i as u64) * 16),
+                modified_ft: Some(133_800_000_000_000_000 - ((i % 40) as i64) * 864_000_000_000),
+                attributes: None,
+            });
+            next_id += 1;
+        }
+        idx.apply_bootstrap(&records, None);
+
+        let parsed = parse_query_at("bg", false, &UtcClock).unwrap();
+        let cancel = AtomicBool::new(false);
+        let unlimited = Budget::unlimited();
+        let req = QuerySpec {
+            raw_query: "bg".to_string(),
+            offset: 0,
+            limit: Some(40),
+            sort_mode: SortMode::LauncherRelevance,
+            fallback_sort: SortSpec::default(),
+            match_case: false,
+            enable_pinyin: true,
+        };
+
+        // Top-K 路径（limit = 40 <= TOP_K_MAX）。
+        let top_k_slice =
+            execute_volume_query(&idx, &parsed, &req, 0, Some(40), &cancel, &unlimited).unwrap();
+        assert_eq!(top_k_slice.total_matched, 5_000);
+        assert_eq!(top_k_slice.hits.len(), 40);
+        assert!(!top_k_slice.timed_out);
+
+        // 全量路径（limit = None，5,000 条 >= PARALLEL_SCORE_MIN 触发并行打分）。
+        let full_slice =
+            execute_volume_query(&idx, &parsed, &req, 0, None, &cancel, &unlimited).unwrap();
+        assert_eq!(full_slice.total_matched, 5_000);
+        assert_eq!(full_slice.hits.len(), 5_000);
+
+        // Top-K 前 40 条的顺序、名称、路径、拼音标记必须与全量排序完全一致（仅允许微秒级时钟差异下无分差）。
+        fn proj(hits: &[SearchHit]) -> Vec<(&str, &str, bool)> {
+            hits.iter()
+                .map(|h| (h.path.as_str(), h.name.as_str(), h.matched_via_pinyin))
+                .collect()
+        }
+        assert_eq!(proj(&top_k_slice.hits), proj(&full_slice.hits[..40]));
+        // 精确字面命中排在最前，拼音命中排在全部字面命中之后且 matched_via_pinyin == true。
+        assert_eq!(full_slice.hits[0].name, "bg.txt");
+        assert!(!full_slice.hits[0].matched_via_pinyin);
+        let first_pinyin = full_slice
+            .hits
+            .iter()
+            .position(|h| h.matched_via_pinyin)
+            .expect("must contain pinyin hits");
+        assert!(
+            full_slice.hits[first_pinyin..]
+                .iter()
+                .all(|h| h.matched_via_pinyin),
+            "all pinyin hits must sort strictly after all literal hits"
+        );
     }
 }

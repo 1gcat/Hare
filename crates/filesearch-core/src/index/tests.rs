@@ -2396,3 +2396,101 @@ fn folder_sizes_match_a_naive_recompute() {
         }
     }
 }
+
+#[test]
+fn root_record_and_mismatched_sequence_mutations_never_corrupt_root_or_hang_subtree_walk() {
+    use crate::layout::{LayoutFile, LayoutName};
+    use crate::source::{CompactName, EntryId, EntryRecord, VolumeDelta};
+
+    let mut idx = new_index();
+    let root = idx.root();
+    let root_rec = NTFS_ROOT_FRN.record_number();
+    let mismatched_root_frn = frn_seq(root_rec, 99);
+
+    let dir_frn = frn(100);
+    let file_frn = frn(101);
+    idx.insert_enum(&create(dir_frn, NTFS_ROOT_FRN, "docs", true));
+    idx.insert_enum(&create(file_frn, dir_frn, "readme.txt", false));
+
+    // 1. 直接针对根 FRN 与失配序列号根 FRN 的 insert_enum / apply_batch / reconcile_links / enrich / apply_delta。
+    for target in [NTFS_ROOT_FRN, mismatched_root_frn] {
+        idx.insert_enum(&create(target, target, "evil_root", true));
+        idx.insert_enum(&create(target, dir_frn, "reparented_root", true));
+        idx.apply_batch(&[
+            create(target, dir_frn, "batch_reparent", true),
+            delete(target),
+        ]);
+        idx.reconcile_links(target, &[]);
+        idx.reconcile_links(target, &[link(idx.head_of(dir_frn).unwrap(), "link_root")]);
+        idx.enrich(&LayoutFile {
+            frn: target,
+            attributes: 0x10,
+            size: None,
+            mtime_ft: None,
+            ctime_ft: None,
+            atime_ft: None,
+            basic_attributes: None,
+            names: vec![LayoutName {
+                parent_frn: dir_frn,
+                name: b"layout_root".to_vec(),
+                name_lossy: false,
+                dos_only: false,
+            }],
+        });
+        idx.apply_delta(VolumeDelta::Remove {
+            entry_id: EntryId(target.0),
+        });
+        idx.apply_delta(VolumeDelta::Rename {
+            entry_id: EntryId(target.0),
+            new_parent_id: EntryId(dir_frn.0),
+            new_name: CompactName::from_utf8("delta_root"),
+        });
+        idx.apply_delta(VolumeDelta::HardLinkReconcile {
+            entry_id: EntryId(target.0),
+            links: vec![],
+        });
+        idx.apply_delta(VolumeDelta::Upsert(EntryRecord {
+            entry_id: EntryId(target.0),
+            parent_id: EntryId(dir_frn.0),
+            name: CompactName::from_utf8("upsert_root"),
+            is_dir: true,
+            size: None,
+            modified_ft: None,
+            attributes: None,
+        }));
+    }
+
+    // 2. 子条目携带“根记录号 + 错误序列号”作为 parent_frn，不得回收或覆盖根节点，仅落入 lost+found。
+    let orphan_frn = frn(200);
+    idx.insert_enum(&create(
+        orphan_frn,
+        mismatched_root_frn,
+        "stale_child.txt",
+        false,
+    ));
+
+    assert_eq!(idx.head_of(NTFS_ROOT_FRN), Some(root));
+    assert_eq!(idx.entry(root).parent(), crate::types::NIL);
+    assert!(idx.entry(root).name().is_empty());
+    assert_eq!(
+        path_set(&idx),
+        BTreeSet::from(["docs".to_string(), r"docs\readme.txt".to_string()])
+    );
+
+    let walked: Vec<_> = idx.subtree_entries(root).collect();
+    assert_eq!(walked.len(), 2);
+
+    // 3. 即使目录间因异常记录形成父子闭环，SubtreeWalk 也受 MAX_PATH_HOPS 约束并在有限步内退出。
+    let cyc_a = frn(300);
+    let cyc_b = frn(301);
+    idx.insert_enum(&create(cyc_a, NTFS_ROOT_FRN, "cyc_a", true));
+    idx.insert_enum(&create(cyc_b, cyc_a, "cyc_b", true));
+    idx.apply_batch(&[rename(cyc_a, cyc_b, "cyc_a", true)]);
+    let cyc_a_idx = idx.head_of(cyc_a).unwrap();
+    let walked_cycle: Vec<_> = idx.subtree_entries(cyc_a_idx).take(20_000).collect();
+    assert!(
+        walked_cycle.len() < 20_000,
+        "SubtreeWalk must terminate on child cycle instead of hanging (yielded {})",
+        walked_cycle.len()
+    );
+}

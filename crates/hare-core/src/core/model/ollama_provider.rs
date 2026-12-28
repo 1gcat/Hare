@@ -2,8 +2,11 @@
 //! （原生 /api/chat、/api/embeddings、本地模型枚举）。
 
 use super::compose::{compose_embedding_texts, require_embedding_capability};
-use super::list_configured_models;
+use super::discovery::build_ollama_client;
 use super::settings::{ChatModelConfig, ModelEntryConfig, ProviderConfig};
+use super::{
+    MODEL_CONNECT_TIMEOUT, MODEL_HTTP_USER_AGENT, STREAM_CHUNK_IDLE_TIMEOUT, list_configured_models,
+};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use hare_plugin_api::services::model::{
@@ -106,7 +109,16 @@ where
 {
     let mut stream = pin!(stream);
     let mut collected_tools: Vec<ModelToolCall> = Vec::new();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let chunk = match tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, stream.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => {
+                let message = "模型流式响应超时".to_string();
+                let _ = tx.send(ModelStreamChunk::Error(message.clone())).await;
+                return Err(ModelError::Transport(message));
+            }
+        };
         match chunk {
             Ok(chunk) => {
                 if !chunk.message.content.is_empty() {
@@ -255,27 +267,37 @@ fn build_chat_request(
     Ok(request)
 }
 
-/// Ollama 多实例模型提供方：客户端按调用时构建（`base_url` 读配置），模型清单直读显式启用条目。
+/// Ollama 多实例模型提供方：实例构造时预建可复用 `Ollama` 客户端（含复用连接池与超时），模型清单直读显式启用条目。
 ///
 /// 由 `core::model::ModelManager` 按 `ProviderConfig.id` 注册并路由，不通过阻塞 `/api/tags` 枚举模型。
 pub struct OllamaProvider {
     /// 提供商实例完整配置（连接地址、显示名与显式纳管的模型列表）。
     config: ProviderConfig,
+    /// 实例级复用的 Ollama 客户端（保留配置校验失败信息，调用时延迟报错以保持 `new` 不可失败）。
+    client: Result<Ollama, String>,
 }
 
 impl OllamaProvider {
-    /// 使用提供商实例配置创建 Ollama 提供方。
+    /// 使用提供商实例配置创建 Ollama 提供方并初始化可复用客户端。
     ///
     /// 参数：`config` - 提供商实例配置。
     /// 返回：构造完成的 Ollama 提供方实例。
     pub fn new(config: ProviderConfig) -> Self {
-        Self { config }
+        let client = reqwest::Client::builder()
+            .user_agent(MODEL_HTTP_USER_AGENT)
+            .connect_timeout(MODEL_CONNECT_TIMEOUT)
+            .read_timeout(STREAM_CHUNK_IDLE_TIMEOUT)
+            .build()
+            .map_err(|e| format!("创建 Ollama HTTP 客户端失败: {e}"))
+            .and_then(|http_client| build_ollama_client(&config.base_url, http_client));
+        Self { config, client }
     }
 
-    /// 按当前配置构建 Ollama 客户端（复用 `discovery::build_ollama_client`，确保反代子路径以 `/` 结尾）。
-    fn client(&self) -> Result<Ollama, ModelError> {
-        super::discovery::build_ollama_client(&self.config.base_url)
-            .map_err(ModelError::ProviderUnavailable)
+    /// 获取已预构建的 Ollama 客户端引用；地址或底层客户端构造失败时返回 `ProviderUnavailable`。
+    fn client(&self) -> Result<&Ollama, ModelError> {
+        self.client
+            .as_ref()
+            .map_err(|e| ModelError::ProviderUnavailable(e.clone()))
     }
 }
 

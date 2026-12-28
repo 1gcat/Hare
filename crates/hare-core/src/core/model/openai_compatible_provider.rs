@@ -2,8 +2,12 @@
 //! （OpenAI / DeepSeek / Ollama /v1 等）。文本与向量模型清单由配置声明。
 
 use super::compose::{compose_embedding_texts, require_embedding_capability};
-use super::list_configured_models;
+use super::discovery::validate_bearer_api_key;
 use super::settings::{ChatModelConfig, ModelEntryConfig, ProviderConfig};
+use super::{
+    MODEL_CONNECT_TIMEOUT, MODEL_HTTP_USER_AGENT, OPENCODE_SESSION_HEADER,
+    STREAM_CHUNK_IDLE_TIMEOUT, list_configured_models, resolve_opencode_session_header,
+};
 use async_openai::Client;
 use async_openai::config::OpenAIConfig;
 use async_openai::types::chat::{
@@ -285,7 +289,16 @@ where
     let mut stream = pin!(stream);
     let mut finish_reason = None;
     let mut tool_acc = StreamToolCallAccumulator::default();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let chunk = match tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, stream.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => {
+                let msg = "模型流式响应超时".to_string();
+                let _ = tx.send(ModelStreamChunk::Error(msg.clone())).await;
+                return Err(ModelError::Transport(msg));
+            }
+        };
         match chunk {
             Ok(chunk) => {
                 if let Some(choice) = chunk.choices.first() {
@@ -338,45 +351,57 @@ fn finish_reason_str(reason: FinishReason) -> String {
     }
 }
 
-/// OpenAI 兼容多实例模型提供方：按 `ProviderConfig` 构建客户端与路由清单。
+/// OpenAI 兼容多实例模型提供方：按 `ProviderConfig` 构建可复用 HTTP 客户端与路由清单。
 ///
 /// 每个实例由唯一 `config.id` 标识（如 `"openai"`、`"deepseek"`、`"openrouter"`），
 /// 在 `core::model::ModelManager` 中注册并按 `{id}/` 前缀路由请求。
 pub struct OpenAiCompatibleProvider {
     /// 提供商实例完整配置（连接地址、密钥、显示名与模型列表）。
     config: ProviderConfig,
+    /// 实例级复用的底层 HTTP 客户端（共享连接池与 TLS 会话，已配置连接超时与单块读超时）。
+    http_client: Result<reqwest::Client, String>,
 }
 
 impl OpenAiCompatibleProvider {
-    /// 使用提供商实例配置创建 OpenAI 兼容提供方。
+    /// 使用提供商实例配置创建 OpenAI 兼容提供方，并预先构造复用的底层 HTTP 客户端。
     ///
     /// 参数：`config` - 提供商实例配置。
     /// 返回：构造完成的提供方实例。
     pub fn new(config: ProviderConfig) -> Self {
-        Self { config }
+        let http_client = reqwest::Client::builder()
+            .user_agent(MODEL_HTTP_USER_AGENT)
+            .connect_timeout(MODEL_CONNECT_TIMEOUT)
+            .read_timeout(STREAM_CHUNK_IDLE_TIMEOUT)
+            .build()
+            .map_err(|e| format!("创建 OpenAI HTTP 客户端失败: {e}"));
+        Self {
+            config,
+            http_client,
+        }
     }
 
-    /// 按当前配置构建 OpenAI 兼容客户端：统一附带应用级 `User-Agent`，按需注入 `x-opencode-session`，
+    /// 复用实例 HTTP 客户端组装 OpenAI 兼容客户端：按需注入 `x-opencode-session`，
     /// 并规范化地址与校验 Bearer 密钥合法性。
     ///
     /// 参数：`opencode_session` - 已解析的 OpenCode 会话头值；`None` 时不发送该请求头（非 OpenCode 提供商或 embedding 请求）。
-    /// 返回：构建完成的 `Client<OpenAIConfig>`；密钥/请求头非法返回 `InvalidRequest`，底层客户端构建失败返回 `Internal`。
+    /// 返回：构建完成的 `Client<OpenAIConfig>`；密钥/请求头非法返回 `InvalidRequest`，底层客户端不可用返回 `Internal`。
     fn client(&self, opencode_session: Option<&str>) -> Result<Client<OpenAIConfig>, ModelError> {
         let base_url = self.config.base_url.trim().trim_end_matches('/');
         let api_key = self.config.api_key.trim();
-        super::discovery::validate_bearer_api_key(api_key).map_err(ModelError::InvalidRequest)?;
+        validate_bearer_api_key(api_key).map_err(ModelError::InvalidRequest)?;
         let mut config = OpenAIConfig::default()
             .with_api_base(base_url)
             .with_api_key(api_key);
         if let Some(session_id) = opencode_session {
             config = config
-                .with_header(super::OPENCODE_SESSION_HEADER, session_id)
+                .with_header(OPENCODE_SESSION_HEADER, session_id)
                 .map_err(|e| ModelError::InvalidRequest(e.to_string()))?;
         }
-        let http_client = reqwest::Client::builder()
-            .user_agent(super::MODEL_HTTP_USER_AGENT)
-            .build()
-            .map_err(|e| ModelError::Internal(format!("创建 OpenAI HTTP 客户端失败: {e}")))?;
+        let http_client = self
+            .http_client
+            .as_ref()
+            .map_err(|e| ModelError::Internal(e.clone()))?
+            .clone();
         Ok(Client::build(http_client, config))
     }
 }
@@ -416,7 +441,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
             .map_err(|e| ModelError::InvalidRequest(e.to_string()))?;
 
         let opencode_session =
-            super::resolve_opencode_session_header(&self.config, req.session_id.as_deref())?;
+            resolve_opencode_session_header(&self.config, req.session_id.as_deref())?;
         let client = self.client(opencode_session.as_deref())?;
         let resp = tokio::time::timeout(MODEL_CALL_TIMEOUT, client.chat().create(build))
             .await
@@ -479,7 +504,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
             .build()
             .map_err(|e| ModelError::InvalidRequest(e.to_string()))?;
         let opencode_session =
-            super::resolve_opencode_session_header(&self.config, req.session_id.as_deref())?;
+            resolve_opencode_session_header(&self.config, req.session_id.as_deref())?;
         let client = self.client(opencode_session.as_deref())?;
         let stream = tokio::time::timeout(MODEL_CALL_TIMEOUT, client.chat().create_stream(build))
             .await

@@ -15,6 +15,7 @@ use super::routes;
 use crate::core::cli_token::{
     CliToken, generate_token_string, persist_cli_token, remove_cli_token_file,
 };
+use crate::runtime;
 use crate::state::app_state::AppState;
 
 /// 运行中的服务句柄（仅本模块使用）：停用时取消 serve 任务并释放端口。
@@ -58,6 +59,39 @@ pub async fn apply_enabled(
     enabled: bool,
 ) -> Result<(), anyhow::Error> {
     let mut slot = RUNNING.lock().await;
+    apply_enabled_locked(&mut slot, state, data_dir, enabled).await
+}
+
+/// 获取 `RUNNING` 串行锁后再读取最新配置开关并收敛 CLI HTTP 服务启停状态（幂等）。
+///
+/// 在持锁临界区内调用 `read_enabled` 获取权威目标态，避免并发快速切换配置时
+/// 先发出的异步任务晚于后发出的任务获得锁导致最终状态与配置相反。
+///
+/// 参数：`state` - 应用全局状态；`data_dir` - token 持久化目录；
+///       `read_enabled` - 获取锁后实时读取最新目标开关的回调。
+/// 返回：启用时绑定或落盘失败的错误；停用恒成功。
+pub async fn apply_enabled_with<F>(
+    state: Arc<AppState>,
+    data_dir: &Path,
+    read_enabled: F,
+) -> Result<(), anyhow::Error>
+where
+    F: FnOnce(&AppState) -> bool,
+{
+    let mut slot = RUNNING.lock().await;
+    let enabled = read_enabled(&state);
+    apply_enabled_locked(&mut slot, state, data_dir, enabled).await
+}
+
+/// 在已持有 `RUNNING` 锁的前提下执行启停收敛（含经 `spawn_blocking` 异步删除 token 文件）。
+/// 参数：`slot` - `RUNNING` 互斥锁守卫；`state` - 应用全局状态；`data_dir` - 数据目录；`enabled` - 目标状态。
+/// 返回：成功返回 `Ok(())`；启用时绑定或落盘失败返回错误。
+async fn apply_enabled_locked(
+    slot: &mut Option<RunningServer>,
+    state: Arc<AppState>,
+    data_dir: &Path,
+    enabled: bool,
+) -> Result<(), anyhow::Error> {
     if enabled {
         if slot.is_none() {
             *slot = Some(start(state, data_dir).await?);
@@ -70,8 +104,11 @@ pub async fn apply_enabled(
             info!("CLI HTTP 服务器已停止（原端口 {}）", server.port);
         }
         state.clear_cli_token();
-        if let Err(e) = remove_cli_token_file(data_dir) {
-            warn!("删除 CLI token 文件失败: {e}");
+        let dir = data_dir.to_path_buf();
+        match runtime::spawn_blocking(move || remove_cli_token_file(&dir)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!("删除 CLI token 文件失败: {e}"),
+            Err(e) => warn!("删除 CLI token 文件后台任务异常中止: {e}"),
         }
     }
     Ok(())
@@ -89,7 +126,11 @@ async fn start(state: Arc<AppState>, data_dir: &Path) -> Result<RunningServer, a
         token: token.clone(),
         started_at: chrono::Utc::now().to_rfc3339(),
     };
-    persist_cli_token(&cli_token, data_dir)?;
+    let cli_token_for_disk = cli_token.clone();
+    let dir = data_dir.to_path_buf();
+    runtime::spawn_blocking(move || persist_cli_token(&cli_token_for_disk, &dir))
+        .await
+        .map_err(|e| anyhow::anyhow!("写入 CLI token 后台任务异常中止: {e}"))??;
 
     // Cache the token in AppState so the `cli_get_info` IPC command can serve it.
     state.set_cli_token(cli_token);
@@ -136,7 +177,7 @@ async fn start(state: Arc<AppState>, data_dir: &Path) -> Result<RunningServer, a
 
     info!("CLI HTTP server listening on 127.0.0.1:{}", port);
 
-    let task = crate::runtime::spawn(async move {
+    let task = runtime::spawn(async move {
         // serve 只在 accept 异常或被停用时退出；失败仅记日志，避免静默杀掉任务。
         if let Err(e) = axum::serve(listener, app).await {
             error!("CLI HTTP server exited with error: {e}");
@@ -216,6 +257,40 @@ mod tests {
                 .await
                 .unwrap();
             assert!(state.get_cli_token().is_none());
+            assert!(!dir.path().join("cli-token.json").exists());
+        });
+    }
+
+    /// 回归测试 [M-07]：`apply_enabled_with` 在持锁后实时读取权威开关，并发切换时最终必收敛到权威值。
+    #[test]
+    fn apply_enabled_with_converges_to_authoritative_flag_under_concurrent_toggles() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _guard = TEST_LOCK.lock();
+        runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(AppState::new());
+            let desired = Arc::new(AtomicBool::new(true));
+
+            // 连续模拟 true -> false -> true -> false 并发提交，最终权威值为 false
+            let mut tasks = Vec::new();
+            for next in [true, false, true, false] {
+                desired.store(next, Ordering::SeqCst);
+                let state = state.clone();
+                let dir_path = dir.path().to_path_buf();
+                let flag = desired.clone();
+                tasks.push(runtime::spawn(async move {
+                    apply_enabled_with(state, &dir_path, move |_| flag.load(Ordering::SeqCst)).await
+                }));
+            }
+            for task in tasks {
+                task.await.unwrap().unwrap();
+            }
+
+            assert!(
+                state.get_cli_token().is_none(),
+                "最终权威开关为 false，服务必须处于停止态且无残留内存 token"
+            );
             assert!(!dir.path().join("cli-token.json").exists());
         });
     }

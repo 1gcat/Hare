@@ -7,8 +7,12 @@
 //! - `embedding()` 直接返回 `ModelError::NotSupported`。
 
 use super::discovery::{normalize_and_validate_base_url, validate_header_api_key};
-use super::list_configured_models;
 use super::settings::{AnthropicAuthMode, ChatModelConfig, ModelEntryConfig, ProviderConfig};
+use super::{
+    BoundedBodyError, MAX_MODEL_RESPONSE_BYTES, MODEL_CONNECT_TIMEOUT, MODEL_HTTP_USER_AGENT,
+    OPENCODE_SESSION_HEADER, STREAM_CHUNK_IDLE_TIMEOUT, list_configured_models,
+    read_bounded_response_text, resolve_opencode_session_header,
+};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use hare_plugin_api::services::model::{
@@ -28,29 +32,40 @@ pub(super) const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const MODEL_CALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// Anthropic 必填 `max_tokens` 未配置时的安全默认值。
 const DEFAULT_MAX_TOKENS: u32 = 4096;
+/// Anthropic SSE 原始事件缓冲及内容块累计载荷硬上限（4 MiB），防止恶意或异常响应耗尽内存。
+const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Anthropic Messages 原生提供方实例。
 pub struct AnthropicProvider {
     /// 该提供商实例的完整持久化配置快照（构造时确定）。
     config: ProviderConfig,
+    /// 实例级复用的 HTTP 客户端（共享连接池与 TLS 会话，已配置连接超时与单块读超时）。
+    http_client: Result<HttpClient, String>,
 }
 
 impl AnthropicProvider {
-    /// 以指定提供商配置构造 Anthropic 原生模型提供方实例。
+    /// 以指定提供商配置构造 Anthropic 原生模型提供方实例，并预建可复用 HTTP 客户端。
     ///
     /// 参数：`config` - 包含协议、地址、密钥、鉴权头模式与模型列表的配置快照。
     /// 返回：就绪的 `AnthropicProvider` 实例。
     pub fn new(config: ProviderConfig) -> Self {
-        Self { config }
+        let http_client = HttpClient::builder()
+            .user_agent(MODEL_HTTP_USER_AGENT)
+            .connect_timeout(MODEL_CONNECT_TIMEOUT)
+            .read_timeout(STREAM_CHUNK_IDLE_TIMEOUT)
+            .build()
+            .map_err(|e| format!("创建 Anthropic HTTP 客户端失败: {e}"));
+        Self {
+            config,
+            http_client,
+        }
     }
 
-    /// 构造带超时与应用级 `User-Agent` 的 HTTP 客户端。
-    fn http_client(&self) -> Result<HttpClient, ModelError> {
-        HttpClient::builder()
-            .user_agent(super::MODEL_HTTP_USER_AGENT)
-            .timeout(MODEL_CALL_TIMEOUT)
-            .build()
-            .map_err(|e| ModelError::Internal(format!("创建 Anthropic HTTP 客户端失败: {e}")))
+    /// 获取已预构建的 HTTP 客户端引用；客户端构造失败时返回 `ModelError::Internal`。
+    fn http_client(&self) -> Result<&HttpClient, ModelError> {
+        self.http_client
+            .as_ref()
+            .map_err(|e| ModelError::Internal(e.clone()))
     }
 
     /// 构造 `/v1/messages` 请求（附带互斥鉴权头、OpenCode 按需 `x-opencode-session` 头与 JSON 载荷）。
@@ -64,7 +79,7 @@ impl AnthropicProvider {
         payload: &Value,
         session_id: Option<&str>,
     ) -> Result<RequestBuilder, ModelError> {
-        let opencode_session = super::resolve_opencode_session_header(&self.config, session_id)?;
+        let opencode_session = resolve_opencode_session_header(&self.config, session_id)?;
         let mut request = apply_anthropic_auth(
             client.post(url).header("content-type", "application/json"),
             &self.config.api_key,
@@ -72,7 +87,7 @@ impl AnthropicProvider {
         )
         .map_err(ModelError::InvalidRequest)?;
         if let Some(session_value) = opencode_session {
-            request = request.header(super::OPENCODE_SESSION_HEADER, session_value);
+            request = request.header(OPENCODE_SESSION_HEADER, session_value);
         }
         Ok(request.json(payload))
     }
@@ -563,6 +578,45 @@ enum SseBlockState {
     },
 }
 
+impl SseBlockState {
+    /// 返回当前内容块已累计文本载荷的总字节数，用于强制执行 `MAX_SSE_BUFFER_BYTES` 上限。
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Thinking {
+                thinking,
+                signature,
+            } => thinking.len().saturating_add(signature.len()),
+            Self::Redacted { data } => data.len(),
+            Self::ToolUse {
+                id,
+                name,
+                arguments,
+            } => id
+                .len()
+                .saturating_add(name.len())
+                .saturating_add(arguments.len()),
+        }
+    }
+}
+
+/// 校验并预扣 SSE 内容块累计字节配额，超限时返回传输错误防止内存膨胀。
+/// 参数：`total` - 当前全部内容块已累计字节数；`removed` - 被覆盖旧块释放的字节数；`added` - 本次新增字节数。
+/// 返回：未超限返回 `Ok(())` 并更新 `*total`；超限返回 `ModelError::Transport`。
+fn reserve_sse_block_bytes(
+    total: &mut usize,
+    removed: usize,
+    added: usize,
+) -> Result<(), ModelError> {
+    let next = total.saturating_sub(removed).saturating_add(added);
+    if next > MAX_SSE_BUFFER_BYTES {
+        return Err(ModelError::Transport(format!(
+            "Anthropic SSE 内容块缓冲超过上限（{MAX_SSE_BUFFER_BYTES} 字节）"
+        )));
+    }
+    *total = next;
+    Ok(())
+}
+
 /// 在原始字节缓冲中定位最早出现的 SSE 事件分隔符（`\n\n` 或 `\r\n\r\n`）。
 ///
 /// 返回：`(事件体结束偏移, 分隔符字节长度)`；缓冲中尚无完整事件返回 `None`。
@@ -616,11 +670,13 @@ where
 {
     let mut raw_buf: Vec<u8> = Vec::new();
     let mut blocks: BTreeMap<usize, SseBlockState> = BTreeMap::new();
+    let mut total_block_bytes: usize = 0;
     let mut finish_reason: Option<String> = None;
     let mut emitted_done = false;
 
     let process_event = |event_bytes: &[u8],
                          blocks: &mut BTreeMap<usize, SseBlockState>,
+                         total_block_bytes: &mut usize,
                          finish_reason: &mut Option<String>|
      -> Result<(Option<String>, bool), ModelError> {
         let event_text = std::str::from_utf8(event_bytes)
@@ -641,33 +697,41 @@ where
                 if let Some(cb) = payload.get("content_block") {
                     match cb.get("type").and_then(Value::as_str) {
                         Some("thinking") => {
-                            blocks.insert(
-                                index,
-                                SseBlockState::Thinking {
-                                    thinking: cb
-                                        .get("thinking")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                    signature: cb
-                                        .get("signature")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                },
-                            );
+                            let new_block = SseBlockState::Thinking {
+                                thinking: cb
+                                    .get("thinking")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                signature: cb
+                                    .get("signature")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                            };
+                            let prev_bytes = blocks.get(&index).map_or(0, SseBlockState::byte_len);
+                            reserve_sse_block_bytes(
+                                total_block_bytes,
+                                prev_bytes,
+                                new_block.byte_len(),
+                            )?;
+                            blocks.insert(index, new_block);
                         }
                         Some("redacted_thinking") => {
-                            blocks.insert(
-                                index,
-                                SseBlockState::Redacted {
-                                    data: cb
-                                        .get("data")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                },
-                            );
+                            let new_block = SseBlockState::Redacted {
+                                data: cb
+                                    .get("data")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                            };
+                            let prev_bytes = blocks.get(&index).map_or(0, SseBlockState::byte_len);
+                            reserve_sse_block_bytes(
+                                total_block_bytes,
+                                prev_bytes,
+                                new_block.byte_len(),
+                            )?;
+                            blocks.insert(index, new_block);
                         }
                         Some("tool_use") => {
                             let initial_arguments = cb
@@ -676,22 +740,26 @@ where
                                 .filter(|obj| !obj.is_empty())
                                 .and_then(|obj| serde_json::to_string(obj).ok())
                                 .unwrap_or_default();
-                            blocks.insert(
-                                index,
-                                SseBlockState::ToolUse {
-                                    id: cb
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                    name: cb
-                                        .get("name")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                    arguments: initial_arguments,
-                                },
-                            );
+                            let new_block = SseBlockState::ToolUse {
+                                id: cb
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                name: cb
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                arguments: initial_arguments,
+                            };
+                            let prev_bytes = blocks.get(&index).map_or(0, SseBlockState::byte_len);
+                            reserve_sse_block_bytes(
+                                total_block_bytes,
+                                prev_bytes,
+                                new_block.byte_len(),
+                            )?;
+                            blocks.insert(index, new_block);
                         }
                         Some("text") => {
                             if let Some(text) = cb.get("text").and_then(Value::as_str)
@@ -721,6 +789,7 @@ where
                                 && let Some(SseBlockState::Thinking { thinking, .. }) =
                                     blocks.get_mut(&index)
                             {
+                                reserve_sse_block_bytes(total_block_bytes, 0, part.len())?;
                                 thinking.push_str(part);
                             }
                         }
@@ -729,6 +798,7 @@ where
                                 && let Some(SseBlockState::Thinking { signature, .. }) =
                                     blocks.get_mut(&index)
                             {
+                                reserve_sse_block_bytes(total_block_bytes, 0, sig.len())?;
                                 signature.push_str(sig);
                             }
                         }
@@ -737,6 +807,7 @@ where
                                 && let Some(SseBlockState::ToolUse { arguments, .. }) =
                                     blocks.get_mut(&index)
                             {
+                                reserve_sse_block_bytes(total_block_bytes, 0, part.len())?;
                                 arguments.push_str(part);
                             }
                         }
@@ -815,7 +886,16 @@ where
         out
     };
 
-    while let Some(item) = stream.next().await {
+    loop {
+        let item = match tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, stream.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => {
+                let msg = "模型流式响应超时".to_string();
+                let _ = tx.send(ModelStreamChunk::Error(msg.clone())).await;
+                return Err(ModelError::Transport(msg));
+            }
+        };
         let chunk = match item {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -824,12 +904,23 @@ where
                 return Err(ModelError::Transport(msg));
             }
         };
-        raw_buf.extend_from_slice(chunk.as_ref());
+        let chunk_bytes = chunk.as_ref();
+        if raw_buf.len().saturating_add(chunk_bytes.len()) > MAX_SSE_BUFFER_BYTES {
+            let msg = format!("Anthropic SSE 原始事件缓冲超过上限（{MAX_SSE_BUFFER_BYTES} 字节）");
+            let _ = tx.send(ModelStreamChunk::Error(msg.clone())).await;
+            return Err(ModelError::Transport(msg));
+        }
+        raw_buf.extend_from_slice(chunk_bytes);
 
         while let Some((end, delim_len)) = find_sse_event_delimiter(&raw_buf) {
             let event_bytes: Vec<u8> = raw_buf.drain(..end).collect();
             raw_buf.drain(..delim_len);
-            match process_event(&event_bytes, &mut blocks, &mut finish_reason) {
+            match process_event(
+                &event_bytes,
+                &mut blocks,
+                &mut total_block_bytes,
+                &mut finish_reason,
+            ) {
                 Ok((maybe_delta, is_stop)) => {
                     if let Some(delta) = maybe_delta
                         && tx.send(ModelStreamChunk::Delta(delta)).await.is_err()
@@ -864,7 +955,12 @@ where
     if !emitted_done {
         let mut saw_stop = false;
         if !raw_buf.iter().all(|b| b.is_ascii_whitespace()) {
-            match process_event(&raw_buf, &mut blocks, &mut finish_reason) {
+            match process_event(
+                &raw_buf,
+                &mut blocks,
+                &mut total_block_bytes,
+                &mut finish_reason,
+            ) {
                 Ok((maybe_delta, is_stop)) => {
                     if let Some(delta) = maybe_delta
                         && tx.send(ModelStreamChunk::Delta(delta)).await.is_err()
@@ -919,7 +1015,7 @@ impl ModelProvider for AnthropicProvider {
         let url = self.messages_url()?;
         let client = self.http_client()?;
         let request =
-            self.build_messages_request(&client, url, &payload, req.session_id.as_deref())?;
+            self.build_messages_request(client, url, &payload, req.session_id.as_deref())?;
 
         let response = tokio::time::timeout(MODEL_CALL_TIMEOUT, request.send())
             .await
@@ -927,10 +1023,18 @@ impl ModelProvider for AnthropicProvider {
             .map_err(|e| ModelError::Transport(e.to_string()))?;
 
         let status = response.status();
-        let body_text = tokio::time::timeout(MODEL_CALL_TIMEOUT, response.text())
-            .await
-            .map_err(|_| ModelError::Transport("模型响应读取超时".to_string()))?
-            .map_err(|e| ModelError::Transport(e.to_string()))?;
+        let body_text = tokio::time::timeout(
+            MODEL_CALL_TIMEOUT,
+            read_bounded_response_text(response, MAX_MODEL_RESPONSE_BYTES),
+        )
+        .await
+        .map_err(|_| ModelError::Transport("模型响应读取超时".to_string()))?
+        .map_err(|e| match e {
+            BoundedBodyError::Transport(err) => ModelError::Transport(err.to_string()),
+            BoundedBodyError::TooLarge { limit } => {
+                ModelError::Transport(format!("模型响应体超过大小上限（{limit} 字节）"))
+            }
+        })?;
 
         if !status.is_success() {
             return Err(ModelError::Transport(extract_anthropic_error_message(
@@ -954,7 +1058,7 @@ impl ModelProvider for AnthropicProvider {
         let url = self.messages_url()?;
         let client = self.http_client()?;
         let request =
-            self.build_messages_request(&client, url, &payload, req.session_id.as_deref())?;
+            self.build_messages_request(client, url, &payload, req.session_id.as_deref())?;
 
         let response = tokio::time::timeout(MODEL_CALL_TIMEOUT, request.send())
             .await
@@ -963,7 +1067,14 @@ impl ModelProvider for AnthropicProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let body_text = response.text().await.unwrap_or_default();
+            let body_text = tokio::time::timeout(
+                STREAM_CHUNK_IDLE_TIMEOUT,
+                read_bounded_response_text(response, MAX_MODEL_RESPONSE_BYTES),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
             let err_msg = extract_anthropic_error_message(status.as_u16(), &body_text);
             let _ = tx.send(ModelStreamChunk::Error(err_msg.clone())).await;
             return Err(ModelError::Transport(err_msg));
@@ -1723,5 +1834,44 @@ mod tests {
                 assert_eq!(rows[2].1, None, "非 OpenCode 提供商不得发送 x-opencode-session");
             } => {}
         }
+    }
+
+    /// 回归测试 [M-24]：Anthropic SSE 原始未分帧缓冲及内容块累计载荷均受 `MAX_SSE_BUFFER_BYTES` (4 MiB) 硬上限约束。
+    #[tokio::test]
+    async fn forward_anthropic_sse_enforces_raw_and_block_buffer_caps() {
+        // 1. 超过 4 MiB 且不含 `\n\n` 分隔符的原始字节流必须立即拒绝并推送错误块
+        let oversized_raw = vec![b'a'; MAX_SSE_BUFFER_BYTES + 1];
+        let raw_stream = futures_util::stream::iter(vec![Ok::<Vec<u8>, &str>(oversized_raw)]);
+        let (tx_raw, mut rx_raw) = mpsc::channel(8);
+        let raw_err = forward_anthropic_sse(raw_stream, &tx_raw)
+            .await
+            .expect_err("超过 4 MiB 原始缓冲必须报错");
+        assert!(matches!(raw_err, ModelError::Transport(ref msg) if msg.contains("超过上限")));
+        assert!(matches!(
+            rx_raw.recv().await,
+            Some(ModelStreamChunk::Error(msg)) if msg.contains("超过上限")
+        ));
+
+        // 2. 分帧合法但单个内容块持续累积超过 4 MiB 时也必须拒绝并推送错误块
+        let start_event = b"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n".to_vec();
+        let half_payload = "x".repeat(MAX_SSE_BUFFER_BYTES / 2 + 1024);
+        let delta_event = format!(
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{half_payload}\"}}}}\n\n"
+        )
+        .into_bytes();
+        let block_stream = futures_util::stream::iter(vec![
+            Ok::<Vec<u8>, &str>(start_event),
+            Ok(delta_event.clone()),
+            Ok(delta_event),
+        ]);
+        let (tx_block, mut rx_block) = mpsc::channel(8);
+        let block_err = forward_anthropic_sse(block_stream, &tx_block)
+            .await
+            .expect_err("内容块累计载荷超过 4 MiB 必须报错");
+        assert!(matches!(block_err, ModelError::Transport(ref msg) if msg.contains("超过上限")));
+        assert!(matches!(
+            rx_block.recv().await,
+            Some(ModelStreamChunk::Error(msg)) if msg.contains("超过上限")
+        ));
     }
 }

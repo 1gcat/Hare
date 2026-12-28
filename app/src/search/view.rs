@@ -8,8 +8,8 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Image, ScrollHandle, Subscription, Task, Window,
-    px, size,
+    AppContext as _, Context, Entity, FocusHandle, Image, Subscription, Task,
+    UniformListScrollHandle, Window, px, size,
 };
 use hare_core::core::config::appearance_settings::{APPEARANCE_CONFIG_ID, AppearanceSettings};
 use hare_core::core::config::{
@@ -94,6 +94,10 @@ pub struct SearchView {
     pub(super) candidate_generation: u64,
     /// 查询序号（丢弃过期响应）。
     pub(super) query_seq: u64,
+    /// 确认序号（重置或退出子模式时递增以丢弃过期确认结果）。
+    pub(super) confirm_seq: u64,
+    /// 窗口内热键唤醒插件的序号（独立于 `query_seq`，防止会话事件自取消唤醒任务）。
+    pub(super) wake_seq: u64,
     /// 确认请求是否在途。
     pub(super) confirm_in_flight: bool,
     /// 最近错误提示。
@@ -132,16 +136,18 @@ pub struct SearchView {
     bg_image_source: String,
     /// 背景图片异步加载序号，丢弃过期结果。
     bg_image_seq: u64,
-    /// 候选列表滚动状态。
-    pub(super) scroll: ScrollHandle,
+    /// 候选列表虚拟滚动状态。
+    pub(super) scroll: UniformListScrollHandle,
     /// 窗口是否处于用户可见激活态。
     pub(super) active: bool,
     /// 当前查询任务（新查询取消旧任务）。
     pub(super) query_task: Option<Task<()>>,
-    /// 当前查询列表的异步位图补图任务（新查询、重置或切换面板时丢弃并中止旧任务）。
-    pub(super) icon_tasks: Vec<Task<()>>,
+    /// 当前查询列表的受限并发异步补图与分批回填任务（新查询、重置或切换面板时丢弃并中止）。
+    pub(super) icon_task: Option<Task<()>>,
     /// 当前确认任务。
     pub(super) confirm_task: Option<Task<()>>,
+    /// 窗口内热键唤醒插件的异步任务（与 `query_task` 隔离）。
+    pub(super) wake_task: Option<Task<()>>,
     /// 输入与窗口激活订阅。
     _subscriptions: Vec<Subscription>,
     /// 宿主事件/命令消费任务。
@@ -251,6 +257,8 @@ impl SearchView {
             generation: 0,
             candidate_generation: 0,
             query_seq: 0,
+            confirm_seq: 0,
+            wake_seq: 0,
             confirm_in_flight: false,
             status: None,
             home_enabled: false,
@@ -270,11 +278,12 @@ impl SearchView {
             bg_image: None,
             bg_image_source: String::new(),
             bg_image_seq: 0,
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             active: false,
             query_task: None,
-            icon_tasks: Vec::new(),
+            icon_task: None,
             confirm_task: None,
+            wake_task: None,
             _subscriptions: vec![input_subscription, focus_lost, activation, bounds_observer],
             _task: task,
         };
@@ -484,19 +493,30 @@ impl SearchView {
         }
     }
 
-    /// 回填指定查询序号对应的候选位图图标，丢弃过期查询并保护语义矢量图标不被覆写。
-    /// 参数：`seq` - 发起补图时的查询序号；`id` - 目标候选 ID；`icon` - 图标 data URL；`cx` - 视图上下文。
-    pub(super) fn apply_query_icon_update(
+    /// 批量回填指定查询序号对应的已解码位图图标，每批仅触发一次重绘；丢弃过期查询并保护语义矢量图标不被覆写。
+    /// 参数：`seq` - 发起补图时的查询序号；`batch` - `(视图项 ID, 已解码位图)` 批次；`cx` - 视图上下文。
+    /// 返回：无。
+    pub(super) fn apply_query_icon_batch(
         &mut self,
         seq: u64,
-        id: u64,
-        icon: &str,
+        batch: Vec<(u64, Arc<Image>)>,
         cx: &mut Context<Self>,
     ) {
-        if seq != self.query_seq {
+        if seq != self.query_seq || batch.is_empty() {
             return;
         }
-        self.apply_raster_icon_to_item(id, icon, cx);
+        let mut changed = false;
+        for (id, image) in batch {
+            if let Some(item) = self.results.iter_mut().find(|item| item.id == id)
+                && !matches!(item.icon, Some(SearchItemIcon::FileSearch(_)))
+            {
+                item.icon = Some(SearchItemIcon::Raster(image));
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// 将解码后的位图图标写入指定列表项；命中主题自适应语义矢量图标时保持原样避免覆写。
@@ -778,24 +798,26 @@ impl SearchView {
             self.bg_image = None;
             return;
         }
-        if source.starts_with("data:") {
-            self.bg_image = decode_icon(&source);
-            return;
-        }
         if source.starts_with("http://") || source.starts_with("https://") {
             self.bg_image = None;
             return;
         }
-        let handle = self.state.get_core_handle();
         let (sender, receiver) = oneshot::channel();
-        runtime::spawn(async move {
-            let image = handle
-                .resource_get(&source)
-                .await
-                .ok()
-                .and_then(decode_image_bytes);
-            let _ = sender.send(image);
-        });
+        if source.starts_with("data:") {
+            runtime::spawn_blocking(move || {
+                let _ = sender.send(decode_icon(&source));
+            });
+        } else {
+            let handle = self.state.get_core_handle();
+            runtime::spawn(async move {
+                let image = handle
+                    .resource_get(&source)
+                    .await
+                    .ok()
+                    .and_then(decode_image_bytes);
+                let _ = sender.send(image);
+            });
+        }
         cx.spawn_in(window, async move |this, cx| {
             let image = receiver.await.ok().flatten();
             let _ = this.update_in(cx, |this, _window, cx| {
@@ -826,9 +848,9 @@ impl SearchView {
             && !(self.query.is_empty() && !self.home_enabled && self.results.is_empty())
     }
 
-    /// 重置候选列表滚动状态，同步清零滚动偏移与可能越界滞留的待滚动子项请求。
+    /// 重置候选列表虚拟滚动状态，同步清零滚动偏移与可能越界滞留的待滚动子项请求。
     pub(super) fn reset_results_scroll(&mut self) {
-        self.scroll = ScrollHandle::new();
+        self.scroll = UniformListScrollHandle::new();
     }
 
     /// 按内容计算窗口高度并下发尺寸。

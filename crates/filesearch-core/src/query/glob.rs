@@ -29,8 +29,15 @@
 //! compared at each part boundary.
 
 use super::budget::Budget;
-use crate::wtf8::encode_code_point;
+use super::parse::QueryError;
+use crate::wtf8::{CodePoints, encode_code_point};
 use smallvec::SmallVec;
+
+/// 子路径 `**` NFA 自动机允许的最大词元数，防止超长模式触发巨额位图分配。
+pub const MAX_NFA_TOKENS: usize = 2048;
+
+/// 子路径 `**` NFA 自动机允许的最大不同非 ASCII 字面量码点数，防止 `other` 表分配失控。
+pub const MAX_NFA_NON_ASCII: usize = 512;
 
 /// Scratch buffer of decoded code points, reused across candidates so a
 /// wildcard scan doesn't heap-allocate per candidate. NTFS names are <= 255
@@ -129,10 +136,13 @@ impl Wildcard {
         }
     }
 
-    /// A sub-path pattern, from bytes already folded iff the query is
-    /// case-insensitive, with `/` already written as `\`. `star_all`
-    /// (`star-all:`): every `*` crosses separators, as `**` does.
-    pub(crate) fn sub_path(pattern: &[u8], star_all: bool) -> Self {
+    /// 编译子路径通配符（`pattern` 已按大小写规则折叠且 `/` 已替换为 `\`）。
+    ///
+    /// 入参：`pattern` 为子路径模式字节；`star_all` 控制单个 `*` 是否跨路径分隔符。
+    /// 返回：编译后的 [`Wildcard`]。
+    /// 错误：当包含 `**` 的 NFA 模式词元数超过 [`MAX_NFA_TOKENS`] 或不同非 ASCII 码点数超过
+    /// [`MAX_NFA_NON_ASCII`] 时返回 [`QueryError::Malformed`]。
+    pub(crate) fn sub_path(pattern: &[u8], star_all: bool) -> Result<Self, QueryError> {
         let pattern = pattern.strip_prefix(b"\\").unwrap_or(pattern);
         let mut source = pattern.to_vec();
         if source.last() == Some(&b'\\') {
@@ -148,7 +158,7 @@ impl Wildcard {
             }
             *stars = 0;
         };
-        for cp in crate::wtf8::CodePoints::new(&source) {
+        for cp in CodePoints::new(&source) {
             if cp == 0x2A {
                 stars += 1;
                 continue;
@@ -173,15 +183,15 @@ impl Wildcard {
         let shape = if let Some(lead) = lead {
             Shape::Lead(lead)
         } else if toks.contains(&Tok::RunAll) {
-            Shape::Nfa(Box::new(Nfa::new(&toks)))
+            Shape::Nfa(Box::new(Nfa::new(&toks)?))
         } else {
             Shape::Parts(toks.split(|t| *t == Tok::Lit(SEP)).map(Glob::new).collect())
         };
-        Wildcard {
+        Ok(Wildcard {
             source,
             toks,
             shape,
-        }
+        })
     }
 
     /// Whether this is a name pattern, matched against the whole name.
@@ -548,8 +558,22 @@ struct Nfa {
 }
 
 impl Nfa {
-    fn new(toks: &[Tok]) -> Self {
+    /// 构建包含 `**` 的位并行 NFA 自动机。
+    ///
+    /// 入参：`toks` 为模式词元切片。
+    /// 返回：构建完成的 [`Nfa`]。
+    /// 错误：当词元数超过 [`MAX_NFA_TOKENS`] 或不同非 ASCII 字面量码点数超过
+    /// [`MAX_NFA_NON_ASCII`] 时返回 [`QueryError::Malformed`]。
+    fn new(toks: &[Tok]) -> Result<Self, QueryError> {
         let len = toks.len();
+        if len > MAX_NFA_TOKENS {
+            return Err(QueryError::Malformed {
+                what: "wildcard",
+                detail: format!(
+                    "wildcard pattern has {len} tokens; a pattern with '**' may have at most {MAX_NFA_TOKENS}"
+                ),
+            });
+        }
         let words = (len + 1).div_ceil(64);
         let zero = vec![0u64; words];
         let set = |mask: &mut [u64], i: usize| mask[i / 64] |= 1 << (i % 64);
@@ -562,6 +586,14 @@ impl Nfa {
                 Tok::Lit(cp) => match other.binary_search_by_key(&cp, |(c, _)| *c) {
                     Ok(at) => set(&mut other[at].1, i),
                     Err(at) => {
+                        if other.len() >= MAX_NFA_NON_ASCII {
+                            return Err(QueryError::Malformed {
+                                what: "wildcard",
+                                detail: format!(
+                                    "wildcard pattern has more than {MAX_NFA_NON_ASCII} distinct non-ASCII characters"
+                                ),
+                            });
+                        }
                         let mut mask = zero.clone();
                         set(&mut mask, i);
                         other.insert(at, (cp, mask));
@@ -578,7 +610,7 @@ impl Nfa {
         let mut start = zero.clone();
         set(&mut start, 0);
         close(&mut start, &star);
-        Nfa {
+        Ok(Nfa {
             len,
             words,
             star,
@@ -589,7 +621,7 @@ impl Nfa {
             none: zero,
             start,
             check_mask: (GLOB_STEPS_PER_CHECK / words).next_power_of_two() - 1,
-        }
+        })
     }
 
     /// The states whose token is the literal `c`.
@@ -722,7 +754,7 @@ pub(crate) mod tests {
             r"c:\fx\words\never.txt",
         ];
         let hits = |pattern: &str| -> Vec<&str> {
-            let w = Wildcard::sub_path(pattern.as_bytes(), false);
+            let w = Wildcard::sub_path(pattern.as_bytes(), false).unwrap();
             assert!(!w.is_name(), "{pattern}");
             paths
                 .iter()
@@ -804,18 +836,23 @@ pub(crate) mod tests {
 
     #[test]
     fn a_sub_path_pattern_compiles_its_ends() {
-        let w = Wildcard::sub_path(br"\windows\*\", false);
+        let w = Wildcard::sub_path(br"\windows\*\", false).unwrap();
         assert_eq!(w.pattern(), br"windows\*\**");
         assert_eq!(w.leading_literal(), br"windows\");
         assert_eq!(w.trailing_literal(), b"");
         assert_eq!(w.name_literal(), None, "the last part is **");
         assert_eq!(
-            Wildcard::sub_path(b"**x.sys", false).name_literal(),
+            Wildcard::sub_path(b"**x.sys", false)
+                .unwrap()
+                .name_literal(),
             Some(b"x.sys".to_vec()),
             "the name ends with it"
         );
-        assert_eq!(Wildcard::sub_path(b"**cmd*", false).name_literal(), None);
-        let w = Wildcard::sub_path(br"*\bin_x64_05\*.dll", false);
+        assert_eq!(
+            Wildcard::sub_path(b"**cmd*", false).unwrap().name_literal(),
+            None
+        );
+        let w = Wildcard::sub_path(br"*\bin_x64_05\*.dll", false).unwrap();
         assert_eq!(w.name_literal(), Some(b".dll".to_vec()));
         assert_eq!(w.trailing_literal(), b".dll");
         assert_eq!(
@@ -823,11 +860,18 @@ pub(crate) mod tests {
             [b"bin_x64_05".to_vec(), b".dll".to_vec()]
         );
         assert!(w.single_part().is_none());
-        let one = Wildcard::sub_path(b"*.md", false);
+        let one = Wildcard::sub_path(b"*.md", false).unwrap();
         assert!(one.single_part().is_some() && !one.is_name());
-        assert!(Wildcard::sub_path(b"**.md", false).single_part().is_none());
+        assert!(
+            Wildcard::sub_path(b"**.md", false)
+                .unwrap()
+                .single_part()
+                .is_none()
+        );
         assert_eq!(
-            Wildcard::sub_path(br"a\**x\b?cd", false).name_literal(),
+            Wildcard::sub_path(br"a\**x\b?cd", false)
+                .unwrap()
+                .name_literal(),
             Some(b"cd".to_vec())
         );
     }
@@ -862,7 +906,7 @@ pub(crate) mod tests {
     /// The automaton checks its budget before a long text and as it goes.
     #[test]
     fn a_spent_budget_stops_the_automaton() {
-        let w = Wildcard::sub_path(b"**x", false);
+        let w = Wildcard::sub_path(b"**x", false).unwrap();
         let long = xs(10_000);
         assert!(w.matches_decoded(&long, &Budget::unlimited()));
         with_spent_budget(|spent| assert!(!w.matches_decoded(&long, spent)));
@@ -875,10 +919,41 @@ pub(crate) mod tests {
         let parts: Vec<String> = (0..60).map(|i| format!("p{i}")).collect();
         let path = format!(r"c:\{}\end.txt", parts.join(r"\"));
         let pattern = format!(r"**\{}\**.txt", parts[5..55].join(r"\"));
-        let w = Wildcard::sub_path(pattern.as_bytes(), false);
+        let w = Wildcard::sub_path(pattern.as_bytes(), false).unwrap();
         assert!(w.toks.len() > 128, "three words of states");
         assert!(w.matches(path.as_bytes()));
         assert!(!w.matches(path.replace("p20", "q20").as_bytes()));
+    }
+
+    #[test]
+    fn nfa_caps_reject_excessive_tokens_and_distinct_non_ascii() {
+        let ok_tokens = format!("**{}", "a".repeat(MAX_NFA_TOKENS - 1));
+        assert!(Wildcard::sub_path(ok_tokens.as_bytes(), false).is_ok());
+        let too_many_tokens = format!("**{}", "a".repeat(MAX_NFA_TOKENS));
+        assert!(matches!(
+            Wildcard::sub_path(too_many_tokens.as_bytes(), false),
+            Err(QueryError::Malformed {
+                what: "wildcard",
+                ..
+            })
+        ));
+
+        let non_ascii = |n: usize| -> String {
+            let mut pat = String::from("**");
+            for i in 0..n {
+                let ch = char::from_u32(0x4E00 + i as u32).unwrap();
+                pat.push(ch);
+            }
+            pat
+        };
+        assert!(Wildcard::sub_path(non_ascii(MAX_NFA_NON_ASCII).as_bytes(), false).is_ok());
+        assert!(matches!(
+            Wildcard::sub_path(non_ascii(MAX_NFA_NON_ASCII + 1).as_bytes(), false),
+            Err(QueryError::Malformed {
+                what: "wildcard",
+                ..
+            })
+        ));
     }
 
     /// Whether a pattern of `*`, `**`, `?` and literals matches all of
@@ -972,7 +1047,7 @@ pub(crate) mod tests {
             for _ in 0..512 {
                 let pat = rand_chars(&mut rng, &["a", "b", "\\", "*", "?"], 0, 10);
                 let text = rand_chars(&mut rng, &["a", "b", "\\", "é"], 0, 13);
-                let w = Wildcard::sub_path(pat.as_bytes(), false);
+                let w = Wildcard::sub_path(pat.as_bytes(), false).unwrap();
                 assert_eq!(
                     w.matches(text.as_bytes()),
                     reference_sub_path(&pat, &text),
@@ -994,7 +1069,7 @@ pub(crate) mod tests {
                 let tail = *rng.pick(&tails);
                 let text = rand_chars(&mut rng, &["a", "b", "\\", "é"], 0, 15);
                 let pattern = format!("{lits}{tail}");
-                let w = Wildcard::sub_path(pattern.as_bytes(), false);
+                let w = Wildcard::sub_path(pattern.as_bytes(), false).unwrap();
                 let lead = match &w.shape {
                     Shape::Lead(lead) => lead.clone(),
                     other => panic!("{pattern:?} compiled to {other:?}"),
@@ -1015,7 +1090,7 @@ pub(crate) mod tests {
                 decode_into(text.as_bytes(), &mut cps);
                 assert_eq!(
                     w.matches(text.as_bytes()),
-                    Nfa::new(&toks).matches(&cps, &Budget::unlimited())
+                    Nfa::new(&toks).unwrap().matches(&cps, &Budget::unlimited())
                 );
                 let source = String::from_utf8(w.pattern().to_vec()).unwrap();
                 let lits = source.trim_end_matches('*');
@@ -1034,7 +1109,7 @@ pub(crate) mod tests {
                 let pat = rand_chars(&mut rng, &["a", "b", "\\", "*", "?"], 0, 9);
                 let text = rand_chars(&mut rng, &["a", "b", "\\"], 60, 91);
                 let pattern = format!("**{head}{pat}");
-                let w = Wildcard::sub_path(pattern.as_bytes(), false);
+                let w = Wildcard::sub_path(pattern.as_bytes(), false).unwrap();
                 assert_eq!(
                     w.matches(text.as_bytes()),
                     reference_sub_path(&pattern, &text)

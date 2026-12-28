@@ -7,6 +7,8 @@ use tracing::warn;
 
 /// 提取失败有效期：期间同一请求直接回退默认图标，抑制故障站点被反复抓取。
 const ICON_FAILURE_TTL: Duration = Duration::from_secs(600);
+/// 预载 L2 图标缓存到 L1 内存时的最大并发文件读取任务数。
+const PRELOAD_CONCURRENCY: usize = 16;
 
 /// 图标缓存服务，提供 L1 内存缓存 + L2 文件缓存的原子操作原语。
 /// 本服务是纯缓存工具，不知道图标如何提取，也不知道 IconRequest/CacheLevel 等业务语义。
@@ -47,10 +49,10 @@ impl IconCacheService {
         }
     }
 
-    /// 预载 L2 文件缓存到 L1 内存。
+    /// 预载 L2 文件缓存到 L1 内存（并发上限受 `PRELOAD_CONCURRENCY` 限制）。
     /// 参数：无。
     /// 返回：无。
-    /// 特性：并行读取，全部完成后返回；失败条目静默跳过（查询路径会回退到按需读 L2）。
+    /// 特性：以有界并发（最多 16 个在途文件读取）预载，全部完成后返回；失败条目静默跳过（查询路径会回退到按需读 L2）。
     pub async fn preload_l1(&self) {
         let cache_dir = self.cache_dir.read().clone();
         let keys: Vec<String> = self
@@ -58,18 +60,22 @@ impl IconCacheService {
             .iter()
             .map(|entry| entry.clone())
             .collect();
-        let mut handles = Vec::with_capacity(keys.len());
+        let mut join_set = tokio::task::JoinSet::new();
         for key in keys {
+            while join_set.len() >= PRELOAD_CONCURRENCY {
+                if let Some(Ok((loaded_key, Some(data)))) = join_set.join_next().await {
+                    self.memory_cache.insert(loaded_key, data);
+                }
+            }
             let dir = cache_dir.clone();
-            let key_clone = key.clone();
-            handles.push(tokio::spawn(async move {
-                let data = tokio::fs::read(Path::new(&dir).join(&key_clone)).await.ok();
+            join_set.spawn(async move {
+                let data = tokio::fs::read(Path::new(&dir).join(&key)).await.ok();
                 (key, data)
-            }));
+            });
         }
-        for handle in handles {
-            if let Ok((key, Some(data))) = handle.await {
-                self.memory_cache.insert(key, data);
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((loaded_key, Some(data))) = res {
+                self.memory_cache.insert(loaded_key, data);
             }
         }
         let (count, bytes): (usize, usize) = self
@@ -220,5 +226,37 @@ impl IconCacheService {
             Err(e) => warn!("扫描图标缓存目录失败: {}", e),
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证 `preload_l1` 在条目数超过并发上限（16）时能全部无遗漏预载至 L1。
+    #[tokio::test]
+    async fn preload_l1_loads_entries_exceeding_concurrency_limit() {
+        let dir = tempfile::tempdir().expect("创建临时缓存目录");
+        let total = PRELOAD_CONCURRENCY * 3 + 5;
+        for i in 0..total {
+            let name = format!("icon_{i:03}.webp");
+            std::fs::write(dir.path().join(&name), format!("bytes-{i}")).unwrap();
+        }
+        // 非 .webp 文件应被忽略
+        std::fs::write(dir.path().join("ignore.txt"), b"nope").unwrap();
+
+        let service = IconCacheService::new(dir.path().to_string_lossy().into_owned());
+        service.init();
+        service.preload_l1().await;
+
+        for i in 0..total {
+            let name = format!("icon_{i:03}.webp");
+            assert_eq!(
+                service.get_l1(&name).as_deref(),
+                Some(format!("bytes-{i}").as_bytes()),
+                "条目 {name} 应已预载到 L1"
+            );
+        }
+        assert!(service.get_l1("ignore.txt").is_none());
     }
 }

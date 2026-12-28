@@ -249,7 +249,20 @@ fn verify_snapshot_file_not_reparse(path: &Path) -> Result<()> {
     }
 }
 
-/// 解析用于只读加载的受信任卷快照文件路径（逐级校验无重解析点）。
+/// Win32 错误码：文件不存在（`ERROR_FILE_NOT_FOUND`）。
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+/// Win32 错误码：路径不存在（`ERROR_PATH_NOT_FOUND`）。
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+
+/// 判断 [`filesearch_winfs::WinfsError`] 是否表示目标文件或父目录尚不存在。
+fn is_winfs_not_found(err: &filesearch_winfs::WinfsError) -> bool {
+    matches!(
+        err.win32_code(),
+        Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+    )
+}
+
+/// 解析用于只读加载的受信任卷快照文件路径（逐级校验无重解析点，且已存在快照必须归属特权账户）。
 pub(crate) fn safe_snapshot_path_for_read(key: VolumeKey) -> Result<PathBuf> {
     let data_root =
         filesearch_winfs::program_data_root().context("resolving ProgramData root for snapshot")?;
@@ -257,6 +270,20 @@ pub(crate) fn safe_snapshot_path_for_read(key: VolumeKey) -> Result<PathBuf> {
     let snap_path = snapshot_path_in(&data_root.join(SNAPSHOTS_SUBDIR), key);
     crate::service::ensure_ancestors_no_reparse_if_exists(base, &snap_path)?;
     verify_snapshot_file_not_reparse(&snap_path)?;
+    match filesearch_winfs::verify_path_owner_is_privileged(&snap_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            bail!(
+                "refusing snapshot file not owned by LocalSystem or Administrators: {}",
+                snap_path.display()
+            );
+        }
+        Err(e) if is_winfs_not_found(&e) => {}
+        Err(e) => {
+            return Err(anyhow::Error::new(e))
+                .with_context(|| format!("verifying snapshot owner {}", snap_path.display()));
+        }
+    }
     Ok(snap_path)
 }
 
@@ -274,20 +301,47 @@ pub(crate) fn ensure_daemon_snapshot_dir() -> Result<PathBuf> {
 
 /// 尝试从 `snap_path` 加载并完整性校验卷快照，将其状态置为 [`VolumeStatus::RecoveringSnapshot`]。
 ///
-/// 若文件不存在返回 `None`；若校验失败、版本不兼容、结构损坏或卷序列号不匹配，则自动删除无效快照文件并返回 `None`。
+/// 在读取或删除前强制校验文件属主为 `LocalSystem` 或 `Administrators`：
+/// 非特权属主文件、重解析点或属主校验失败的文件一律直接拒绝（不读取、不删除）并返回 `None`；
+/// 仅当特权属主快照本身损坏、格式不兼容或卷序列号不匹配时，才自动删除无效快照并返回 `None`。
 pub(crate) fn try_load_volume_snapshot(
     snap_path: &Path,
     expected_volume_serial: u64,
     mount_prefix: &str,
 ) -> Option<(SyncCursor, VolumeIndex)> {
+    try_load_volume_snapshot_with(
+        snap_path,
+        expected_volume_serial,
+        mount_prefix,
+        filesearch_winfs::verify_path_owner_is_privileged,
+    )
+}
+
+/// 可注入属主校验谓词的卷快照加载实现（供生产委托及单元测试覆盖特权/非特权属主分支）。
+///
+/// 参数：
+/// - `snap_path`：快照文件路径；
+/// - `expected_volume_serial`：期望匹配的卷序列号；
+/// - `mount_prefix`：卷挂载前缀；
+/// - `verify_owner`：返回文件是否归属 `LocalSystem`/`Administrators` 的回调。
+///
+/// 返回：校验通过返回 `Some((cursor, index))`；缺失、非特权属主或损坏时返回 `None`。
+pub(crate) fn try_load_volume_snapshot_with<F>(
+    snap_path: &Path,
+    expected_volume_serial: u64,
+    mount_prefix: &str,
+    verify_owner: F,
+) -> Option<(SyncCursor, VolumeIndex)>
+where
+    F: FnOnce(&Path) -> std::result::Result<bool, filesearch_winfs::WinfsError>,
+{
     match std::fs::symlink_metadata(snap_path) {
         Ok(meta) => {
             if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 tracing::warn!(
                     path = %snap_path.display(),
-                    "snapshot path is a reparse point; removing without following"
+                    "snapshot path is a reparse point; refusing without reading or deleting"
                 );
-                let _ = std::fs::remove_file(snap_path);
                 return None;
             }
             if meta.is_dir() {
@@ -298,6 +352,28 @@ pub(crate) fn try_load_volume_snapshot(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
             tracing::warn!(path = %snap_path.display(), error = %e, "failed to inspect snapshot metadata");
+            return None;
+        }
+    }
+
+    match verify_owner(snap_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                volume = mount_prefix,
+                path = %snap_path.display(),
+                "snapshot file is not owned by LocalSystem or Administrators; refusing without reading or deleting"
+            );
+            return None;
+        }
+        Err(e) if is_winfs_not_found(&e) => return None,
+        Err(e) => {
+            tracing::warn!(
+                volume = mount_prefix,
+                path = %snap_path.display(),
+                error = %e,
+                "failed to verify snapshot file owner; refusing without reading or deleting"
+            );
             return None;
         }
     }
@@ -422,7 +498,7 @@ where
     let mut start_usn = next_usn;
     let mut buf = vec![0u8; SNAPSHOT_READ_BUFFER_BYTES];
     while start_usn < live.next_usn {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return RecoveryOutcome::Stopped;
         }
         let bytes = match read_journal(start_usn, journal_id, &mut buf) {
@@ -472,7 +548,7 @@ where
         start_usn = walk.next_usn;
     }
 
-    if stop.load(Ordering::Relaxed) {
+    if stop.load(Ordering::Acquire) {
         return RecoveryOutcome::Stopped;
     }
 
@@ -908,8 +984,26 @@ mod tests {
         filesearch_core::snapshot::save_atomic(&snap_path, &saved_cursor, &idx)
             .expect("save valid snapshot");
 
+        // 1. 非特权属主快照（Ok(false)）必须被拒绝且不被删除。
+        assert!(
+            try_load_volume_snapshot_with(&snap_path, serial, r"C:\", |_| Ok(false)).is_none(),
+            "unprivileged snapshot owner must be rejected"
+        );
+        assert!(
+            snap_path.exists(),
+            "unprivileged snapshot must not be deleted"
+        );
+
+        // 在非提权测试进程中，真实 Win32 属主校验也必须拒绝当前用户创建的文件且不删除。
+        if !filesearch_winfs::is_elevated() {
+            assert!(try_load_volume_snapshot(&snap_path, serial, r"C:\").is_none());
+            assert!(snap_path.exists());
+        }
+
+        // 2. 特权属主校验通过后，合法快照加载为 RecoveringSnapshot 并进入 USN 追平。
         let (loaded_cursor, loaded_index) =
-            try_load_volume_snapshot(&snap_path, serial, r"C:\").expect("load valid snapshot");
+            try_load_volume_snapshot_with(&snap_path, serial, r"C:\", |_| Ok(true))
+                .expect("load valid privileged snapshot");
         assert_eq!(loaded_index.status(), &VolumeStatus::RecoveringSnapshot);
         assert!(loaded_index.is_incomplete());
         assert_eq!(loaded_cursor, saved_cursor);
@@ -967,10 +1061,18 @@ mod tests {
         assert_eq!(applied_names, vec!["offline_added.txt"]);
         assert!(snap_path.exists(), "valid snapshot must be preserved");
 
-        // 损坏快照加载时应自动删除坏文件并返回 None
+        // 损坏快照在确认特权属主后应自动删除坏文件并返回 None
         std::fs::write(&snap_path, b"corrupt-bytes").expect("write corrupt");
-        assert!(try_load_volume_snapshot(&snap_path, serial, r"C:\").is_none());
-        assert!(!snap_path.exists(), "corrupt snapshot must be removed");
+        assert!(try_load_volume_snapshot_with(&snap_path, serial, r"C:\", |_| Ok(false)).is_none());
+        assert!(
+            snap_path.exists(),
+            "corrupt file with untrusted owner must not be deleted"
+        );
+        assert!(try_load_volume_snapshot_with(&snap_path, serial, r"C:\", |_| Ok(true)).is_none());
+        assert!(
+            !snap_path.exists(),
+            "corrupt privileged snapshot must be removed"
+        );
 
         // 重解析点（目录联接）路径必须被拒绝而不被跟随
         let target_dir = scratch.join("real_target");

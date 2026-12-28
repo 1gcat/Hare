@@ -68,6 +68,7 @@ impl PathChecker {
     ) -> Result<PathChecker, String> {
         let excluded_keys = excluded_keys
             .iter()
+            .filter(|item| !item.is_empty())
             .map(|item| item.to_lowercase())
             .collect();
 
@@ -115,18 +116,27 @@ impl PathChecker {
         }
     }
 
-    fn is_match(&self, path: &str) -> bool {
-        let path = path.to_lowercase();
-        if self.excluded_keys.iter().any(|item| path.contains(item)) {
-            return false;
-        }
+    /// 检查已小写化的文件名是否包含任意屏蔽关键字。
+    ///
+    /// 参数：`file_name_lower` - 已转小写的文件名。
+    /// 返回：命中任一屏蔽词返回 `true`，否则返回 `false`。
+    fn is_excluded(&self, file_name_lower: &str) -> bool {
+        self.excluded_keys
+            .iter()
+            .any(|item| file_name_lower.contains(item))
+    }
 
+    /// 检查已小写化的文件名是否匹配配置的通配符或正则表达式集合。
+    ///
+    /// 参数：`file_name_lower` - 已转小写的文件名。
+    /// 返回：匹配返回 `true`，否则返回 `false`。
+    fn matches_pattern(&self, file_name_lower: &str) -> bool {
         if self.is_glob {
             if let Some(ref glob_set) = self.glob {
-                return glob_set.is_match(path);
+                return glob_set.is_match(file_name_lower);
             }
         } else if let Some(ref regex_set) = self.regex {
-            return regex_set.is_match(&path);
+            return regex_set.is_match(file_name_lower);
         }
         false
     }
@@ -177,114 +187,206 @@ impl ProgramSource {
         }
     }
 
-    fn contains_excluded_keywords(&self, file_name: &str, excluded_keywords: &[String]) -> bool {
-        let file_name_lower = file_name.to_lowercase();
-        excluded_keywords.iter().any(|keyword| {
-            if keyword.is_empty() {
-                return false;
-            }
-            file_name_lower.contains(&keyword.to_lowercase())
-        })
-    }
-
-    fn is_valid_path(&self, path: &Path, forbidden_paths: &[String]) -> bool {
-        if !path.exists() {
-            return false;
-        }
-
-        for forbidden in forbidden_paths {
-            if forbidden.is_empty() {
-                continue;
-            }
-            let forbidden_path = Path::new(forbidden);
-            if path.starts_with(forbidden_path) {
-                return false;
-            }
-        }
-        true
-    }
-
-    // 判断是否需要处理符号链接
-    fn should_process_symlink(
-        &self,
-        path: &Path,
-        file_name: &str,
-        symlink_mode: &SymlinkMode,
-    ) -> bool {
-        let is_explicit_symlink = file_name.ends_with(".symlink");
-        match symlink_mode {
-            SymlinkMode::ExplicitOnly => is_explicit_symlink,
-            SymlinkMode::Auto => {
-                if is_explicit_symlink {
-                    return true;
-                }
-                match std::fs::symlink_metadata(path) {
-                    Ok(metadata) => metadata.is_symlink(),
-                    Err(_) => false,
-                }
-            }
-        }
-    }
-
-    fn is_target_file(
-        &self,
-        path: &Path,
-        checker: &PathChecker,
-        symlink_mode: &SymlinkMode,
-    ) -> bool {
-        let file_name = match path.file_name().and_then(|name| name.to_str()) {
-            Some(name) => name,
-            None => {
-                warn!("无法获取文件名: {:?}", path);
-                return false;
-            }
-        };
-
-        let is_symlink = self.should_process_symlink(path, file_name, symlink_mode);
-
-        if is_symlink && matches!(symlink_mode, SymlinkMode::Auto) {
-            return true;
-        }
-
-        if !checker.is_match(file_name) {
-            return false;
-        }
-
-        is_symlink || path.is_file()
-    }
-
-    fn recursive_visit_dir(
-        &self,
-        dir: &Path,
-        depth: usize,
-        checker: &PathChecker,
-        symlink_mode: &SymlinkMode,
-        forbidden_paths: &[String],
-    ) -> Vec<String> {
-        if !self.is_valid_path(dir, forbidden_paths) {
-            return Vec::new();
-        }
-
-        WalkDir::new(dir)
-            .max_depth(depth)
-            .follow_links(true)
-            .into_iter()
-            .filter_entry(|e| self.is_valid_path(e.path(), forbidden_paths))
-            .filter_map(|entry_result| match entry_result {
-                Ok(entry) => Some(entry),
-                Err(e) => {
-                    debug!("Error reading directory entry: {}", e);
-                    None
-                }
-            })
-            .filter(|entry| self.is_target_file(entry.path(), checker, symlink_mode))
-            .map(|entry| entry.path().to_string_lossy().into_owned())
-            .collect()
-    }
-
     fn parse_directory_configs(&self) -> Vec<DirectoryConfig> {
         self.settings.read().directories.clone()
     }
+}
+
+/// 判断路径是否落入任一非空禁止目录前缀。
+///
+/// 参数：`path` - 待检查路径；`forbidden_paths` - 禁止遍历的路径前缀列表。
+/// 返回：命中禁止前缀返回 `true`，否则返回 `false`。
+fn is_forbidden_path(path: &Path, forbidden_paths: &[String]) -> bool {
+    forbidden_paths
+        .iter()
+        .filter(|forbidden| !forbidden.is_empty())
+        .any(|forbidden| path.starts_with(Path::new(forbidden)))
+}
+
+/// 判断目录项是否应按符号链接处理（`Auto` 模式直接复用 `DirEntry::path_is_symlink` 避免额外系统调用）。
+///
+/// 参数：`entry` - `WalkDir` 遍历项；`file_name` - 文件名；`symlink_mode` - 符号链接策略。
+/// 返回：需要作为符号链接处理返回 `true`。
+fn should_process_symlink(
+    entry: &walkdir::DirEntry,
+    file_name: &str,
+    symlink_mode: &SymlinkMode,
+) -> bool {
+    let is_explicit_symlink = file_name.ends_with(".symlink");
+    match symlink_mode {
+        SymlinkMode::ExplicitOnly => is_explicit_symlink,
+        SymlinkMode::Auto => is_explicit_symlink || entry.path_is_symlink(),
+    }
+}
+
+/// 判断遍历到的目录项是否为待收录目标文件（单次小写化完成排除词与模式判定，直接复用 `entry.file_type()` 避免额外 `stat`）。
+///
+/// 参数：`entry` - `WalkDir` 遍历项；`checker` - 路径匹配器；`symlink_mode` - 符号链接处理模式。
+/// 返回：符合匹配规则且未命中屏蔽词时返回 `true`。
+fn is_target_file(
+    entry: &walkdir::DirEntry,
+    checker: &PathChecker,
+    symlink_mode: &SymlinkMode,
+) -> bool {
+    let Some(file_name) = entry.file_name().to_str() else {
+        warn!("无法获取文件名: {:?}", entry.path());
+        return false;
+    };
+
+    let file_name_lower = file_name.to_lowercase();
+    if checker.is_excluded(&file_name_lower) {
+        debug!("文件名包含屏蔽字，跳过: {:?}", entry.path());
+        return false;
+    }
+
+    let is_symlink = should_process_symlink(entry, file_name, symlink_mode);
+    if is_symlink && matches!(symlink_mode, SymlinkMode::Auto) {
+        return true;
+    }
+
+    if !checker.matches_pattern(&file_name_lower) {
+        return false;
+    }
+
+    is_symlink || entry.file_type().is_file()
+}
+
+/// 递归遍历单个配置目录并收集命中的目标文件路径（仅对根路径检查一次存在性，子项复用 `DirEntry` 元数据）。
+///
+/// 参数：`dir` - 根目录；`depth` - 最大遍历深度；`checker` - 路径检查器；
+///       `symlink_mode` - 符号链接模式；`forbidden_paths` - 禁止遍历目录前缀列表。
+/// 返回：符合条件的文件路径集合。
+fn recursive_visit_dir(
+    dir: &Path,
+    depth: usize,
+    checker: &PathChecker,
+    symlink_mode: &SymlinkMode,
+    forbidden_paths: &[String],
+) -> Vec<std::path::PathBuf> {
+    if is_forbidden_path(dir, forbidden_paths) || !dir.exists() {
+        return Vec::new();
+    }
+
+    WalkDir::new(dir)
+        .max_depth(depth)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|e| !is_forbidden_path(e.path(), forbidden_paths))
+        .filter_map(|entry_result| match entry_result {
+            Ok(entry) => Some(entry),
+            Err(e) => {
+                debug!("Error reading directory entry: {}", e);
+                None
+            }
+        })
+        .filter(|entry| is_target_file(entry, checker, symlink_mode))
+        .map(walkdir::DirEntry::into_path)
+        .collect()
+}
+
+/// 在阻塞线程池中执行全部配置目录遍历与本地化名称解析，构造程序候选项集合。
+///
+/// 参数：`directory_configs` - 已快照的目录扫描配置列表；`handle` - 宿主插件服务句柄。
+/// 返回：采集得到的 `CachedCandidateData`。
+fn scan_program_candidates(
+    directory_configs: Vec<DirectoryConfig>,
+    handle: &PluginHandle,
+) -> CachedCandidateData {
+    let mut result = CachedCandidateData::new();
+
+    for directory in directory_configs {
+        let checker = match PathChecker::new(
+            &directory.pattern,
+            &directory.pattern_type,
+            &directory.excluded_keywords,
+        ) {
+            Ok(c) => c,
+            Err(message) => {
+                warn!("创建路径检查器失败: {}", message);
+                continue;
+            }
+        };
+
+        let paths = recursive_visit_dir(
+            Path::new(&directory.root_path),
+            directory.max_depth as usize,
+            &checker,
+            &directory.symlink_mode,
+            &directory.forbidden_paths,
+        );
+
+        debug!(
+            "成功扫描目录: {}, 找到 {} 个程序",
+            directory.root_path,
+            paths.len()
+        );
+
+        let mut grouped_paths: HashMap<std::path::PathBuf, Vec<std::path::PathBuf>> =
+            HashMap::new();
+        for path in paths {
+            if let Some(parent) = path.parent() {
+                grouped_paths
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push(path);
+            }
+        }
+
+        for (dir_path, files_in_dir) in grouped_paths {
+            let localized_names = handle.parse_localized_names_from_dir(&dir_path);
+
+            for actual_path in files_in_dir {
+                let actual_path_str = actual_path.to_string_lossy().to_string();
+
+                // 从实际的路径中提取文件名与显示名
+                // 这里为什么把链接与真实的文件都放在一起处理？
+                // 因为链接的文件名通常更具有可读性，且用户更习惯于看到链接的名字而非实际文件的名字
+                // 而且很有可能这个链接是用户自己创建名字，用于当成别名来处理
+                let file_name_lower = actual_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+
+                let show_name = actual_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(String::from)
+                    .unwrap_or_default();
+
+                let target = target_for_path(&actual_path);
+
+                let localized_name = localized_names.get(&file_name_lower);
+
+                // 本地化名（desktop.ini 把 "Task Manager" 译成「任务管理器」）用作展示名；
+                // 原始文件名仍是用户可见的叫法，转小写后一并作为关键词，保证中英文两种名称都能检索到。
+                let (final_show_name, keywords) = match localized_name {
+                    Some(name) if !show_name.is_empty() && name != &show_name => {
+                        (name.clone(), vec![show_name.to_lowercase()])
+                    }
+                    Some(name) => (name.clone(), Vec::new()),
+                    None => (show_name, Vec::new()),
+                };
+
+                let icon = IconRequest::Path(actual_path_str);
+
+                let candidate = SearchCandidate {
+                    id: 0, // 这个值由 CachedCandidateData 负责分配
+                    name: final_show_name,
+                    icon,
+                    target,
+                    // 原始文件名关键词；其余关键词由 KeywordOptimizer 从展示名派生
+                    keywords,
+                    bias: 0.0,
+                    trigger_keywords: Vec::new(),
+                };
+
+                result.add_candidate(candidate);
+            }
+        }
+    }
+
+    result
 }
 
 #[async_trait]
@@ -467,117 +569,22 @@ impl Configurable for ProgramSource {
 #[async_trait]
 impl DataSource for ProgramSource {
     async fn fetch_candidates(&self) -> CachedCandidateData {
-        let mut result = CachedCandidateData::new();
         let directory_configs = self.parse_directory_configs();
-
-        for directory in directory_configs {
-            let checker = match PathChecker::new(
-                &directory.pattern,
-                &directory.pattern_type,
-                &directory.excluded_keywords,
-            ) {
-                Ok(c) => c,
-                Err(message) => {
-                    warn!("创建路径检查器失败: {}", message);
-                    continue;
-                }
-            };
-
-            let paths = self.recursive_visit_dir(
-                Path::new(&directory.root_path),
-                directory.max_depth as usize,
-                &checker,
-                &directory.symlink_mode,
-                &directory.forbidden_paths,
-            );
-
-            debug!(
-                "成功扫描目录: {}, 找到 {} 个程序",
-                directory.root_path,
-                paths.len()
-            );
-
-            let mut grouped_paths: HashMap<std::path::PathBuf, Vec<std::path::PathBuf>> =
-                HashMap::new();
-            for path_str in paths {
-                let path = std::path::PathBuf::from(path_str);
-                if let Some(parent) = path.parent() {
-                    grouped_paths
-                        .entry(parent.to_path_buf())
-                        .or_default()
-                        .push(path);
-                }
-            }
-
-            for (dir_path, files_in_dir) in grouped_paths {
-                let localized_names = self.handle.parse_localized_names_from_dir(&dir_path);
-
-                for target_path_buf in files_in_dir {
-                    let target_path = target_path_buf.as_path();
-
-                    let file_name = target_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .map(String::from)
-                        .unwrap_or_default();
-
-                    if self.contains_excluded_keywords(&file_name, &directory.excluded_keywords) {
-                        debug!("文件名包含屏蔽字，跳过: {:?}", target_path);
-                        continue;
-                    }
-
-                    let actual_path = target_path.to_path_buf();
-                    let actual_path_str = target_path.to_string_lossy().to_string();
-
-                    // 从实际的路径中提取文件名与显示名
-                    // 这里为什么把链接与真实的文件都放在一起处理？
-                    // 因为链接的文件名通常更具有可读性，且用户更习惯于看到链接的名字而非实际文件的名字
-                    // 而且很有可能这个链接是用户自己创建名字，用于当成别名来处理
-                    let file_name_lower = actual_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.to_lowercase())
-                        .unwrap_or_default();
-
-                    let show_name = actual_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(String::from)
-                        .unwrap_or_default();
-
-                    let target = target_for_path(&actual_path);
-
-                    let localized_name = localized_names.get(&file_name_lower);
-
-                    // 本地化名（desktop.ini 把 "Task Manager" 译成「任务管理器」）用作展示名；
-                    // 原始文件名仍是用户可见的叫法，转小写后一并作为关键词，保证中英文两种名称都能检索到。
-                    let (final_show_name, keywords) = match localized_name {
-                        Some(name) if !show_name.is_empty() && name != &show_name => {
-                            (name.clone(), vec![show_name.to_lowercase()])
-                        }
-                        Some(name) => (name.clone(), Vec::new()),
-                        None => (show_name, Vec::new()),
-                    };
-
-                    let icon = IconRequest::Path(actual_path_str.clone());
-
-                    let candidate = SearchCandidate {
-                        id: 0, // 这个值由 CachedCandidateData 负责分配
-                        name: final_show_name,
-                        icon,
-                        target,
-                        // 原始文件名关键词；其余关键词由 KeywordOptimizer 从展示名派生
-                        keywords,
-                        bias: 0.0,
-                        trigger_keywords: Vec::new(),
-                    };
-
-                    result.add_candidate(candidate);
-                }
+        if directory_configs.is_empty() {
+            return CachedCandidateData::new();
+        }
+        let handle = Arc::clone(&self.handle);
+        match crate::runtime::spawn_blocking(move || {
+            scan_program_candidates(directory_configs, &handle)
+        })
+        .await
+        {
+            Ok(data) => data,
+            Err(e) => {
+                warn!("程序数据源后台扫描任务异常终止: {e}");
+                CachedCandidateData::new()
             }
         }
-
-        result
     }
 }
 
@@ -627,5 +634,68 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_candidates_filters_excluded_keywords_and_forbidden_paths_off_async_thread() {
+        use crate::sdk::{HostApi, PluginSdkConfig};
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let allowed_dir = tmp.path().join("apps");
+        let forbidden_dir = allowed_dir.join("skip_me");
+        std::fs::create_dir_all(&forbidden_dir).unwrap();
+        std::fs::write(allowed_dir.join("Notepad.exe"), b"").unwrap();
+        std::fs::write(allowed_dir.join("UninstallTool.exe"), b"").unwrap();
+        std::fs::write(forbidden_dir.join("Hidden.exe"), b"").unwrap();
+
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build HostApi"),
+        );
+        let handle = host_api.register("program-source", PluginSdkConfig::default());
+        let source = ProgramSource::new(handle);
+        source
+            .apply_settings(serde_json::json!({
+                "directories": [{
+                    "root_path": allowed_dir.to_string_lossy(),
+                    "max_depth": 4,
+                    "pattern": ["*.exe"],
+                    "pattern_type": "Wildcard",
+                    "excluded_keywords": ["", "uninstall"],
+                    "forbidden_paths": [forbidden_dir.to_string_lossy()],
+                    "symlink_mode": "ExplicitOnly"
+                }]
+            }))
+            .await
+            .expect("apply settings");
+
+        let data = source.fetch_candidates().await;
+        let names: Vec<&str> = data
+            .get_candidates()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Notepad"]);
+        host_api.unregister("program-source");
     }
 }

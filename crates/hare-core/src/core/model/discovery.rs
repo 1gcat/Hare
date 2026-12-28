@@ -5,6 +5,10 @@
 
 use super::anthropic_provider::{anthropic_endpoint, apply_anthropic_auth};
 use super::settings::{AnthropicAuthMode, ProviderProtocol, default_chat_capabilities};
+use super::{
+    BoundedBodyError, MAX_MODEL_RESPONSE_BYTES, MODEL_CONNECT_TIMEOUT, MODEL_HTTP_USER_AGENT,
+    read_bounded_response_text,
+};
 use futures_util::stream::{self, StreamExt};
 use hare_plugin_api::services::model::ChatCapability;
 use ollama_rs::Ollama;
@@ -13,6 +17,7 @@ use ollama_rs::models::ModelInfo as OllamaModelInfo;
 use reqwest::Client as HttpClient;
 use serde::Deserialize;
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// 连通性测试及列表拉取的总请求超时上限（8 秒）。
@@ -21,6 +26,22 @@ const DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const OLLAMA_SHOW_TIMEOUT: Duration = Duration::from_secs(5);
 /// Ollama `/api/show` 有界并发上限（避免多模型时瞬时打满本地服务）。
 const OLLAMA_SHOW_CONCURRENCY: usize = 4;
+
+/// 模型发现与连接探测复用的共享 HTTP 客户端（全局单实例共享连接池与超时配置）。
+static DISCOVERY_HTTP_CLIENT: LazyLock<Result<HttpClient, String>> = LazyLock::new(|| {
+    HttpClient::builder()
+        .user_agent(MODEL_HTTP_USER_AGENT)
+        .connect_timeout(MODEL_CONNECT_TIMEOUT)
+        .timeout(DISCOVERY_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| format!("创建模型发现 HTTP 客户端失败: {e}"))
+});
+
+/// 获取进程内共享的模型发现 HTTP 客户端引用。
+/// 返回：复用连接池的 `reqwest::Client` 引用；底层初始化失败时返回可读中文错误。
+fn shared_discovery_http_client() -> Result<&'static HttpClient, String> {
+    DISCOVERY_HTTP_CLIENT.as_ref().map_err(Clone::clone)
+}
 
 /// 提供商连接测试结果语义：区分「成功拉取模型清单」与「端点可达但不提供 `/models` 列表」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,11 +282,15 @@ pub(super) fn normalize_and_validate_base_url(base_url: &str) -> Result<String, 
     Ok(trimmed.trim_end_matches('/').to_string())
 }
 
-/// 根据服务根地址构建 Ollama 客户端，确保路径以 `/` 结尾以兼容反向代理子路径。
+/// 根据服务根地址与预构建 HTTP 客户端构造 Ollama 客户端，确保路径以 `/` 结尾以兼容反向代理子路径。
 ///
-/// 参数：`base_url` - Ollama 服务根地址（自动裁剪首尾空白并校验 `http`/`https` 与有效主机名）。
+/// 参数：`base_url` - Ollama 服务根地址（自动裁剪首尾空白并校验 `http`/`https` 与有效主机名）；
+///       `http_client` - 已配置连接/读写超时的可复用 `reqwest::Client`。
 /// 返回：配置就绪的 `Ollama` 客户端；URL 非法时返回可读错误。
-pub(super) fn build_ollama_client(base_url: &str) -> Result<Ollama, String> {
+pub(super) fn build_ollama_client(
+    base_url: &str,
+    http_client: HttpClient,
+) -> Result<Ollama, String> {
     let normalized = normalize_and_validate_base_url(base_url)?;
     let mut url =
         url::Url::parse(&normalized).map_err(|e| format!("Ollama 服务地址格式无效: {e}"))?;
@@ -273,7 +298,10 @@ pub(super) fn build_ollama_client(base_url: &str) -> Result<Ollama, String> {
         let with_slash = format!("{}/", url.path());
         url.set_path(&with_slash);
     }
-    Ok(Ollama::from_url(url))
+    Ok(Ollama::builder()
+        .url(url)
+        .reqwest_client(http_client)
+        .build())
 }
 
 /// 校验已裁剪的 API Key 是否仅含合法 HTTP 请求头可见 ASCII 字符（同时适配 `Bearer` 与 `x-api-key`）。
@@ -311,11 +339,7 @@ async fn request_openai_model_ids(
     let trimmed_key = api_key.trim();
     validate_bearer_api_key(trimmed_key).map_err(FetchModelsError::Failed)?;
     let url = format!("{normalized}/models");
-    let client = HttpClient::builder()
-        .user_agent(super::MODEL_HTTP_USER_AGENT)
-        .timeout(DISCOVERY_REQUEST_TIMEOUT)
-        .build()
-        .map_err(|e| FetchModelsError::Failed(format!("创建模型发现 HTTP 客户端失败: {e}")))?;
+    let client = shared_discovery_http_client().map_err(FetchModelsError::Failed)?;
 
     let mut request = client.get(url);
     if !trimmed_key.is_empty() {
@@ -339,12 +363,16 @@ async fn request_openai_model_ids(
                 ProviderProtocol::OpenAiCompatible,
             )));
         }
-        response.text().await.map_err(|e| {
-            FetchModelsError::Failed(classify_reqwest_error(
-                &e,
-                ProviderProtocol::OpenAiCompatible,
-            ))
-        })
+        read_bounded_response_text(response, MAX_MODEL_RESPONSE_BYTES)
+            .await
+            .map_err(|e| match e {
+                BoundedBodyError::Transport(err) => FetchModelsError::Failed(
+                    classify_reqwest_error(&err, ProviderProtocol::OpenAiCompatible),
+                ),
+                BoundedBodyError::TooLarge { limit } => {
+                    FetchModelsError::Failed(format!("模型列表响应体超过大小上限（{limit} 字节）"))
+                }
+            })
     })
     .await
     .map_err(|_| {
@@ -366,11 +394,7 @@ async fn request_anthropic_model_ids(
 ) -> Result<Vec<String>, FetchModelsError> {
     let normalized = normalize_and_validate_base_url(base_url).map_err(FetchModelsError::Failed)?;
     let url = anthropic_endpoint(&normalized, "/models");
-    let client = HttpClient::builder()
-        .user_agent(super::MODEL_HTTP_USER_AGENT)
-        .timeout(DISCOVERY_REQUEST_TIMEOUT)
-        .build()
-        .map_err(|e| FetchModelsError::Failed(format!("创建模型发现 HTTP 客户端失败: {e}")))?;
+    let client = shared_discovery_http_client().map_err(FetchModelsError::Failed)?;
     let request = apply_anthropic_auth(client.get(url), api_key, anthropic_auth)
         .map_err(FetchModelsError::Failed)?;
 
@@ -388,9 +412,16 @@ async fn request_anthropic_model_ids(
                 ProviderProtocol::Anthropic,
             )));
         }
-        response.text().await.map_err(|e| {
-            FetchModelsError::Failed(classify_reqwest_error(&e, ProviderProtocol::Anthropic))
-        })
+        read_bounded_response_text(response, MAX_MODEL_RESPONSE_BYTES)
+            .await
+            .map_err(|e| match e {
+                BoundedBodyError::Transport(err) => FetchModelsError::Failed(
+                    classify_reqwest_error(&err, ProviderProtocol::Anthropic),
+                ),
+                BoundedBodyError::TooLarge { limit } => {
+                    FetchModelsError::Failed(format!("模型列表响应体超过大小上限（{limit} 字节）"))
+                }
+            })
     })
     .await
     .map_err(|_| {
@@ -407,7 +438,8 @@ async fn request_anthropic_model_ids(
 /// 参数：`base_url` - Ollama 服务根地址。
 /// 返回：`(Ollama 客户端, 升序去重模型名列表)`；地址非法、超时或通信/解析异常返回可读中文错误。
 async fn request_ollama_model_names(base_url: &str) -> Result<(Ollama, Vec<String>), String> {
-    let client = build_ollama_client(base_url)?;
+    let http_client = shared_discovery_http_client()?.clone();
+    let client = build_ollama_client(base_url, http_client)?;
     let local_models = tokio::time::timeout(DISCOVERY_REQUEST_TIMEOUT, client.list_local_models())
         .await
         .map_err(|_| "连接超时（超过 8 秒未响应），请检查 Ollama 服务状态与网络".to_string())?

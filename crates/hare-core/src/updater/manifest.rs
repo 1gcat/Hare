@@ -19,6 +19,9 @@ pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// 单个清单端点的 HTTP 请求超时时间。
 const MANIFEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// 静态更新清单响应体的最大字节上限（1 MiB），防止异常或恶意响应耗尽内存。
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
 /// 展示用更新说明的最大字符数上限。
 const MAX_RELEASE_NOTES_CHARS: usize = 1600;
 
@@ -262,6 +265,33 @@ fn resolve_windows_installer_asset(
     })
 }
 
+/// 以分块方式有界读取更新清单 HTTP 响应字节，超过 `max_bytes` 时立即中止并返回错误。
+///
+/// 参数：`response` - HTTP 响应句柄；`max_bytes` - 允许的最大响应体字节数。
+/// 返回：完整响应字节缓冲区；网络读取失败或超限时返回可读中文错误。
+async fn read_bounded_manifest_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(content_len) = response.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err(format!("更新清单响应体超过大小上限（{max_bytes} 字节）"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("读取更新清单响应失败: {err}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("更新清单响应体超过大小上限（{max_bytes} 字节）"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// 按顺序向清单端点列表发起 HTTP GET 拉取并解析 `UpdateManifest`。
 /// 参数：`client` - 复用 HTTP 客户端；`endpoints` - 候选清单 URL 列表；`current_version` - 当前版本（写入 User-Agent）。
 /// 返回：首个成功响应解析出的 `UpdateManifest`；全部端点失败时返回最后一次可读错误。
@@ -300,7 +330,26 @@ pub async fn fetch_latest_manifest(
             continue;
         }
 
-        match response.json::<UpdateManifest>().await {
+        let body = match tokio::time::timeout(
+            MANIFEST_REQUEST_TIMEOUT,
+            read_bounded_manifest_bytes(response, MAX_MANIFEST_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => {
+                warn!(endpoint = %endpoint, error = %err, "读取更新清单响应失败");
+                last_error = err;
+                continue;
+            }
+            Err(_) => {
+                warn!(endpoint = %endpoint, "读取更新清单响应超时");
+                last_error = "读取更新清单响应超时".to_string();
+                continue;
+            }
+        };
+
+        match serde_json::from_slice::<UpdateManifest>(&body) {
             Ok(manifest) => return Ok(manifest),
             Err(err) => {
                 warn!(endpoint = %endpoint, error = %err, "解析更新清单 JSON 失败");
@@ -315,6 +364,7 @@ pub async fn fetch_latest_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime;
     use crate::updater::InstallKind;
     use axum::{Router, http::StatusCode, routing::get};
     use std::collections::HashMap;
@@ -579,6 +629,35 @@ mod tests {
             .await
             .expect_err("全 404 应返回错误");
         assert!(err.contains("404"), "错误信息应包含状态码 404: {err}");
+
+        server.abort();
+    }
+
+    /// 回归测试 [M-24]：超过 `MAX_MANIFEST_BYTES` (1 MiB) 的异常清单响应必须被有界读取拦截。
+    #[tokio::test]
+    async fn fetch_latest_manifest_rejects_oversized_body() {
+        let oversized = vec![b' '; MAX_MANIFEST_BYTES + 16];
+        let app = Router::new().route(
+            "/huge",
+            get({
+                let oversized = oversized.clone();
+                move || async move { oversized }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let err = fetch_latest_manifest(&client, &[format!("http://{addr}/huge")], "0.1.3")
+            .await
+            .expect_err("超过 1 MiB 的清单响应必须被拒绝");
+        assert!(
+            err.contains("超过大小上限"),
+            "预期体积超限错误，实际: {err}"
+        );
 
         server.abort();
     }

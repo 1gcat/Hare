@@ -145,6 +145,8 @@ impl QueryAffinityBoosterInner {
     /// query 须已归一化（小写 + 折叠空格），record 由调用方统一归一化。
     fn record_query_launch(&self, query: &str, method_text: &str, cooldown: i64, time_decay: i64) {
         let current_time = get_current_time();
+        let cooldown = cooldown.max(0);
+        let time_decay = time_decay.max(1);
 
         let mut bucket = self
             .method_affinity
@@ -153,13 +155,22 @@ impl QueryAffinityBoosterInner {
         // 同 method 下若已有同 query 记录 → 衰减累积；否则新增一条。
         if let Some(entry) = bucket.iter_mut().find(|e| e.recorded_query == query) {
             // 冷却机制：检查距离上次记录是否超过冷却时间
-            let time_since_last_record = current_time - entry.data.last_record_time;
+            let time_since_last_record = current_time.saturating_sub(entry.data.last_record_time);
             if time_since_last_record >= cooldown {
-                // 衰减累积：先对旧的有效次数进行衰减，再加上新的一次
-                let time_diff = current_time - entry.data.last_launch_time;
+                // 衰减累积：对时钟回拨导致的负时间差钳位为 0，先衰减旧有效次数再加 1
+                let time_diff = current_time
+                    .saturating_sub(entry.data.last_launch_time)
+                    .max(0);
                 let decay = (-(time_diff as f64) / (time_decay as f64 + 1.0)).exp();
+                let base = if entry.data.effective_count.is_finite()
+                    && entry.data.effective_count >= 0.0
+                {
+                    entry.data.effective_count
+                } else {
+                    0.0
+                };
 
-                entry.data.effective_count = entry.data.effective_count * decay + 1.0;
+                entry.data.effective_count = base * decay + 1.0;
                 entry.data.last_record_time = current_time;
             }
             // 无论是否在冷却时间内，都更新最后启动时间
@@ -183,15 +194,19 @@ impl QueryAffinityBoosterInner {
         }
     }
 
-    /// 计算单条记录的当前有效次数（应用时间衰减）
+    /// 计算单条记录的当前有效次数（应用时间衰减；对时钟回拨钳位时间差 >= 0、时间常数 >= 1）。
     fn effective_count_with_decay(
         data: &QueryAffinityData,
         current_time: i64,
         time_decay: i64,
     ) -> f64 {
-        let time_diff = current_time - data.last_launch_time;
+        if !data.effective_count.is_finite() || data.effective_count <= 0.0 {
+            return 0.0;
+        }
+        let time_diff = current_time.saturating_sub(data.last_launch_time).max(0);
+        let decay_const = time_decay.max(1) as f64;
         // 时间衰减因子: exp(-(时间差/时间常数))
-        let decay_factor = (-(time_diff as f64) / (time_decay as f64 + 1.0)).exp();
+        let decay_factor = (-(time_diff as f64) / (decay_const + 1.0)).exp();
         data.effective_count * decay_factor
     }
 
@@ -200,7 +215,18 @@ impl QueryAffinityBoosterInner {
         effective_count.ln_1p() * 10.0
     }
 
-    /// 计算查询亲和分数：精确命中或最长前缀命中的感知曲线折减分
+    /// 计算查询亲和分数：以当前系统时间调用 `calculate_query_affinity_score_at`。
+    #[cfg(test)]
+    fn calculate_query_affinity_score(
+        &self,
+        query: &str,
+        method_text: &str,
+        time_decay: i64,
+    ) -> f64 {
+        self.calculate_query_affinity_score_at(query, method_text, get_current_time(), time_decay)
+    }
+
+    /// 在指定采样时刻计算查询亲和分数：精确命中或最长前缀命中的感知曲线折减分。
     ///
     /// 语义：只有用户曾以完整查询启动过该程序，才对它的前缀输入产生亲和。
     /// 前缀命中取记录中最长的一条（最贴近当前输入的完整历史），
@@ -208,20 +234,19 @@ impl QueryAffinityBoosterInner {
     /// 短前缀（低 ratio）被曲线强压制，接近全长时趋近完整命中分。
     /// 输入长度 < 2 视为无前缀意图，不给前缀分（避免单字符干扰首字符排序）。
     ///
-    /// # Arguments
-    /// * `query` - 当前输入（已归一化）
-    /// * `method_text` - 候选程序标识
-    /// * `time_decay` - 时间衰减常数
-    fn calculate_query_affinity_score(
+    /// 参数：`query` - 当前输入（已归一化）；`method_text` - 候选程序标识；
+    ///       `current_time` - 本轮查询统一采样的 unix 秒时间戳；`time_decay` - 时间衰减常数。
+    /// 返回：有限非负亲和分。
+    fn calculate_query_affinity_score_at(
         &self,
         query: &str,
         method_text: &str,
+        current_time: i64,
         time_decay: i64,
     ) -> f64 {
         if query.is_empty() {
             return 0.0;
         }
-        let current_time = get_current_time();
         let Some(bucket) = self.method_affinity.get(method_text) else {
             return 0.0;
         };
@@ -283,11 +308,26 @@ impl QueryAffinityBoosterInner {
         }
     }
 
-    /// 从运行态快照重建内部状态
+    /// 从运行态快照重建内部状态，过滤掉非有限或负数的损坏 `effective_count` 条目。
     fn restore(state: QueryAffinityState) -> Self {
-        QueryAffinityBoosterInner {
-            method_affinity: state.method_affinity.into_iter().collect(),
-        }
+        let method_affinity = state
+            .method_affinity
+            .into_iter()
+            .filter_map(|(method, entries)| {
+                let mut cleaned: Vec<QueryAffinityEntry> = entries
+                    .into_iter()
+                    .filter(|entry| {
+                        entry.data.effective_count.is_finite() && entry.data.effective_count >= 0.0
+                    })
+                    .collect();
+                if cleaned.len() > MAX_AFFINITY_ENTRIES_PER_METHOD {
+                    cleaned.sort_by_key(|a| std::cmp::Reverse(a.data.last_launch_time));
+                    cleaned.truncate(MAX_AFFINITY_ENTRIES_PER_METHOD);
+                }
+                (!cleaned.is_empty()).then_some((method, cleaned))
+            })
+            .collect();
+        QueryAffinityBoosterInner { method_affinity }
     }
 }
 
@@ -432,13 +472,25 @@ impl ScoreBooster for QueryAffinityBooster {
         }
         if let Some(entry) = index.get(candidate_id) {
             let method_text = entry.target.payload();
-            let settings = self.settings.read();
-            self.inner.read().record_query_launch(
-                &normalized,
-                method_text,
-                settings.query_affinity_cooldown as i64,
-                settings.query_affinity_time_decay as i64,
-            );
+            // 先拷贝设置标量并立即释放 settings 读锁，再获取 inner 读锁，消除与 boost() 的锁序反转。
+            let (cooldown, time_decay) = {
+                let settings = self.settings.read();
+                (
+                    if settings.query_affinity_cooldown.is_finite() {
+                        (settings.query_affinity_cooldown as i64).max(0)
+                    } else {
+                        default_query_affinity_cooldown() as i64
+                    },
+                    if settings.query_affinity_time_decay.is_finite() {
+                        (settings.query_affinity_time_decay as i64).max(1)
+                    } else {
+                        default_query_affinity_time_decay() as i64
+                    },
+                )
+            };
+            self.inner
+                .read()
+                .record_query_launch(&normalized, method_text, cooldown, time_decay);
         } else {
             error!(
                 "[QueryAffinityBooster] 无法找到候选项数据，无法记录查询启动关联，candidate_id: {}",
@@ -463,8 +515,19 @@ impl ScoreBooster for QueryAffinityBooster {
             return;
         }
 
+        let (weight, time_decay) = {
+            let settings = self.settings.read();
+            (
+                settings.query_affinity_weight,
+                if settings.query_affinity_time_decay.is_finite() {
+                    (settings.query_affinity_time_decay as i64).max(1)
+                } else {
+                    default_query_affinity_time_decay() as i64
+                },
+            )
+        };
+        let current_time = get_current_time();
         let inner = self.inner.read();
-        let settings = self.settings.read();
 
         for candidate in candidates.iter_mut() {
             let method_text = match index.get(candidate.candidate_id) {
@@ -472,17 +535,18 @@ impl ScoreBooster for QueryAffinityBooster {
                 None => continue,
             };
 
-            let affinity_score = inner.calculate_query_affinity_score(
+            let affinity_score = inner.calculate_query_affinity_score_at(
                 &normalized,
                 method_text,
-                settings.query_affinity_time_decay as i64,
+                current_time,
+                time_decay,
             );
-            let boost_value = settings.query_affinity_weight * affinity_score;
+            let boost_value = weight * affinity_score;
             candidate.score += boost_value;
 
             candidate.detailed_score.push(ScoreDetail {
                 score: affinity_score,
-                weight: settings.query_affinity_weight,
+                weight,
                 description: "查询亲和分数".to_string(),
                 kind: ScoreDetailKind::Add,
             });
@@ -617,6 +681,75 @@ mod tests {
         assert_eq!(
             inner.calculate_query_affinity_score("visual  studio", METHOD_A, 3_600_000),
             0.0
+        );
+    }
+
+    #[test]
+    fn backward_clock_jump_and_non_finite_restore_never_produce_nan_or_inf() {
+        let mut state = QueryAffinityState {
+            method_affinity: HashMap::new(),
+        };
+        state.method_affinity.insert(
+            METHOD_A.to_string(),
+            vec![
+                QueryAffinityEntry {
+                    recorded_query: "valid".to_string(),
+                    data: QueryAffinityData {
+                        effective_count: 5.0,
+                        last_launch_time: 1_800_000_000,
+                        last_record_time: 1_800_000_000,
+                    },
+                },
+                QueryAffinityEntry {
+                    recorded_query: "bad-nan".to_string(),
+                    data: QueryAffinityData {
+                        effective_count: f64::NAN,
+                        last_launch_time: 1_800_000_000,
+                        last_record_time: 1_800_000_000,
+                    },
+                },
+                QueryAffinityEntry {
+                    recorded_query: "bad-inf".to_string(),
+                    data: QueryAffinityData {
+                        effective_count: f64::INFINITY,
+                        last_launch_time: 1_800_000_000,
+                        last_record_time: 1_800_000_000,
+                    },
+                },
+                QueryAffinityEntry {
+                    recorded_query: "bad-neg".to_string(),
+                    data: QueryAffinityData {
+                        effective_count: -3.0,
+                        last_launch_time: 1_800_000_000,
+                        last_record_time: 1_800_000_000,
+                    },
+                },
+            ],
+        );
+
+        let inner = QueryAffinityBoosterInner::restore(state);
+        assert_eq!(
+            inner.method_affinity.get(METHOD_A).map(|v| v.len()),
+            Some(1),
+            "restore 必须过滤掉 NaN/Inf/负数的损坏记录"
+        );
+
+        // 时钟大幅回拨 + 非正衰减常数：必须返回有限非负分数（不会因 exp(+正大数) 溢出为 Inf）
+        let score_backward = inner.calculate_query_affinity_score_at("valid", METHOD_A, 1_000, 100);
+        let score_zero_decay =
+            inner.calculate_query_affinity_score_at("valid", METHOD_A, 1_800_000_010, 0);
+        let score_neg_decay =
+            inner.calculate_query_affinity_score_at("valid", METHOD_A, i64::MIN, -1);
+
+        for score in [score_backward, score_zero_decay, score_neg_decay] {
+            assert!(
+                score.is_finite() && score >= 0.0,
+                "亲和分数必须有限且非负，实际: {score}"
+            );
+        }
+        assert!(
+            (score_backward - 5.0f64.ln_1p() * 10.0).abs() < 1e-6,
+            "回拨时时间差钳位为 0，衰减因子为 1"
         );
     }
 }

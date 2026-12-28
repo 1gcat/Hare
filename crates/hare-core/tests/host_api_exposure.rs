@@ -76,6 +76,7 @@ const EXPECTED_HOST_PERMISSIONS: &[(&str, &str)] = &[
     ("PATH_RESOLVE", "PathExternal"),
     ("PATH_RESOLVE_LNK", "PathExternal"),
     ("PATH_LOCALIZED_NAMES", "PathExternal"),
+    ("RESOURCE_UPLOAD", "PathExternal"),
 ];
 
 /// 无需 `[permissions]` 声明、默认对插件开放的基础 `host/*` 能力白名单（受命名空间与配额约束）。
@@ -93,7 +94,6 @@ const DEFAULT_OPEN_BASE_CAPABILITIES: &[&str] = &[
     "APP_ICON_PATH",
     "PARAMETER_COUNT_USER",
     "PARAMETER_HAS_SYSTEM",
-    "RESOURCE_UPLOAD",
     "RESOURCE_PUT",
     "RESOURCE_GET",
     "RESOURCE_DELETE",

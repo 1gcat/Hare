@@ -39,8 +39,9 @@ use super::super::schema::{self, Segment};
 use super::super::shell::{Category, SettingsShell};
 use super::{
     ActionFeedback, ActionMode, DetailOverrideDialogInput, DetailOverrideTarget, SearchTarget,
-    array_item_path_mode, find_detail_override, is_inline_row_widget,
-    is_transient_effect_button_only, path_id, pipeline_type_key, text_kind, value_text,
+    array_item_path_mode, build_detail_override_index, is_inline_row_widget,
+    is_transient_effect_button_only, normalize_detail_match_key, path_id, pipeline_type_key,
+    text_kind, value_text,
 };
 
 /// 渲染时使用的字段副本，避免在可变借用视图时继续借用 schema（仅限 `settings::form::render` 使用）。
@@ -2522,11 +2523,13 @@ impl SettingsShell {
 
     /// 渲染 `MasterDetail` 详情区的 `detail_action` 预览与逐条覆盖编辑区（例如读取并管理浏览器书签）。
     ///
+    /// 直接借用已缓存预览切片与覆盖数组并预建标准化键哈希索引，将过滤与行渲染查表复杂度收敛为 O(1)。
+    ///
     /// 参数：`path` - 数组字段路径；`def` - 详情联动动作定义；`selected_item` - 当前选中条目 JSON；
     /// `read_only` - 是否只读；`cx` - GPUI 上下文。
     /// 返回：详情动作与预览列表元素。
     fn render_master_detail_action(
-        &mut self,
+        &self,
         path: &[Segment],
         def: &DetailActionDef,
         selected_item: &Value,
@@ -2546,9 +2549,7 @@ impl SettingsShell {
         let error = self
             .detail_preview_error(path, &param_value)
             .map(str::to_string);
-        let preview_items = self
-            .detail_preview_items(path, &param_value)
-            .map(|items| items.to_vec());
+        let preview_items = self.detail_preview_items(path, &param_value);
         let search_input = self.detail_search_input(path);
         let search_query = search_input
             .as_ref()
@@ -2587,31 +2588,36 @@ impl SettingsShell {
             let overrides = self
                 .value(&[Segment::Key(def.target_field.clone())])
                 .and_then(Value::as_array)
-                .cloned()
+                .map(Vec::as_slice)
                 .unwrap_or_default();
+            let override_index = build_detail_override_index(overrides, &def.target_match_key);
             let filtered: Vec<&Value> = items
                 .iter()
                 .filter(|item| {
                     if search_query.is_empty() {
                         return true;
                     }
-                    let item_key = item
+                    let raw_key = item
                         .get(&def.preview_item_key)
                         .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_lowercase();
+                        .unwrap_or_default();
+                    let item_key_lower = raw_key.to_lowercase();
                     let item_label = item
                         .get(&def.preview_item_label)
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_lowercase();
-                    let custom_match =
-                        find_detail_override(&overrides, &def.target_match_key, &item_key)
-                            .is_some_and(|(_, _, custom)| {
-                                custom.to_lowercase().contains(&search_query)
-                            });
+                    let custom_match = if override_index.is_empty() {
+                        false
+                    } else {
+                        let norm_key = normalize_detail_match_key(raw_key);
+                        override_index
+                            .get(&norm_key)
+                            .and_then(|(_, custom)| custom.as_deref())
+                            .is_some_and(|custom| custom.to_lowercase().contains(&search_query))
+                    };
                     item_label.contains(&search_query)
-                        || item_key.contains(&search_query)
+                        || item_key_lower.contains(&search_query)
                         || custom_match
                 })
                 .collect();
@@ -2677,10 +2683,15 @@ impl SettingsShell {
                         .filter(|text| !text.is_empty())
                         .unwrap_or(item_key.as_str())
                         .to_string();
-                    let (excluded, custom_title) =
-                        find_detail_override(&overrides, &def.target_match_key, &item_key)
-                            .map(|(_, ex, custom)| (ex, custom))
-                            .unwrap_or((false, String::new()));
+                    let (excluded, custom_title) = if override_index.is_empty() {
+                        (false, String::new())
+                    } else {
+                        let norm_key = normalize_detail_match_key(&item_key);
+                        override_index
+                            .get(&norm_key)
+                            .map(|(ex, custom)| (*ex, custom.clone().unwrap_or_default()))
+                            .unwrap_or_default()
+                    };
                     let has_custom = !custom_title.trim().is_empty();
                     let display_title = if has_custom {
                         custom_title.clone()

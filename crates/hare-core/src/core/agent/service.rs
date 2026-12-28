@@ -7,10 +7,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hare_plugin_api::host::PluginHandle;
 use hare_plugin_api::services::model::{ModelChatMessage, ModelService};
+use parking_lot::RwLock;
 use tokio::sync::{mpsc, watch};
 
 use crate::core::agent::{
@@ -25,6 +26,45 @@ use crate::runtime::{spawn, spawn_blocking};
 
 /// 生成内存中未落盘临时消息的递增序号，避免设置页重渲染时 GPUI 元素 id 冲突。
 static UNSAVED_MESSAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// `AgentService::start_stream_turn` 推送事件给前端的有界通道容量，防止消费滞后引发无界内存增长。
+const AGENT_TURN_EVENT_CAPACITY: usize = 256;
+
+/// 终态事件发送到有界通道的最大等待时长，确保前端可收到终态且不被停滞消费端永久阻塞。
+const TERMINAL_EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 非增量控制事件（工具状态、过渡语、界面导航）在有界通道满时的最大等待时长。
+const CONTROL_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 缓存的设置说明书快照及其失效指纹（仅限本文件内 `AgentManualCache` 使用）。
+///
+/// 失效条件：当前界面语言或 `ConfigManager::registry_generation()` 任一发生变化，
+/// 或 `AppState` 替换 `ConfigManager` / `I18nManager` 时显式清空。
+struct CachedManual {
+    /// 构建该份说明书快照时的界面语言码。
+    language: String,
+    /// 构建该份说明书快照时的 `ConfigManager::registry_generation()` 代数。
+    registry_generation: u64,
+    /// 共享的不可变设置说明书。
+    manual: Arc<SettingsManual>,
+}
+
+/// 跨 `AgentService` 克隆及 `AppState::agent_service()` 共享的设置说明书缓存容器。
+///
+/// 由 `AppState` 持有并在构造 `AgentService` 时注入，也可由 `AgentService::new` 独立创建；
+/// 通过 `parking_lot::RwLock` 保护单槽位快照，在即时检索热路径仅短持读锁并克隆 `Arc`。
+#[derive(Default)]
+pub(crate) struct AgentManualCache {
+    /// 最近一次构建的说明书快照与指纹；`None` 表示尚未构建或已被失效清空。
+    entry: RwLock<Option<CachedManual>>,
+}
+
+impl AgentManualCache {
+    /// 清空当前缓存的设置说明书快照（用于替换 `ConfigManager` 或 `I18nManager` 时强制失效）。
+    pub(crate) fn clear(&self) {
+        *self.entry.write() = None;
+    }
+}
 
 /// 终态流式事件写入 `AgentHistoryStore` 的持久化结果。
 ///
@@ -78,8 +118,8 @@ pub struct AgentTurnRequest {
 pub struct AgentTurnHandle {
     /// 取消信号发送端；发送 `true` 可抢占正在进行的模型流或工具执行。
     cancel_tx: watch::Sender<bool>,
-    /// 流式事件与落盘结果接收端。
-    events_rx: mpsc::UnboundedReceiver<AgentTurnEvent>,
+    /// 有界流式事件与落盘结果接收端。
+    events_rx: mpsc::Receiver<AgentTurnEvent>,
 }
 
 impl AgentTurnHandle {
@@ -94,7 +134,7 @@ impl AgentTurnHandle {
     }
 
     /// 拆分为 `(取消信号发送端, 事件接收端)`，便于视图状态单独持有取消权并由前台任务泵消费事件。
-    pub fn split(self) -> (watch::Sender<bool>, mpsc::UnboundedReceiver<AgentTurnEvent>) {
+    pub fn split(self) -> (watch::Sender<bool>, mpsc::Receiver<AgentTurnEvent>) {
         (self.cancel_tx, self.events_rx)
     }
 }
@@ -145,10 +185,12 @@ pub struct AgentService {
     i18n: Arc<I18nManager>,
     /// 核心宿主句柄（供工具打开浏览器或写剪贴板）。
     handle: Arc<PluginHandle>,
+    /// 设置说明书进程内共享缓存（按语言码与配置注册表代数失效）。
+    manual_cache: Arc<AgentManualCache>,
 }
 
 impl AgentService {
-    /// 创建 `AgentService` 实例。
+    /// 创建 `AgentService` 实例（使用独立的设置说明书缓存）。
     ///
     /// 参数：`store` - 历史存储；`model_service` - 模型服务；`config` - 配置管理器；
     /// `i18n` - 翻译服务；`handle` - 核心宿主句柄。
@@ -159,12 +201,36 @@ impl AgentService {
         i18n: Arc<I18nManager>,
         handle: Arc<PluginHandle>,
     ) -> Self {
+        Self::with_manual_cache(
+            store,
+            model_service,
+            config,
+            i18n,
+            handle,
+            Arc::new(AgentManualCache::default()),
+        )
+    }
+
+    /// 使用调用方共享的 `AgentManualCache` 创建 `AgentService`（供 `AppState::agent_service()` 复用缓存）。
+    ///
+    /// 参数：`store` - 历史存储；`model_service` - 模型服务；`config` - 配置管理器；
+    /// `i18n` - 翻译服务；`handle` - 核心宿主句柄；`manual_cache` - 共享说明书缓存容器。
+    /// 返回：构造完成的 `AgentService`。
+    pub(crate) fn with_manual_cache(
+        store: Arc<AgentHistoryStore>,
+        model_service: Arc<dyn ModelService>,
+        config: Arc<ConfigManager>,
+        i18n: Arc<I18nManager>,
+        handle: Arc<PluginHandle>,
+        manual_cache: Arc<AgentManualCache>,
+    ) -> Self {
         Self {
             store,
             model_service,
             config,
             i18n,
             handle,
+            manual_cache,
         }
     }
 
@@ -182,15 +248,37 @@ impl AgentService {
         super::configured_agent_model_id(&self.config, self.model_service.as_ref()).is_some()
     }
 
+    /// 获取与当前语言码及配置注册表代数一致的缓存设置说明书；若已失效则按需重建并回填缓存。
+    /// 返回：共享的不可变 `Arc<SettingsManual>`。
+    fn cached_manual(&self) -> Arc<SettingsManual> {
+        let language = self.i18n.current_language();
+        let registry_generation = self.config.registry_generation();
+        if let Some(cached) = self.manual_cache.entry.read().as_ref()
+            && cached.language == language
+            && cached.registry_generation == registry_generation
+        {
+            return Arc::clone(&cached.manual);
+        }
+
+        let manual = Arc::new(SettingsManual::build(&self.config, &self.i18n));
+        *self.manual_cache.entry.write() = Some(CachedManual {
+            language,
+            registry_generation,
+            manual: Arc::clone(&manual),
+        });
+        manual
+    }
+
     /// 按当前配置与译文执行即时关键词检索，返回可供设置页直接跳转的字段命中列表。
     ///
+    /// 复用按 `(语言码, 配置注册表代数)` 缓存的 `Arc<SettingsManual>`，避免每次按键重建全量 schema。
     /// 参数：`query` - 用户在提问框输入的关键词；`limit` - 最大返回条数。
     /// 返回：按匹配相关性降序排列的 `ManualHit` 列表（空白输入返回空列表）。
     pub fn search_manual(&self, query: &str, limit: usize) -> Vec<ManualHit> {
         if query.trim().is_empty() || limit == 0 {
             return Vec::new();
         }
-        SettingsManual::build(&self.config, &self.i18n).search(query, limit)
+        self.cached_manual().search(query, limit)
     }
 
     /// 从内存历史状态列出匹配关键词的会话摘要。
@@ -201,7 +289,7 @@ impl AgentService {
         self.store.list_summaries(query)
     }
 
-    /// 同时从内存历史状态获取过滤后摘要列表及未过滤总数。
+    /// 单次持读锁从内存历史状态同时获取过滤后摘要列表及未过滤总数。
     ///
     /// 参数：`query` - 搜索关键词。
     /// 返回：`(过滤后摘要列表, 会话总数)`。
@@ -209,13 +297,7 @@ impl AgentService {
         &self,
         query: &str,
     ) -> (Vec<AssistantConversationSummary>, usize) {
-        let summaries = self.store.list_summaries(query);
-        let total_count = if query.trim().is_empty() {
-            summaries.len()
-        } else {
-            self.store.list_summaries("").len()
-        };
-        (summaries, total_count)
+        self.store.list_summaries_with_total(query)
     }
 
     /// 按会话 id 读取完整会话详情（纯内存读锁，无磁盘 I/O）。
@@ -369,7 +451,7 @@ impl AgentService {
     pub fn start_stream_turn(&self, req: AgentTurnRequest) -> AgentTurnHandle {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (agent_tx, mut agent_rx) = mpsc::channel::<AgentStreamEvent>(128);
-        let (events_tx, events_rx) = mpsc::unbounded_channel::<AgentTurnEvent>();
+        let (events_tx, events_rx) = mpsc::channel::<AgentTurnEvent>(AGENT_TURN_EVENT_CAPACITY);
 
         let store = self.store.clone();
         let model_service = self.model_service.clone();
@@ -408,11 +490,39 @@ impl AgentService {
             };
             let drain_fut = async move {
                 while let Some(event) = agent_rx.recv().await {
+                    let is_terminal = matches!(
+                        event,
+                        AgentStreamEvent::Completed(_)
+                            | AgentStreamEvent::Cancelled(_)
+                            | AgentStreamEvent::Error(_)
+                    );
+                    let is_delta = matches!(event, AgentStreamEvent::TextDelta(_));
                     let persist_outcome = persist_terminal_event(&store, &conv_id, &event).await;
-                    let _ = events_tx.send(AgentTurnEvent {
+                    let turn_event = AgentTurnEvent {
                         event,
                         persist_outcome,
-                    });
+                    };
+                    if is_terminal {
+                        // 终态事件已完成落盘：使用带短超时的有界发送，既确保正常消费方必达，
+                        // 又防止被停滞的 UI 接收端永久阻塞后台任务退出。
+                        let _ = tokio::time::timeout(
+                            TERMINAL_EVENT_SEND_TIMEOUT,
+                            events_tx.send(turn_event),
+                        )
+                        .await;
+                    } else if is_delta {
+                        if let Err(mpsc::error::TrySendError::Full(_)) =
+                            events_tx.try_send(turn_event)
+                        {
+                            tracing::debug!(conv_id, "问 AI 流式事件通道已满，丢弃冗余增量分片");
+                        }
+                    } else {
+                        let _ = tokio::time::timeout(
+                            CONTROL_EVENT_SEND_TIMEOUT,
+                            events_tx.send(turn_event),
+                        )
+                        .await;
+                    }
                 }
             };
             tokio::join!(ask_fut, drain_fut);
@@ -1047,5 +1157,125 @@ mod tests {
                 "第 {idx} 次模型请求应透传 conv_id 作为 session_id"
             );
         }
+    }
+
+    /// 回归测试 [H-25]：`AgentService` 缓存 `Arc<SettingsManual>`，并在语言或组件注册表变化时自动重建。
+    #[tokio::test]
+    async fn agent_service_caches_manual_and_invalidates_on_language_or_registry_change() {
+        let (dir, config, i18n, handle) = test_agent_env().await;
+        let store = Arc::new(AgentHistoryStore::open(
+            dir.path().join("assistant_history.json"),
+        ));
+        let model = Arc::new(MockAgentModelService::new(false, Vec::new()));
+        let service = AgentService::new(store, model, config.clone(), i18n.clone(), handle);
+
+        let first = service.cached_manual();
+        let second = service.cached_manual();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "相同语言与组件注册表代数应直接复用缓存的 Arc<SettingsManual>"
+        );
+
+        let current_lang = i18n.current_language();
+        let next_lang = if current_lang == "en" {
+            "zh-Hans"
+        } else {
+            "en"
+        };
+        i18n.set_language(next_lang);
+        let after_lang = service.cached_manual();
+        assert!(
+            !Arc::ptr_eq(&first, &after_lang),
+            "界面语言切换后必须重建设置说明书缓存"
+        );
+
+        config
+            .register(Arc::new(MockHelpAgentConfig {
+                core: ComponentCore::new(
+                    HELP_AGENT_CONFIG_ID.to_string(),
+                    "Help Agent".to_string(),
+                    String::new(),
+                    ComponentType::Core,
+                    1,
+                ),
+            }))
+            .await
+            .unwrap();
+        let after_register = service.cached_manual();
+        assert!(
+            !Arc::ptr_eq(&after_lang, &after_register),
+            "组件注册表变更后必须重建设置说明书缓存"
+        );
+        assert!(!service.search_manual("model_id", 5).is_empty());
+    }
+
+    /// 回归测试 [L-01]：消费端背压不读取超过通道容量（256）的增量分片时，后台不阻塞且终态仍可靠落盘。
+    #[tokio::test]
+    async fn bounded_turn_channel_handles_backpressure_and_persists_terminal_answer() {
+        let (dir, config, i18n, handle) = test_agent_env().await;
+        config
+            .register(Arc::new(MockHelpAgentConfig {
+                core: ComponentCore::new(
+                    HELP_AGENT_CONFIG_ID.to_string(),
+                    "Help Agent".to_string(),
+                    String::new(),
+                    ComponentType::Core,
+                    1,
+                ),
+            }))
+            .await
+            .unwrap();
+
+        let history_path = dir.path().join("assistant_history.json");
+        let store = Arc::new(AgentHistoryStore::open(history_path.clone()));
+        let mut chunks: Vec<ModelStreamChunk> = (0..400)
+            .map(|_| ModelStreamChunk::Delta("a".to_string()))
+            .collect();
+        chunks.push(ModelStreamChunk::Done {
+            finish_reason: Some("stop".to_string()),
+        });
+        let model = Arc::new(MockAgentModelService::new(
+            true,
+            vec![MockRoundBehavior::Stream {
+                chunks,
+                pause_after_first_delta: None,
+            }],
+        ));
+        let service = AgentService::new(store, model, config, i18n, handle);
+        let (_, conv_id) = service.append_user_message(None, "背压测试").await.unwrap();
+
+        // 故意持有 handle 但暂不消费，制造超过 256 的背压
+        let mut turn = service.start_stream_turn(AgentTurnRequest {
+            conv_id: conv_id.clone(),
+            question: "背压测试".to_string(),
+            navigation: Vec::new(),
+            triggers: HashMap::new(),
+            plugins: Vec::new(),
+            history: Vec::new(),
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(conv) = AgentHistoryStore::open(history_path.clone()).get(&conv_id)
+                && conv.messages.len() == 2
+            {
+                assert_eq!(conv.messages[1].content.len(), 400);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "即使前端未消费有界通道，后端仍应及时完成落盘"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // 消费端恢复读取后仍能收到终态 Completed 事件
+        let mut saw_completed = false;
+        while let Some(ev) = turn.recv().await {
+            if matches!(ev.event, AgentStreamEvent::Completed(_)) {
+                saw_completed = true;
+            }
+        }
+        assert!(saw_completed, "有界通道在背压释放后应送达终态事件");
     }
 }

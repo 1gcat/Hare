@@ -433,7 +433,7 @@ impl QueryRevisionGate {
 
     /// 当前查询是否仍是最新：成立才允许写入跨查询共享状态。
     pub fn is_current(&self) -> bool {
-        self.latest.load(Ordering::Relaxed) == self.revision
+        self.latest.load(Ordering::Acquire) == self.revision
     }
 }
 

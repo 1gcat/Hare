@@ -15,6 +15,10 @@ use tracing::{debug, warn};
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const FC_LIST_TIMEOUT: Duration = Duration::from_secs(3);
+/// `fc-list` 标准输出读取字节上限（8 MiB），防止异常输出耗尽内存。
+const MAX_FC_LIST_STDOUT_BYTES: u64 = 8 * 1024 * 1024;
+/// 回退字体目录递归扫描最大深度，防止深层目录造成栈溢出。
+const MAX_FONT_SCAN_DEPTH: usize = 16;
 
 type FontCacheEntry = (Instant, HashSet<String>);
 type FontCache = Mutex<Option<FontCacheEntry>>;
@@ -166,12 +170,31 @@ fn get_fonts_uncached() -> HashSet<String> {
     dirs.push(PathBuf::from("/usr/local/share/fonts"));
 
     for dir in dirs {
-        collect_font_names(&dir, &mut result);
+        collect_font_names(&dir, 0, &mut result);
+    }
+    result
+}
+
+/// 解析 `fc-list : family` 的原始标准输出字节，提取去重后的非空字体家族名。
+/// 参数：`stdout` - `fc-list` 输出的字节切片。
+/// 返回：去重后的字体家族名称集合。
+fn parse_fc_list_output(stdout: &[u8]) -> HashSet<String> {
+    let mut result = HashSet::new();
+    for line in String::from_utf8_lossy(stdout).lines() {
+        for part in line.split(',') {
+            let name = part.trim();
+            if !name.is_empty() {
+                result.insert(name.to_string());
+            }
+        }
     }
     result
 }
 
 /// 带超时执行 `fc-list : family` 并解析字体家族名称。
+///
+/// 子进程拉起后立即接管 stdout 管道并在独立读取线程中有界排空，避免输出超过系统管道缓冲区时
+/// 与父进程 `try_wait()` 死锁；超时或异常时强制终止并回收子进程且 join 读取线程。
 /// 参数：无。
 /// 返回：命令成功完成返回 `Some(集合)`；无法启动、超时或退出失败返回 `None`。
 fn run_fc_list_with_timeout() -> Option<HashSet<String>> {
@@ -182,28 +205,32 @@ fn run_fc_list_with_timeout() -> Option<HashSet<String>> {
         .spawn()
         .ok()?;
 
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let reader = match std::thread::Builder::new()
+        .name("hare-fc-list-reader".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take(MAX_FC_LIST_STDOUT_BYTES).read_to_end(&mut buf);
+            buf
+        }) {
+        Ok(handle) => handle,
+        Err(err) => {
+            warn!("创建 fc-list 输出读取线程失败: {err}");
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
+
     let started = Instant::now();
-    loop {
+    let exited_ok = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut stdout = Vec::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_end(&mut stdout);
-                }
-                let mut result = HashSet::new();
-                for line in String::from_utf8_lossy(&stdout).lines() {
-                    for part in line.split(',') {
-                        let name = part.trim();
-                        if !name.is_empty() {
-                            result.insert(name.to_string());
-                        }
-                    }
-                }
-                return Some(result);
-            }
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if started.elapsed() >= FC_LIST_TIMEOUT {
                     warn!(
@@ -212,30 +239,50 @@ fn run_fc_list_with_timeout() -> Option<HashSet<String>> {
                     );
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    break false;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(err) => {
                 warn!("等待 fc-list 失败: {err}");
                 let _ = child.kill();
-                return None;
+                let _ = child.wait();
+                break false;
             }
         }
+    };
+
+    let stdout_bytes = reader.join().unwrap_or_default();
+    if !exited_ok {
+        return None;
     }
+
+    Some(parse_fc_list_output(&stdout_bytes))
 }
 
 /// 递归扫描字体目录下的常见字体文件，提取文件名 stem 作为回退字体名称。
-/// 参数：`dir` - 字体根目录；`out` - 收集去重结果的集合。
+///
+/// 通过 `DirEntry::file_type()`（不跟随符号链接）防止符号链接环导致栈溢出，
+/// 并通过 `depth` 将目录递归深度限制在 `MAX_FONT_SCAN_DEPTH` 以内。
+/// 参数：`dir` - 字体根目录；`depth` - 当前递归深度（从 0 开始）；`out` - 收集去重结果的集合。
 /// 返回：无。
-fn collect_font_names(dir: &Path, out: &mut HashSet<String>) {
+fn collect_font_names(dir: &Path, depth: usize, out: &mut HashSet<String>) {
+    if depth > MAX_FONT_SCAN_DEPTH {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
-            collect_font_names(&path, out);
+        if ft.is_dir() {
+            collect_font_names(&path, depth + 1, out);
+            continue;
+        }
+        if !ft.is_file() && !(ft.is_symlink() && path.is_file()) {
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -259,6 +306,18 @@ fn collect_font_names(dir: &Path, out: &mut HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
 
     #[test]
     fn get_fonts_is_cached_within_ttl() {
@@ -282,5 +341,38 @@ mod tests {
         );
 
         assert_eq!(parse_os_release(""), None);
+    }
+
+    #[test]
+    fn parse_fc_list_output_splits_and_trims_families() {
+        let raw = b"Noto Sans, Noto Sans CJK SC\nDejaVu Sans\n  ,  \nUbuntu\n";
+        let parsed = parse_fc_list_output(raw);
+        assert!(parsed.contains("Noto Sans"));
+        assert!(parsed.contains("Noto Sans CJK SC"));
+        assert!(parsed.contains("DejaVu Sans"));
+        assert!(parsed.contains("Ubuntu"));
+        assert_eq!(parsed.len(), 4);
+    }
+
+    #[test]
+    fn collect_font_names_ignores_symlink_dir_loops_and_caps_depth() {
+        let root = make_temp_dir("hare-font-scan");
+        std::fs::write(root.join("TopFont.ttf"), b"fake").expect("write top font");
+        symlink(&root, root.join("loop-back")).expect("create symlink loop");
+
+        let mut deep = root.clone();
+        for level in 0..=(MAX_FONT_SCAN_DEPTH + 2) {
+            deep = deep.join(format!("d{level}"));
+            std::fs::create_dir_all(&deep).expect("create nested dir");
+        }
+        std::fs::write(deep.join("TooDeepFont.ttf"), b"fake").expect("write deep font");
+
+        let mut fonts = HashSet::new();
+        collect_font_names(&root, 0, &mut fonts);
+
+        assert!(fonts.contains("TopFont"));
+        assert!(!fonts.contains("TooDeepFont"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

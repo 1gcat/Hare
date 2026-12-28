@@ -625,7 +625,9 @@ impl VolumeIndex {
                 self.generation += 1;
             }
             VolumeDelta::Remove { entry_id } => {
-                if entry_id != self.root_entry_id() && !self.delete_frn(Frn(entry_id.0)) {
+                if !self.is_root_record(Frn(entry_id.0).record_number())
+                    && !self.delete_frn(Frn(entry_id.0))
+                {
                     self.stats.delete_of_unknown += 1;
                 }
                 self.prune_cycle_suspects();
@@ -636,10 +638,10 @@ impl VolumeIndex {
                 new_parent_id,
                 new_name,
             } => {
-                if entry_id == self.root_entry_id() {
+                let frn = Frn(entry_id.0);
+                if self.is_root_record(frn.record_number()) {
                     return;
                 }
-                let frn = Frn(entry_id.0);
                 let parent_frn = Frn(new_parent_id.0);
                 let existing = self.head_of(frn);
                 let is_dir = existing
@@ -661,10 +663,10 @@ impl VolumeIndex {
                 self.generation += 1;
             }
             VolumeDelta::HardLinkReconcile { entry_id, links } => {
-                if entry_id == self.root_entry_id() {
+                let frn = Frn(entry_id.0);
+                if self.is_root_record(frn.record_number()) {
                     return;
                 }
-                let frn = Frn(entry_id.0);
                 let targets: Vec<LinkTarget> = links
                     .into_iter()
                     .map(|(parent_id, name)| LinkTarget {
@@ -697,6 +699,7 @@ impl VolumeIndex {
                 total_matched: 0,
                 incomplete: true,
                 elapsed_us: 0,
+                sort_keys: Vec::new(),
             })
     }
 
@@ -741,6 +744,7 @@ impl VolumeIndex {
             total_matched: slice.total_matched,
             incomplete: self.is_incomplete() || slice.timed_out,
             elapsed_us: started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+            sort_keys: slice.sort_keys,
         })
     }
 
@@ -777,15 +781,17 @@ impl VolumeIndex {
     /// 写入单条平台无关 [`EntryRecord`]，同步其名称、父子关系与大小/时间戳/属性列。
     fn ingest_entry_record(&mut self, rec: &EntryRecord) {
         let frn = Frn(rec.entry_id.0);
-        if rec.entry_id == self.root_entry_id() {
-            if let Some(mt) = rec.modified_ft {
-                self.entries.set_mtime(self.root, mt);
-            }
-            if let Some(attr) = rec.attributes
-                && self.columns().contains(Column::Attributes)
-            {
-                self.entries
-                    .set_packed_attrib(self.root, columns::packed_of(attr));
+        if self.is_root_record(frn.record_number()) {
+            if rec.entry_id == self.root_entry_id() {
+                if let Some(mt) = rec.modified_ft {
+                    self.entries.set_mtime(self.root, mt);
+                }
+                if let Some(attr) = rec.attributes
+                    && self.columns().contains(Column::Attributes)
+                {
+                    self.entries
+                        .set_packed_attrib(self.root, columns::packed_of(attr));
+                }
             }
             return;
         }
@@ -876,11 +882,22 @@ impl VolumeIndex {
         core::mem::take(&mut self.dirty)
     }
 
+    /// 判断给定 48 位 MFT 记录号是否属于卷根节点（`self.root`）。
+    ///
+    /// 无论高 16 位序列号是否匹配，所有变更入口均以此集中保护根节点槽位不被墓碑化、回收或重挂成自环。
+    #[inline]
+    fn is_root_record(&self, record: u64) -> bool {
+        record == self.entries.frn(self.root).record_number()
+    }
+
     // -- bootstrap ingestion ---------------------------------------------
 
     /// Ingests one `FSCTL_ENUM_USN_DATA` record (bootstrap): the file exists
     /// with this name/parent. Idempotent.
     pub fn insert_enum(&mut self, rec: &ParsedUsnRecord) {
+        if self.is_root_record(rec.frn.record_number()) {
+            return;
+        }
         self.epoch += 1;
         self.upsert_link(
             rec.frn,
@@ -1165,6 +1182,9 @@ impl VolumeIndex {
                         name_lossy,
                         is_dir,
                     } => {
+                        if self.is_root_record(frn.record_number()) {
+                            continue;
+                        }
                         if let UpsertResult::NeedsReconcile =
                             self.upsert_link(frn, parent, &name, name_lossy, is_dir)
                         {
@@ -1172,12 +1192,19 @@ impl VolumeIndex {
                         }
                     }
                     UsnOp::Delete { frn } => {
+                        if self.is_root_record(frn.record_number()) {
+                            continue;
+                        }
                         if !self.delete_frn(frn) {
                             self.stats.delete_of_unknown += 1;
                             outcome.anomalies.push(Anomaly::DeleteOfUnknown { frn });
                         }
                     }
-                    UsnOp::LinkDirty { frn } => outcome.needs_link_reconcile.push(frn),
+                    UsnOp::LinkDirty { frn } => {
+                        if !self.is_root_record(frn.record_number()) {
+                            outcome.needs_link_reconcile.push(frn);
+                        }
+                    }
                     UsnOp::StatDirty { frn } => outcome.needs_stat.push(frn),
                     UsnOp::RenameOldSeen { .. } => self.stats.rename_old_seen += 1,
                 }
@@ -1219,6 +1246,9 @@ impl VolumeIndex {
     /// Reconciles the hard-link set of `frn` to exactly `actual` (the daemon's
     /// `FindFirstFileNameW` result). An empty `actual` deletes the file.
     pub fn reconcile_links(&mut self, frn: Frn, actual: &[LinkTarget]) {
+        if self.is_root_record(frn.record_number()) {
+            return;
+        }
         self.epoch += 1;
         if actual.is_empty() {
             self.delete_frn(frn);
@@ -1628,6 +1658,9 @@ impl VolumeIndex {
         is_dir: bool,
     ) -> UpsertResult {
         let record = frn.record_number();
+        if self.is_root_record(record) {
+            return UpsertResult::Ok;
+        }
         // Record number reused by a different FRN: reclaim the stale chain
         // first, so the parent resolved below is never a slot it frees.
         if let Some(head) = self.by_frn.get(record)
@@ -1781,6 +1814,9 @@ impl VolumeIndex {
     /// unbounded across a multi-million-entry bootstrap. The counter reaches
     /// `Status` either way.
     fn reclaim_stale_slot(&mut self, record: u64, head: EntryIdx) {
+        if head == self.root || head == self.lost_found || self.is_root_record(record) {
+            return;
+        }
         self.tombstone_chain(head);
         self.by_frn.remove(record);
         self.stats.stale_slots += 1;
@@ -1802,6 +1838,13 @@ impl VolumeIndex {
     /// lost+found if the parent has not been seen yet.
     fn resolve_or_placeholder_parent(&mut self, parent_frn: Frn) -> EntryIdx {
         let record = parent_frn.record_number();
+        if self.is_root_record(record) {
+            return if self.entries.frn(self.root) == parent_frn {
+                self.root
+            } else {
+                self.lost_found
+            };
+        }
         if let Some(idx) = self.by_frn.get(record) {
             if self.entries.frn(idx) == parent_frn {
                 return idx;
@@ -1834,6 +1877,9 @@ impl VolumeIndex {
 
     fn delete_frn(&mut self, frn: Frn) -> bool {
         let record = frn.record_number();
+        if self.is_root_record(record) {
+            return false;
+        }
         let Some(head) = self.by_frn.get(record) else {
             return false;
         };
@@ -1849,7 +1895,9 @@ impl VolumeIndex {
         let mut cur = head;
         while cur != NIL {
             let next = self.entries.next_link(cur);
-            self.remove_entry(cur);
+            if cur != self.root && cur != self.lost_found {
+                self.remove_entry(cur);
+            }
             cur = next;
         }
     }
@@ -1874,6 +1922,9 @@ impl VolumeIndex {
     /// Appends a new link (a file's additional hard-link name) to the tail of
     /// `frn`'s chain, leaving the existing head, and its identity, untouched.
     fn add_link(&mut self, frn: Frn, parent_idx: EntryIdx, name: &[u8], name_lossy: bool) {
+        if self.is_root_record(frn.record_number()) {
+            return;
+        }
         let id = self.names.intern(name);
         let flags = EntryFlags::EMPTY.with(EntryFlags::NON_UNICODE_NAME, name_lossy);
         let idx = self
@@ -1902,6 +1953,9 @@ impl VolumeIndex {
     /// no entry yet (nothing of it exists to orphan).
     fn set_chain_links(&mut self, frn: Frn, is_dir: bool, desired: &[LinkTarget]) {
         let record = frn.record_number();
+        if self.is_root_record(record) {
+            return;
+        }
         // Collect the current chain if it is really this FRN's; a chain of the
         // record's previous tenant is reclaimed before the map is overwritten.
         let mut current: SmallVec<[EntryIdx; 4]> = SmallVec::new();
@@ -2003,6 +2057,13 @@ impl VolumeIndex {
             self.entries.set_next_link(kept[w], next);
         }
         self.by_frn.set(record, kept[0]);
+    }
+
+    /// 返回当前卷索引是否需要执行名池紧缩或目录大小重算。
+    ///
+    /// 供调用方（如本地回退引擎与守护进程）在锁外规划紧缩前执行 $O(1)$ 快速判断。
+    pub fn should_compact(&self) -> bool {
+        self.names.should_compact() || self.folder_sizes_want_resum()
     }
 
     /// Builds a compaction WITHOUT mutating the index, or `None` if the arenas
@@ -3192,10 +3253,11 @@ impl Iterator for SubtreeWalk<'_> {
             return None;
         }
         let yielded = self.cur;
-        // Advance: descend first, else next sibling, else climb until a
-        // sibling exists or the root is reached.
+        // Advance: descend first (bounded by MAX_PATH_HOPS to prevent infinite
+        // descent on corrupt child cycles), else next sibling, else climb until
+        // a sibling exists or the root is reached.
         let down = self.entries.first_child(yielded);
-        if down != NIL {
+        if down != NIL && self.depth < MAX_PATH_HOPS {
             self.cur = down;
             self.depth += 1;
         } else {

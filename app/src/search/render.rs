@@ -1,6 +1,5 @@
 //! 搜索主窗口的 GPUI 渲染（纯墨灰阶 × 朱砂红，G2 曲率连续圆角轮廓，支持 `appearance-config` 独立配色与背景图）。
 
-use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -9,7 +8,7 @@ use gpui_kit::{
     AnyElement, Bounds, DispatchPhase, FontWeight, ImageSource, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
     Render, StatefulInteractiveElement as _, Styled, StyledImage as _, Window, WindowControlArea,
-    canvas, div, img, point, px, size,
+    canvas, div, img, point, px, size, uniform_list,
 };
 
 use hare_core::core::config::exclusion_settings::ExclusionKind;
@@ -480,23 +479,30 @@ impl SearchView {
                 .into_any_element();
         }
 
-        let rows: Vec<AnyElement> = self
-            .results
-            .iter()
-            .enumerate()
-            .map(|(index, item)| self.render_item(index, item, cx))
-            .collect();
-        div()
-            .id("results-scroll")
-            .flex_1()
-            .min_h_0()
-            .p(px(6.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .v_flex()
-            .gap(px(2.0))
-            .children(rows)
-            .into_any_element()
+        uniform_list(
+            "results-scroll",
+            self.results.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                let row_stride = px(this.metrics.item_height + 2.0);
+                range
+                    .filter_map(|index| {
+                        this.results.get(index).map(|item| {
+                            v_flex()
+                                .w_full()
+                                .h(row_stride)
+                                .py(px(1.0))
+                                .child(this.render_item(index, item, cx))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .p(px(6.0))
+        .track_scroll(&self.scroll)
+        .into_any_element()
     }
 
     /// 单条候选：真实图标、标题/副标题、中性选中底与右侧等宽 `Enter` 提示。
@@ -554,6 +560,7 @@ impl SearchView {
 
         h_flex()
             .id(("result", index))
+            .w_full()
             .h(px(self.metrics.item_height))
             .px(px(10.0))
             .gap(px(12.0))

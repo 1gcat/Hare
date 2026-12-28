@@ -11,6 +11,7 @@ use hare_plugin_api::config::{
 };
 use parking_lot::RwLock;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{info, warn};
 
 const MOD_CTRL: u8 = 1 << 0;
@@ -32,6 +33,10 @@ pub struct HotkeyConfigComponent {
     /// 最近一次已应用的全局热键快照 `(open_search_bar, double_click_ctrl)`；
     /// 用于避免仅修改搜索窗局部快捷键时触发操作系统全局热键反注册/重注册抖动，`None` 表示尚未应用。
     applied_global: Arc<RwLock<Option<(String, bool)>>>,
+    /// 全局热键副作用应用单调递增序号：仅最新序号任务真正执行系统热键注册，跳过已过期任务。
+    apply_seq: Arc<AtomicU64>,
+    /// 串行化异步全局热键配置应用的互斥锁，防止并发配置变更乱序覆盖系统热键。
+    apply_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl HotkeyConfigComponent {
@@ -49,6 +54,8 @@ impl HotkeyConfigComponent {
             host_api,
             settings: RwLock::new(HotkeySettings::default()),
             applied_global: Arc::new(RwLock::new(None)),
+            apply_seq: Arc::new(AtomicU64::new(0)),
+            apply_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -399,7 +406,7 @@ impl Configurable for HotkeyConfigComponent {
             return;
         }
 
-        *self.applied_global.write() = Some(global_snapshot.clone());
+        let seq = self.apply_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let hotkey_config = settings_to_hotkey_config(&settings);
         let double_ctrl = hotkey_config.double_ctrl_enabled;
 
@@ -409,10 +416,22 @@ impl Configurable for HotkeyConfigComponent {
             double_ctrl
         );
 
-        // 异步应用快捷键配置到 HostApi
+        // 串行化异步应用快捷键配置到 HostApi，并跳过已被更新序号取代的过期任务
         let host_api = self.host_api.clone();
-        let applied_global = self.applied_global.clone();
+        let applied_global = Arc::clone(&self.applied_global);
+        let apply_seq = Arc::clone(&self.apply_seq);
+        let apply_lock = Arc::clone(&self.apply_lock);
         crate::runtime::spawn(async move {
+            let _guard = apply_lock.lock().await;
+            if apply_seq.load(Ordering::Acquire) != seq {
+                return;
+            }
+            if applied_global.read().as_ref() == Some(&global_snapshot)
+                && host_api.is_hotkey_listening()
+            {
+                return;
+            }
+
             if let Err(e) = host_api.apply_hotkey_config(&hotkey_config).await {
                 warn!("应用快捷键配置失败: {}", e);
                 let mut guard = applied_global.write();
@@ -420,6 +439,7 @@ impl Configurable for HotkeyConfigComponent {
                     *guard = None;
                 }
             } else {
+                *applied_global.write() = Some(global_snapshot);
                 info!("快捷键配置已成功应用");
 
                 // 首次应用时启动监听

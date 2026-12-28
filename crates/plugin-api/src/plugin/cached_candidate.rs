@@ -1,8 +1,6 @@
 use crate::plugin::types::{CandidateId, ExecutionTarget, SearchCandidate};
-use dashmap::DashMap;
-use dashmap::Entry;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tracing::{debug, warn};
@@ -73,7 +71,7 @@ pub struct CachedCandidateData {
     /// 当前缓存的候选数据
     candidates: Vec<SearchCandidate>,
     /// 候选ID到索引的映射
-    index: DashMap<CandidateId, usize>,
+    index: HashMap<CandidateId, usize>,
     /// 该方法用于去重，只有没有重复的候选项才会被添加到candidates中，重复的候选项会被丢弃掉
     /// 判断的依据：执行目标
     cached_targets: HashSet<ExecutionTarget>,
@@ -101,7 +99,7 @@ impl CachedCandidateData {
     pub fn new() -> Self {
         Self {
             candidates: Vec::new(),
-            index: DashMap::new(),
+            index: HashMap::new(),
             cached_targets: HashSet::new(),
             cached_display_names: HashSet::new(),
             next_candidate_id: 1,
@@ -203,12 +201,14 @@ impl CachedCandidateData {
         self.cached_index.take();
     }
 
-    /// 根据id获得指定的一个候选人
+    /// 根据候选项 ID 查询对应候选项引用（无锁只读查找）。
+    ///
+    /// 参数：`id` - 候选项唯一标识符。
+    /// 返回：命中返回 `Some(&SearchCandidate)`，不存在返回 `None`。
     pub fn get_candidate(&self, id: CandidateId) -> Option<&SearchCandidate> {
-        match self.index.entry(id) {
-            Entry::Occupied(entry) => Some(&self.candidates[*entry.get()]),
-            Entry::Vacant(_) => None,
-        }
+        self.index
+            .get(&id)
+            .and_then(|&idx| self.candidates.get(idx))
     }
 
     /// 添加多个候选人
@@ -337,5 +337,22 @@ mod tests {
         assert_eq!(index.get(10).unwrap().name, "Ten");
         assert_eq!(index.get(2).unwrap().name, "Two");
         assert!(index.get(1).is_none());
+    }
+
+    /// 验证 `get_candidate` 使用只读 `HashMap` 查找准确命中、缺失返回 `None` 且克隆后保持一致。
+    #[test]
+    fn get_candidate_reads_without_locking_and_handles_missing_ids() {
+        let mut cache = CachedCandidateData::new();
+        cache.add_candidate(sample_candidate(1));
+        cache.add_candidate(sample_candidate(2));
+
+        assert_eq!(cache.get_candidate(1).unwrap().name, "候选1");
+        assert_eq!(cache.get_candidate(2).unwrap().name, "候选2");
+        assert!(cache.get_candidate(0).is_none());
+        assert!(cache.get_candidate(999).is_none());
+
+        let cloned = cache.clone();
+        assert_eq!(cloned.get_candidate(1).unwrap().name, "候选1");
+        assert!(cloned.get_candidate(3).is_none());
     }
 }

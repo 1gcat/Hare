@@ -17,8 +17,9 @@ use windows_sys::Win32::Security::{
 
 use crate::error::{WinfsError, last_error};
 
-/// Win32 SID 最大字节数（`SECURITY_MAX_SID_SIZE`）。
+/// Win32 SID 最大字节数（`SECURITY_MAX_SID_SIZE`），为 4 字节（`DWORD`）整数倍。
 const MAX_SID_SIZE: usize = 68;
+const _: () = assert!(MAX_SID_SIZE.is_multiple_of(4));
 
 /// 合法命名管道服务端允许的 Owner SID 白名单（仅限 `LocalSystem` 与 `BuiltinAdministrators`）。
 const TRUSTED_OWNERS: [WELL_KNOWN_SID_TYPE; 2] = [WinLocalSystemSid, WinBuiltinAdministratorsSid];
@@ -75,15 +76,18 @@ pub fn verify_server_owner_is_privileged(pipe_handle: RawHandle) -> Result<(), W
     verdict
 }
 
-/// 校验证明给定原始 `owner_sid` 指针等于 `LocalSystem` 或 `BuiltinAdministrators` 之一。
+/// 判断给定原始 `owner_sid` 指针是否属于特权白名单（`LocalSystem` 或 `BuiltinAdministrators`）。
+///
+/// 参数：`owner_sid` 为有效、4 字节对齐的 Win32 SID 指针。
+/// 返回：匹配任一特权 SID 返回 `Ok(true)`，否则返回 `Ok(false)`；`CreateWellKnownSid` 失败时返回 [`WinfsError::Win32`]。
 ///
 /// # Safety
 /// `owner_sid` 必须指向当前有效、内存对齐的 Win32 SID 结构。
-unsafe fn verify_sid_is_privileged(owner_sid: *mut c_void) -> Result<(), WinfsError> {
+pub(crate) unsafe fn is_sid_privileged(owner_sid: *mut c_void) -> Result<bool, WinfsError> {
     for &kind in &TRUSTED_OWNERS {
-        let mut sid = [0u8; MAX_SID_SIZE];
+        let mut sid = [0u32; MAX_SID_SIZE / 4];
         let mut len = MAX_SID_SIZE as u32;
-        // SAFETY: `sid` 容量为 `MAX_SID_SIZE`，已知 SID 无需传入域 SID。
+        // SAFETY: `sid` 按 `u32`（DWORD）4 字节对齐且总容量为 `MAX_SID_SIZE`，已知 SID 无需传入域 SID。
         let ok =
             unsafe { CreateWellKnownSid(kind, ptr::null_mut(), sid.as_mut_ptr().cast(), &mut len) };
         if ok == 0 {
@@ -91,8 +95,20 @@ unsafe fn verify_sid_is_privileged(owner_sid: *mut c_void) -> Result<(), WinfsEr
         }
         // SAFETY: `owner_sid` 满足调用方契约，`sid` 由 `CreateWellKnownSid` 构造完成。
         if unsafe { EqualSid(owner_sid, sid.as_mut_ptr().cast()) } != 0 {
-            return Ok(());
+            return Ok(true);
         }
+    }
+    Ok(false)
+}
+
+/// 校验证明给定原始 `owner_sid` 指针等于 `LocalSystem` 或 `BuiltinAdministrators` 之一。
+///
+/// # Safety
+/// `owner_sid` 必须指向当前有效、内存对齐的 Win32 SID 结构。
+unsafe fn verify_sid_is_privileged(owner_sid: *mut c_void) -> Result<(), WinfsError> {
+    // SAFETY: `owner_sid` 满足调用方契约。
+    if unsafe { is_sid_privileged(owner_sid) }? {
+        return Ok(());
     }
 
     // SAFETY: `owner_sid` 为有效 SID；格式化为 SDDL 文本用于诊断（不含敏感用户名）。
@@ -109,9 +125,9 @@ unsafe fn verify_sid_is_privileged(owner_sid: *mut c_void) -> Result<(), WinfsEr
 pub(crate) fn verify_well_known_sid_privileged(
     kind: WELL_KNOWN_SID_TYPE,
 ) -> Result<(), WinfsError> {
-    let mut sid = [0u8; MAX_SID_SIZE];
+    let mut sid = [0u32; MAX_SID_SIZE / 4];
     let mut len = MAX_SID_SIZE as u32;
-    // SAFETY: `sid` 容量为 `MAX_SID_SIZE`；测试只传入无需域 SID 的全局已知 SID。
+    // SAFETY: `sid` 按 `u32` 4 字节对齐且总容量为 `MAX_SID_SIZE`；测试只传入无需域 SID 的全局已知 SID。
     let ok =
         unsafe { CreateWellKnownSid(kind, ptr::null_mut(), sid.as_mut_ptr().cast(), &mut len) };
     if ok == 0 {

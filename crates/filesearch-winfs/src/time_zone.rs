@@ -87,9 +87,17 @@ fn shifted(ticks: i64, delta: i64) -> Option<i64> {
     Some(moved)
 }
 
+/// 将非负 Windows `FILETIME` 刻数拆分为 `SYSTEMTIME`（整毫秒）与亚毫秒余数刻。
+///
+/// 参数：`ticks` 为待拆分的 100 ns 刻数（负值或超出 Win32 `FileTimeToSystemTime` 范围返回 `None`）。
+/// 返回：`Some((time, below_ms))`（`0 <= below_ms < TICKS_PER_MS`），非法或溢出输入返回 `None`。
 fn split_ms(ticks: i64) -> Option<(SYSTEMTIME, i64)> {
+    if ticks < 0 {
+        return None;
+    }
     let below_ms = ticks.checked_rem_euclid(TICKS_PER_MS)?;
-    let whole = u64::try_from(ticks - below_ms).ok()?;
+    let whole_ticks = ticks.checked_sub(below_ms)?;
+    let whole = u64::try_from(whole_ticks).ok()?;
     let file = FILETIME {
         dwLowDateTime: whole as u32,
         dwHighDateTime: (whole >> 32) as u32,
@@ -236,5 +244,29 @@ mod tests {
         assert_eq!(zone.local_from_utc(now), Some(local));
         assert!(first_day_of_week() <= 6);
         assert!(short_date_order() <= 2);
+    }
+
+    #[test]
+    fn split_ms_and_timezone_reject_i64_min_and_negative_ticks_without_underflow() {
+        assert!(split_ms(i64::MIN).is_none());
+        assert!(split_ms(i64::MIN + 4_191).is_none());
+        assert!(split_ms(-1).is_none());
+
+        let (epoch_time, epoch_rem) = split_ms(0).expect("FILETIME 0 must map to 1601-01-01");
+        assert_eq!(epoch_time.wYear, 1601);
+        assert_eq!(epoch_time.wMonth, 1);
+        assert_eq!(epoch_time.wDay, 1);
+        assert_eq!(epoch_rem, 0);
+
+        let eastern = named("Eastern Standard Time");
+        assert_eq!(eastern.local_from_utc(i64::MIN), None);
+        assert_eq!(eastern.utc_from_local(i64::MIN), None);
+        assert_eq!(eastern.local_from_utc(i64::MIN + 4_191), None);
+        assert_eq!(eastern.utc_from_local(i64::MIN + 4_191), None);
+
+        let mut fixed = eastern;
+        fixed.info.DynamicDaylightTimeDisabled = 1;
+        assert_eq!(fixed.local_from_utc(i64::MIN), None);
+        assert_eq!(fixed.utc_from_local(i64::MIN + 4_191), None);
     }
 }

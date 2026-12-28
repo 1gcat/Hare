@@ -8,6 +8,7 @@
 //! 注册/解注册通过 PluginRuntimeEvent 广播通道（PM → CM 解耦管道）完成，
 //! ConfigManager 处理配置侧（Configurable）+ 转发 ConfigEvent 到 SessionDispatcher。
 
+use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::fmt;
@@ -243,6 +244,9 @@ pub struct PluginManager {
     feedback_store: RwLock<Option<Arc<TriggerFeedbackStore>>>,
     /// 可选 Plugin Inspector 实例引用（加载/卸载/崩溃/重载后自动失效缓存）。
     inspector: Arc<RwLock<Option<Arc<Inspector>>>>,
+    /// 按 `plugin_id` 细粒度串行化安装/重载/卸载/启停生命周期变更的异步互斥锁表，
+    /// 防止同一插件并发执行目录切换、备份回滚与进程启停导致状态损坏。
+    lifecycle_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl PluginManager {
@@ -258,6 +262,7 @@ impl PluginManager {
             snapshot_provider: RwLock::new(None),
             feedback_store: RwLock::new(None),
             inspector: Arc::new(RwLock::new(None)),
+            lifecycle_locks: DashMap::new(),
         }
     }
 
@@ -336,11 +341,31 @@ impl PluginManager {
         self.config_reader.read().as_ref().cloned()
     }
 
-    /// 触发运行态快照刷盘（未注入回调时静默跳过）。
-    fn flush_runtime_state(&self) {
-        if let Some(flusher) = self.runtime_state_flusher.read().as_ref().cloned() {
-            flusher();
+    /// 在阻塞线程池中异步触发运行态快照刷盘（未注入回调时静默跳过），避免同步文件 I/O 阻塞 Tokio 工作线程。
+    ///
+    /// 返回：无；阻塞任务异常终止时仅记告警，不阻断卸载流程。
+    async fn flush_runtime_state(&self) {
+        let flusher = self.runtime_state_flusher.read().as_ref().cloned();
+        if let Some(flusher) = flusher
+            && let Err(e) = crate::runtime::spawn_blocking(move || flusher()).await
+        {
+            warn!("运行态快照刷盘任务异常终止: {e}");
         }
+    }
+
+    /// 获取指定插件的生命周期串行互斥锁；在返回前立即释放 `DashMap` 分片锁，绝不跨 `.await` 持有。
+    ///
+    /// 参数：`plugin_id` - 目标插件 ID。
+    /// 返回：该插件专属的 `Arc<tokio::sync::Mutex<()>>`。
+    fn lifecycle_lock(&self, plugin_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(lock) = self.lifecycle_locks.get(plugin_id) {
+            return Arc::clone(lock.value());
+        }
+        let lock = self
+            .lifecycle_locks
+            .entry(plugin_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
+        Arc::clone(lock.value())
     }
 
     /// 读取后端翻译服务引用。
@@ -676,6 +701,10 @@ impl PluginManager {
         .map_err(|e| PluginManagerError::Internal(format!("install inspect task failed: {e}")))?
         .map_err(install_error_to_manager)?;
 
+        // 按 plugin_id 串行化该插件的生命周期变更，避免并发安装/重载/卸载/启停破坏目录与回滚态。
+        let lifecycle_lock = self.lifecycle_lock(&plugin_id);
+        let _lifecycle_guard = lifecycle_lock.lock().await;
+
         // 安装判定前先刷新安装快照：手动放置/刚拷贝进来的目录不依赖监听线程的延迟。
         self.host_manager().refresh_installed();
 
@@ -712,7 +741,13 @@ impl PluginManager {
             install_error_to_manager(e)
         })?;
 
-        let plugin_id = staged.plugin_id;
+        if staged.plugin_id != plugin_id {
+            let _ = remove_dir_with_retry(&staged.staging_dir).await;
+            return Err(PluginManagerError::InvalidPackage(format!(
+                "安装包在暂存期间插件 ID 发生变化: {} != {}",
+                plugin_id, staged.plugin_id
+            )));
+        }
         let staging_dir = staged.staging_dir;
         let final_dir = plugins_dir.join(&plugin_id);
 
@@ -858,35 +893,36 @@ impl PluginManager {
         }
 
         let hm = self.host_manager();
-        let adapters = hm.plugins.get(&plugin_id).ok_or_else(|| {
-            PluginManagerError::PluginNotFound(format!(
-                "Plugin not found after load: {}",
-                plugin_id
-            ))
-        })?;
-
-        check_panel_ui_contract(&plugin_id, &adapters.metadata, &adapters.manifest);
+        let (metadata, component_ids, default_any_enabled) = {
+            let adapters = hm.plugins.get(&plugin_id).ok_or_else(|| {
+                PluginManagerError::PluginNotFound(format!(
+                    "Plugin not found after load: {}",
+                    plugin_id
+                ))
+            })?;
+            check_panel_ui_contract(&plugin_id, &adapters.metadata, &adapters.manifest);
+            let metadata = adapters.metadata.clone();
+            let component_ids: Vec<String> = adapters
+                .components
+                .iter()
+                .map(|c| c.component_id().to_string())
+                .collect();
+            let default_any_enabled = adapters.components.iter().any(|c| c.default_enabled());
+            drop(adapters);
+            (metadata, component_ids, default_any_enabled)
+        };
 
         info!("Installed plugin {}", plugin_id);
         hm.refresh_installed();
 
-        let enabled = !adapters.components.is_empty()
+        let enabled = !component_ids.is_empty()
             && if let Some(reader) = self.config_reader() {
-                adapters
-                    .components
-                    .iter()
-                    .any(|c| reader.is_enabled(c.component_id()))
+                component_ids.iter().any(|id| reader.is_enabled(id))
             } else {
-                adapters.components.iter().any(|c| c.default_enabled())
+                default_any_enabled
             };
-        let component_ids = adapters
-            .components
-            .iter()
-            .map(|c| c.component_id().to_string())
-            .collect();
-        let hm = self.host_manager();
         Ok(PluginInfo::from_metadata(
-            &adapters.metadata,
+            &metadata,
             PluginRuntimeState::Running,
             component_ids,
             enabled,
@@ -952,6 +988,9 @@ impl PluginManager {
         // 入口边界校验：plugin_id 来自前端命令参数，未经校验的 id 会传入
         // load_single_plugin 的目录拼装。
         validate_plugin_id(plugin_id).map_err(|e| PluginManagerError::Internal(e.to_string()))?;
+
+        let lifecycle_lock = self.lifecycle_lock(plugin_id);
+        let _lifecycle_guard = lifecycle_lock.lock().await;
 
         let hm = self.host_manager();
         // 重载同时是「启动失败后的重试」入口：先刷新快照，避免目录被手动修好后
@@ -1039,6 +1078,9 @@ impl PluginManager {
         // 下方 join/remove_dir_all 逃出 plugins_dir（任意目录删除）。
         validate_plugin_id(plugin_id).map_err(|e| PluginManagerError::Internal(e.to_string()))?;
 
+        let lifecycle_lock = self.lifecycle_lock(plugin_id);
+        let _lifecycle_guard = lifecycle_lock.lock().await;
+
         let hm = self.host_manager();
 
         // 安装目录统一由清单解析（运行中取注册快照、未加载取内存安装快照），
@@ -1118,7 +1160,7 @@ impl PluginManager {
         if let Some(feedback_store) = self.feedback_store()
             && feedback_store.remove_plugin(plugin_id)
         {
-            self.flush_runtime_state();
+            self.flush_runtime_state().await;
         }
 
         self.invalidate_inspector(Some(host.as_ref()));
@@ -1200,6 +1242,8 @@ impl PluginManager {
         host: Arc<dyn Host>,
     ) -> Result<(), PluginManagerError> {
         validate_plugin_id(plugin_id).map_err(|e| PluginManagerError::Internal(e.to_string()))?;
+        let lifecycle_lock = self.lifecycle_lock(plugin_id);
+        let _lifecycle_guard = lifecycle_lock.lock().await;
         let hm = self.host_manager();
         hm.refresh_installed();
         let installed = hm.installed(plugin_id).ok_or_else(|| {
@@ -3373,6 +3417,76 @@ provides = ["data_source"]
         assert!(
             matches!(err, PluginManagerError::InvalidPackage(_)),
             "expected InvalidPackage, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_lock_serializes_same_plugin_and_allows_distinct_plugins() {
+        let pm = PluginManager::new();
+        let lock_a1 = pm.lifecycle_lock("com.example.a");
+        let lock_a2 = pm.lifecycle_lock("com.example.a");
+        let lock_b = pm.lifecycle_lock("com.example.b");
+
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+        assert!(!Arc::ptr_eq(&lock_a1, &lock_b));
+
+        let guard_a = lock_a1.lock().await;
+        assert!(
+            lock_a2.try_lock().is_err(),
+            "同 plugin_id 的并发操作必须被 lifecycle_lock 串行化"
+        );
+        assert!(
+            lock_b.try_lock().is_ok(),
+            "不同 plugin_id 应持有独立锁互不阻塞"
+        );
+        drop(guard_a);
+        assert!(lock_a2.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn uninstall_offloads_runtime_state_flusher_to_blocking_pool() {
+        use crate::core::host::NoopHost;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (pm, dir) = manager_with_installed_plugin();
+        let config_dir = dir.path().join("config");
+        let cm = Arc::new(ConfigManager::new(config_dir));
+        cm.load_from_storage().await.unwrap();
+
+        let (tx, bus_task) = cm.spawn_test_plugin_event_bus();
+        pm.set_plugin_event_tx(tx);
+        pm.set_host_api(build_test_host_api());
+        pm.set_i18n_manager(I18nManager::load(dir.path().join("nonexistent-locales")));
+        pm.set_config_reader(cm.clone());
+
+        let feedback_store = Arc::new(TriggerFeedbackStore::new());
+        feedback_store.record_confirm("com.example.sample", "rule1", "foo", false);
+        pm.set_feedback_store(feedback_store);
+
+        let caller_thread = std::thread::current().id();
+        let flushed = Arc::new(AtomicBool::new(false));
+        let ran_on_different_thread = Arc::new(AtomicBool::new(false));
+        let flushed_cb = Arc::clone(&flushed);
+        let diff_cb = Arc::clone(&ran_on_different_thread);
+        pm.set_runtime_state_flusher(Arc::new(move || {
+            flushed_cb.store(true, Ordering::SeqCst);
+            if std::thread::current().id() != caller_thread {
+                diff_cb.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let host: Arc<dyn Host> = Arc::new(NoopHost::default());
+        pm.uninstall("com.example.sample", host).await.unwrap();
+        bus_task.abort();
+        let _ = bus_task.await;
+
+        assert!(
+            flushed.load(Ordering::SeqCst),
+            "清理反馈后必须触发运行态刷盘"
+        );
+        assert!(
+            ran_on_different_thread.load(Ordering::SeqCst),
+            "刷盘回调必须卸载至 blocking 线程池，不得在当前 async worker 线程同步执行"
         );
     }
 }

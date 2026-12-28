@@ -27,7 +27,7 @@ use gpui_kit::{
     StyledImage as _, WeakEntity, Window, div, img, rems,
 };
 use hare_core::builtin_plugin::triggerable::file_search::FILE_SEARCH_PLUGIN_ID;
-use hare_core::core::config::{SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
+use hare_core::core::config::{ConfigManager, SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
 use hare_core::core::host::Host;
 use hare_core::plugin_framework::panel_hotkey::{
     canonicalize_window_hotkey, resolve_hotkey_conflict_winner,
@@ -68,10 +68,18 @@ pub(super) struct PluginsPage {
     pub(super) plugin_icons: HashMap<String, Option<Arc<Image>>>,
     /// 声明了非空 `[ui].settingsEntry` 的第三方插件 ID 集合（随 `reload_plugins` 刷新）。
     pub(super) plugins_with_settings_entry: HashSet<String>,
+    /// 至少包含一个可配置 schema 字段的插件 ID 集合（随 `reload_plugins` 刷新，避免每帧重复校验 schema）。
+    pub(super) plugins_with_configurable_fields: HashSet<String>,
+    /// 第一候选项智能触发配置缓存（随 `reload_plugins`、`SMART_TRIGGER_CONFIG_ID` 变更与重同步刷新）。
+    pub(super) smart_trigger_settings: SmartTriggerSettings,
     /// 当前展开诊断详情行的插件 ID。
     pub(super) expanded_plugin_diag: Option<String>,
     /// 当前打开的插件日志抽屉 `(plugin_id, 日志全文)`；未打开时为 `None`。
     pub(super) plugin_logs: Option<(String, String)>,
+    /// 单调递增的插件日志加载序号，用于丢弃切换插件或关闭抽屉后迟到的异步回调。
+    pub(super) plugin_logs_seq: u64,
+    /// 当前插件日志是否正在后台阻塞线程池中加载。
+    pub(super) plugin_logs_loading: bool,
     /// 第三方插件脚本设置页状态；未打开脚本设置页时为 `None`。
     pub(super) plugin_settings: Option<PluginSettingsState>,
     /// 插件脚本宿主实例。
@@ -87,6 +95,48 @@ impl PluginsPage {
             plugin_ui,
             ..Self::default()
         }
+    }
+
+    /// 发起一次新的异步插件日志读取，递增序号并确保日志抽屉处于打开态。
+    ///
+    /// 若当前抽屉已展示同一插件日志，则保留现有内容直到新内容返回，避免刷新闪烁。
+    ///
+    /// 参数：`plugin_id` - 目标插件 ID。
+    /// 返回：本次读取专属的单调递增序号 `seq`。
+    pub(super) fn begin_logs_load(&mut self, plugin_id: &str) -> u64 {
+        self.plugin_logs_seq = self.plugin_logs_seq.wrapping_add(1);
+        self.plugin_logs_loading = true;
+        if self
+            .plugin_logs
+            .as_ref()
+            .is_none_or(|(current_id, _)| current_id != plugin_id)
+        {
+            self.plugin_logs = Some((plugin_id.to_string(), String::new()));
+        }
+        self.plugin_logs_seq
+    }
+
+    /// 应用异步插件日志读取结果；若序号已过期或抽屉已关闭则静默丢弃。
+    ///
+    /// 参数：`seq` - 发起本次读取时分配的序号；`plugin_id` - 目标插件 ID；`text` - 读取结果文本。
+    /// 返回：命中最新序号并成功写回抽屉返回 `true`，被丢弃返回 `false`。
+    pub(super) fn finish_logs_load(&mut self, seq: u64, plugin_id: String, text: String) -> bool {
+        if self.plugin_logs_seq != seq || self.plugin_logs.is_none() {
+            return false;
+        }
+        self.plugin_logs_loading = false;
+        self.plugin_logs = Some((plugin_id, text));
+        true
+    }
+
+    /// 关闭插件日志抽屉并递增序号以作废在途异步日志读取任务。
+    ///
+    /// 返回：关闭前抽屉处于打开态时返回 `true`，否则返回 `false`。
+    pub(super) fn close_logs(&mut self) -> bool {
+        let was_open = self.plugin_logs.take().is_some();
+        self.plugin_logs_loading = false;
+        self.plugin_logs_seq = self.plugin_logs_seq.wrapping_add(1);
+        was_open
     }
 
     /// 释放当前第三方插件脚本设置视图、设置页桥接绑定及 `Surface::Settings` 运行时。
@@ -130,7 +180,7 @@ impl SettingsSubView for PluginsPage {
         _window: &mut Window,
         cx: &mut Context<SettingsShell>,
     ) -> SubViewEscapeEffect {
-        if self.plugin_logs.take().is_some() {
+        if self.close_logs() {
             cx.notify();
             return SubViewEscapeEffect::Consumed;
         }
@@ -359,16 +409,13 @@ impl SettingsShell {
         window.push_notification(notification, cx);
     }
 
-    /// 判断插件是否至少包含一个带有可配置 schema 字段的组件。
-    /// 参数：plugin - 插件条目（内置或第三方）。
-    /// 返回：存在可配置字段时返回 true。
+    /// 判断插件是否至少包含一个带有可配置 schema 字段的组件（读取 `reload_plugins` 维护的缓存集合）。
+    /// 参数：`plugin` - 插件条目（内置或第三方）。
+    /// 返回：存在可配置字段时返回 `true`。
     pub(super) fn plugin_has_configurable_fields(&self, plugin: &PluginInfo) -> bool {
-        let config = self.state.get_config_manager();
-        plugin.component_ids.iter().any(|component_id| {
-            config
-                .get_component_schema(component_id)
-                .is_some_and(|schema| !schema.contribution.properties.is_empty())
-        })
+        self.plugins
+            .plugins_with_configurable_fields
+            .contains(&plugin.plugin_id)
     }
 
     /// 判断插件是否提供设置入口（存在可配置 schema 组件或第三方 `[ui].settingsEntry`）。
@@ -639,7 +686,13 @@ impl SettingsShell {
             .is_some_and(|plugin| plugin.component_ids.iter().any(|id| id == component_id))
     }
 
-    /// 刷新插件列表，同时刷新解码图标与 `settingsEntry` 缓存避免每帧重复解码。
+    /// 刷新插件页缓存的 `SmartTriggerSettings`（响应 `SMART_TRIGGER_CONFIG_ID` 变更、切换与重同步）。
+    pub(super) fn refresh_smart_trigger_settings(&mut self) {
+        let config = self.state.get_config_manager();
+        self.plugins.smart_trigger_settings = load_smart_trigger_settings(&config);
+    }
+
+    /// 刷新插件列表，同时刷新解码图标、`settingsEntry`、可配置 schema 集合与智能触发缓存避免每帧重复计算。
     pub(super) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
         let manager = self.state.get_plugin_manager();
         let config = self.state.get_config_manager();
@@ -647,9 +700,17 @@ impl SettingsShell {
         self.plugins.plugins = manager.list_plugins(&config, dispatcher);
         let mut icons = HashMap::with_capacity(self.plugins.plugins.len());
         let mut with_settings_entry = HashSet::new();
+        let mut with_configurable_fields = HashSet::new();
         for plugin in &self.plugins.plugins {
             let decoded = plugin.icon.as_deref().and_then(decode_icon);
             icons.insert(plugin.plugin_id.clone(), decoded);
+            if plugin.component_ids.iter().any(|component_id| {
+                config
+                    .get_component_schema(component_id)
+                    .is_some_and(|schema| !schema.contribution.properties.is_empty())
+            }) {
+                with_configurable_fields.insert(plugin.plugin_id.clone());
+            }
             if plugin.kind == PluginKind::ThirdParty
                 && manager
                     .get_manifest(&plugin.plugin_id)
@@ -662,6 +723,8 @@ impl SettingsShell {
         }
         self.plugins.plugin_icons = icons;
         self.plugins.plugins_with_settings_entry = with_settings_entry;
+        self.plugins.plugins_with_configurable_fields = with_configurable_fields;
+        self.plugins.smart_trigger_settings = load_smart_trigger_settings(&config);
         if let Some(expanded) = self.plugins.expanded_plugin_diag.as_deref()
             && !self.plugins.plugins.iter().any(|p| p.plugin_id == expanded)
         {
@@ -1242,16 +1305,13 @@ impl SettingsShell {
         .detach();
     }
 
-    /// 读取指定插件的第一候选项智能触发是否启用（配置缺失或解析异常时默认启用）。
-    /// 参数：plugin_id - 插件 ID。
-    /// 返回：true 表示允许该插件参与第一候选项智能触发，false 表示已禁用。
+    /// 读取指定插件的第一候选项智能触发是否启用（直接读取 `PluginsPage` 缓存，避免每帧反序列化配置）。
+    /// 参数：`plugin_id` - 插件 ID。
+    /// 返回：`true` 表示允许该插件参与第一候选项智能触发，`false` 表示已禁用。
     pub(super) fn is_plugin_smart_trigger_enabled(&self, plugin_id: &str) -> bool {
-        self.state
-            .get_config_manager()
-            .get_settings(SMART_TRIGGER_CONFIG_ID)
-            .and_then(|value| serde_json::from_value::<SmartTriggerSettings>(value).ok())
-            .map(|settings| settings.is_plugin_enabled(plugin_id))
-            .unwrap_or(true)
+        self.plugins
+            .smart_trigger_settings
+            .is_plugin_enabled(plugin_id)
     }
 
     /// 切换指定插件的第一候选项智能触发开关，经 `AppState::set_plugin_smart_trigger_enabled` 原子持久化并触发热同步。
@@ -1313,6 +1373,7 @@ impl SettingsShell {
                         );
                     }
                 }
+                this.refresh_smart_trigger_settings();
                 cx.notify();
             });
         })
@@ -1479,18 +1540,42 @@ impl SettingsShell {
         .detach();
     }
 
-    /// 读取插件日志。
+    /// 在阻塞线程池异步读取插件日志，通过单调递增 `plugin_logs_seq` 防止陈旧结果覆盖新选择或已关闭抽屉。
+    ///
+    /// 参数：`plugin_id` - 目标插件 ID；`cx` - GPUI 视图上下文。
     pub(super) fn show_plugin_logs(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        let seq = self.plugins.begin_logs_load(plugin_id);
         let manager = self.state.get_plugin_manager();
-        let text = match manager.get_logs(plugin_id, 80) {
-            Ok(lines) => lines.join("\n"),
-            Err(error) => error.to_string(),
-        };
-        self.plugins.plugin_logs = Some((plugin_id.to_string(), text));
+        let pid = plugin_id.to_string();
+        let pid_for_bg = pid.clone();
+        let (sender, receiver) = oneshot::channel();
+        runtime::spawn_blocking(move || {
+            let result = manager
+                .get_logs(&pid_for_bg, 80)
+                .map(|lines| lines.join("\n"))
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |this, cx| {
+                let text = match result {
+                    Ok(Ok(content)) => content,
+                    Ok(Err(error)) => error,
+                    Err(_) => this.tr("settings.thirdPartyPlugins.openLogFileFailed"),
+                };
+                if this.plugins.finish_logs_load(seq, pid, text) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
-    /// 用系统默认程序打开插件日志文件；日志文件尚未生成或不可访问时通过告警气泡提示。
+    /// 在阻塞线程池解析日志文件路径并用系统默认程序打开；日志文件尚未生成或不可访问时通过告警气泡提示。
+    ///
+    /// 参数：`plugin_id` - 目标插件 ID；`window`/`cx` - GPUI 窗口与视图上下文。
     pub(super) fn open_plugin_log_file(
         &mut self,
         plugin_id: &str,
@@ -1498,38 +1583,48 @@ impl SettingsShell {
         cx: &mut Context<Self>,
     ) {
         let manager = self.state.get_plugin_manager();
-        match manager.log_file_path(plugin_id) {
-            Ok(path) => {
-                let raw = path.to_string_lossy();
-                let target_path = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-                    format!(r"\\{unc}")
-                } else if let Some(local) = raw.strip_prefix(r"\\?\") {
-                    local.to_string()
-                } else {
-                    raw.into_owned()
-                };
-                let handle = self.state.get_core_handle();
-                runtime::spawn(async move {
+        let handle = self.state.get_core_handle();
+        let pid = plugin_id.to_string();
+        let toast_id = format!("log-file-{plugin_id}");
+        let (sender, receiver) = oneshot::channel();
+        runtime::spawn(async move {
+            let resolved = runtime::spawn_blocking(move || manager.log_file_path(&pid))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            match resolved {
+                Some(path) => {
+                    let target_path = normalize_open_log_path(&path);
                     if let Err(error) = handle.shell_open(OpenTarget::File(target_path)).await {
                         tracing::warn!("打开插件日志文件失败: {error}");
                     }
+                    let _ = sender.send(true);
+                }
+                None => {
+                    let _ = sender.send(false);
+                }
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = receiver.await.unwrap_or(false);
+            if !opened {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.push_settings_notice_toast(
+                        toast_id,
+                        true,
+                        this.tr("settings.thirdPartyPlugins.openLogFileFailed"),
+                        window,
+                        cx,
+                    );
                 });
             }
-            Err(_) => {
-                self.push_settings_notice_toast(
-                    format!("log-file-{plugin_id}"),
-                    true,
-                    self.tr("settings.thirdPartyPlugins.openLogFileFailed"),
-                    window,
-                    cx,
-                );
-            }
-        }
+        })
+        .detach();
     }
 
-    /// 关闭日志面板。
+    /// 关闭日志面板并递增序号作废任何在途日志加载回调。
     pub(super) fn close_plugin_logs(&mut self, cx: &mut Context<Self>) {
-        self.plugins.plugin_logs = None;
+        self.plugins.close_logs();
         cx.notify();
     }
 
@@ -1587,6 +1682,7 @@ impl SettingsShell {
             let log_plugin_id = plugin_id.clone();
             let log_copy_text = text.clone();
             let logs_empty = text.trim().is_empty();
+            let logs_loading = self.plugins.plugin_logs_loading;
             page = page.child(
                 v_flex()
                     .gap_2()
@@ -1618,7 +1714,7 @@ impl SettingsShell {
                                     .label(self.tr("settings.thirdPartyPlugins.copyLogs"))
                                     .outline()
                                     .small()
-                                    .disabled(logs_empty)
+                                    .disabled(logs_empty || logs_loading)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.copy_text_with_toast(
                                             &log_copy_text,
@@ -1634,6 +1730,7 @@ impl SettingsShell {
                                     .label(self.tr("settings.thirdPartyPlugins.refreshLogs"))
                                     .outline()
                                     .small()
+                                    .loading(logs_loading)
                                     .on_click(cx.listener({
                                         let log_plugin_id = log_plugin_id.clone();
                                         move |this, _, _, cx| {
@@ -1668,7 +1765,9 @@ impl SettingsShell {
                             .font_family(mono.clone())
                             .text_xs()
                             .text_color(muted)
-                            .child(if logs_empty {
+                            .child(if logs_empty && logs_loading {
+                                self.tr("settings.loading")
+                            } else if logs_empty {
                                 self.tr("settings.thirdPartyPlugins.noLogs")
                             } else {
                                 text.clone()
@@ -1750,16 +1849,16 @@ impl SettingsShell {
                     .child(div().w(rems(15.)).flex_shrink_0()),
             );
 
-        let all_plugins = self.plugins().to_vec();
+        let all_plugins = self.plugins();
         let total = all_plugins.len();
         let warning_fg = cx.theme().warning;
-        for (idx, plugin) in all_plugins.iter().cloned().enumerate() {
-            let id = plugin.plugin_id.clone();
+        for (idx, plugin) in all_plugins.iter().enumerate() {
+            let id = plugin.plugin_id.as_str();
             let is_third_party = plugin.kind == PluginKind::ThirdParty;
-            let diag_expanded = self.expanded_plugin_diag() == Some(id.as_str());
+            let diag_expanded = self.expanded_plugin_diag() == Some(id);
             let name = self.tr(&plugin.name);
             let description = self.tr(&plugin.description);
-            let cached_icon = self.plugin_icon(&id);
+            let cached_icon = self.plugin_icon(id);
             let mode_label = self.tr(match plugin.mode {
                 PluginMode::Inline => "settings.thirdPartyPlugins.modeInline",
                 PluginMode::Panel => "settings.thirdPartyPlugins.modePanel",
@@ -1785,11 +1884,10 @@ impl SettingsShell {
             };
             let status_badge =
                 plugin_state_tag(is_third_party, &plugin.state, plugin.enabled, state_text);
-            let diag = plugin.diagnostics.clone();
+            let diag = plugin.diagnostics.as_ref();
             let has_diag_details = diag
-                .as_ref()
                 .is_some_and(|d| d.pid.is_some() || d.restart_count > 0 || d.last_error.is_some());
-            let status_tooltip = diag.as_ref().and_then(|d| {
+            let status_tooltip = diag.and_then(|d| {
                 let mut parts = Vec::new();
                 if let Some(pid) = d.pid {
                     parts.push(format!(
@@ -1811,7 +1909,7 @@ impl SettingsShell {
                 }
                 (!parts.is_empty()).then(|| parts.join(" · "))
             });
-            let diag_inline_meta = diag.as_ref().and_then(|d| {
+            let diag_inline_meta = diag.and_then(|d| {
                 let mut parts = Vec::new();
                 if let Some(pid) = d.pid {
                     parts.push(format!("PID {pid}"));
@@ -1824,7 +1922,7 @@ impl SettingsShell {
                 }
                 (!parts.is_empty()).then(|| parts.join(" · "))
             });
-            let diag_last_error = diag.as_ref().and_then(|d| d.last_error.clone());
+            let diag_last_error = diag.and_then(|d| d.last_error.as_deref());
             let has_match_rules = !plugin.match_rules.is_empty();
             let smart_trigger_summary = if has_match_rules {
                 let mut labels: Vec<String> = Vec::new();
@@ -1852,7 +1950,7 @@ impl SettingsShell {
             } else {
                 None
             };
-            let smart_trigger_enabled = self.is_plugin_smart_trigger_enabled(&id);
+            let smart_trigger_enabled = self.is_plugin_smart_trigger_enabled(id);
             let window_hotkey_display = plugin
                 .hotkey
                 .as_deref()
@@ -1862,7 +1960,7 @@ impl SettingsShell {
                     let conflict = (plugin.mode == PluginMode::Panel)
                         .then(|| {
                             canonicalize_window_hotkey(spec)
-                                .and_then(|_| resolve_hotkey_conflict_winner(&all_plugins, &plugin))
+                                .and_then(|_| resolve_hotkey_conflict_winner(all_plugins, plugin))
                                 .map(|winner| {
                                     self.tr("settings.thirdPartyPlugins.hotkeyConflictHint")
                                         .replace("{winner}", &self.tr(&winner.name))
@@ -1890,7 +1988,7 @@ impl SettingsShell {
                 .gap_1p5()
                 .items_center()
                 .justify_end();
-            if self.plugin_has_settings(&plugin) {
+            if self.plugin_has_settings(plugin) {
                 actions = actions.child(
                     Button::new(format!("plugin-settings-{id}"))
                         .label(self.tr("settings.thirdPartyPlugins.settings"))
@@ -1898,9 +1996,17 @@ impl SettingsShell {
                         .small()
                         .compact()
                         .on_click(cx.listener({
-                            let plugin = plugin.clone();
+                            let plugin_id = id.to_string();
                             move |this, _, window, cx| {
-                                this.open_plugin_settings(plugin.clone(), window, cx)
+                                if let Some(target) = this
+                                    .plugins
+                                    .plugins
+                                    .iter()
+                                    .find(|p| p.plugin_id == plugin_id)
+                                    .cloned()
+                                {
+                                    this.open_plugin_settings(target, window, cx);
+                                }
                             }
                         })),
                 );
@@ -1915,8 +2021,8 @@ impl SettingsShell {
                             .small()
                             .compact()
                             .on_click(cx.listener({
-                                let id = id.clone();
-                                move |this, _, _, cx| this.toggle_plugin_diag(&id, cx)
+                                let plugin_id = id.to_string();
+                                move |this, _, _, cx| this.toggle_plugin_diag(&plugin_id, cx)
                             })),
                     );
                 }
@@ -1928,8 +2034,8 @@ impl SettingsShell {
                             .small()
                             .compact()
                             .on_click(cx.listener({
-                                let id = id.clone();
-                                move |this, _, _, cx| this.show_plugin_logs(&id, cx)
+                                let plugin_id = id.to_string();
+                                move |this, _, _, cx| this.show_plugin_logs(&plugin_id, cx)
                             })),
                     )
                     .child(
@@ -1940,9 +2046,9 @@ impl SettingsShell {
                             .compact()
                             .disabled(plugin.state == PluginRuntimeState::Disabled)
                             .on_click(cx.listener({
-                                let id = id.clone();
+                                let plugin_id = id.to_string();
                                 move |this, _, window, cx| {
-                                    this.reload_plugin(id.clone(), window, cx)
+                                    this.reload_plugin(plugin_id.clone(), window, cx)
                                 }
                             })),
                     )
@@ -1953,11 +2059,11 @@ impl SettingsShell {
                             .compact()
                             .outline()
                             .on_click(cx.listener({
-                                let id = id.clone();
+                                let plugin_id = id.to_string();
                                 let plugin_name = name.clone();
                                 move |this, _, window, cx| {
                                     this.confirm_uninstall_plugin(
-                                        id.clone(),
+                                        plugin_id.clone(),
                                         plugin_name.clone(),
                                         window,
                                         cx,
@@ -2036,7 +2142,7 @@ impl SettingsShell {
                         )
                         .child(div().truncate().text_xs().text_color(muted).child(
                             if description.is_empty() {
-                                id.clone()
+                                id.to_string()
                             } else {
                                 description
                             },
@@ -2079,7 +2185,7 @@ impl SettingsShell {
                                     .child(meta),
                             )
                         })
-                        .when_some(diag_last_error.clone(), |this, err| {
+                        .when_some(diag_last_error, |this, err| {
                             this.child(div().truncate().text_xs().text_color(danger_fg).child(
                                 format!(
                                     "{}: {err}",
@@ -2114,9 +2220,14 @@ impl SettingsShell {
                         .small()
                         .accessibility_label(smart_trigger_label)
                         .on_change(cx.listener({
-                            let id = id.clone();
+                            let plugin_id = id.to_string();
                             move |this, checked, window, cx| {
-                                this.toggle_plugin_smart_trigger(id.clone(), *checked, window, cx);
+                                this.toggle_plugin_smart_trigger(
+                                    plugin_id.clone(),
+                                    *checked,
+                                    window,
+                                    cx,
+                                );
                             }
                         }))
                         .into_any_element()
@@ -2134,9 +2245,17 @@ impl SettingsShell {
                             .small()
                             .accessibility_label(name)
                             .on_change(cx.listener({
-                                let plugin = plugin.clone();
+                                let plugin_id = id.to_string();
                                 move |this, checked, window, cx| {
-                                    this.toggle_plugin(plugin.clone(), *checked, window, cx);
+                                    if let Some(target) = this
+                                        .plugins
+                                        .plugins
+                                        .iter()
+                                        .find(|p| p.plugin_id == plugin_id)
+                                        .cloned()
+                                    {
+                                        this.toggle_plugin(target, *checked, window, cx);
+                                    }
                                 }
                             })),
                     ),
@@ -2155,7 +2274,7 @@ impl SettingsShell {
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "—".to_string());
                 let restarts_str = d.restart_count.to_string();
-                let err_copy = d.last_error.clone();
+                let err_copy = d.last_error.as_deref();
                 row_wrap = row_wrap.child(
                     v_flex()
                         .px_3()
@@ -2188,7 +2307,7 @@ impl SettingsShell {
                                 )),
                         )
                         .when_some(err_copy, |this, err| {
-                            let copy_val = err.clone();
+                            let copy_val = err.to_string();
                             this.child(
                                 h_flex()
                                     .gap_2()
@@ -2342,6 +2461,32 @@ impl SettingsShell {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// 从 `ConfigManager` 读取并反序列化强类型 `SmartTriggerSettings`；缺失或格式异常时回退默认全启用态。
+///
+/// 参数：`config` - 配置管理器。
+/// 返回：解析后的 `SmartTriggerSettings`。
+fn load_smart_trigger_settings(config: &ConfigManager) -> SmartTriggerSettings {
+    config
+        .get_settings(SMART_TRIGGER_CONFIG_ID)
+        .and_then(|value| serde_json::from_value::<SmartTriggerSettings>(value).ok())
+        .unwrap_or_default()
+}
+
+/// 将 `canonicalize()` 产出的 Windows 扩展前缀路径（`\\?\` / `\\?\UNC\`）还原为标准打开路径。
+///
+/// 参数：`path` - 经目录边界校验后的日志文件路径。
+/// 返回：适合传入 `shell_open(OpenTarget::File(..))` 的路径字符串。
+fn normalize_open_log_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        raw.into_owned()
     }
 }
 
@@ -2935,5 +3080,84 @@ mod tests {
             internal_install.summary_key,
             "settings.thirdPartyPlugins.errorSummaryInstallGeneric"
         );
+    }
+
+    #[test]
+    fn plugin_logs_seq_drops_stale_loads_after_switch_or_close() {
+        let mut page = PluginsPage::default();
+
+        // 1. 打开插件 A 日志，随后立即切换到插件 B：A 的迟到回调必须被丢弃
+        let seq_a = page.begin_logs_load("com.example.a");
+        assert!(page.plugin_logs_loading);
+        assert_eq!(
+            page.plugin_logs,
+            Some(("com.example.a".to_string(), String::new()))
+        );
+
+        let seq_b = page.begin_logs_load("com.example.b");
+        assert_ne!(seq_a, seq_b);
+        assert!(!page.finish_logs_load(seq_a, "com.example.a".into(), "stale A".into()));
+        assert_eq!(
+            page.plugin_logs,
+            Some(("com.example.b".to_string(), String::new()))
+        );
+        assert!(page.plugin_logs_loading);
+
+        assert!(page.finish_logs_load(seq_b, "com.example.b".into(), "fresh B".into()));
+        assert!(!page.plugin_logs_loading);
+        assert_eq!(
+            page.plugin_logs,
+            Some(("com.example.b".to_string(), "fresh B".to_string()))
+        );
+
+        // 2. 刷新同一插件 B 时保留当前内容直到新内容返回；关闭抽屉后迟到回调不得重新弹开抽屉
+        let seq_b2 = page.begin_logs_load("com.example.b");
+        assert_eq!(
+            page.plugin_logs,
+            Some(("com.example.b".to_string(), "fresh B".to_string()))
+        );
+        assert!(page.close_logs());
+        assert!(page.plugin_logs.is_none());
+        assert!(!page.plugin_logs_loading);
+        assert!(!page.finish_logs_load(seq_b2, "com.example.b".into(), "late B".into()));
+        assert!(page.plugin_logs.is_none());
+    }
+
+    #[test]
+    fn normalize_open_log_path_strips_windows_extended_prefixes() {
+        assert_eq!(
+            normalize_open_log_path(Path::new(r"\\?\C:\Users\demo\logs\a.log")),
+            r"C:\Users\demo\logs\a.log"
+        );
+        assert_eq!(
+            normalize_open_log_path(Path::new(r"\\?\UNC\server\share\a.log")),
+            r"\\server\share\a.log"
+        );
+        assert_eq!(
+            normalize_open_log_path(Path::new("/var/log/hare/a.log")),
+            "/var/log/hare/a.log"
+        );
+    }
+
+    #[test]
+    fn smart_trigger_settings_cache_reflects_disabled_plugins() {
+        let mut page = PluginsPage::default();
+        assert!(page.smart_trigger_settings.is_plugin_enabled("translator"));
+
+        page.smart_trigger_settings
+            .set_plugin_enabled("translator", false);
+        assert!(!page.smart_trigger_settings.is_plugin_enabled("translator"));
+        assert!(page.smart_trigger_settings.is_plugin_enabled("calculator"));
+
+        // load_smart_trigger_settings 在未注册组件时回退默认全启用
+        let dir = std::env::temp_dir().join(format!(
+            "hare-plugins-smart-trigger-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cm = ConfigManager::new(dir.clone());
+        let loaded = load_smart_trigger_settings(&cm);
+        assert!(loaded.is_plugin_enabled("translator"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

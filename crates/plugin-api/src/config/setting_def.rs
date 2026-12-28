@@ -1,16 +1,50 @@
 use crate::config::{DetailActionDef, FieldAction};
 use crate::services::model::{ChatCapability, EmbeddingCapability};
-use regex::Regex;
+use parking_lot::Mutex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
-/// 编译后的正则表达式缓存，按 pattern 字符串共享。
-/// validate_node 中每次匹配都从该缓存取编译结果，避免重复编译。
+/// 正则编译缓存最大条目数，达到上限时清空防止无界内存增长。
+const REGEX_CACHE_CAP: usize = 256;
+/// 正则编译状态机最大字节数上限（1 MiB），防止恶意复杂模式触发编译期资源爆炸。
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+/// 编译后的正则表达式缓存，按 pattern 字符串共享（上限 256 条）。
+/// `validate_node` 中持短锁克隆 `Regex` 句柄后立即释放锁，再执行匹配，避免长锁竞争与无界增长。
 static REGEX_CACHE: LazyLock<Mutex<HashMap<String, Regex>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 使用受限状态机规模编译配置校验正则表达式。
+///
+/// 参数：`pattern` - 配置 Schema 声明的正则表达式字符串。
+/// 返回：编译后的 `Regex`；语法非法或超出 1 MiB 编译规模上限时返回可读错误。
+fn compile_schema_regex(pattern: &str) -> Result<Regex, String> {
+    RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|_| "pattern is not a valid regular expression".to_string())
+}
+
+/// 从有界缓存获取或编译正则表达式；调用方拿到克隆的 `Regex` 时锁已释放，可直接无锁匹配。
+///
+/// 参数：`pattern` - 配置 Schema 声明的正则表达式字符串。
+/// 返回：编译后的 `Regex`；语法非法或超出编译规模上限时返回错误。
+fn get_or_compile_cached_regex(pattern: &str) -> Result<Regex, String> {
+    if let Some(cached) = REGEX_CACHE.lock().get(pattern).cloned() {
+        return Ok(cached);
+    }
+    let compiled = compile_schema_regex(pattern)?;
+    let mut cache = REGEX_CACHE.lock();
+    if cache.len() >= REGEX_CACHE_CAP && !cache.contains_key(pattern) {
+        cache.clear();
+    }
+    cache.insert(pattern.to_string(), compiled.clone());
+    Ok(compiled)
+}
 /// Settings schema 版本号，用于向前兼容判断。
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 /// Schema 树最大嵌套深度（允许 0..=6 共 7 层，支持 providers->Provider->models->Model->caps->String）。
@@ -683,10 +717,8 @@ fn validate_schema_node(
             if pattern.as_ref().is_some_and(|p| p.len() > 512) {
                 return Err("pattern exceeds limit".to_string());
             }
-            if let Some(pattern) = pattern
-                && regex::Regex::new(pattern).is_err()
-            {
-                return Err("pattern is not a valid regular expression".to_string());
+            if let Some(pattern) = pattern {
+                compile_schema_regex(pattern)?;
             }
         }
         SchemaKind::Number {
@@ -797,11 +829,8 @@ fn validate_node(
                 return Err(format!("{} is not an allowed value", pointer));
             }
             if let Some(pattern) = pattern {
-                let mut cache = REGEX_CACHE.lock().unwrap();
-                let regex = cache.entry(pattern.clone()).or_insert_with(|| {
-                    Regex::new(pattern)
-                        .expect("pattern 已在 schema 构建时通过 validate_schema_node 校验")
-                });
+                let regex = get_or_compile_cached_regex(pattern)
+                    .map_err(|e| format!("{} has invalid pattern: {}", pointer, e))?;
                 if !regex.is_match(text) {
                     return Err(format!("{} does not match pattern", pointer));
                 }
@@ -1538,5 +1567,58 @@ mod tests {
         );
         let back: WidgetHint = serde_json::from_value(val).unwrap();
         assert_eq!(back, widget);
+    }
+
+    /// 非法正则或超 1 MiB 编译规模上限的正则在 `validate_schema_node` 与 `validate_node` 中均必须返回 `Err` 而非 panic。
+    #[test]
+    fn regex_validation_rejects_invalid_and_oversized_patterns_without_panicking() {
+        let invalid_schema = SchemaNode {
+            kind: SchemaKind::String {
+                enum_values: Vec::new(),
+                enum_labels: Vec::new(),
+                min_length: None,
+                max_length: None,
+                pattern: Some("[unclosed".to_string()),
+            },
+            default: None,
+            nullable: false,
+        };
+        let mut count = 0;
+        assert!(validate_schema_node(&invalid_schema, 0, &mut count).is_err());
+        // 直接调用 validate_node（绕过 schema 校验）不得 panic 或毒化缓存锁
+        let val_err = validate_node(&invalid_schema, &serde_json::json!("abc"), "/bad", 0)
+            .expect_err("非法正则应返回校验错误而非 panic");
+        assert!(val_err.contains("invalid pattern"), "实际错误: {val_err}");
+
+        // 超出 1 MiB 编译规模上限的正则应被双端拒绝
+        let huge_pattern = "a{1000}{1000}";
+        let huge_schema = SchemaNode {
+            kind: SchemaKind::String {
+                enum_values: Vec::new(),
+                enum_labels: Vec::new(),
+                min_length: None,
+                max_length: None,
+                pattern: Some(huge_pattern.to_string()),
+            },
+            default: None,
+            nullable: false,
+        };
+        let mut count2 = 0;
+        assert!(validate_schema_node(&huge_schema, 0, &mut count2).is_err());
+        assert!(validate_node(&huge_schema, &serde_json::json!("a"), "/huge", 0).is_err());
+    }
+
+    /// 正则缓存容量不得超过 `REGEX_CACHE_CAP` 上限。
+    #[test]
+    fn regex_cache_stays_bounded_at_cap() {
+        for i in 0..(REGEX_CACHE_CAP + 40) {
+            let pat = format!("^cap_test_{i}_[0-9]+$");
+            let re = get_or_compile_cached_regex(&pat).expect("合法正则应编译成功");
+            assert!(re.is_match(&format!("cap_test_{i}_42")));
+        }
+        assert!(
+            REGEX_CACHE.lock().len() <= REGEX_CACHE_CAP,
+            "REGEX_CACHE 条目数不应超过上限 {REGEX_CACHE_CAP}"
+        );
     }
 }

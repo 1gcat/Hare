@@ -1,7 +1,6 @@
 use crate::core::config::setting_builders::SchemaBuilder;
 use crate::utils::{days_between, generate_current_date, get_current_time};
 use async_trait::async_trait;
-use dashmap::DashMap;
 use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
 };
@@ -10,8 +9,11 @@ use hare_plugin_api::{
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use tracing::{error, warn};
+
+/// 历史启动记录保留的唯一目标上限，超出时淘汰 `latest_launch_time` 最旧的条目，防止运行态无界增长。
+const MAX_HISTORY_ENTRIES: usize = 2000;
 
 /// 历史记录增强器的强类型配置结构。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,35 +84,41 @@ struct LaunchBucketState {
     counts: HashMap<String, u64>,
 }
 
-/// 历史记录增强器内部实现
+/// 历史记录增强器内部实现（受外层 `RwLock` 保护，内部使用轻量 `HashMap`）。
 #[derive(Debug)]
 struct HistoryBoosterInner {
     /// 最近 7 天的启动次数桶：由新到旧，每桶携带所属日期
-    launch_time: VecDeque<(String, DashMap<String, u64>)>,
+    launch_time: VecDeque<(String, HashMap<String, u64>)>,
     /// 历史总启动次数
-    history_launch_time: DashMap<String, u64>,
+    history_launch_time: HashMap<String, u64>,
     /// 最近一次启动时间（时间戳）
-    latest_launch_time: DashMap<String, i64>,
+    latest_launch_time: HashMap<String, i64>,
 }
 
 impl HistoryBoosterInner {
     fn new() -> Self {
         let mut launch_time = VecDeque::new();
-        launch_time.push_front((generate_current_date(), DashMap::new()));
+        launch_time.push_front((generate_current_date(), HashMap::new()));
         HistoryBoosterInner {
             launch_time,
-            history_launch_time: DashMap::new(),
-            latest_launch_time: DashMap::new(),
+            history_launch_time: HashMap::new(),
+            latest_launch_time: HashMap::new(),
         }
     }
 
-    /// 记录程序启动，更新所有统计数据
+    /// 记录程序启动，更新所有统计数据并在超出 [`MAX_HISTORY_ENTRIES`] 时淘汰最久未启动条目。
     fn record_launch(&mut self, method_text: &str) {
+        self.record_launch_at(method_text, get_current_time());
+    }
+
+    /// 在指定时间戳记录程序启动（供生产路径与确定性单元测试共用）。
+    ///
+    /// 参数：`method_text` - 候选项唯一目标标识；`current_time` - unix 秒时间戳。
+    fn record_launch_at(&mut self, method_text: &str, current_time: i64) {
         // 确保日期信息已更新
         self.update_launch_info();
 
         let method_key = method_text.to_string();
-        let current_time = get_current_time();
 
         // 更新今日启动次数（front 桶恒为今天，见 update_launch_info）
         self.launch_time[0]
@@ -127,12 +135,48 @@ impl HistoryBoosterInner {
 
         // 更新最近启动时间
         self.latest_launch_time.insert(method_key, current_time);
+
+        self.evict_if_over_cap();
+    }
+
+    /// 若条目总数超过 [`MAX_HISTORY_ENTRIES`]，按 `latest_launch_time` 从最旧开始淘汰多余条目，
+    /// 并同步清理 `history_launch_time`、`latest_launch_time` 与 7 天启动桶中的残留键。
+    fn evict_if_over_cap(&mut self) {
+        if self.history_launch_time.len() <= MAX_HISTORY_ENTRIES
+            && self.latest_launch_time.len() <= MAX_HISTORY_ENTRIES
+        {
+            return;
+        }
+        let all_keys: HashSet<&String> = self
+            .history_launch_time
+            .keys()
+            .chain(self.latest_launch_time.keys())
+            .collect();
+        if all_keys.len() <= MAX_HISTORY_ENTRIES {
+            return;
+        }
+        let mut keys_with_time: Vec<(String, i64)> = all_keys
+            .into_iter()
+            .map(|k| {
+                let ts = self.latest_launch_time.get(k).copied().unwrap_or(i64::MIN);
+                (k.clone(), ts)
+            })
+            .collect();
+        keys_with_time.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let remove_count = keys_with_time.len() - MAX_HISTORY_ENTRIES;
+        for (key, _) in keys_with_time.into_iter().take(remove_count) {
+            self.history_launch_time.remove(&key);
+            self.latest_launch_time.remove(&key);
+            for (_, bucket) in &mut self.launch_time {
+                bucket.remove(&key);
+            }
+        }
     }
 
     /// 计算历史总分（基于所有历史启动次数，对数缩放）
     fn calculate_history_score(&self, method_text: &str) -> f64 {
-        if let Some(count) = self.history_launch_time.get(method_text) {
-            (*count as f64).ln_1p()
+        if let Some(&count) = self.history_launch_time.get(method_text) {
+            (count as f64).ln_1p()
         } else {
             0.0
         }
@@ -143,21 +187,29 @@ impl HistoryBoosterInner {
         let mut result: f64 = 0.0;
         let mut k: f64 = 1.0;
         self.launch_time.iter().for_each(|(_, day)| {
-            if let Some(time) = day.get(method_text) {
-                result += (*time as f64) * k;
+            if let Some(&time) = day.get(method_text) {
+                result += (time as f64) * k;
             }
             k /= 1.3
         });
         result
     }
 
-    /// 计算近期热度分数
-    fn calculate_temporal_score(&self, method_text: &str, temporal_decay: i64) -> f64 {
-        if let Some(last_launch_time) = self.latest_launch_time.get(method_text) {
-            let current_time = get_current_time();
-            let time_diff = current_time - *last_launch_time;
+    /// 计算近期热度分数（对时钟回拨导致的负时间差钳位为 0，衰减常数下限钳位为 1，防止除零或无穷大）。
+    ///
+    /// 参数：`method_text` - 候选标识；`current_time` - 本轮查询统一采样的当前时间戳；`temporal_decay` - 衰减常数（秒）。
+    /// 返回：有限非负短期热度分。
+    fn calculate_temporal_score(
+        &self,
+        method_text: &str,
+        current_time: i64,
+        temporal_decay: i64,
+    ) -> f64 {
+        if let Some(&last_launch_time) = self.latest_launch_time.get(method_text) {
+            let time_diff = current_time.saturating_sub(last_launch_time).max(0);
+            let decay = temporal_decay.max(1) as f64;
             let k = 6.0;
-            k / (1.0 + (time_diff as f64) / (temporal_decay as f64 + 1.0))
+            k / (1.0 + (time_diff as f64) / (decay + 1.0))
         } else {
             0.0
         }
@@ -179,13 +231,13 @@ impl HistoryBoosterInner {
             // 与今天相差 1..7 天：逐日补齐空桶
             Some(days) if days < 7 => {
                 for _ in 0..days {
-                    self.launch_time.push_front((today.clone(), DashMap::new()));
+                    self.launch_time.push_front((today.clone(), HashMap::new()));
                 }
             }
             // 跨度 ≥7 天 / 日期无法解析 / 时钟回拨：旧桶全部过期，以今天重建
             _ => {
                 self.launch_time.clear();
-                self.launch_time.push_front((today, DashMap::new()));
+                self.launch_time.push_front((today, HashMap::new()));
             }
         }
 
@@ -202,37 +254,28 @@ impl HistoryBoosterInner {
                 .iter()
                 .map(|(date, counts)| LaunchBucketState {
                     date: date.clone(),
-                    counts: counts
-                        .iter()
-                        .map(|e| (e.key().clone(), *e.value()))
-                        .collect(),
+                    counts: counts.clone(),
                 })
                 .collect(),
-            history_launch_time: self
-                .history_launch_time
-                .iter()
-                .map(|e| (e.key().clone(), *e.value()))
-                .collect(),
-            latest_launch_time: self
-                .latest_launch_time
-                .iter()
-                .map(|e| (e.key().clone(), *e.value()))
-                .collect(),
+            history_launch_time: self.history_launch_time.clone(),
+            latest_launch_time: self.latest_launch_time.clone(),
         }
     }
 
-    /// 从运行态快照重建内部状态（日期桶对齐由调用方随后执行）
+    /// 从运行态快照重建内部状态并强制执行条目上限（日期桶对齐由调用方随后执行）。
     fn restore(state: HistoryBoosterState) -> Self {
         let launch_time = state
             .launch_time
             .into_iter()
-            .map(|bucket| (bucket.date, bucket.counts.into_iter().collect()))
+            .map(|bucket| (bucket.date, bucket.counts))
             .collect();
-        HistoryBoosterInner {
+        let mut inner = HistoryBoosterInner {
             launch_time,
-            history_launch_time: state.history_launch_time.into_iter().collect(),
-            latest_launch_time: state.latest_launch_time.into_iter().collect(),
-        }
+            history_launch_time: state.history_launch_time,
+            latest_launch_time: state.latest_launch_time,
+        };
+        inner.evict_if_over_cap();
+        inner
     }
 }
 
@@ -379,8 +422,14 @@ impl ScoreBooster for HistoryBooster {
         index: &CandidateIndex,
         query: &str,
     ) {
+        let settings = self.settings.read().clone();
+        let temporal_decay = if settings.temporal_decay.is_finite() {
+            (settings.temporal_decay as i64).max(1)
+        } else {
+            default_temporal_decay() as i64
+        };
+        let current_time = get_current_time();
         let inner = self.inner.read();
-        let settings = self.settings.read();
 
         for candidate in candidates.iter_mut() {
             let method_text = match index.get(candidate.candidate_id) {
@@ -391,7 +440,7 @@ impl ScoreBooster for HistoryBooster {
             let history_score = inner.calculate_history_score(method_text);
             let recent_habit_score = inner.calculate_recent_habit_score(method_text);
             let temporal_score =
-                inner.calculate_temporal_score(method_text, settings.temporal_decay as i64);
+                inner.calculate_temporal_score(method_text, current_time, temporal_decay);
 
             // 动态权重总和
             let dynamic_score = settings.history_weight * history_score
@@ -453,5 +502,64 @@ pub(crate) fn build_history_booster() -> (Arc<dyn Configurable>, Arc<dyn ScoreBo
         component_id: "history-booster",
         priority: 0,
         factory: build_history_booster,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backward_clock_jump_and_invalid_decay_always_produce_finite_temporal_score() {
+        let mut inner = HistoryBoosterInner::new();
+        inner.record_launch_at("app.exe", 1_700_000_000);
+
+        // 1. 系统时钟大幅回拨（current_time < last_launch_time）：时间差钳位为 0，返回有限最大值 6.0
+        let jumped = inner.calculate_temporal_score("app.exe", 1_699_900_000, 10_800);
+        assert!(jumped.is_finite() && !jumped.is_nan());
+        assert!((jumped - 6.0).abs() < 1e-9);
+
+        // 2. 极端时间戳与非正衰减常数（包括 -1 曾导致分母为 0）：结果仍有限且非 NaN/Inf
+        let zero_decay = inner.calculate_temporal_score("app.exe", 1_700_000_010, 0);
+        let neg_decay = inner.calculate_temporal_score("app.exe", 1_700_000_010, -1);
+        let min_clock = inner.calculate_temporal_score("app.exe", i64::MIN, -100);
+        for score in [zero_decay, neg_decay, min_clock] {
+            assert!(
+                score.is_finite() && score >= 0.0,
+                "短期热度分必须有限且非负，实际: {score}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_booster_enforces_max_entries_cap_by_evicting_oldest() {
+        let mut inner = HistoryBoosterInner::new();
+        let total = MAX_HISTORY_ENTRIES + 50;
+        for i in 0..total {
+            inner.record_launch_at(&format!("app-{i:04}.exe"), 1_000 + i as i64);
+        }
+
+        assert_eq!(inner.history_launch_time.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(inner.latest_launch_time.len(), MAX_HISTORY_ENTRIES);
+
+        // 最早的 50 条（时间戳 1000..1050）应全部被淘汰，最新条目必须保留
+        for i in 0..50 {
+            let key = format!("app-{i:04}.exe");
+            assert!(
+                !inner.history_launch_time.contains_key(&key),
+                "最旧条目 {key} 应已淘汰"
+            );
+            assert!(!inner.latest_launch_time.contains_key(&key));
+            assert!(
+                inner
+                    .launch_time
+                    .iter()
+                    .all(|(_, bucket)| !bucket.contains_key(&key)),
+                "7 天桶中的淘汰条目 {key} 也应同步清理"
+            );
+        }
+        let newest = format!("app-{:04}.exe", total - 1);
+        assert!(inner.history_launch_time.contains_key(&newest));
+        assert!(inner.latest_launch_time.contains_key(&newest));
     }
 }

@@ -73,8 +73,9 @@ use super::value::{self, Number};
 use crate::fold::{fold, fold_exact};
 use crate::index::Column;
 use crate::types::SortSpec;
+use rustc_hash::FxHashSet;
 
-pub use super::glob::{CodePointBuf, Wildcard};
+pub use super::glob::{CodePointBuf, MAX_NFA_NON_ASCII, MAX_NFA_TOKENS, Wildcard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -213,6 +214,16 @@ fn unbalanced(what: &char, column: &usize) -> String {
     }
 }
 
+/// 原始查询字符串允许的最大字节长度（32 KiB），在词法分析入口即拒绝超长输入以防止内存放大。
+pub const MAX_QUERY_BYTES: usize = 32 * 1024;
+
+/// 单个 `ext:` 扩展名列表允许的最大项数，防止超大列表触发高开销去重与匹配。
+pub const MAX_EXT_VALUES: usize = 256;
+
+/// 解析阶段原始叶子节点的增量总上限（覆盖顶层可合并的 `size:` / `dm:` / `file:` 等过滤叶子），
+/// 防止通过重复过滤指令绕过增量词项上限。
+const MAX_PARSED_LEAVES: usize = MAX_QUERY_TERMS * 4;
+
 /// The most terms one query may hold. The engine tests each candidate against
 /// every term under the volume's index read lock, so a query's cost grows with
 /// its term count. Its [`super::Budget`] bounds how long it holds the lock,
@@ -294,6 +305,10 @@ fn parse(
         match_case,
         match_path: lexed.match_path.unwrap_or(false),
         clock,
+        terms_parsed: 0,
+        leaves_parsed: 0,
+        regexes_parsed: 0,
+        related_parsed: 0,
     };
     let e = parser.expr(0, Mods::default())?;
     if let Some(stray) = parser.peek() {
@@ -377,11 +392,69 @@ struct Parser<'t, 'c> {
     /// The `matchpath:` directive.
     match_path: bool,
     clock: Option<&'c dyn LocalClock>,
+    /// 已解析计入 [`MAX_QUERY_TERMS`] 的核心词项累计数，用于解析期增量熔断。
+    terms_parsed: usize,
+    /// 已解析的原始叶子节点总数（含顶层过滤词项），防止重复过滤词造成无界解析。
+    leaves_parsed: usize,
+    /// 已解析的 `regex:` 词项数，在调用 `RegexTerm::new` 编译前即触发上限拒绝。
+    regexes_parsed: usize,
+    /// 已解析的相关条目子检索/全卷计数词项数，用于增量限制内存与扫描成本。
+    related_parsed: usize,
 }
 
 impl<'t> Parser<'t, '_> {
     fn peek(&self) -> Option<&'t Token> {
         self.tokens.get(self.at)
+    }
+
+    /// 增量累加计入 [`MAX_QUERY_TERMS`] 的词项数，超限时立即返回 [`QueryError::TooManyTerms`]。
+    fn count_core_terms(&mut self, delta: usize) -> Result<(), QueryError> {
+        self.terms_parsed = self.terms_parsed.saturating_add(delta);
+        self.leaves_parsed = self.leaves_parsed.saturating_add(delta);
+        if self.terms_parsed > MAX_QUERY_TERMS {
+            return Err(QueryError::TooManyTerms(self.terms_parsed));
+        }
+        Ok(())
+    }
+
+    /// 增量累加原始过滤叶子数（`size:` / `dm:` / `file:` 等），超过 [`MAX_PARSED_LEAVES`] 时熔断。
+    fn count_filter_leaf(&mut self, delta: usize) -> Result<(), QueryError> {
+        self.leaves_parsed = self.leaves_parsed.saturating_add(delta);
+        if self.leaves_parsed > MAX_PARSED_LEAVES {
+            return Err(QueryError::TooManyTerms(self.leaves_parsed));
+        }
+        Ok(())
+    }
+
+    /// 在编译单个 `regex:` 模式之前校验并登记正则词项计数，超限时立即拒绝编译。
+    fn count_regex(&mut self) -> Result<(), QueryError> {
+        if self.regexes_parsed >= MAX_REGEX_TERMS {
+            return Err(QueryError::Malformed {
+                what: "regex:",
+                detail: format!(
+                    "the query has more than {MAX_REGEX_TERMS} regex: terms; a query may have at most {MAX_REGEX_TERMS}"
+                ),
+            });
+        }
+        self.regexes_parsed += 1;
+        Ok(())
+    }
+
+    /// 增量校验并登记相关条目子检索/全卷计数词项数，超过 [`MAX_RELATED_TERMS`] 时立即拒绝。
+    fn count_related(&mut self) -> Result<(), QueryError> {
+        if self.related_parsed >= MAX_RELATED_TERMS {
+            return Err(QueryError::Malformed {
+                what: "sub-search",
+                detail: format!(
+                    "the query has more than {MAX_RELATED_TERMS} terms on related entries (child:, descendant:, \
+                     sibling:, ancestor-name:, parent-child:, parent-sibling:, ancestor-child:, \
+                     ancestor-sibling:, child-file-size:, child-date-modified:, descendant-count:, \
+                     sibling-count: and their forms); a query may have at most {MAX_RELATED_TERMS}"
+                ),
+            });
+        }
+        self.related_parsed += 1;
+        Ok(())
     }
 
     /// Whether the token at `at` starts an operand that joins what came
@@ -511,22 +584,34 @@ impl<'t> Parser<'t, '_> {
                 folder: true,
                 ..mods
             }),
-            Prefix::File => Ok(Expr::and(
-                Expr::Leaf(Leaf::Kind(Kind::File)),
-                self.prefixed_operand(mods)?,
-            )),
-            Prefix::Dir => Ok(Expr::and(
-                Expr::Leaf(Leaf::Kind(Kind::Folder)),
-                self.prefixed_operand(mods)?,
-            )),
-            Prefix::Macro(m) => Ok(Expr::and(macro_ext(m), self.prefixed_operand(mods)?)),
-            Prefix::Empty => Ok(Expr::and(
-                Expr::Leaf(Leaf::Count {
-                    of: CountOf::Children,
-                    range: SizeRange { min: 0, max: 0 },
-                }),
-                self.prefixed_operand(mods)?,
-            )),
+            Prefix::File => {
+                self.count_filter_leaf(1)?;
+                Ok(Expr::and(
+                    Expr::Leaf(Leaf::Kind(Kind::File)),
+                    self.prefixed_operand(mods)?,
+                ))
+            }
+            Prefix::Dir => {
+                self.count_filter_leaf(1)?;
+                Ok(Expr::and(
+                    Expr::Leaf(Leaf::Kind(Kind::Folder)),
+                    self.prefixed_operand(mods)?,
+                ))
+            }
+            Prefix::Macro(m) => {
+                self.count_core_terms(1)?;
+                Ok(Expr::and(macro_ext(m), self.prefixed_operand(mods)?))
+            }
+            Prefix::Empty => {
+                self.count_core_terms(1)?;
+                Ok(Expr::and(
+                    Expr::Leaf(Leaf::Count {
+                        of: CountOf::Children,
+                        range: SizeRange { min: 0, max: 0 },
+                    }),
+                    self.prefixed_operand(mods)?,
+                ))
+            }
             Prefix::Func(Func::Content(encoding)) => self.content(encoding, mods),
             Prefix::Func(func) => self.function(func, mods),
         }?;
@@ -612,12 +697,12 @@ impl<'t> Parser<'t, '_> {
     /// while `startwith:` and `ww:` alone match everything, L8:133-134); or,
     /// in a function's value group, the function's empty value
     /// (`ext:<pdf|>`).
-    fn empty(&self, mods: Mods) -> Result<Expr, QueryError> {
+    fn empty(&mut self, mods: Mods) -> Result<Expr, QueryError> {
         self.empty_under(mods, ModSet::default())
     }
 
     /// [`Parser::empty`] under the `?mod:`s of `global` too.
-    fn empty_under(&self, mods: Mods, global: ModSet) -> Result<Expr, QueryError> {
+    fn empty_under(&mut self, mods: Mods, global: ModSet) -> Result<Expr, QueryError> {
         match mods.func {
             Some(func) => self.value(func, &Text::default(), global, mods),
             None => {
@@ -632,7 +717,7 @@ impl<'t> Parser<'t, '_> {
 
     /// A text token: a search term, or in a function's value group one of
     /// the function's values.
-    fn text(&self, token: &Token, text: &Text, mods: Mods) -> Result<Expr, QueryError> {
+    fn text(&mut self, token: &Token, text: &Text, mods: Mods) -> Result<Expr, QueryError> {
         if let Some(func) = mods.func {
             return self.value(func, text, token.global, mods);
         }
@@ -645,6 +730,7 @@ impl<'t> Parser<'t, '_> {
             // `\` or `/` alone is every folder (Everything's quick folder
             // search), quoted or under any modifier, `path:` and `nopath:`
             // included (L7:419-424, L8:102-108).
+            self.count_filter_leaf(1)?;
             Leaf::Kind(Kind::Folder)
         } else if set.path != Some(false)
             && bytes.len() == 2
@@ -652,6 +738,7 @@ impl<'t> Parser<'t, '_> {
             && bytes[1] == b':'
         {
             // `d:` alone is everything on that drive.
+            self.count_core_terms(1)?;
             Leaf::Drive(bytes[0].to_ascii_lowercase())
         } else {
             return Ok(with_kind(
@@ -678,7 +765,7 @@ impl<'t> Parser<'t, '_> {
     /// `matchpath:` or when it holds an escaped separator, `\\`; no other
     /// modifier but `case:` applies to it.
     fn term(
-        &self,
+        &mut self,
         target: Option<Target>,
         bytes: &[u8],
         literal_wild: bool,
@@ -707,6 +794,8 @@ impl<'t> Parser<'t, '_> {
                 // An empty pattern matches every name and path.
                 return Ok(Expr::True);
             }
+            self.count_core_terms(1)?;
+            self.count_regex()?;
             return Ok(Expr::Leaf(Leaf::Regex {
                 target,
                 regex: RegexTerm::new(bytes, case)?,
@@ -751,8 +840,9 @@ impl<'t> Parser<'t, '_> {
             fold(&unslashed)
         };
         if wildcard {
+            self.count_core_terms(1)?;
             let glob = if target == Target::FullPath {
-                Wildcard::sub_path(&text, set.star_all == Some(true))
+                Wildcard::sub_path(&text, set.star_all == Some(true))?
             } else {
                 Wildcard::name(&text)
             };
@@ -763,6 +853,7 @@ impl<'t> Parser<'t, '_> {
                 diacritics,
             }));
         }
+        self.count_core_terms(1)?;
         let on = |o: Option<bool>| o == Some(true);
         let words = on(set.whole_words);
         Ok(Expr::Leaf(Leaf::Text {
@@ -786,7 +877,7 @@ impl<'t> Parser<'t, '_> {
     /// A function's value: a `;` list of values any one of which matches,
     /// under the modifiers of `global` (the `?mod:`s before it) over `mods`.
     fn value(
-        &self,
+        &mut self,
         func: Func,
         text: &Text,
         global: ModSet,
@@ -794,7 +885,15 @@ impl<'t> Parser<'t, '_> {
     ) -> Result<Expr, QueryError> {
         let set = mods.set.over(global);
         let e = if func == Func::Ext {
-            ext_leaf(text, set)
+            let leaf = ext_leaf(text, set)?;
+            if let Expr::Leaf(Leaf::Ext { ref values, .. }) = leaf {
+                let wildcards = values
+                    .iter()
+                    .filter(|v| v.iter().any(|&b| b == b'*' || b == b'?'))
+                    .count();
+                self.count_core_terms(1 + wildcards)?;
+            }
+            leaf
         } else if let Func::Content(_) = func {
             // Everything reads a full-text function's `;` as text.
             self.item(func, &text.text, text.literal_wild, set)?
@@ -816,7 +915,7 @@ impl<'t> Parser<'t, '_> {
 
     /// One value of a function's list.
     fn item(
-        &self,
+        &mut self,
         func: Func,
         item: &[u8],
         literal_wild: bool,
@@ -835,6 +934,7 @@ impl<'t> Parser<'t, '_> {
                 // (`content:hel*` finds nothing in Everything), and an empty
                 // value matches a file whose content is not empty.
                 if item.is_empty() && set.regex != Some(true) {
+                    self.count_core_terms(1)?;
                     let case = set.case.unwrap_or(self.match_case);
                     return Ok(Expr::Leaf(Leaf::Text {
                         target: Target::Name,
@@ -848,6 +948,7 @@ impl<'t> Parser<'t, '_> {
                 return self.term(Some(Target::Name), item, true, set);
             }
             Func::Parent | Func::Ancestor => {
+                self.count_core_terms(1)?;
                 // Under `diacritics:` the folders' accents count too.
                 let path = FolderPath {
                     path: value::folder_path(item, what)?,
@@ -864,7 +965,13 @@ impl<'t> Parser<'t, '_> {
                 }));
             }
             // `value` reads an `ext:` list whole, and a sub-search's.
-            Func::Ext => return Ok(ext_leaf(&Text::default(), set)),
+            Func::Ext => {
+                let leaf = ext_leaf(&Text::default(), set)?;
+                if matches!(leaf, Expr::Leaf(Leaf::Ext { .. })) {
+                    self.count_core_terms(1)?;
+                }
+                return Ok(leaf);
+            }
             Func::Child
             | Func::ChildFile
             | Func::ChildFolder
@@ -894,6 +1001,7 @@ impl<'t> Parser<'t, '_> {
                 return self.child_props(func, std::iter::once(item), set);
             }
             Func::Date => {
+                self.count_filter_leaf(1)?;
                 // A value's own `!` negates it, here as before the list.
                 let (nots, item) = bangs(item);
                 let leaf = Expr::Leaf(Leaf::Date(date_filter(
@@ -907,6 +1015,7 @@ impl<'t> Parser<'t, '_> {
                 });
             }
             Func::DateCreated | Func::DateAccessed | Func::RecentChange => {
+                self.count_core_terms(1)?;
                 let (nots, item) = bangs(item);
                 let test = PropTest::Date(date_filter(
                     &String::from_utf8_lossy(item),
@@ -923,6 +1032,7 @@ impl<'t> Parser<'t, '_> {
                 });
             }
             Func::Attrib => {
+                self.count_core_terms(1)?;
                 return Ok(Expr::Leaf(Leaf::Prop {
                     column: Column::Attributes,
                     test: attrib_test(item),
@@ -948,11 +1058,13 @@ impl<'t> Parser<'t, '_> {
                 let (nots, item) = bangs(item);
                 let s = String::from_utf8_lossy(item);
                 let leaf = if func == Func::Size {
+                    self.count_filter_leaf(1)?;
                     match value::number(&s, what, true, set.metric == Some(true))? {
                         Number::Range(range) => Expr::Leaf(Leaf::Size(range)),
                         Number::Unknown => Expr::Leaf(Leaf::SizeUnknown),
                     }
                 } else if func == Func::TotalChildSize {
+                    self.count_core_terms(1)?;
                     match value::number(&s, what, true, set.metric == Some(true))? {
                         Number::Range(range) => Expr::Leaf(Leaf::TotalChildSize(range)),
                         // A file of unknown size leaves its folder's total
@@ -960,12 +1072,19 @@ impl<'t> Parser<'t, '_> {
                         Number::Unknown => Expr::False,
                     }
                 } else if let Some(of) = count_of(func) {
+                    self.count_core_terms(1)?;
                     match value::number(&s, what, false, false)? {
-                        Number::Range(range) => Expr::Leaf(Leaf::Count { of, range }),
+                        Number::Range(range) => {
+                            if of.is_volume_wide() && !range.is_any() {
+                                self.count_related()?;
+                            }
+                            Expr::Leaf(Leaf::Count { of, range })
+                        }
                         // A count is always known.
                         Number::Unknown => Expr::False,
                     }
                 } else {
+                    self.count_core_terms(1)?;
                     let of = match func {
                         Func::NameLen => LenOf::Name,
                         Func::PathLen => LenOf::FullPath,
@@ -1002,7 +1121,7 @@ impl Parser<'_, '_> {
     /// (`child:!bang` is a folder holding `!bang.txt`), and so is a `\`: a
     /// name holds none, so `child:sub\deep` matches nothing, as there.
     fn related<'v>(
-        &self,
+        &mut self,
         func: Func,
         values: impl Iterator<Item = &'v [u8]>,
         literal_wild: bool,
@@ -1018,6 +1137,8 @@ impl Parser<'_, '_> {
                 self.term(Some(Target::Name), value, literal_wild, set)?,
             );
         }
+        self.count_core_terms(1)?;
+        self.count_related()?;
         Ok(Expr::Leaf(Leaf::Related {
             relation,
             kind,
@@ -1033,7 +1154,7 @@ impl Parser<'_, '_> {
     /// `child-file-size:!0` (W8): only a folder holds entries, so the NOT
     /// stays among the folders, as `child-count:!2`'s does.
     fn child_props<'v>(
-        &self,
+        &mut self,
         func: Func,
         values: impl Iterator<Item = &'v [u8]>,
         set: ModSet,
@@ -1050,6 +1171,7 @@ impl Parser<'_, '_> {
         let mut any = Expr::False;
         let mut negated = Vec::new();
         for item in values {
+            self.count_core_terms(1)?;
             let (nots, item) = bangs(item);
             let s = String::from_utf8_lossy(item);
             let leaf = if func == Func::ChildFileSize {
@@ -1061,6 +1183,8 @@ impl Parser<'_, '_> {
                 Leaf::Date(date_filter(&s, self.clock.ok_or(QueryError::NoClock)?)?)
             };
             if nots % 2 == 1 {
+                self.count_core_terms(1)?;
+                self.count_related()?;
                 negated.push(not_value(func, held(Expr::Leaf(leaf))));
             } else {
                 any = Expr::or(any, Expr::Leaf(leaf));
@@ -1070,6 +1194,8 @@ impl Parser<'_, '_> {
         let mut e = if any == Expr::False {
             Expr::False
         } else {
+            self.count_core_terms(1)?;
+            self.count_related()?;
             held(any)
         };
         for n in negated {
@@ -1291,21 +1417,30 @@ fn is_lone_separator(bytes: &[u8]) -> bool {
     bytes == b"\\" || bytes == b"/"
 }
 
-/// The `ext:` term of `text`'s list: its values with their leading `.`s and
-/// `*`s dropped, folded unless `case:` (only a modifier: `ext:` ignores the
-/// whole-query `case:` switch, as it always has); a value holding a wildcard
-/// an entity made literal is dropped, as no extension holds one. An empty
-/// item names no extension (`ext:txt;;exe`, L2:106), but empty items at the
-/// end of a list are dropped (`ext:txt;exe;;` keeps two, L8:117), unless the
-/// list holds nothing else (`ext:;` is no extension, L2:107).
-fn ext_leaf(text: &Text, set: ModSet) -> Expr {
+/// 解析 `ext:` 列表叶子节点，使用 `FxHashSet` 以 $O(K)$ 完成去重并强制列表长度不超过 [`MAX_EXT_VALUES`]。
+///
+/// 入参：`text` 为分号分隔的原始列表，`set` 为当前修饰符集合。
+/// 返回：折叠去重后的 [`Expr::Leaf`] 或空匹配 [`Expr::False`]。
+/// 错误：当去除末尾空项后的列表项数超过 [`MAX_EXT_VALUES`] 时返回 [`QueryError::Malformed`]。
+fn ext_leaf(text: &Text, set: ModSet) -> Result<Expr, QueryError> {
     let case = set.case.unwrap_or(false);
     let diacritics = !case && set.diacritics == Some(true);
-    let mut values: Vec<Vec<u8>> = Vec::new();
     let mut items: Vec<&[u8]> = text.items().collect();
     while items.len() > 1 && items.last().is_some_and(|i| i.is_empty()) {
         items.pop();
     }
+    if items.len() > MAX_EXT_VALUES {
+        return Err(QueryError::Malformed {
+            what: "ext:",
+            detail: format!(
+                "ext: list has {} items; at most {MAX_EXT_VALUES} are allowed",
+                items.len()
+            ),
+        });
+    }
+    let mut seen: FxHashSet<Vec<u8>> =
+        FxHashSet::with_capacity_and_hasher(items.len(), Default::default());
+    let mut values: Vec<Vec<u8>> = Vec::with_capacity(items.len());
     for item in items {
         let v = value::ext_value(item);
         if text.literal_wild && v.iter().any(|&b| b == b'*' || b == b'?') {
@@ -1318,11 +1453,11 @@ fn ext_leaf(text: &Text, set: ModSet) -> Expr {
         } else {
             fold(v)
         };
-        if !values.contains(&v) {
+        if seen.insert(v.clone()) {
             values.push(v);
         }
     }
-    if values.is_empty() {
+    Ok(if values.is_empty() {
         Expr::False
     } else {
         Expr::Leaf(Leaf::Ext {
@@ -1330,7 +1465,7 @@ fn ext_leaf(text: &Text, set: ModSet) -> Expr {
             case,
             diacritics,
         })
-    }
+    })
 }
 
 /// The files a macro keeps: those with one of its extensions.
@@ -1812,15 +1947,19 @@ mod tests {
         assert!(parse_query(&deep(MAX_DEPTH)).is_ok());
         assert_eq!(parse_query(&deep(MAX_DEPTH + 1)), Err(QueryError::TooDeep));
         assert_eq!(
-            parse_query(&"<".repeat(1_000_000)),
+            parse_query(&"<".repeat(10_000)),
             Err(QueryError::TooDeep),
             "refused before the stack runs out"
         );
+        assert!(matches!(
+            parse_query(&"<".repeat(MAX_QUERY_BYTES + 1)),
+            Err(QueryError::Malformed { what: "query", .. })
+        ));
         assert_eq!(
             parse_query(&format!("{}a", "file:".repeat(MAX_DEPTH + 1))),
             Err(QueryError::TooDeep)
         );
-        assert!(parse_query(&format!("{}a", "!".repeat(1_000_001))).is_ok());
+        assert!(parse_query(&format!("{}a", "!".repeat(10_001))).is_ok());
         let message = QueryError::Unbalanced {
             what: '<',
             column: 7,
@@ -2071,12 +2210,19 @@ mod tests {
             let list: Vec<String> = (0..n).map(|i| format!("e{i}{wild}")).collect();
             format!("ext:{}", list.join(";"))
         };
-        assert_eq!(term_count(&q(&format!("a {}", exts(10_000, "")))), 2);
         assert_eq!(
-            term_count(&q(&format!("a ext:x {}", exts(10_000, "")))),
+            term_count(&q(&format!("a {}", exts(MAX_EXT_VALUES, "")))),
+            2
+        );
+        assert_eq!(
+            term_count(&q(&format!("a ext:x {}", exts(MAX_EXT_VALUES, "")))),
             3,
             "a second list is a term of the expression"
         );
+        assert!(matches!(
+            parse_query(&exts(MAX_EXT_VALUES + 1, "")),
+            Err(QueryError::Malformed { what: "ext:", .. })
+        ));
         let wild = |n: usize| format!("a ext:x {}", exts(n, "*"));
         assert!(parse_query(&wild(MAX_QUERY_TERMS - 3)).is_ok());
         assert_eq!(
@@ -2084,6 +2230,67 @@ mod tests {
             Err(QueryError::TooManyTerms(MAX_QUERY_TERMS + 1))
         );
         assert_eq!(term_count(&q("x audio:")), 2, "a macro's 40 values");
+    }
+
+    #[test]
+    fn hostile_queries_fail_fast_before_expensive_compilation_or_oom() {
+        let started = std::time::Instant::now();
+
+        // 1. 超过 MAX_QUERY_BYTES 的原始查询在入口立即拒绝。
+        let oversized = "a ".repeat(MAX_QUERY_BYTES);
+        assert!(matches!(
+            parse_query(&oversized),
+            Err(QueryError::Malformed { what: "query", .. })
+        ));
+
+        // 2. 含大量高复杂度正则词项的查询在第 9 个正则编译前即被增量拒绝，避免逐个编译耗尽 CPU/内存。
+        let heavy_regex = "regex:(a+)+b ";
+        let many_regexes = heavy_regex.repeat(500);
+        assert!(many_regexes.len() <= MAX_QUERY_BYTES);
+        assert!(matches!(
+            parse_query(&many_regexes),
+            Err(QueryError::Malformed { what: "regex:", .. })
+        ));
+        // 即使第 9 个正则是语法错误的模式，也应在调用 RegexTerm::new 之前先因超出 MAX_REGEX_TERMS 拒绝。
+        let nine_with_bad_ninth = format!("{}regex:(unclosed", "regex:a ".repeat(MAX_REGEX_TERMS));
+        assert!(matches!(
+            parse_query(&nine_with_bad_ninth),
+            Err(QueryError::Malformed { what: "regex:", .. })
+        ));
+
+        // 3. 超大 ** 非 ASCII 子路径通配符在 NFA 构建阶段快速拒绝。
+        let mut giant_non_ascii = String::from("**");
+        for i in 0..(MAX_NFA_NON_ASCII + 32) {
+            giant_non_ascii.push(char::from_u32(0x4E00 + i as u32).unwrap());
+        }
+        assert!(giant_non_ascii.len() <= MAX_QUERY_BYTES);
+        assert!(matches!(
+            parse_query(&giant_non_ascii),
+            Err(QueryError::Malformed {
+                what: "wildcard",
+                ..
+            })
+        ));
+
+        // 4. 超大 ext: 列表在解析期 O(K) 快速拒绝。
+        let large_ext = format!(
+            "ext:{}",
+            (0..2_000)
+                .map(|i| format!("e{i}"))
+                .collect::<Vec<_>>()
+                .join(";")
+        );
+        assert!(large_ext.len() <= MAX_QUERY_BYTES);
+        assert!(matches!(
+            parse_query(&large_ext),
+            Err(QueryError::Malformed { what: "ext:", .. })
+        ));
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "hostile query rejections took {:?}",
+            started.elapsed()
+        );
     }
 
     /// `matchpath:` sends all the search text to the full path, wherever it

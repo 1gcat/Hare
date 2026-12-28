@@ -106,13 +106,21 @@ impl Engine {
     }
 }
 
-/// 枚举本机卷并启动卷监管器（优先加载冷启快照并置为 `RecoveringSnapshot`，未命中快照则启动全量建库）。
+/// 枚举本机卷、先行加固守护进程快照目录并启动卷监管器（优先加载冷启快照并置为 `RecoveringSnapshot`，未命中快照则启动全量建库）。
 ///
 /// 返回：已就绪的 [`Engine`]；若无任何固定 NTFS 卷或启动监管线程失败则返回错误。
 pub(crate) fn start_engine() -> Result<Engine> {
     let listed = bootstrap::list_volumes()?;
     if !listed.iter().any(bootstrap::indexable) {
         bail!("no fixed NTFS volumes found");
+    }
+    // 必须在 Supervisor::spawn() 读取任何磁盘快照前加固 snapshots/ 目录，
+    // 防止普通用户预创建目录/联接或写入未授权文件干扰冷启恢复。
+    if let Err(e) = bootstrap::ensure_daemon_snapshot_dir() {
+        tracing::warn!(
+            error = %e,
+            "could not harden daemon snapshot directory before startup; snapshots will require full scan fallback"
+        );
     }
     let volumes = Arc::new(VolumeRegistry::default());
     let supervisor =
@@ -128,21 +136,32 @@ pub(crate) fn start_engine() -> Result<Engine> {
 /// 为新发现卷初始化运行态：优先检查受信任快照路径并加载校验，命中时立即以 `RecoveringSnapshot` 发布。
 fn build_initial_volume_state(vol: &VolumeInfo) -> VolumeState {
     let key = volume_key_from_guid(&vol.guid_path);
-    build_initial_volume_state_from_path(vol, bootstrap::safe_snapshot_path_for_read(key))
+    build_initial_volume_state_from_path_with(
+        vol,
+        bootstrap::safe_snapshot_path_for_read(key),
+        bootstrap::try_load_volume_snapshot,
+    )
 }
 
-/// 基于已解析（或出错）的快照路径构造新卷初始运行态（独立拆分以支持单元测试注入隔离路径）。
-fn build_initial_volume_state_from_path(
+/// 基于已解析（或出错）的快照路径及可注入加载器构造新卷初始运行态（独立拆分以支持单元测试）。
+///
+/// 参数：`vol` 为卷信息；`snap_path_res` 为解析并预检后的快照路径结果；`load_snapshot` 为快照加载校验回调。
+/// 返回：校验命中返回 `RecoveringSnapshot` 状态，否则返回 `Bootstrapping` 状态。
+fn build_initial_volume_state_from_path_with<L>(
     vol: &VolumeInfo,
     snap_path_res: Result<PathBuf>,
-) -> VolumeState {
+    load_snapshot: L,
+) -> VolumeState
+where
+    L: FnOnce(&std::path::Path, u64, &str) -> Option<(SyncCursor, filesearch_core::VolumeIndex)>,
+{
     let key = volume_key_from_guid(&vol.guid_path);
     let prefix = vol.mounts.first().unwrap_or(&vol.guid_path).as_str();
     match snap_path_res {
         Ok(snap_path) => {
             let expected_serial = volume_serial_of(key);
             if let Some((_cursor, loaded_index)) =
-                bootstrap::try_load_volume_snapshot(&snap_path, expected_serial, prefix)
+                load_snapshot(&snap_path, expected_serial, prefix)
             {
                 tracing::info!(
                     volume = prefix,
@@ -1545,14 +1564,32 @@ mod tests {
         idx.set_status(VolumeStatus::InSync);
         filesearch_core::snapshot::save_atomic(&snap_path, &cursor, &idx).expect("save snapshot");
 
-        let state = build_initial_volume_state_from_path(&vol, Ok(snap_path.clone()));
+        // 1. 非特权属主快照拒绝加载且不删除，回退 Bootstrapping
+        let rejected =
+            build_initial_volume_state_from_path_with(&vol, Ok(snap_path.clone()), |p, s, m| {
+                bootstrap::try_load_volume_snapshot_with(p, s, m, |_| Ok(false))
+            });
+        assert_eq!(rejected.status(), VolumeStatus::Bootstrapping);
+        assert!(
+            snap_path.exists(),
+            "unprivileged snapshot must not be deleted"
+        );
+
+        // 2. 特权属主合法快照冷启加载后立即处于 RecoveringSnapshot（incomplete = true）
+        let state =
+            build_initial_volume_state_from_path_with(&vol, Ok(snap_path.clone()), |p, s, m| {
+                bootstrap::try_load_volume_snapshot_with(p, s, m, |_| Ok(true))
+            });
         assert_eq!(state.status(), VolumeStatus::RecoveringSnapshot);
         assert!(state.index.read().is_incomplete());
         assert_eq!(state.index.read().cursor(), Some(cursor));
 
-        // 2. 损坏快照自动删除并回退 Bootstrapping
+        // 3. 特权属主损坏快照自动删除并回退 Bootstrapping
         std::fs::write(&snap_path, b"corrupted-payload").expect("write corrupt");
-        let fallback = build_initial_volume_state_from_path(&vol, Ok(snap_path.clone()));
+        let fallback =
+            build_initial_volume_state_from_path_with(&vol, Ok(snap_path.clone()), |p, s, m| {
+                bootstrap::try_load_volume_snapshot_with(p, s, m, |_| Ok(true))
+            });
         assert_eq!(fallback.status(), VolumeStatus::Bootstrapping);
         assert!(!snap_path.exists(), "corrupt snapshot must be removed");
 

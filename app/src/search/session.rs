@@ -4,8 +4,9 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::stream::{self, StreamExt as _};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::{AppContext as _, Context, Entity, Window};
+use gpui_kit::{AppContext as _, Context, Entity, Image, Window};
 use hare_core::core::host::Host as _;
 use hare_core::core::session_state::{
     HostView, PluginView as SessionPluginView, SessionStateEvent,
@@ -14,17 +15,26 @@ use hare_core::plugin_framework::{ConfirmOutcome, ConfirmRequest, RoutedConfirm}
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
 use hare_core::utils::trace_id::generate_trace_id;
-use hare_plugin_api::common::ImageUtils;
-use hare_plugin_api::host::CacheLevel;
+use hare_plugin_api::host::{CacheLevel, PluginHandle};
+use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::{PanelInteraction, PanelQueryTrigger, PluginHost as _, Query, QueryResponse};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use super::model::{
     ActionInfo, InlineState, Mode, PanelInputMatch, PanelState, ParamField, ParamState,
-    QueryOutcome, SearchItem, SearchItemIcon, decode_icon, parse_inline_args,
+    QueryOutcome, SearchItem, SearchItemIcon, decode_image_bytes, parse_inline_args,
     resolve_file_search_icon,
 };
 use super::view::{SearchView, tr};
+
+/// 单次查询后台异步补图的最大并发数。
+const ICON_FETCH_CONCURRENCY: usize = 8;
+
+/// 异步补图结果合并推送到 UI 的最大单批条数。
+const ICON_BATCH_MAX_SIZE: usize = 8;
+
+/// 异步补图结果合并推送的时间窗口（约一帧 16ms）。
+const ICON_BATCH_WINDOW: Duration = Duration::from_millis(16);
 
 /// 行内插件输入变化后的查询调度方式（仅本模块与单元测试使用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +160,7 @@ impl SearchView {
                     self.query = raw.clone();
                     self.query_seq = self.query_seq.wrapping_add(1);
                     self.query_task = None;
-                    self.icon_tasks.clear();
+                    self.icon_task = None;
                     self.confirm_in_flight = false;
                     self.panel_query_dirty = true;
                     let delay = Duration::from_millis(debounce_ms);
@@ -194,7 +204,7 @@ impl SearchView {
         self.query = raw.clone();
         self.query_seq = self.query_seq.wrapping_add(1);
         let seq = self.query_seq;
-        self.icon_tasks.clear();
+        self.icon_task = None;
         self.status = None;
         self.confirm_in_flight = confirm;
         if raw.is_empty()
@@ -241,9 +251,17 @@ impl SearchView {
             return;
         }
         self.query_task = None;
-        self.confirm_in_flight = false;
         match outcome {
             Ok(outcome) => {
+                if outcome.generation < self.generation {
+                    tracing::debug!(
+                        outcome_gen = outcome.generation,
+                        current_gen = self.generation,
+                        "丢弃过期代际的查询结果"
+                    );
+                    return;
+                }
+                self.confirm_in_flight = false;
                 self.generation = self.generation.max(outcome.generation);
                 self.candidate_generation =
                     self.candidate_generation.max(outcome.candidate_generation);
@@ -289,26 +307,32 @@ impl SearchView {
                 } else if dropped_sub_focus && self.plugin_view.is_none() {
                     self.ensure_valid_focus(window, cx);
                 }
-                self.icon_tasks.clear();
-                for (id, request) in outcome.pending_icons {
+                self.icon_task = None;
+                if !outcome.pending_icons.is_empty() {
                     let core = self.state.get_core_handle();
-                    let task = cx.spawn(async move |this, cx| {
-                        let Ok(icon) = run_on_backend(async move {
-                            let data = core.get_icon_or_default(request).await;
-                            ImageUtils::to_data_url(&data)
-                        })
-                        .await
-                        else {
-                            return;
-                        };
-                        let _ = this.update(cx, |this, cx| {
-                            this.apply_query_icon_update(seq, id, &icon, cx);
-                        });
+                    let pending_icons = outcome.pending_icons;
+                    let (batch_tx, mut batch_rx) = mpsc::unbounded_channel();
+                    let handle = runtime::spawn(async move {
+                        fetch_icon_batches(core, pending_icons, batch_tx).await;
                     });
-                    self.icon_tasks.push(task);
+                    let abort_handle = handle.abort_handle();
+                    self.icon_task = Some(cx.spawn(async move |this, cx| {
+                        let _abort_guard = AbortOnDrop(Some(abort_handle));
+                        while let Some(batch) = batch_rx.recv().await {
+                            if this
+                                .update(cx, |this, cx| {
+                                    this.apply_query_icon_batch(seq, batch, cx);
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }));
                 }
             }
             Err(error) => {
+                self.confirm_in_flight = false;
                 tracing::warn!("查询失败: {error}");
                 self.status = Some(error);
             }
@@ -416,7 +440,7 @@ impl SearchView {
                             self.list_refresh_on_hotkey_change = refresh_on_hotkey_change;
                             self.panel_query_dirty = false;
                             self.panel_debounce_task = None;
-                            self.icon_tasks.clear();
+                            self.icon_task = None;
                             self.results.clear();
                             self.selected = 0;
                             self.selected_action = 0;
@@ -527,6 +551,14 @@ impl SearchView {
         self.dispatch_confirm(payload, !keep_visible, window, cx);
     }
 
+    /// 作废并中止当前在途确认任务（重置本地态或退出子模式时调用）。
+    /// 返回：无。
+    pub(super) fn cancel_confirm_task(&mut self) {
+        self.confirm_seq = self.confirm_seq.wrapping_add(1);
+        self.confirm_task = None;
+        self.confirm_in_flight = false;
+    }
+
     /// 派发一次确认请求，按是否立即隐藏窗口走两条独立生命周期路径。
     ///
     /// - `hide_immediately == true`（执行并收起搜索窗）：先置 `self.active = false` 阻止自身隐藏触发的
@@ -545,6 +577,8 @@ impl SearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.confirm_seq = self.confirm_seq.wrapping_add(1);
+        let seq = self.confirm_seq;
         if hide_immediately {
             let request_generation = payload.generation();
             let pre_query_revision = self.state.get_session_dispatcher().current_query_revision();
@@ -572,6 +606,10 @@ impl SearchView {
                 .await
                 .unwrap_or_else(Err);
             let _ = this.update_in(cx, |this, window, cx| {
+                if seq != this.confirm_seq {
+                    return;
+                }
+                this.confirm_task = None;
                 this.confirm_in_flight = false;
                 this.apply_confirm_result(outcome, window, cx);
             });
@@ -701,6 +739,9 @@ impl SearchView {
     /// 参数：window/cx - GPUI 上下文。
     /// 返回：无。
     pub(super) fn exit_plugin_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_confirm_task();
+        self.wake_seq = self.wake_seq.wrapping_add(1);
+        self.wake_task = None;
         self.release_panel_script_view();
         self.mode = Mode::Search;
         self.panel = None;
@@ -719,6 +760,7 @@ impl SearchView {
 
     /// 退出行内参数模式，恢复到触发词搜索。
     pub(super) fn exit_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_confirm_task();
         let trigger = self
             .inline
             .take()
@@ -732,6 +774,7 @@ impl SearchView {
 
     /// 退出参数面板，回到空查询。
     pub(super) fn exit_param(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_confirm_task();
         self.params = None;
         self.mode = Mode::Search;
         self.set_input_text("", window, cx);
@@ -851,7 +894,10 @@ impl SearchView {
         self.bounds_save_task = None;
         self.query_seq = self.query_seq.wrapping_add(1);
         self.query_task = None;
-        self.icon_tasks.clear();
+        self.icon_task = None;
+        self.cancel_confirm_task();
+        self.wake_seq = self.wake_seq.wrapping_add(1);
+        self.wake_task = None;
         self.query.clear();
         self.results.clear();
         self.selected = 0;
@@ -869,7 +915,6 @@ impl SearchView {
         self.panel_query_dirty = false;
         self.panel_debounce_task = None;
         self.exclude = None;
-        self.confirm_in_flight = false;
         self.status = None;
         self.set_input_text("", window, cx);
         if self.host.is_main_window_visible() && window.is_window_active() {
@@ -925,13 +970,17 @@ impl SearchView {
                 self.panel_interaction = Some(interaction);
                 self.panel_input_match = input_match;
                 if let Some(panel) = panel {
+                    // 切入插件面板时立即作废并中止任何常规在途搜索查询，防止慢响应覆写面板；
+                    // `wake_task` 保持独立，避免唤醒过程中推送的 `SessionStateEvent::Plugin` 自取消。
+                    self.query_seq = self.query_seq.wrapping_add(1);
+                    self.query_task = None;
+                    self.icon_task = None;
                     self.mode = mode;
                     self.panel = Some(*panel);
                     self.list_plugin_id = None;
                     self.list_refresh_on_hotkey_change = false;
                     self.panel_query_dirty = false;
                     self.panel_debounce_task = None;
-                    self.icon_tasks.clear();
                     self.results.clear();
                     self.query.clear();
                     self.set_input_text("", window, cx);
@@ -968,6 +1017,96 @@ where
     BackendTask {
         receiver,
         abort_on_drop: AbortOnDrop(Some(handle.abort_handle())),
+    }
+}
+
+/// 在后端以受限并发拉取并解码待补图标，按批大小或 16ms 窗口聚合推送给 UI，
+/// 避免海量任务扇出、Base64 往返编解码及高频逐条重绘。
+/// 参数：`core` - 核心插件句柄；`pending_icons` - 待补图 `(视图项 ID, 图标请求)` 列表；
+///       `batch_tx` - 向 GPUI 任务回传已解码位图批次的通道。
+/// 返回：无。
+async fn fetch_icon_batches(
+    core: Arc<PluginHandle>,
+    pending_icons: Vec<(u64, IconRequest)>,
+    batch_tx: mpsc::UnboundedSender<Vec<(u64, Arc<Image>)>>,
+) {
+    fetch_icon_batches_with(
+        pending_icons,
+        move |request| {
+            let core = core.clone();
+            async move { core.get_icon_or_default(request).await }
+        },
+        batch_tx,
+    )
+    .await;
+}
+
+/// 通用受限并发异步补图与分批聚合执行器（供生产路径与并发上限单测共用）。
+/// 参数：`pending_icons` - 待补图列表；`fetch` - 拉取原始图像字节的异步回调；
+///       `batch_tx` - 已解码位图批次输出通道。
+/// 返回：无。
+async fn fetch_icon_batches_with<F, Fut>(
+    pending_icons: Vec<(u64, IconRequest)>,
+    fetch: F,
+    batch_tx: mpsc::UnboundedSender<Vec<(u64, Arc<Image>)>>,
+) where
+    F: Fn(IconRequest) -> Fut + Clone,
+    Fut: Future<Output = Vec<u8>>,
+{
+    let mut stream = stream::iter(pending_icons.into_iter().map(move |(id, request)| {
+        let fetch = fetch.clone();
+        async move {
+            let data = fetch(request).await;
+            decode_image_bytes(data).map(|image| (id, image))
+        }
+    }))
+    .buffer_unordered(ICON_FETCH_CONCURRENCY);
+
+    let mut batch = Vec::with_capacity(ICON_BATCH_MAX_SIZE);
+    let mut flush_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let event = if let Some(deadline) = flush_deadline {
+            tokio::select! {
+                biased;
+                item = stream.next() => Some(item),
+                _ = tokio::time::sleep_until(deadline) => None,
+            }
+        } else {
+            Some(stream.next().await)
+        };
+        match event {
+            Some(Some(Some(entry))) => {
+                if batch.is_empty() {
+                    flush_deadline = Some(tokio::time::Instant::now() + ICON_BATCH_WINDOW);
+                }
+                batch.push(entry);
+                if batch.len() >= ICON_BATCH_MAX_SIZE {
+                    let to_send =
+                        std::mem::replace(&mut batch, Vec::with_capacity(ICON_BATCH_MAX_SIZE));
+                    flush_deadline = None;
+                    if batch_tx.send(to_send).is_err() {
+                        break;
+                    }
+                }
+            }
+            Some(Some(None)) => {}
+            Some(None) => {
+                if !batch.is_empty() {
+                    let _ = batch_tx.send(batch);
+                }
+                break;
+            }
+            None => {
+                flush_deadline = None;
+                if !batch.is_empty() {
+                    let to_send =
+                        std::mem::replace(&mut batch, Vec::with_capacity(ICON_BATCH_MAX_SIZE));
+                    if batch_tx.send(to_send).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1010,9 +1149,7 @@ async fn query_backend(
                     Some(SearchItemIcon::FileSearch(kind))
                 } else {
                     match host_api.get_icon(&item.icon, CacheLevel::CacheOnly).await {
-                        Ok(data) => {
-                            decode_icon(&ImageUtils::to_data_url(&data)).map(SearchItemIcon::Raster)
-                        }
+                        Ok(data) => decode_image_bytes(data).map(SearchItemIcon::Raster),
                         Err(_) => {
                             pending.push((view_id, item.icon.clone()));
                             None
@@ -1990,5 +2127,61 @@ mod tests {
         assert_eq!(plain_item.subtitle, "footer.settings");
 
         let _ = std::fs::remove_dir_all(&plugin_dir);
+    }
+
+    #[test]
+    fn fetch_icon_batches_bounds_concurrency_and_batches_decoded_images() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Runtime::new().expect("create runtime");
+        rt.block_on(async {
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let pending: Vec<(u64, IconRequest)> = (1..=32)
+                .map(|id| (id, IconRequest::Path(format!("icon-{id}.png"))))
+                .collect();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            let active_cb = active.clone();
+            let peak_cb = peak.clone();
+            fetch_icon_batches_with(
+                pending,
+                move |_request| {
+                    let active = active_cb.clone();
+                    let peak = peak_cb.clone();
+                    async move {
+                        let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                        peak.fetch_max(cur, Ordering::AcqRel);
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        b"\x89PNG\r\n\x1a\nrest".to_vec()
+                    }
+                },
+                tx,
+            )
+            .await;
+
+            let mut total_received = 0usize;
+            let mut batch_count = 0usize;
+            while let Some(batch) = rx.recv().await {
+                assert!(
+                    !batch.is_empty() && batch.len() <= ICON_BATCH_MAX_SIZE,
+                    "每批图标数量应在 1..={ICON_BATCH_MAX_SIZE} 之间，实际 {}",
+                    batch.len()
+                );
+                total_received += batch.len();
+                batch_count += 1;
+            }
+            assert_eq!(total_received, 32);
+            assert!(
+                batch_count < 32,
+                "32 个图标应聚合为更少批次推送而非逐条重绘，实际 {batch_count} 批"
+            );
+            assert!(
+                peak.load(Ordering::Acquire) <= ICON_FETCH_CONCURRENCY,
+                "并发补图峰值不得超过 {ICON_FETCH_CONCURRENCY}，实际 {}",
+                peak.load(Ordering::Acquire)
+            );
+        });
     }
 }

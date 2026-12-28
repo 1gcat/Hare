@@ -133,6 +133,23 @@ impl ProcessJob {
         }
     }
 
+    /// 在子进程已被 `wait()` 回收后解除其 PGID 登记，防止后续 `terminate()` 或 `Drop`
+    /// 向可能已被操作系统复用的 PID/PGID 发送 `SIGKILL`（消除 Unix PID-reuse TOCTOU）。
+    ///
+    /// 参数：`pid` - 已完成回收的子进程 PID（Windows 下 Job Object 由内核句柄标识，为空操作）。
+    pub(crate) fn disarm_reaped(&self, pid: u32) {
+        #[cfg(unix)]
+        {
+            if let Ok(pgid) = libc::pid_t::try_from(pid) {
+                self.pgids.lock().retain(|&p| p != pgid);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+        }
+    }
+
     /// 显式终止绑定到本句柄的全部进程树（含子进程与派生孙进程）。
     ///
     /// 返回：`true` 表示已成功下发进程树终止指令；`false` 表示调用失败或未支持。
@@ -155,10 +172,10 @@ impl ProcessJob {
             let pgids: Vec<libc::pid_t> = self.pgids.lock().drain(..).collect();
             for pgid in &pgids {
                 if *pgid > 0 {
-                    // SAFETY: kill(-pgid, SIGKILL) 终止独立进程组内全部子孙进程，并补发 kill(pgid, SIGKILL) 兜底。
+                    // SAFETY: 仅在子进程被 `wait()` 回收前（`disarm_reaped` 之前）向独立进程组 `-pgid`
+                    // 发送 SIGKILL 回收子孙进程树，绝不在回收后按 PID 发信号，杜绝 PID 复用误杀。
                     unsafe {
                         let _ = libc::kill(-(*pgid), libc::SIGKILL);
-                        let _ = libc::kill(*pgid, libc::SIGKILL);
                     }
                 }
             }
@@ -203,6 +220,20 @@ mod tests {
         assert!(
             !job.terminate(),
             "未成功绑定任何子进程的空 Job Object 调用 terminate() 必须返回 false 以触发回退强杀"
+        );
+        // Windows 下 disarm_reaped 为安全无副作用操作
+        job.disarm_reaped(12345);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_disarm_reaped_prevents_terminate_from_signaling_reaped_pgid() {
+        let job = ProcessJob::new().expect("ProcessJob::new 应成功创建");
+        job.pgids.lock().push(999_999);
+        job.disarm_reaped(999_999);
+        assert!(
+            !job.terminate(),
+            "已回收 PID 经 disarm_reaped 移除后，terminate() 不得再发送任何信号"
         );
     }
 }

@@ -123,14 +123,29 @@ impl ConfigStore {
 
     /// 原子写入文件：持写盘锁生成唯一临时文件 `{file_name}.{uuid}.tmp`，
     /// 写完 `sync_all` 再 `rename` 替换目标；任意步骤失败时清理临时文件。
+    /// Unix 平台将新建父目录权限收紧为 `0o700`、临时文件以 `create_new` + `0o600` 创建，
+    /// 避免配置文件中可能含有的密钥对同机其他用户可读。
     /// 参数：`path` - 目标文件路径；`content` - 待写入的文本内容。
     /// 返回：成功 Ok(())，失败返回 `ConfigError::PersistenceError`。
     fn write_atomic(&self, path: &Path, content: &str) -> Result<(), ConfigError> {
         let _write_guard = self.write_lock.lock();
 
-        // 确保目录存在
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        // 确保目录存在；Unix 平台新建目录使用 0o700 权限收紧访问边界
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(parent)?;
+            }
         }
 
         let file_name = path.file_name().ok_or_else(|| {
@@ -148,7 +163,20 @@ impl ConfigStore {
         let write_result = (|| -> std::io::Result<()> {
             // 先写临时文件：在写入句柄上 sync_all 才会把数据真正刷入磁盘
             // （只读句柄上的 sync_all 在 Windows 上不生效）。
-            let mut file = std::fs::File::create(&tmp_path)?;
+            #[cfg(unix)]
+            let mut file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)?
+            };
+            #[cfg(not(unix))]
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
             drop(file);
@@ -363,5 +391,28 @@ mod tests {
         let loaded = store.load().expect("并发写入后的配置文件应可合法解析");
         assert_eq!(loaded.version, "3");
         assert_eq!(loaded.components.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_sets_restrictive_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let nested_dir = dir.path().join("private-config");
+        let store = ConfigStore::new(nested_dir.clone());
+        store
+            .save(&PersistentConfig::default())
+            .expect("保存配置失败");
+
+        let dir_mode = std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "新建配置目录权限应为 0o700");
+
+        let file_mode = std::fs::metadata(nested_dir.join("hare_config.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "配置文件权限应为 0o600");
     }
 }

@@ -12,6 +12,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use x11rb::connection::Connection;
+use x11rb::errors::{ConnectionError, ReplyError};
 use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask, StackMode};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -23,23 +24,44 @@ thread_local! {
     static X11_CONN: RefCell<Option<(RustConnection, usize)>> = const { RefCell::new(None) };
 }
 
-/// 复用当前线程缓存的 X11 连接执行请求；若连接失效则自动重建并重试一次。
+/// 将 `x11rb` 回复结果区分为传输连接错误与协议层逻辑未命中（如 `BadWindow`）。
+/// 参数：res - X11 请求的 `reply()` 结果。
+/// 返回：成功为 `Ok(Some(T))`；协议错误（连接仍健康）为 `Ok(None)`；连接断开等传输故障为 `Err(ConnectionError)`。
+fn split_reply_error<T>(res: Result<T, ReplyError>) -> Result<Option<T>, ConnectionError> {
+    match res {
+        Ok(value) => Ok(Some(value)),
+        Err(ReplyError::X11Error(_)) => Ok(None),
+        Err(ReplyError::ConnectionError(err)) => Err(err),
+    }
+}
+
+/// 复用当前线程缓存的 X11 连接执行请求；仅在底层传输连接错误时重建并重试一次，
+/// 逻辑未命中（`Ok(None)`）直接归还健康连接，避免无谓拆建 X11 套接字。
 /// 参数：f - 使用连接与默认屏幕索引执行 X11 请求的回调。
-/// 返回：请求成功时返回 `Some(T)`；连接或请求失败时返回 `None`。
-fn with_conn<T>(mut f: impl FnMut(&RustConnection, usize) -> Option<T>) -> Option<T> {
+/// 返回：请求命中时返回 `Some(T)`；逻辑未命中或连接失败时返回 `None`。
+fn with_conn<T>(
+    mut f: impl FnMut(&RustConnection, usize) -> Result<Option<T>, ConnectionError>,
+) -> Option<T> {
     let cached = X11_CONN.with(|slot| slot.borrow_mut().take());
-    if let Some((conn, screen)) = cached
-        && let Some(res) = f(&conn, screen)
-    {
-        X11_CONN.with(|slot| *slot.borrow_mut() = Some((conn, screen)));
-        return Some(res);
+    if let Some((conn, screen)) = cached {
+        match f(&conn, screen) {
+            Ok(res) => {
+                X11_CONN.with(|slot| *slot.borrow_mut() = Some((conn, screen)));
+                return res;
+            }
+            Err(_) => {
+                // 仅在传输连接失效时丢弃旧连接并尝试重连一次。
+            }
+        }
     }
     let (conn, screen) = RustConnection::connect(None).ok()?;
-    let res = f(&conn, screen);
-    if res.is_some() {
-        X11_CONN.with(|slot| *slot.borrow_mut() = Some((conn, screen)));
+    match f(&conn, screen) {
+        Ok(res) => {
+            X11_CONN.with(|slot| *slot.borrow_mut() = Some((conn, screen)));
+            res
+        }
+        Err(_) => None,
     }
-    res
 }
 
 /// GPUI 窗口实际使用的 Linux 原生后端。
@@ -103,9 +125,14 @@ pub fn uses_client_drag(window: &gpui_kit::Window) -> bool {
 /// 返回：X11 会话查询成功时返回 `Some((x, y))`；连接或查询失败返回 `None`。
 pub fn cursor_root_position() -> Option<(i32, i32)> {
     with_conn(|conn, screen_num| {
-        let root = conn.setup().roots.get(screen_num)?.root;
-        let pointer = conn.query_pointer(root).ok()?.reply().ok()?;
-        Some((i32::from(pointer.root_x), i32::from(pointer.root_y)))
+        let Some(screen) = conn.setup().roots.get(screen_num) else {
+            return Ok(None);
+        };
+        let cookie = conn.query_pointer(screen.root)?;
+        let Some(pointer) = split_reply_error(cookie.reply())? else {
+            return Ok(None);
+        };
+        Ok(Some((i32::from(pointer.root_x), i32::from(pointer.root_y))))
     })
 }
 
@@ -164,36 +191,37 @@ fn xid(hwnd: isize) -> Option<u32> {
 pub fn configure_launcher(hwnd: isize) {
     let Some(window) = xid(hwnd) else { return };
     let _ = with_conn(|conn, screen_num| {
-        let screen = &conn.setup().roots[screen_num];
-        let atom_state = conn
-            .intern_atom(false, b"_NET_WM_STATE")
-            .ok()?
-            .reply()
-            .ok()?
-            .atom;
-        let atom_above = conn
-            .intern_atom(false, b"_NET_WM_STATE_ABOVE")
-            .ok()?
-            .reply()
-            .ok()?
-            .atom;
-        let atom_skip = conn
-            .intern_atom(false, b"_NET_WM_STATE_SKIP_TASKBAR")
-            .ok()?
-            .reply()
-            .ok()?
-            .atom;
+        let Some(screen) = conn.setup().roots.get(screen_num) else {
+            return Ok(None);
+        };
+        let Some(atom_state) =
+            split_reply_error(conn.intern_atom(false, b"_NET_WM_STATE")?.reply())?
+        else {
+            return Ok(None);
+        };
+        let Some(atom_above) =
+            split_reply_error(conn.intern_atom(false, b"_NET_WM_STATE_ABOVE")?.reply())?
+        else {
+            return Ok(None);
+        };
+        let Some(atom_skip) = split_reply_error(
+            conn.intern_atom(false, b"_NET_WM_STATE_SKIP_TASKBAR")?
+                .reply(),
+        )?
+        else {
+            return Ok(None);
+        };
         use x11rb::protocol::xproto::{ClientMessageData, ClientMessageEvent};
-        let data = ClientMessageData::from([1u32, atom_above, atom_skip, 0, 0]);
-        let event = ClientMessageEvent::new(32, window, atom_state, data);
-        let _ = conn.send_event(
+        let data = ClientMessageData::from([1u32, atom_above.atom, atom_skip.atom, 0, 0]);
+        let event = ClientMessageEvent::new(32, window, atom_state.atom, data);
+        conn.send_event(
             false,
             screen.root,
             EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
             event,
-        );
-        let _ = conn.flush();
-        Some(())
+        )?;
+        conn.flush()?;
+        Ok(Some(()))
     });
 }
 
@@ -210,10 +238,13 @@ pub fn show_window(hwnd: isize) {
         return;
     };
     let ok = with_conn(|conn, screen_num| {
-        let root = conn.setup().roots[screen_num].root;
+        let Some(screen) = conn.setup().roots.get(screen_num) else {
+            return Ok(None);
+        };
+        let root = screen.root;
         // Map 与后续操作分开 flush：configure/focus 失败时也不能丢掉 MapWindow。
-        conn.map_window(window).ok()?;
-        let _ = conn.flush();
+        conn.map_window(window)?;
+        conn.flush()?;
         let _ = conn.configure_window(
             window,
             &xproto::ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
@@ -239,7 +270,7 @@ pub fn show_window(hwnd: isize) {
             x11rb::CURRENT_TIME,
         );
         let _ = conn.flush();
-        Some(())
+        Ok(Some(()))
     })
     .is_some();
     if !ok {
@@ -250,13 +281,13 @@ pub fn show_window(hwnd: isize) {
 pub fn set_window_title(hwnd: isize, title: &str) {
     let Some(window) = xid(hwnd) else { return };
     let _ = with_conn(|conn, _| {
-        let _ = conn.change_property8(
+        conn.change_property8(
             xproto::PropMode::REPLACE,
             window,
             xproto::AtomEnum::WM_NAME,
             xproto::AtomEnum::STRING,
             title.as_bytes(),
-        );
+        )?;
         if let Ok(cookie) = conn.intern_atom(false, b"_NET_WM_NAME")
             && let Ok(reply) = cookie.reply()
             && let Ok(utf8) = conn.intern_atom(false, b"UTF8_STRING")
@@ -270,8 +301,8 @@ pub fn set_window_title(hwnd: isize, title: &str) {
                 title.as_bytes(),
             );
         }
-        let _ = conn.flush();
-        Some(())
+        conn.flush()?;
+        Ok(Some(()))
     });
 }
 
@@ -285,9 +316,9 @@ pub fn hide_window(hwnd: isize) {
         return;
     };
     let ok = with_conn(|conn, _| {
-        conn.unmap_window(window).ok()?;
-        let _ = conn.flush();
-        Some(())
+        conn.unmap_window(window)?;
+        conn.flush()?;
+        Ok(Some(()))
     })
     .is_some();
     if !ok {
@@ -300,8 +331,11 @@ pub fn is_window_visible(hwnd: isize) -> bool {
         return false;
     };
     with_conn(|conn, _| {
-        let attrs = conn.get_window_attributes(window).ok()?.reply().ok()?;
-        Some(attrs.map_state == xproto::MapState::VIEWABLE)
+        let cookie = conn.get_window_attributes(window)?;
+        let Some(attrs) = split_reply_error(cookie.reply())? else {
+            return Ok(None);
+        };
+        Ok(Some(attrs.map_state == xproto::MapState::VIEWABLE))
     })
     .unwrap_or(false)
 }
@@ -309,23 +343,26 @@ pub fn is_window_visible(hwnd: isize) -> bool {
 pub fn set_window_position(hwnd: isize, x: i32, y: i32) {
     let Some(window) = xid(hwnd) else { return };
     let _ = with_conn(|conn, _| {
-        conn.configure_window(window, &xproto::ConfigureWindowAux::new().x(x).y(y))
-            .ok()?;
-        let _ = conn.flush();
-        Some(())
+        conn.configure_window(window, &xproto::ConfigureWindowAux::new().x(x).y(y))?;
+        conn.flush()?;
+        Ok(Some(()))
     });
 }
 
 pub fn window_position(hwnd: isize) -> Option<(i32, i32)> {
     let window = xid(hwnd)?;
-    with_conn(|conn, _| {
-        let root = conn.setup().roots[0].root;
-        let translated = conn
-            .translate_coordinates(window, root, 0, 0)
-            .ok()?
-            .reply()
-            .ok()?;
-        Some((translated.dst_x as i32, translated.dst_y as i32))
+    with_conn(|conn, screen_num| {
+        let Some(screen) = conn.setup().roots.get(screen_num) else {
+            return Ok(None);
+        };
+        let cookie = conn.translate_coordinates(window, screen.root, 0, 0)?;
+        let Some(translated) = split_reply_error(cookie.reply())? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            i32::from(translated.dst_x),
+            i32::from(translated.dst_y),
+        )))
     })
 }
 
@@ -350,7 +387,10 @@ pub fn center_window_on_active_monitor(hwnd: isize) {
         return;
     };
     let _ = with_conn(|conn, _| {
-        let geom = conn.get_geometry(window).ok()?.reply().ok()?;
+        let cookie = conn.get_geometry(window)?;
+        let Some(geom) = split_reply_error(cookie.reply())? else {
+            return Ok(None);
+        };
         let (x, y) = compute_centered_origin(
             mon.x,
             mon.y,
@@ -359,91 +399,56 @@ pub fn center_window_on_active_monitor(hwnd: isize) {
             geom.width as i32,
             geom.height as i32,
         );
-        conn.configure_window(window, &xproto::ConfigureWindowAux::new().x(x).y(y))
-            .ok()?;
-        let _ = conn.flush();
-        Some(())
+        conn.configure_window(window, &xproto::ConfigureWindowAux::new().x(x).y(y))?;
+        conn.flush()?;
+        Ok(Some(()))
     });
 }
 
 pub fn window_monitor_info(hwnd: isize) -> Option<MonitorInfo> {
-    let pos = window_position(hwnd)?;
-    monitor_info()
-        .into_iter()
-        .find(|m| {
-            pos.0 >= m.x
-                && pos.1 >= m.y
-                && pos.0 < m.x + m.width as i32
-                && pos.1 < m.y + m.height as i32
-        })
-        .or_else(primary_monitor_info)
+    let window = xid(hwnd)?;
+    with_conn(|conn, screen_num| {
+        let Some(screen) = conn.setup().roots.get(screen_num) else {
+            return Ok(None);
+        };
+        let cookie = conn.translate_coordinates(window, screen.root, 0, 0)?;
+        let Some(translated) = split_reply_error(cookie.reply())? else {
+            return Ok(None);
+        };
+        let monitors = monitor_info_with_conn(conn, screen_num)?;
+        Ok(select_monitor_for_point(
+            monitors,
+            i32::from(translated.dst_x),
+            i32::from(translated.dst_y),
+        ))
+    })
 }
 
 pub fn cursor_monitor_info() -> Option<MonitorInfo> {
     with_conn(|conn, screen_num| {
-        let root = conn.setup().roots[screen_num].root;
-        let pointer = conn.query_pointer(root).ok()?.reply().ok()?;
-        let x = pointer.root_x as i32;
-        let y = pointer.root_y as i32;
-        monitor_info()
-            .into_iter()
-            .find(|m| x >= m.x && y >= m.y && x < m.x + m.width as i32 && y < m.y + m.height as i32)
-            .or_else(primary_monitor_info)
+        let Some(screen) = conn.setup().roots.get(screen_num) else {
+            return Ok(None);
+        };
+        let cookie = conn.query_pointer(screen.root)?;
+        let Some(pointer) = split_reply_error(cookie.reply())? else {
+            return Ok(None);
+        };
+        let x = i32::from(pointer.root_x);
+        let y = i32::from(pointer.root_y);
+        let monitors = monitor_info_with_conn(conn, screen_num)?;
+        Ok(select_monitor_for_point(monitors, x, y))
     })
 }
 
 pub fn primary_monitor_info() -> Option<MonitorInfo> {
-    monitor_info()
-        .into_iter()
-        .find(|m| m.x == 0 && m.y == 0)
-        .or_else(|| monitor_info().into_iter().next())
+    let monitors = monitor_info();
+    select_primary_monitor(monitors)
 }
 
 pub fn monitor_info() -> Vec<MonitorInfo> {
     with_conn(|conn, screen_num| {
-        let root = conn.setup().roots[screen_num].root;
-        use x11rb::protocol::randr::ConnectionExt as _;
-        if conn
-            .randr_query_version(1, 5)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_some()
-            && let Some(res) = conn
-                .randr_get_screen_resources_current(root)
-                .ok()
-                .and_then(|c| c.reply().ok())
-        {
-            let mut out = Vec::new();
-            for crtc in res.crtcs {
-                if let Some(info) = conn
-                    .randr_get_crtc_info(crtc, 0)
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                {
-                    if info.mode == 0 || info.width == 0 || info.height == 0 {
-                        continue;
-                    }
-                    out.push(MonitorInfo {
-                        x: info.x as i32,
-                        y: info.y as i32,
-                        width: info.width as u32,
-                        height: info.height as u32,
-                        scale_factor: 1.0,
-                    });
-                }
-            }
-            if !out.is_empty() {
-                return Some(out);
-            }
-        }
-        let screen = &conn.setup().roots[screen_num];
-        Some(vec![MonitorInfo {
-            x: 0,
-            y: 0,
-            width: screen.width_in_pixels as u32,
-            height: screen.height_in_pixels as u32,
-            scale_factor: 1.0,
-        }])
+        let monitors = monitor_info_with_conn(conn, screen_num)?;
+        Ok((!monitors.is_empty()).then_some(monitors))
     })
     .unwrap_or_else(|| {
         vec![MonitorInfo {
@@ -456,13 +461,122 @@ pub fn monitor_info() -> Vec<MonitorInfo> {
     })
 }
 
+/// 复用已建立的 X11 连接枚举全部显示器信息（优先 RandR，未启用或无输出时回退到屏幕尺寸）。
+/// 参数：conn - 已连接的 X11 客户端；screen_num - 默认屏幕索引。
+/// 返回：显示器信息列表；仅底层连接断开时返回 `Err(ConnectionError)`。
+fn monitor_info_with_conn(
+    conn: &RustConnection,
+    screen_num: usize,
+) -> Result<Vec<MonitorInfo>, ConnectionError> {
+    use x11rb::protocol::randr::ConnectionExt as _;
+
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return Ok(Vec::new());
+    };
+    let root = screen.root;
+    match conn.randr_query_version(1, 5) {
+        Ok(cookie) => {
+            if split_reply_error(cookie.reply())?.is_some()
+                && let Some(res) =
+                    split_reply_error(conn.randr_get_screen_resources_current(root)?.reply())?
+            {
+                let mut out = Vec::new();
+                for crtc in res.crtcs {
+                    if let Some(info) =
+                        split_reply_error(conn.randr_get_crtc_info(crtc, 0)?.reply())?
+                    {
+                        if info.mode == 0 || info.width == 0 || info.height == 0 {
+                            continue;
+                        }
+                        out.push(MonitorInfo {
+                            x: info.x as i32,
+                            y: info.y as i32,
+                            width: info.width as u32,
+                            height: info.height as u32,
+                            scale_factor: 1.0,
+                        });
+                    }
+                }
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+            }
+        }
+        Err(ConnectionError::UnsupportedExtension) => {}
+        Err(err) => return Err(err),
+    }
+    Ok(vec![MonitorInfo {
+        x: 0,
+        y: 0,
+        width: screen.width_in_pixels as u32,
+        height: screen.height_in_pixels as u32,
+        scale_factor: 1.0,
+    }])
+}
+
+/// 从显示器列表中选取主显示器（优先位于原点 `(0, 0)` 的显示器，否则回落首项）。
+/// 参数：monitors - 已枚举的显示器列表。
+/// 返回：主显示器信息；列表为空时返回 `None`。
+fn select_primary_monitor(monitors: Vec<MonitorInfo>) -> Option<MonitorInfo> {
+    monitors
+        .iter()
+        .find(|m| m.x == 0 && m.y == 0)
+        .cloned()
+        .or_else(|| monitors.into_iter().next())
+}
+
+/// 从显示器列表中查找包含目标坐标的显示器，未命中时回落主显示器。
+/// 参数：monitors - 已枚举的显示器列表；x/y - 目标全局物理坐标。
+/// 返回：命中的显示器或主显示器；列表为空时返回 `None`。
+fn select_monitor_for_point(monitors: Vec<MonitorInfo>, x: i32, y: i32) -> Option<MonitorInfo> {
+    monitors
+        .iter()
+        .find(|m| x >= m.x && y >= m.y && x < m.x + m.width as i32 && y < m.y + m.height as i32)
+        .cloned()
+        .or_else(|| select_primary_monitor(monitors))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::compute_centered_origin;
+    use hare_plugin_api::services::window::MonitorInfo;
+
+    use super::{compute_centered_origin, select_monitor_for_point, select_primary_monitor};
 
     #[test]
     fn centered_origin_stays_inside_work_area() {
         let (x, y) = compute_centered_origin(100, 50, 1100, 850, 200, 100);
         assert_eq!((x, y), (500, 400));
+    }
+
+    #[test]
+    fn monitor_selection_handles_non_origin_primary_and_point_lookup() {
+        let offset_monitors = vec![
+            MonitorInfo {
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_factor: 1.0,
+            },
+            MonitorInfo {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+            },
+        ];
+        // 无 (0, 0) 显示器时应单次扫描回落首个显示器。
+        let primary = select_primary_monitor(offset_monitors.clone()).expect("fallback primary");
+        assert_eq!((primary.x, primary.width), (1920, 2560));
+
+        // 命中副屏坐标。
+        let hit = select_monitor_for_point(offset_monitors.clone(), -500, 500).expect("hit left");
+        assert_eq!(hit.x, -1920);
+
+        // 越界坐标回落主屏。
+        let miss = select_monitor_for_point(offset_monitors, 9999, 9999).expect("fallback");
+        assert_eq!(miss.x, 1920);
+        assert!(select_primary_monitor(Vec::new()).is_none());
     }
 }

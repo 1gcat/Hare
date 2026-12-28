@@ -5771,3 +5771,140 @@ async fn enter_param_panel_advances_query_revision_to_invalidate_stale_queries()
         "进入 ParamPanel 之前分配的在途查询门控必须立即失效"
     );
 }
+
+/// 候选项缓存刷新后携带旧 `candidate_generation` 确认带参候选项，必须在进入 `ParamPanel` 前立即拒绝，
+/// 不得因未校验世代而进入错误候选项的参数面板。
+#[tokio::test]
+async fn route_confirm_rejects_stale_candidate_generation_before_entering_param_panel() {
+    let dispatcher = SessionDispatcher::new(Arc::new(PluginRegistry::new()));
+    dispatcher.set_host_api(test_host_api());
+    dispatcher.set_search_pipeline(SearchPipeline::without_engine(Vec::new(), 10));
+
+    let mut cache = CachedCandidateData::new();
+    cache.add_candidate(SearchCandidate {
+        id: 0,
+        name: "参数命令".to_string(),
+        icon: IconRequest::Path(String::new()),
+        target: ExecutionTarget::Command("cmd /c echo {} {}".to_string()),
+        keywords: Vec::new(),
+        bias: 0.0,
+        trigger_keywords: Vec::new(),
+    });
+    let candidate_id = cache.get_candidates()[0].id;
+    // `candidate_generation == 0` 表示未指定世代（跳过校验），因此先推进到有效非零世代再模拟过期刷新。
+    cache.bump_generation();
+    let stale_candidate_gen = cache.generation();
+    cache.bump_generation();
+    dispatcher.set_cached_candidates(cache);
+
+    let routed = dispatcher
+        .route_query_ui(
+            "stale-gen-1",
+            &Query {
+                id: "stale-gen-1".to_string(),
+                raw_query: "echo".to_string(),
+                search_term: "echo".to_string(),
+                confirm: false,
+                is_paste: false,
+            },
+        )
+        .await
+        .expect("初始搜索成功");
+
+    let err = dispatcher
+        .route_confirm(
+            "stale-gen-confirm",
+            ConfirmRequest::Candidate {
+                candidate_id,
+                action_id: ACTION_EXECUTE.to_string(),
+                query_text: "echo".to_string(),
+                user_args: Vec::new(),
+                generation: routed.generation,
+                candidate_generation: stale_candidate_gen,
+            },
+        )
+        .await
+        .expect_err("过期 candidate_generation 必须在进入 ParamPanel 前被拒绝");
+
+    assert!(
+        matches!(err, SessionDispatcherError::ExecutionError(ref msg) if msg.contains("候选缓存已刷新")),
+        "期望候选缓存刷新错误，实际: {err:?}"
+    );
+    assert_eq!(
+        dispatcher.current_view_str(),
+        "search",
+        "被拒绝的过期确认绝不可把会话切入 param_panel"
+    );
+}
+
+/// 禁用或注销插件必须推进 `query_revision`，且 `deliver_plugin_session_gated` 在锁内复核门控与启用态，
+/// 阻止在途查询或热键唤醒为已禁用/注销的插件复活会话。
+#[tokio::test]
+async fn disable_or_unregister_plugin_invalidates_query_revision_and_blocks_gated_session_entry() {
+    let dispatcher = SessionDispatcher::new(Arc::new(PluginRegistry::new()));
+    let plugin = Arc::new(TriggerStubPlugin::with_trigger_and_id("tp", "test.gated"));
+    dispatcher.register_plugin(plugin.clone(), plugin.metadata_arc(), true);
+
+    // 1. 禁用插件推进 query_revision 并令在途门控失效
+    let gate_before_disable = dispatcher.next_gate();
+    let rev_before_disable = dispatcher.current_query_revision();
+    dispatcher.set_plugin_enabled("test.gated", false);
+    assert!(dispatcher.current_query_revision() > rev_before_disable);
+    assert!(!gate_before_disable.is_current());
+
+    // 即使重新拿到新门控，禁用状态下 deliver_plugin_session_gated 也必须返回 None 且不改会话
+    let fresh_gate = dispatcher.next_gate();
+    let denied = dispatcher.deliver_plugin_session_gated(
+        PluginIdentity {
+            plugin_id: "test.gated".to_string(),
+            view: PluginView::Panel,
+            input_match: None,
+        },
+        None,
+        &fresh_gate,
+        None,
+    );
+    assert!(denied.is_none(), "已禁用插件不得通过锁内门控进入插件会话");
+    assert!(dispatcher.current_session().owner.is_ended());
+
+    // 2. 重新启用后，用已过期的 gate 仍会被拒绝；当前 gate 成功提交并返回权威代际
+    dispatcher.set_plugin_enabled("test.gated", true);
+    let stale_gate = dispatcher.next_gate();
+    let current_gate = dispatcher.next_gate();
+    assert!(
+        dispatcher
+            .deliver_plugin_session_gated(
+                PluginIdentity {
+                    plugin_id: "test.gated".to_string(),
+                    view: PluginView::Panel,
+                    input_match: None,
+                },
+                None,
+                &stale_gate,
+                None,
+            )
+            .is_none(),
+        "过期门控必须被锁内拒绝"
+    );
+    let committed = dispatcher
+        .deliver_plugin_session_gated(
+            PluginIdentity {
+                plugin_id: "test.gated".to_string(),
+                view: PluginView::Panel,
+                input_match: None,
+            },
+            None,
+            &current_gate,
+            None,
+        )
+        .expect("启用且门控最新时应成功进入插件会话");
+    assert_eq!(committed, dispatcher.current_generation());
+
+    // 3. 注销插件推进 query_revision 并结束归属会话
+    let gate_before_unreg = dispatcher.next_gate();
+    let rev_before_unreg = dispatcher.current_query_revision();
+    dispatcher.unregister_plugin("test.gated");
+    assert!(dispatcher.current_query_revision() > rev_before_unreg);
+    assert!(!gate_before_unreg.is_current());
+    assert!(dispatcher.current_session().owner.is_ended());
+}

@@ -55,6 +55,10 @@ use crate::shell::PluginUiHost;
 const APP_ID: &str = "com.hare.app";
 
 fn main() {
+    // 在主线程持有 COM STA 守卫至事件循环退出，与 GPUI 的 OleInitialize/OleUninitialize 严格配对。
+    #[cfg(windows)]
+    let _com_guard = unsafe { ComGuard::init() };
+
     // 持有日志后台线程守卫至事件循环退出，避免闭包返回时提前关闭非阻塞日志线程。
     let log_guard_slot: Arc<Mutex<Option<LoggingGuard>>> = Arc::new(Mutex::new(None));
     let log_guard_for_run = log_guard_slot.clone();
@@ -75,21 +79,26 @@ fn main() {
             ));
             state.set_host(host.clone());
 
+            let (kernel_ready_tx, kernel_ready_rx) = tokio::sync::watch::channel(false);
             let state_for_instance = state.clone();
             let status = acquire_single_instance(
                 APP_ID,
                 Arc::new(move |args, _cwd| {
                     let state = state_for_instance.clone();
+                    let mut ready_rx = kernel_ready_rx.clone();
                     let show_settings = args.iter().any(|arg| arg == "--show-settings");
                     runtime::spawn(async move {
+                        if ready_rx.wait_for(|&ready| ready).await.is_err() {
+                            return;
+                        }
                         if show_settings {
                             state.get_host().show_settings_window();
                         } else {
                             // 二次启动默认 toggle：隐藏时唤出，已显示则隐藏。
                             kernel::toggle_search_bar(&state).await;
                         }
+                        deeplink::dispatch(&state, &args);
                     });
-                    deeplink::dispatch(&state_for_instance, &args);
                 }),
             );
             if status == SingleInstanceStatus::Secondary {
@@ -113,12 +122,6 @@ fn main() {
                 *slot = Some(log_guard);
             }
 
-            #[cfg(windows)]
-            {
-                let _com_guard = unsafe { ComGuard::init() };
-                std::mem::forget(_com_guard);
-            }
-
             if let Ok(exe) = std::env::current_exe()
                 && let Err(error) = deeplink::register_protocol(&exe)
             {
@@ -126,6 +129,7 @@ fn main() {
             }
 
             init_kernel(&state, path_resolver);
+            let _ = kernel_ready_tx.send(true);
             theme::apply_global_theme(&state, &host, cx);
             let host_for_theme = host.clone();
             if let Err(error) = start_system_theme_monitor(move |_system_theme| {
@@ -173,13 +177,42 @@ fn main() {
                     match command {
                         HostCommand::Exit => {
                             let state = state_for_cmd.clone();
+                            let host = host_for_cmd.clone();
                             let plugin_ui = plugin_ui_for_cmd.clone();
-                            cx.update(|cx| {
+                            cx.update(|_cx| {
                                 if let Some(plugin_ui) = plugin_ui {
                                     plugin_ui.borrow_mut().clear_all();
                                 }
                                 gpui_shell::clear_exported_modules();
-                                runtime::block_on(kernel::do_cleanup_before_exit(state));
+                            });
+
+                            let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel();
+                            runtime::spawn(async move {
+                                if tokio::time::timeout(
+                                    std::time::Duration::from_secs(8),
+                                    kernel::do_cleanup_before_exit(state),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    tracing::warn!("退出前内核清理超时，继续关闭应用");
+                                }
+                                let _ = cleanup_tx.send(());
+                            });
+                            let _ = cleanup_rx.await;
+
+                            let (tray_tx, tray_rx) = tokio::sync::oneshot::channel();
+                            runtime::spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(3),
+                                    runtime::spawn_blocking(move || host.shutdown_tray()),
+                                )
+                                .await;
+                                let _ = tray_tx.send(());
+                            });
+                            let _ = tray_rx.await;
+
+                            cx.update(|cx| {
                                 cx.quit();
                             });
                             break;
@@ -303,7 +336,7 @@ fn open_search_window(
     let metrics = Metrics::from_config(&config);
     let width = metrics.width;
     let height = metrics.search_bar_height + 2.0;
-    let want_visible = host.is_main_window_visible();
+    let want_visible = host.is_main_window_visible_flag();
     // 后端以 RawWindowHandle 校准后的 host 标志为准（首次启动探测窗尚为 false）。
     // Wayland Client CSD 有 20px 阴影边，外框需外扩，否则内容区会被压成细带。
     let waylandish = host.is_wayland_main();
@@ -384,10 +417,11 @@ fn open_search_window(
                     .unwrap_or(0);
                 (hwnd, false)
             };
-            tracing::info!(hwnd, wayland, want_visible, "绑定搜索窗");
-            host.attach(hwnd, want_visible, wayland);
+            let still_want_visible = host.is_main_window_visible_flag();
+            tracing::info!(hwnd, wayland, still_want_visible, "绑定搜索窗");
+            host.attach(hwnd, wayland);
             if wayland {
-                if want_visible {
+                if still_want_visible {
                     let _ = handle.update(cx, |_, window, _| {
                         let (resize_w, resize_h) = platform::csd_outer_size(window, width, height);
                         tracing::info!(
@@ -415,14 +449,8 @@ fn open_search_window(
                     });
                 }
             } else {
-                // X11：搜索窗是 override-redirect 的 PopUp，WM minimize 无效，必须 unmap。
-                if want_visible {
-                    platform::show_window(hwnd);
-                    host.publish_main_window_shown();
-                } else {
-                    platform::hide_window(hwnd);
-                    host.hide_main_window();
-                }
+                // 非 Wayland 窗口经前景队列延后应用初始显隐，避免在 AppCell 借用期内同步重入 WndProc。
+                host.finish_initial_main_window_visibility(hwnd, still_want_visible);
             }
         });
     })
@@ -552,11 +580,8 @@ fn open_settings_window(
                         window.remove_window();
                     });
                 }
-            } else if still_want_visible {
-                platform::show_window(hwnd);
             } else {
-                platform::hide_window(hwnd);
-                host.hide_settings_window();
+                host.finish_initial_settings_window_visibility(hwnd, still_want_visible);
             }
         });
     })

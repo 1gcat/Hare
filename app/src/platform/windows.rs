@@ -4,6 +4,7 @@
 //! 这些启动器窗口语义在本模块集中实现，Host 与视图只调用这里的薄封装。
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
@@ -31,9 +32,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SendInput, SetActiveWindow, SetFocus, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GUI_INMOVESIZE, GUITHREADINFO, GWL_EXSTYLE, GetCursorPos,
+    BringWindowToTop, DestroyIcon, GUI_INMOVESIZE, GUITHREADINFO, GWL_EXSTYLE, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic,
+    GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic,
     IsWindowVisible, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadImageW, PostMessageW, SC_MOVE, SM_CXICON,
     SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
@@ -591,11 +592,45 @@ fn load_cached_window_icons(icon_path: &str) -> Option<(isize, isize)> {
         return None;
     };
 
-    cache
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(icon_path.to_string(), (big_icon, small_icon));
-    Some((big_icon, small_icon))
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    let (resolved, duplicate_to_destroy) =
+        insert_or_dedup_icon_pair(&mut guard, icon_path.to_string(), (big_icon, small_icon));
+    drop(guard);
+    if let Some((dup_big, dup_small)) = duplicate_to_destroy {
+        destroy_icon_pair(dup_big, dup_small);
+    }
+    Some(resolved)
+}
+
+/// 将新加载的图标句柄对写入缓存；若同路径已被并发线程先一步写入，则保留既有句柄并返回待销毁的重复句柄对。
+/// 参数：map - 进程级图标句柄缓存表；key - 图标路径键；candidate - 本线程新加载的 `(big, small)`。
+/// 返回：`(最终使用的句柄对, 需要销毁的重复句柄对)`。
+fn insert_or_dedup_icon_pair(
+    map: &mut HashMap<String, (isize, isize)>,
+    key: String,
+    candidate: (isize, isize),
+) -> ((isize, isize), Option<(isize, isize)>) {
+    match map.entry(key) {
+        Entry::Occupied(existing) => (*existing.get(), Some(candidate)),
+        Entry::Vacant(slot) => {
+            slot.insert(candidate);
+            (candidate, None)
+        }
+    }
+}
+
+/// 销毁并发竞态产生的冗余 `HICON` 句柄，自动跳过空句柄并在大小图标复用同一句柄时去重。
+/// 参数：big_icon - 大图标原始句柄；small_icon - 小图标原始句柄。
+/// 返回：无。
+fn destroy_icon_pair(big_icon: isize, small_icon: isize) {
+    unsafe {
+        if big_icon != 0 {
+            let _ = DestroyIcon(HICON(big_icon as *mut c_void));
+        }
+        if small_icon != 0 && small_icon != big_icon {
+            let _ = DestroyIcon(HICON(small_icon as *mut c_void));
+        }
+    }
 }
 
 /// 调用 `LoadImageW` 按目标尺寸加载单个 `.ico` 句柄。
@@ -1167,5 +1202,34 @@ mod tests {
         .expect("create idle move probe window");
         assert!(!super::is_hwnd_in_move_size_loop(hwnd.0 as isize));
         let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn icon_cache_entry_keeps_existing_and_reclaims_duplicate_handles() {
+        let mut cache = std::collections::HashMap::new();
+        let (first, dup1) =
+            super::insert_or_dedup_icon_pair(&mut cache, "a.ico".to_string(), (101, 102));
+        assert_eq!(first, (101, 102));
+        assert_eq!(dup1, None);
+
+        let (second, dup2) =
+            super::insert_or_dedup_icon_pair(&mut cache, "a.ico".to_string(), (201, 202));
+        assert_eq!(
+            second,
+            (101, 102),
+            "已存在缓存条目时必须保留既有 HICON 句柄"
+        );
+        assert_eq!(
+            dup2,
+            Some((201, 202)),
+            "并发竞态产生的新句柄对必须返回给调用方销毁"
+        );
+
+        // 验证真实 HICON 加载、去重销毁（big == small）与零句柄安全跳过。
+        let icon_path = concat!(env!("CARGO_MANIFEST_DIR"), "/icons/icon.ico");
+        let wide: Vec<u16> = icon_path.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = super::load_icon_handle(&wide, 32, 32).expect("load test icon");
+        super::destroy_icon_pair(handle, handle);
+        super::destroy_icon_pair(0, 0);
     }
 }

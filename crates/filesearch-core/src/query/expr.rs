@@ -623,22 +623,34 @@ mod tests {
         assert_eq!(leaf_terms(&e), 10_001);
     }
 
-    /// A query of a million terms reaches the term cap's refusal in linear
-    /// time: each AND or OR appends to the list it extends. Copying the list
-    /// at each term took minutes here.
+    /// 超大字节查询与超词项上限查询均在线性时间内快速熔断拒绝。
     #[test]
     fn a_huge_query_is_refused_in_linear_time() {
-        use crate::query::parse::{QueryError, parse_query};
+        use crate::query::parse::{MAX_QUERY_BYTES, QueryError, parse_query};
         let started = std::time::Instant::now();
-        for (query, terms) in [
-            ("a ".repeat(1_000_000), 1_000_000),
-            ("a|".repeat(500_000) + "a", 500_001),
-            ("<a b> ".repeat(200_000), 400_000),
+        // 超过 MAX_QUERY_BYTES 的超大输入在词法入口直接拒绝。
+        for query in [
+            "a ".repeat(1_000_000),
+            "a|".repeat(500_000) + "a",
+            "<a b> ".repeat(200_000),
         ] {
-            assert_eq!(parse_query(&query), Err(QueryError::TooManyTerms(terms)));
+            assert!(query.len() > MAX_QUERY_BYTES);
+            assert!(matches!(
+                parse_query(&query),
+                Err(QueryError::Malformed { what: "query", .. })
+            ));
+        }
+        // 字节上限内的多词项查询在解析到第 257 项时增量熔断。
+        for query in [
+            "a ".repeat(10_000),
+            "a|".repeat(10_000) + "a",
+            "<a b> ".repeat(5_000),
+        ] {
+            assert!(query.len() <= MAX_QUERY_BYTES);
+            assert_eq!(parse_query(&query), Err(QueryError::TooManyTerms(257)));
         }
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
+            started.elapsed() < std::time::Duration::from_secs(2),
             "took {:?}",
             started.elapsed()
         );
