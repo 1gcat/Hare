@@ -32,6 +32,7 @@ use hare_plugin_api::config::{
 };
 use serde_json::Value;
 
+use crate::corner::border_inner_radius;
 use crate::theme;
 
 use super::super::model_picker::ModelSelectionHealth;
@@ -155,6 +156,7 @@ impl SettingsShell {
                 .into_any_element()
         };
 
+        let inner_radius_lg = border_inner_radius(radius_lg);
         let flow = v_flex()
             .border_1()
             .border_color(border)
@@ -167,7 +169,11 @@ impl SettingsShell {
                     .py_2p5()
                     .gap_2()
                     .items_center()
-                    .rounded(radius_lg)
+                    .rounded_tl(inner_radius_lg)
+                    .rounded_tr(inner_radius_lg)
+                    .when(!expanded, |this| {
+                        this.rounded_bl(inner_radius_lg).rounded_br(inner_radius_lg)
+                    })
                     .hover(move |style| style.bg(list_hover))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_pipeline_flow(cx)))
                     .child(
@@ -325,6 +331,7 @@ impl SettingsShell {
                                     .h_9()
                                     .px_3()
                                     .items_center()
+                                    .rounded_tl(inner_radius_lg)
                                     .bg(secondary)
                                     .border_b_1()
                                     .border_color(border)
@@ -2293,9 +2300,12 @@ impl SettingsShell {
             .unwrap_or_default();
         let fields = array_object_fields(items_schema);
         let can_add = !read_only && max_items.is_none_or(|max| values.len() < max);
+        let header_radius = border_inner_radius(cx.theme().radius_lg);
         let mut header = h_flex()
             .h_8()
             .items_center()
+            .rounded_tl(header_radius)
+            .rounded_tr(header_radius)
             .border_b_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().secondary);

@@ -10,6 +10,8 @@ use gpui_kit::{AnyElement, App, Context, IntoElement, ParentElement, Styled, Win
 use hare_core::plugin_framework::inspector::InspectorState;
 use hare_plugin_api::plugin::PluginKind;
 
+use crate::corner::border_inner_radius;
+
 use super::plugins::{plugin_state_label, plugin_state_tag};
 use super::shell::{
     FlushTarget, SettingsShell, SettingsSubView, SubViewEscapeEffect, SubViewGuardState,
@@ -150,6 +152,7 @@ impl SettingsShell {
 
         let mut plugins = inspector.registered_plugins.clone();
         plugins.sort_by(|a, b| a.component_id.cmp(&b.component_id));
+        let header_radius = border_inner_radius(radius_lg);
         let mut plugin_table = v_flex()
             .border_1()
             .border_color(border)
@@ -161,6 +164,8 @@ impl SettingsShell {
                     .px_3()
                     .gap_2()
                     .items_center()
+                    .rounded_tl(header_radius)
+                    .rounded_tr(header_radius)
                     .bg(secondary)
                     .border_b_1()
                     .border_color(border)
@@ -332,6 +337,8 @@ impl SettingsShell {
                         .px_3()
                         .gap_2()
                         .items_center()
+                        .rounded_tl(header_radius)
+                        .rounded_tr(header_radius)
                         .bg(secondary)
                         .border_b_1()
                         .border_color(border)

@@ -18,7 +18,9 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, ThemeStyled as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, App, Context, FocusHandle, InteractiveElement as _, IntoElement,
@@ -542,7 +544,13 @@ impl SettingsShell {
                             .min_w_0()
                             .items_center()
                             .gap_2()
-                            .child(div().size_2().flex_shrink_0().rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .size_2()
+                                    .flex_shrink_0()
+                                    .rounded_full_style(cx)
+                                    .bg(dot_color),
+                            )
                             .child(
                                 div()
                                     .flex_1()

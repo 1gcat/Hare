@@ -6,6 +6,7 @@
 //! 启动时安装 `GpuiHost`，初始化内核，再打开无边框搜索窗口。
 
 mod builtin_icons;
+mod corner;
 mod deeplink;
 mod host;
 mod hotkey;
@@ -13,7 +14,6 @@ mod platform;
 mod search;
 mod settings;
 mod shell;
-mod squircle;
 mod theme;
 mod tray;
 
@@ -376,7 +376,7 @@ fn open_search_window(
     let state_for_view = state.clone();
     let host_for_view = host.clone();
     let plugin_ui_for_view = plugin_ui.clone();
-    // 直接构造透明 Root，覆写 `gpui-component` 默认根表面实心背景色，避免在 G2 连续圆角外露出四个实心方角。
+    // 直接构造透明 Root，覆写 `gpui-component` 默认根表面实心背景色，避免在搜索窗透明圆角外露出四个实心方角。
     let opened = cx.open_window(options, move |window, cx| {
         let view = cx.new(|cx| {
             SearchView::new(

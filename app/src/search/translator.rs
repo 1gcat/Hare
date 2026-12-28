@@ -9,7 +9,7 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{AnyElement, App, IntoElement, ParentElement, Styled, div, rems};
+use gpui_kit::{AnyElement, App, IntoElement, ParentElement, Pixels, Styled, div, rems};
 use hare_core::state::app_state::AppState;
 use serde_json::Value;
 
@@ -164,12 +164,13 @@ pub(super) fn render_translator_panel(
 ) -> AnyElement {
     let parsed = TranslatorPanelData::from_json(data);
     let mono = cx.theme().mono_font_family.clone();
+    let radius = cx.theme().radius;
 
     match parsed.status {
         TranslatorStatus::Empty => render_empty_state(palette, state, mono),
         TranslatorStatus::Ready => render_ready_state(&parsed, loading, palette, state),
         TranslatorStatus::Error => render_error_state(&parsed, loading, palette, state),
-        TranslatorStatus::Ok => render_ok_state(&parsed, loading, palette, state, mono),
+        TranslatorStatus::Ok => render_ok_state(&parsed, loading, palette, state, mono, radius),
     }
 }
 
@@ -348,6 +349,7 @@ fn render_ok_state(
     palette: SearchPalette,
     state: &AppState,
     mono: gpui_kit::SharedString,
+    radius: Pixels,
 ) -> AnyElement {
     let Some(entry) = data.primary.as_ref() else {
         return render_error_state(data, loading, palette, state);
@@ -400,7 +402,7 @@ fn render_ok_state(
                 .gap_2p5()
                 .px_3()
                 .py_2()
-                .rounded(rems(0.375))
+                .rounded(radius)
                 .bg(palette.bg_secondary)
                 .border_1()
                 .border_color(palette.border)

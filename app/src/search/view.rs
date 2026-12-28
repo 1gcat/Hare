@@ -130,6 +130,12 @@ pub struct SearchView {
     pub(super) palette: SearchPalette,
     /// 当前生效的深浅模式。
     pub(super) is_dark: bool,
+    /// 当前窗口后端是否具备逐像素 Alpha 透明合成能力的热路径缓存。
+    ///
+    /// 失效点与触发者：`SearchView::new` 初始化，并在每次 `HostEvent::MainWindowShown`、
+    /// `HostEvent::ApplyMainWindowVisibility(true)` 与 `sync_appearance` 时重探测刷新，
+    /// 避免在每帧 `render()` 触发 X11 往返查询。
+    pub(super) supports_alpha_compositing: bool,
     /// 已解码的背景图片。
     pub(super) bg_image: Option<Arc<Image>>,
     /// 当前背景图片对应的资源键，用于变更去重。
@@ -170,6 +176,7 @@ impl SearchView {
         let metrics = Metrics::from_settings(&appearance);
         let host_api = state.get_host_api();
         let is_dark = theme::resolve_current_is_dark(&config, &host_api);
+        let supports_alpha_compositing = platform::supports_transparent_compositing(window);
         let palette = SearchPalette::from_settings(&appearance, is_dark);
         let placeholder = search_placeholder(&state, &appearance);
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
@@ -275,6 +282,7 @@ impl SearchView {
             metrics,
             palette,
             is_dark,
+            supports_alpha_compositing,
             bg_image: None,
             bg_image_source: String::new(),
             bg_image_seq: 0,
@@ -566,6 +574,8 @@ impl SearchView {
                     self.dragging = false;
                     self.os_drag_task = None;
                 }
+                self.supports_alpha_compositing =
+                    platform::supports_transparent_compositing(window);
                 self.active = window.is_window_active();
                 self.ensure_valid_focus(window, cx);
                 cx.defer_in(window, |this, window, cx| {
@@ -590,6 +600,8 @@ impl SearchView {
                         self.dragging = false;
                         self.os_drag_task = None;
                     }
+                    self.supports_alpha_compositing =
+                        platform::supports_transparent_compositing(window);
                     window.activate_window();
                     self.active = true;
                     self.ensure_valid_focus(window, cx);
@@ -777,6 +789,7 @@ impl SearchView {
 
     /// 同步全局主题、搜索窗独立配色、尺寸、占位符与背景图片缓存。
     fn sync_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.supports_alpha_compositing = platform::supports_transparent_compositing(window);
         self.is_dark = theme::apply_global_theme(&self.state, &self.host, cx);
         let config = self.state.get_config_manager();
         let appearance = theme::load_appearance_settings(&config);

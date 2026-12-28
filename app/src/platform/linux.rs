@@ -184,6 +184,39 @@ pub fn csd_outer_size_hint(wayland_client_csd: bool, width: f32, height: f32) ->
     }
 }
 
+/// 检测当前 Linux 窗口后端是否具备逐像素 Alpha 透明合成能力。
+///
+/// - Wayland：合成器原生支持透明合成，返回 `true`；
+/// - X11：查询 EWMH `_NET_WM_CM_S{screen}` selection owner，存在合成器时返回 `true`，
+///   无合成器或查询失败时保守回退 `false`（由调用方自动降级为 `0px` 方角避免黑角）。
+///
+/// 参数：window - 当前 GPUI 窗口。
+/// 返回：具备透明合成能力返回 `true`，否则返回 `false`。
+pub fn supports_transparent_compositing(window: &gpui_kit::Window) -> bool {
+    match window_backend(window) {
+        Some(LinuxWindowBackend::Wayland) => true,
+        Some(LinuxWindowBackend::X11 { .. }) => has_x11_compositor(),
+        None => false,
+    }
+}
+
+/// 通过 EWMH `_NET_WM_CM_S{screen}` 检测当前 X11 屏幕是否存在运行中的窗口合成器。
+/// 返回：存在合成器 selection owner 时返回 `true`，否则返回 `false`。
+fn has_x11_compositor() -> bool {
+    with_conn(|conn, screen_num| {
+        let atom_name = format!("_NET_WM_CM_S{screen_num}");
+        let Some(atom) = split_reply_error(conn.intern_atom(false, atom_name.as_bytes())?.reply())?
+        else {
+            return Ok(None);
+        };
+        let Some(owner) = split_reply_error(conn.get_selection_owner(atom.atom)?.reply())? else {
+            return Ok(None);
+        };
+        Ok(Some(owner.owner != 0))
+    })
+    .unwrap_or(false)
+}
+
 fn xid(hwnd: isize) -> Option<u32> {
     if hwnd <= 0 { None } else { Some(hwnd as u32) }
 }

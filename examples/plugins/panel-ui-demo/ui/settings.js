@@ -46,7 +46,7 @@ export default class PanelUiDemoSettings extends View {
   }
 
   render(cx) {
-    const colors = cx.theme().colors;
+    const { colors, radius } = cx.theme();
 
     return v_flex()
       .size_full()
@@ -64,7 +64,7 @@ export default class PanelUiDemoSettings extends View {
         v_flex()
           .gap(8)
           .p(12)
-          .rounded(8)
+          .rounded(radius.lg)
           .border_1()
           .border_color(colors.border)
           .child(div().text_sm().font_medium().child(hare.translate("settings.maxItems.label")))
@@ -73,7 +73,7 @@ export default class PanelUiDemoSettings extends View {
             div()
               .px(8)
               .py(4)
-              .rounded(6)
+              .rounded(radius.md)
               .border_1()
               .border_color(colors.border)
               .child(Input.new(this.maxItemsInput)),
@@ -84,7 +84,7 @@ export default class PanelUiDemoSettings extends View {
           .items_center()
           .justify_between()
           .p(12)
-          .rounded(8)
+          .rounded(radius.lg)
           .border_1()
           .border_color(colors.border)
           .child(
@@ -97,7 +97,7 @@ export default class PanelUiDemoSettings extends View {
             Checkbox.new("settings-compact-mode")
               .px(8)
               .py(4)
-              .rounded(4)
+              .rounded(radius.sm)
               .border_1()
               .border_color(colors.border)
               .checked(this.compactMode)
@@ -115,7 +115,7 @@ export default class PanelUiDemoSettings extends View {
             Button.new("settings-save")
               .px(14)
               .py(6)
-              .rounded(6)
+              .rounded(radius.md)
               .bg(colors.primary)
               .text_color(colors.primary_foreground)
               .text_sm()
@@ -126,7 +126,7 @@ export default class PanelUiDemoSettings extends View {
             Button.new("settings-reset-notes")
               .px(12)
               .py(6)
-              .rounded(6)
+              .rounded(radius.md)
               .bg(colors.secondary)
               .text_color(colors.secondary_foreground)
               .text_sm()

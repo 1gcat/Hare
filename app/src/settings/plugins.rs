@@ -18,7 +18,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, ThemeStyled as _, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -38,6 +39,7 @@ use hare_plugin_api::plugin::{MatchRule, PluginInfo, PluginKind, PluginMode, Plu
 use hare_plugin_protocol::PluginPermission;
 
 use crate::builtin_icons::{BuiltinPluginIcon, tinted_badge_alphas};
+use crate::corner::border_inner_radius;
 use crate::search::decode_icon;
 use crate::shell::{PluginUiHost, PluginView, Surface};
 
@@ -1788,6 +1790,7 @@ impl SettingsShell {
                 .into_any_element();
         }
 
+        let header_radius = border_inner_radius(radius_lg);
         let mut table = v_flex()
             .border_1()
             .border_color(border)
@@ -1799,6 +1802,8 @@ impl SettingsShell {
                     .px_3()
                     .gap_2()
                     .items_center()
+                    .rounded_tl(header_radius)
+                    .rounded_tr(header_radius)
                     .bg(secondary)
                     .border_b_1()
                     .border_color(border)
@@ -2701,47 +2706,53 @@ pub(super) fn render_install_confirm_body(
                 border
             };
             perm_list = perm_list.child(
-                h_flex()
-                    .gap_2p5()
+                v_flex()
+                    .gap_0p5()
                     .px_3()
                     .py_2()
-                    .items_stretch()
                     .rounded(radius)
                     .border_1()
                     .border_color(row_border)
-                    .child(div().w_0p5().flex_shrink_0().rounded_full().bg(accent))
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1p5()
                                     .items_center()
-                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .size_1p5()
+                                            .flex_shrink_0()
+                                            .rounded_full_style(cx)
+                                            .bg(accent),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_medium()
                                             .text_color(fg)
                                             .child(item.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(accent)
-                                            .child(item.risk_label.clone()),
                                     ),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
-                                    .text_color(muted)
-                                    .child(item.description.clone()),
+                                    .font_semibold()
+                                    .text_color(accent)
+                                    .child(item.risk_label.clone()),
                             ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(item.description.clone()),
                     ),
             );
         }

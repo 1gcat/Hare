@@ -2,7 +2,7 @@
 //!
 //! ## Overlay 契约说明
 //!
-//! `SearchWindow` 使用透明 `gpui_kit::base::Root::new(...).bg(transparent_black())` 绘制 G2 曲率连续圆角，
+//! `SearchWindow` 使用透明 `gpui_kit::base::Root::new(...).bg(transparent_black())` 绘制圆角外廓，
 //! `SettingsWindow` 使用 `gpui_kit::base::Root` 统一管理 7 级 `Esc` 浮层回退与 `AlertDialog`/`Sheet` 栈。
 //! `gpui_shell::ShellRoot` 在渲染时会无条件绘制不透明 `colors.background` 破坏搜索窗透明圆角，且会安装冲突的
 //! `ShellRoot` 按键绑定、`blur_on_background_press` 与独立私有对话框栈（`gpui_kit` 无法感知），因此双窗

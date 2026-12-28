@@ -49,7 +49,7 @@ export default class PanelUiDemoPanel extends View {
   }
 
   render(cx) {
-    const colors = cx.theme().colors;
+    const { colors, radius } = cx.theme();
     const snap = hare.session();
     const sessionData = snap && snap.panel ? snap.panel.data : null;
     const data = this.overrideData || sessionData || {};
@@ -76,7 +76,7 @@ export default class PanelUiDemoPanel extends View {
             Button.new("panel-hide")
               .px(10)
               .py(6)
-              .rounded(6)
+              .rounded(radius.md)
               .bg(colors.secondary)
               .text_color(colors.secondary_foreground)
               .text_xs()
@@ -93,7 +93,7 @@ export default class PanelUiDemoPanel extends View {
               .flex_1()
               .px(8)
               .py(4)
-              .rounded(6)
+              .rounded(radius.md)
               .border_1()
               .border_color(colors.border)
               .child(Input.new(this.input)),
@@ -102,7 +102,7 @@ export default class PanelUiDemoPanel extends View {
             Button.new("panel-add-note")
               .px(12)
               .py(6)
-              .rounded(6)
+              .rounded(radius.md)
               .bg(colors.primary)
               .text_color(colors.primary_foreground)
               .text_xs()
@@ -113,7 +113,7 @@ export default class PanelUiDemoPanel extends View {
             Button.new("panel-refresh-query")
               .px(10)
               .py(6)
-              .rounded(6)
+              .rounded(radius.md)
               .bg(colors.secondary)
               .text_color(colors.secondary_foreground)
               .text_xs()
@@ -131,7 +131,7 @@ export default class PanelUiDemoPanel extends View {
                   div()
                     .px(12)
                     .py(compact ? 6 : 10)
-                    .rounded(6)
+                    .rounded(radius.md)
                     .border_1()
                     .border_color(colors.border)
                     .bg(colors.secondary)

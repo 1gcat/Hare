@@ -318,7 +318,8 @@ pub fn apply_global_theme(state: &AppState, host: &GpuiHost, cx: &mut App) -> bo
         theme.mono_font_size = px(13.);
         theme.radius = px(6.);
         theme.radius_lg = px(8.);
-        theme.window_radius = px(0.);
+        // Windows 11 / macOS 走 OS 原生装饰（Server）；Linux CSD 由 WindowBorder 呈现 8px 圆角并在贴边/最大化时自动归零。
+        theme.window_radius = px(8.);
         theme.shadow = false;
 
         if is_dark {

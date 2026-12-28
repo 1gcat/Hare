@@ -1,22 +1,22 @@
-//! 搜索主窗口的 GPUI 渲染（纯墨灰阶 × 朱砂红，G2 曲率连续圆角轮廓，支持 `appearance-config` 独立配色与背景图）。
+//! 搜索主窗口的 GPUI 渲染（纯墨灰阶 × 朱砂红，统一 G1 圆角外廓与同心 Token 标尺，支持 `appearance-config` 独立配色与背景图）。
 
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Bounds, DispatchPhase, FontWeight, Hsla, ImageSource, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement, Pixels, Render, StatefulInteractiveElement as _, Styled, StyledImage as _,
-    Window, WindowControlArea, canvas, div, img, point, px, size, uniform_list,
+    AnyElement, DispatchPhase, FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
+    Render, StatefulInteractiveElement as _, Styled, StyledImage as _, Window, WindowControlArea,
+    canvas, div, img, px, uniform_list,
 };
 
 use hare_core::core::config::exclusion_settings::ExclusionKind;
 use hare_core::state::app_state::AppState;
 
 use crate::builtin_icons::{BuiltinPluginIcon, FILE_SEARCH_SVG, tinted_badge_alphas};
+use crate::corner::{LauncherFrameGeometry, launcher_frame_for_window, launcher_row_radius};
 use crate::platform;
-use crate::squircle::{self, DEFAULT_SMOOTHING};
 
 use super::Mode;
 use super::drag::should_arm_input_slot_drag;
@@ -28,6 +28,9 @@ use super::model::{
 use super::translator::render_translator_panel;
 use super::view::{SearchView, tr};
 
+/// 窗口外沿到候选列表行边界的物理间距（1px 外框 + 6px 列表内边距），用于同心圆角派生。
+const RESULTS_ROW_OUTER_INSET: Pixels = px(7.0);
+
 impl Render for SearchView {
     fn render(
         &mut self,
@@ -37,100 +40,22 @@ impl Render for SearchView {
         let palette = self.palette;
         let immersive = self.mode == Mode::PluginImmersive;
         let collapsed = self.is_collapsed();
-        let show_footer = !immersive && !collapsed && self.should_show_footer();
-        let footer_height = self.metrics.footer_height;
-        let radius = self.metrics.corner_radius;
+        let frame = launcher_frame_for_window(
+            window,
+            cx,
+            self.supports_alpha_compositing,
+            self.metrics.corner_radius,
+        );
+        let row_radius = launcher_row_radius(
+            frame.effective_radius,
+            RESULTS_ROW_OUTER_INSET,
+            cx.theme().radius,
+        );
 
         let bg_fit = self.metrics.bg_object_fit();
         let bg_opacity = self.metrics.bg_opacity;
         let track_drag_events = self.drag_enabled || self.needs_drag_pointer_tracking();
         let drag_view = cx.weak_entity();
-
-        let backdrop = canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| {
-                if let Some(path) =
-                    squircle::build_g2_fill_path(bounds, radius, DEFAULT_SMOOTHING, true, true)
-                {
-                    window.paint_path(path, palette.bg_primary);
-                }
-                if show_footer && footer_height > 0.0 {
-                    let w = (f32::from(bounds.size.width) - 2.0).max(0.0);
-                    let h = footer_height.min((f32::from(bounds.size.height) - 2.0).max(0.0));
-                    if w > 0.0 && h > 0.0 {
-                        let y =
-                            f32::from(bounds.origin.y) + f32::from(bounds.size.height) - 1.0 - h;
-                        let footer_bounds = Bounds::new(
-                            point(px(f32::from(bounds.origin.x) + 1.0), px(y)),
-                            size(px(w), px(h)),
-                        );
-                        if let Some(footer_path) = squircle::build_g2_fill_path(
-                            footer_bounds,
-                            (radius - 1.0).max(0.0),
-                            DEFAULT_SMOOTHING,
-                            false,
-                            true,
-                        ) {
-                            window.paint_path(footer_path, palette.bg_secondary);
-                        }
-                    }
-                }
-                if track_drag_events {
-                    // 注册无悬停门控的窗口级指针捕获监听，避免 X11 快速拖离 60px 搜索栏或 4px 起手越界时停滞。
-                    let move_view = drag_view.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Capture {
-                            return;
-                        }
-                        let Some(entity) = move_view.upgrade() else {
-                            return;
-                        };
-                        if !entity.read(cx).needs_drag_pointer_tracking() {
-                            return;
-                        }
-                        let stop = entity.update(cx, |this, cx| {
-                            this.handle_drag_mouse_move(event, window, cx)
-                        });
-                        if stop {
-                            cx.stop_propagation();
-                        }
-                    });
-
-                    let up_view = drag_view;
-                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
-                            return;
-                        }
-                        let Some(entity) = up_view.upgrade() else {
-                            return;
-                        };
-                        if !entity.read(cx).needs_drag_pointer_tracking() {
-                            return;
-                        }
-                        entity.update(cx, |this, cx| {
-                            this.handle_drag_mouse_up(event, window, cx);
-                        });
-                    });
-                }
-            },
-        )
-        .absolute()
-        .inset_0()
-        .size_full();
-
-        let border_overlay = canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| {
-                if let Some(path) =
-                    squircle::build_g2_stroke_path(bounds, radius, DEFAULT_SMOOTHING, 1.0)
-                {
-                    window.paint_path(path, palette.border);
-                }
-            },
-        )
-        .absolute()
-        .inset_0()
-        .size_full();
 
         div()
             .id("search-root")
@@ -140,15 +65,78 @@ impl Render for SearchView {
             .flex_col()
             .size_full()
             .overflow_hidden()
+            .bg(palette.bg_primary)
+            .rounded_tl(frame.outer_radii.top_left)
+            .rounded_tr(frame.outer_radii.top_right)
+            .rounded_bl(frame.outer_radii.bottom_left)
+            .rounded_br(frame.outer_radii.bottom_right)
+            .when(frame.draws_own_border, |this| {
+                this.border_1().border_color(palette.border)
+            })
             .text_color(palette.text_primary)
             .capture_key_down(cx.listener(Self::handle_key))
-            .child(backdrop)
+            .when(track_drag_events, |this| {
+                this.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_bounds, (), window, _| {
+                            // 注册无悬停门控的窗口级指针捕获监听，避免 X11 快速拖离 60px 搜索栏或 4px 起手越界时停滞。
+                            let move_view = drag_view.clone();
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase, window, cx| {
+                                    if phase != DispatchPhase::Capture {
+                                        return;
+                                    }
+                                    let Some(entity) = move_view.upgrade() else {
+                                        return;
+                                    };
+                                    if !entity.read(cx).needs_drag_pointer_tracking() {
+                                        return;
+                                    }
+                                    let stop = entity.update(cx, |this, cx| {
+                                        this.handle_drag_mouse_move(event, window, cx)
+                                    });
+                                    if stop {
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            );
+
+                            let up_view = drag_view;
+                            window.on_mouse_event(
+                                move |event: &MouseUpEvent, phase, window, cx| {
+                                    if phase != DispatchPhase::Capture
+                                        || event.button != MouseButton::Left
+                                    {
+                                        return;
+                                    }
+                                    let Some(entity) = up_view.upgrade() else {
+                                        return;
+                                    };
+                                    if !entity.read(cx).needs_drag_pointer_tracking() {
+                                        return;
+                                    }
+                                    entity.update(cx, |this, cx| {
+                                        this.handle_drag_mouse_up(event, window, cx);
+                                    });
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+            })
             .when_some(self.bg_image.clone(), move |this, image| {
                 this.child(
                     img(ImageSource::Image(image))
                         .absolute()
-                        .inset(px(1.0))
-                        .rounded(px((radius - 1.0).max(0.0)))
+                        .inset_0()
+                        .rounded_tl(frame.inner_radii.top_left)
+                        .rounded_tr(frame.inner_radii.top_right)
+                        .rounded_bl(frame.inner_radii.bottom_left)
+                        .rounded_br(frame.inner_radii.bottom_right)
                         .object_fit(bg_fit)
                         .opacity(bg_opacity),
                 )
@@ -158,17 +146,17 @@ impl Render for SearchView {
                     .relative()
                     .size_full()
                     .min_h_0()
-                    .p(px(1.0))
-                    .when(immersive, |this| this.child(self.render_immersive(cx)))
+                    .when(immersive, |this| {
+                        this.child(self.render_immersive(frame, cx))
+                    })
                     .when(!immersive, |this| {
                         this.child(self.render_search_bar(!collapsed, window, cx))
                             .when(!collapsed, |this| {
-                                this.child(self.render_body(cx))
-                                    .child(self.render_footer(window, cx))
+                                this.child(self.render_body(frame, row_radius, cx))
+                                    .child(self.render_footer(frame, window, cx))
                             })
                     }),
             )
-            .child(border_overlay)
     }
 }
 
@@ -270,13 +258,14 @@ impl SearchView {
                     .child(Icon::new(IconName::Search).size(px(16.0))),
             )
             .when_some(active_capsule, |this, (label, is_locked)| {
+                let capsule_radius = cx.theme().radius_tokens().sm;
                 this.child(
                     div()
                         .id("search-bar-capsule")
                         .flex_shrink_0()
                         .px(px(7.0))
                         .py(px(3.0))
-                        .rounded(px(4.0))
+                        .rounded(capsule_radius)
                         .bg(palette.bg_secondary)
                         .border_1()
                         .border_color(palette.border)
@@ -409,22 +398,27 @@ impl SearchView {
     }
 
     /// 主内容区：排除选择器 / 参数面板 / 插件面板 / 行内参数提示 / 结果列表。
-    fn render_body(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+    fn render_body(
+        &self,
+        frame: LauncherFrameGeometry,
+        row_radius: Pixels,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
         if let Some(exclude) = &self.exclude {
-            return self.render_exclude(exclude, cx);
+            return self.render_exclude(exclude, row_radius, cx);
         }
         if let Some(params) = &self.params {
             return self.render_params(params, cx);
         }
         if let Some(panel) = &self.panel {
-            return self.render_panel(panel, cx);
+            return self.render_panel(panel, frame, cx);
         }
         if let Some(inline) = &self.inline
             && self.mode == Mode::InlineParam
         {
             return self.render_inline_hint(inline, cx);
         }
-        self.render_results(cx)
+        self.render_results(row_radius, cx)
     }
 
     /// 行内参数输入提示区。
@@ -459,7 +453,7 @@ impl SearchView {
     }
 
     /// 渲染候选列表。
-    fn render_results(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+    fn render_results(&self, row_radius: Pixels, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         let palette = self.palette;
         if self.results.is_empty() {
             let message = if self.query.is_empty() {
@@ -483,7 +477,7 @@ impl SearchView {
         uniform_list(
             "results-scroll",
             self.results.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 let row_stride = px(this.metrics.item_height + 2.0);
                 range
                     .filter_map(|index| {
@@ -492,7 +486,7 @@ impl SearchView {
                                 .w_full()
                                 .h(row_stride)
                                 .py(px(1.0))
-                                .child(this.render_item(index, item, cx))
+                                .child(this.render_item(index, item, row_radius, cx))
                         })
                     })
                     .collect::<Vec<_>>()
@@ -511,6 +505,7 @@ impl SearchView {
         &self,
         index: usize,
         item: &SearchItem,
+        row_radius: Pixels,
         cx: &mut gpui_kit::Context<Self>,
     ) -> AnyElement {
         let palette = self.palette;
@@ -518,17 +513,21 @@ impl SearchView {
         let icon_size = px(self.metrics.icon_size);
         let item_font = self.metrics.result_item_font_family.clone();
         let show_subtitle = self.metrics.show_subtitle && !item.subtitle.is_empty();
+        let icon_radius = cx.theme().radius;
+        let badge_radius = cx.theme().radius_tokens().sm;
 
         let icon = match item.icon.clone() {
             Some(SearchItemIcon::Raster(image)) => img(ImageSource::Image(image))
                 .size(icon_size)
-                .rounded(px(5.0))
+                .rounded(icon_radius)
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
             Some(SearchItemIcon::BuiltinPlugin(builtin)) => {
-                self.render_builtin_plugin_icon(builtin, icon_size)
+                self.render_builtin_plugin_icon(builtin, icon_size, icon_radius)
             }
-            Some(SearchItemIcon::FileSearch(kind)) => self.render_file_search_icon(kind, icon_size),
+            Some(SearchItemIcon::FileSearch(kind)) => {
+                self.render_file_search_icon(kind, icon_size, icon_radius)
+            }
             None => {
                 let letter = item.title.chars().next().unwrap_or('?').to_string();
                 div()
@@ -536,7 +535,7 @@ impl SearchView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(5.0))
+                    .rounded(icon_radius)
                     .bg(palette.bg_secondary)
                     .border_1()
                     .border_color(palette.border)
@@ -569,7 +568,7 @@ impl SearchView {
             .px(px(10.0))
             .gap(px(12.0))
             .items_center()
-            .rounded(px(6.0))
+            .rounded(row_radius)
             .when(!item_font.is_empty(), |this| this.font_family(item_font))
             .when(selected, |this| {
                 this.bg(palette.hover_bg).text_color(palette.text_primary)
@@ -627,7 +626,7 @@ impl SearchView {
                                         .flex_shrink_0()
                                         .px(px(5.0))
                                         .py(px(1.0))
-                                        .rounded(px(3.0))
+                                        .rounded(badge_radius)
                                         .bg(palette.bg_secondary)
                                         .border_1()
                                         .border_color(palette.border)
@@ -667,11 +666,12 @@ impl SearchView {
 
     /// 渲染主题自适应矢量徽章容器（供内置插件图标与文件搜索语义图标共用，确保圆角与字形比例一致）。
     ///
-    /// 参数：`icon_size` - 外框边长；`bg` - 背景色；`border` - 边框色；`fg` - 图标前景色；`glyph` - 矢量图标元素。
+    /// 参数：`icon_size` - 外框边长；`icon_radius` - 图标底座圆角半径；`bg` - 背景色；`border` - 边框色；`fg` - 图标前景色；`glyph` - 矢量图标元素。
     /// 返回：带圆角底座、细描边与居中矢量字形的 GPUI 元素。
     fn render_vector_badge(
         &self,
         icon_size: Pixels,
+        icon_radius: Pixels,
         bg: Hsla,
         border: Hsla,
         fg: Hsla,
@@ -684,7 +684,7 @@ impl SearchView {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.0))
+            .rounded(icon_radius)
             .bg(bg)
             .border_1()
             .border_color(border)
@@ -694,17 +694,19 @@ impl SearchView {
 
     /// 渲染内置插件的主题自适应强调色矢量徽章（随浅/深色主题与自定义 `accent` 实时着色）。
     ///
-    /// 参数：`builtin` - 内置插件图标类型；`icon_size` - 当前行图标外框尺寸。
+    /// 参数：`builtin` - 内置插件图标类型；`icon_size` - 当前行图标外框尺寸；`icon_radius` - 图标底座圆角半径。
     /// 返回：带圆角底座、细描边与居中矢量字形的 GPUI 元素。
     fn render_builtin_plugin_icon(
         &self,
         builtin: BuiltinPluginIcon,
         icon_size: Pixels,
+        icon_radius: Pixels,
     ) -> AnyElement {
         let palette = self.palette;
         let (tint_bg_alpha, tint_border_alpha) = tinted_badge_alphas(self.is_dark);
         self.render_vector_badge(
             icon_size,
+            icon_radius,
             palette.accent.opacity(tint_bg_alpha),
             palette.accent.opacity(tint_border_alpha),
             palette.accent,
@@ -714,9 +716,14 @@ impl SearchView {
 
     /// 渲染文件搜索非文件行的主题自适应矢量图标徽章（按当前 `SearchPalette` 与明暗模式实时着色）。
     ///
-    /// 参数：`kind` - 文件搜索行图标语义类型；`icon_size` - 当前行图标外框尺寸。
+    /// 参数：`kind` - 文件搜索行图标语义类型；`icon_size` - 当前行图标外框尺寸；`icon_radius` - 图标底座圆角半径。
     /// 返回：带圆角底座、细描边与居中矢量字形的 GPUI 元素。
-    fn render_file_search_icon(&self, kind: FileSearchIcon, icon_size: Pixels) -> AnyElement {
+    fn render_file_search_icon(
+        &self,
+        kind: FileSearchIcon,
+        icon_size: Pixels,
+        icon_radius: Pixels,
+    ) -> AnyElement {
         let palette = self.palette;
         let (tint_bg_alpha, tint_border_alpha) = tinted_badge_alphas(self.is_dark);
         let (bg, border, fg, glyph) = match kind {
@@ -740,12 +747,13 @@ impl SearchView {
             ),
         };
 
-        self.render_vector_badge(icon_size, bg, border, fg, glyph)
+        self.render_vector_badge(icon_size, icon_radius, bg, border, fg, glyph)
     }
 
     /// 参数面板：逐字段输入与提交提示。
-    fn render_params(&self, params: &ParamState, _cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+    fn render_params(&self, params: &ParamState, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         let palette = self.palette;
+        let field_radius = cx.theme().radius;
         let hint = if params.invalid {
             tr(&self.state, "search.paramIncomplete")
         } else if params.fields.len() > 1 {
@@ -788,7 +796,7 @@ impl SearchView {
                     .child(
                         div()
                             .h(px(34.0))
-                            .rounded(px(4.0))
+                            .rounded(field_radius)
                             .when(invalid, |this| this.border_1().border_color(palette.danger))
                             .child(Input::new(&field.input).w_full()),
                     )
@@ -811,6 +819,7 @@ impl SearchView {
     fn render_exclude(
         &self,
         exclude: &super::model::ExcludeState,
+        row_radius: Pixels,
         cx: &mut gpui_kit::Context<Self>,
     ) -> AnyElement {
         let palette = self.palette;
@@ -845,7 +854,7 @@ impl SearchView {
                             .id(format!("exclude-kind-{}", exclusion_key(&kind)))
                             .h(px(34.0))
                             .px(px(10.0))
-                            .rounded(px(5.0))
+                            .rounded(row_radius)
                             .items_center()
                             .justify_between()
                             .when(selected, |this| {
@@ -910,6 +919,7 @@ impl SearchView {
     fn render_panel(
         &self,
         panel: &super::model::PanelState,
+        frame: LauncherFrameGeometry,
         cx: &mut gpui_kit::Context<Self>,
     ) -> AnyElement {
         let palette = self.palette;
@@ -923,6 +933,8 @@ impl SearchView {
                         .py(px(10.0))
                         .gap(px(8.0))
                         .items_center()
+                        .rounded_tl(frame.inner_radii.top_left)
+                        .rounded_tr(frame.inner_radii.top_right)
                         .border_b_1()
                         .border_color(palette.border)
                         .bg(palette.bg_secondary)
@@ -966,6 +978,8 @@ impl SearchView {
                         .px(px(14.0))
                         .gap(px(14.0))
                         .items_center()
+                        .rounded_bl(frame.inner_radii.bottom_left)
+                        .rounded_br(frame.inner_radii.bottom_right)
                         .border_t_1()
                         .border_color(palette.border)
                         .bg(palette.bg_secondary)
@@ -1123,9 +1137,13 @@ impl SearchView {
     }
 
     /// 沉浸式插件容器：无搜索栏，占满窗口。
-    fn render_immersive(&self, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+    fn render_immersive(
+        &self,
+        frame: LauncherFrameGeometry,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
         if let Some(panel) = &self.panel {
-            return self.render_panel(panel, cx);
+            return self.render_panel(panel, frame, cx);
         }
         div()
             .flex_1()
@@ -1135,8 +1153,13 @@ impl SearchView {
             .into_any_element()
     }
 
-    /// 底栏：纯文本动作 + 等宽快捷键提示 + 右侧设置入口（背景色带由外层 G2 画布绘制，避免方角溢出）。
-    fn render_footer(&self, window: &Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+    /// 底栏：纯文本动作 + 等宽快捷键提示 + 右侧设置入口（显式贴合窗口底角内壁圆角，避免直角溢角）。
+    fn render_footer(
+        &self,
+        frame: LauncherFrameGeometry,
+        window: &Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
         if !self.should_show_footer() {
             return div().into_any_element();
         }
@@ -1158,6 +1181,9 @@ impl SearchView {
             .px(px(16.0))
             .gap(px(14.0))
             .items_center()
+            .rounded_bl(frame.inner_radii.bottom_left)
+            .rounded_br(frame.inner_radii.bottom_right)
+            .bg(palette.bg_secondary)
             .border_t_1()
             .border_color(palette.border)
             .text_size(footer_size)

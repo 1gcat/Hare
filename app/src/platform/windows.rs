@@ -142,8 +142,15 @@ pub fn csd_outer_size_hint(_wayland_client_csd: bool, width: f32, height: f32) -
     (width, height)
 }
 
+/// 当前平台窗口是否支持逐像素 Alpha 透明合成（供搜索窗圆角外廓裁决）。
+/// 参数：_window - 当前 GPUI 窗口。
+/// 返回：Windows 10/11 DirectComposition 常驻，始终返回 `true`。
+pub fn supports_transparent_compositing(_window: &gpui_kit::Window) -> bool {
+    true
+}
+
 /// 把窗口配置为启动器形态：置顶、跳过任务栏、关闭 DWM 矩形合成层/边框/阴影，
-/// 仅由 DirectComposition 按 G2 连续圆角做逐像素透明合成。
+/// 仅由 DirectComposition 按 GPUI 圆角外廓做逐像素透明合成。
 /// 参数：hwnd - 顶层窗口句柄。
 /// 返回：无；Win32 调用失败只记录日志。
 pub fn configure_launcher(hwnd: isize) {

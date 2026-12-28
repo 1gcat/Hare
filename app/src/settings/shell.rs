@@ -16,13 +16,14 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, TitleBar, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, ThemeStyled as _, TitleBar, h_flex, v_flex,
+    window_corner_radii,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
+    Focusable as _, InteractiveElement as _, IntoElement, ParentElement, Pixels, Render,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
 };
 use hare_core::core::agent::{AgentReference, HELP_AGENT_CONFIG_ID};
 use hare_core::core::config::appearance_settings::{
@@ -1968,11 +1969,12 @@ impl SettingsShell {
     }
 
     /// 左侧分类栏（14rem）：内置清空的实时筛选框、三组导航与底部三态主题分段切换。
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&self, bottom_left_radius: Pixels, cx: &mut Context<Self>) -> AnyElement {
         v_flex()
             .w_56()
             .flex_shrink_0()
             .h_full()
+            .rounded_bl(bottom_left_radius)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
             .bg(cx.theme().sidebar)
@@ -2092,7 +2094,7 @@ impl SettingsShell {
                         .ml_auto()
                         .flex_shrink_0()
                         .size_1p5()
-                        .rounded_full()
+                        .rounded_full_style(cx)
                         .bg(cx.theme().primary),
                 )
             })
@@ -2138,7 +2140,12 @@ impl SettingsShell {
     }
 
     /// 右侧内容区（含底部脏状态吸附操作条）。
-    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_content(
+        &mut self,
+        bottom_right_radius: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pipeline = self.page() == Page::Component && self.category() == Category::Pipeline;
         let full_height_page = matches!(
             self.page(),
@@ -2189,20 +2196,24 @@ impl SettingsShell {
             .min_w_0()
             .min_h_0()
             .h_full()
+            .rounded_br(bottom_right_radius)
             .bg(cx.theme().background)
             .child(body_container)
-            .when(show_dirty_bar, |this| this.child(self.render_dirty_bar(cx)))
+            .when(show_dirty_bar, |this| {
+                this.child(self.render_dirty_bar(bottom_right_radius, cx))
+            })
             .into_any_element()
     }
 
     /// 底部脏状态吸附保存条（手动保存组件有未保存修改，或存在未修正的非法颜色输入时出现）。
-    fn render_dirty_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_dirty_bar(&self, bottom_right_radius: Pixels, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
             .flex_shrink_0()
             .px_6()
             .py_3()
             .gap_3()
             .items_center()
+            .rounded_br(bottom_right_radius)
             .bg(cx.theme().secondary)
             .border_t_1()
             .border_color(cx.theme().border)
@@ -2231,6 +2242,7 @@ impl SettingsShell {
 
 impl Render for SettingsShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let win_radii = window_corner_radii(window, cx);
         div()
             .id("settings-root")
             .key_context(SETTINGS_KEY_CONTEXT)
@@ -2238,6 +2250,10 @@ impl Render for SettingsShell {
             .flex()
             .flex_col()
             .size_full()
+            .rounded_tl(win_radii.top_left)
+            .rounded_tr(win_radii.top_right)
+            .rounded_bl(win_radii.bottom_left)
+            .rounded_br(win_radii.bottom_right)
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .capture_key_down(cx.listener(Self::handle_hotkey_key))
@@ -2250,8 +2266,8 @@ impl Render for SettingsShell {
                     .flex_1()
                     .min_h_0()
                     .items_stretch()
-                    .child(self.render_sidebar(cx))
-                    .child(self.render_content(window, cx)),
+                    .child(self.render_sidebar(win_radii.bottom_left, cx))
+                    .child(self.render_content(win_radii.bottom_right, window, cx)),
             )
     }
 }
