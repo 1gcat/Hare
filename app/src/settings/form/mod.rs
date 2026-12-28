@@ -272,6 +272,19 @@ struct NumericInputBounds {
     step: f64,
 }
 
+/// 传递给 `SliderState` 构造与事件对齐的数值约束参数。
+#[derive(Debug, Clone, Copy)]
+struct SliderBounds {
+    /// 最小值。
+    min: f64,
+    /// 最大值。
+    max: f64,
+    /// 步长（正有限值）。
+    step: f64,
+    /// 是否写回 JSON 整数。
+    is_integer: bool,
+}
+
 /// 单组件启用状态切换串行槽位（单在途写盘 + 最新目标值合并）。
 ///
 /// 仅限 `ComponentEnabledQueue` 内部使用，确保同一组件的快速连点按序落盘并收敛至最终用户操作。
@@ -992,9 +1005,13 @@ impl ComponentForm {
                                 is_integer,
                             } => {
                                 let numeric = current.as_f64().unwrap_or(min).clamp(min, max);
-                                self.ensure_slider(
-                                    &path, numeric, min, max, step, is_integer, window, cx,
-                                );
+                                let bounds = SliderBounds {
+                                    min,
+                                    max,
+                                    step,
+                                    is_integer,
+                                };
+                                self.ensure_slider(&path, numeric, bounds, window, cx);
                                 continue;
                             }
                             NumericControlKind::Stepper { min, max, step, .. } => {
@@ -1059,6 +1076,9 @@ impl ComponentForm {
         let input = cx.new(|cx| {
             let mut state = InputState::new(window, cx).default_value(value);
             if let Some(bounds) = bounds {
+                // 有意不设置 MaskPattern::Number：gpui-base-1.0.0 的失焦自动钳制虽依赖该掩码，
+                // 但掩码会干扰 nullable 空值、中间态输入（如 "-" / "1."）与内联 invalid_fields 诊断；
+                // 步进、边界禁用与 ARIA 属性仅靠 step/min/max 即已生效，保存时由后端 schema 校验兜底。
                 state = state.step(bounds.step);
                 if let Some(min) = bounds.min {
                     state = state.min(min);
@@ -1094,16 +1114,12 @@ impl ComponentForm {
     /// 为有界数值字段创建或复用 `SliderState`，拖拽过程仅更新内存草稿，释放或键盘步进时立即提交。
     ///
     /// 参数：`path` - 字段路径；`current` - 已钳制到 `[min, max]` 的初始数值；
-    /// `min`/`max`/`step` - 滑块范围与步长；`is_integer` - 是否写回 JSON 整数。
-    #[allow(clippy::too_many_arguments)]
+    /// `bounds` - 滑块范围、步长与整数写回标记。
     fn ensure_slider(
         &mut self,
         path: &[Segment],
         current: f64,
-        min: f64,
-        max: f64,
-        step: f64,
-        is_integer: bool,
+        bounds: SliderBounds,
         window: &mut Window,
         cx: &mut Context<SettingsShell>,
     ) {
@@ -1113,9 +1129,9 @@ impl ComponentForm {
         }
         let slider = cx.new(|_| {
             SliderState::new()
-                .min(min as f32)
-                .max(max as f32)
-                .step(step as f32)
+                .min(bounds.min as f32)
+                .max(bounds.max as f32)
+                .step(bounds.step as f32)
                 .default_value(current as f32)
         });
         let path_for_event = path.to_vec();
@@ -1124,14 +1140,24 @@ impl ComponentForm {
             window,
             move |this: &mut SettingsShell, _slider, event: &SliderEvent, window, cx| match event {
                 SliderEvent::Change(val) => {
-                    let (_, json_val) =
-                        snap_slider_value(val.end() as f64, min, max, step, is_integer);
+                    let (_, json_val) = snap_slider_value(
+                        val.end() as f64,
+                        bounds.min,
+                        bounds.max,
+                        bounds.step,
+                        bounds.is_integer,
+                    );
                     schema::set_value(&mut this.form.draft, &path_for_event, json_val);
                     cx.notify();
                 }
                 SliderEvent::Release(val) => {
-                    let (_, json_val) =
-                        snap_slider_value(val.end() as f64, min, max, step, is_integer);
+                    let (_, json_val) = snap_slider_value(
+                        val.end() as f64,
+                        bounds.min,
+                        bounds.max,
+                        bounds.step,
+                        bounds.is_integer,
+                    );
                     this.set_value(&path_for_event, json_val, window, cx);
                 }
             },
@@ -3876,9 +3902,11 @@ impl SettingsShell {
             }
             let next_val = resolve_value_at_path_id(&self.form.draft, &key)
                 .and_then(Value::as_f64)
-                .unwrap_or_else(|| slider.read(cx).min_value() as f64);
+                .filter(|n| n.is_finite());
             slider.update(cx, |state, cx| {
-                let target = next_val as f32;
+                let target = next_val
+                    .map(|num| num.clamp(state.min_value() as f64, state.max_value() as f64) as f32)
+                    .unwrap_or_else(|| state.min_value());
                 if (state.value().end() - target).abs() > f32::EPSILON {
                     state.set_value(target, window, cx);
                 }
@@ -3989,9 +4017,12 @@ impl SettingsShell {
             }
         }
         let key = path_id(path);
-        if let (Some(num), Some(slider)) = (value.as_f64(), self.form.sliders.get(&key).cloned()) {
+        if let Some(slider) = self.form.sliders.get(&key).cloned() {
+            let num = value.as_f64().filter(|n| n.is_finite());
             slider.update(cx, |state, cx| {
-                let target = num.clamp(state.min_value() as f64, state.max_value() as f64) as f32;
+                let target = num
+                    .map(|n| n.clamp(state.min_value() as f64, state.max_value() as f64) as f32)
+                    .unwrap_or_else(|| state.min_value());
                 state.set_value(target, window, cx);
             });
         }
@@ -5311,6 +5342,10 @@ pub(super) fn format_slider_readout(value: f64, step: f64, is_integer: bool) -> 
     }
     let decimals = decimal_places(step);
     if decimals == 0 {
+        if (normalized - normalized.round()).abs() > 1e-6 {
+            let value_decimals = decimal_places(normalized);
+            return format!("{normalized:.value_decimals$}");
+        }
         let rounded = normalized.round();
         let clean = if rounded == 0.0 { 0.0 } else { rounded };
         format!("{}", clean as i64)
@@ -5646,6 +5681,7 @@ mod tests {
         assert_eq!(format_slider_readout(0.85, 0.01, false), "0.85");
         assert_eq!(format_slider_readout(1.0, 0.01, false), "1.00");
         assert_eq!(format_slider_readout(0.5, 0.1, false), "0.5");
+        assert_eq!(format_slider_readout(1.5, 1.0, false), "1.5");
         assert_eq!(format_slider_readout(-0.0, 1.0, false), "0");
     }
 
@@ -7887,6 +7923,13 @@ mod tests {
                         .step(0.1)
                         .default_value(0.8)
                 });
+                let clamped_slider = cx.new(|_| {
+                    gpui_kit::component::slider::SliderState::new()
+                        .min(0.2)
+                        .max(1.0)
+                        .step(0.1)
+                        .default_value(0.5)
+                });
 
                 shell
                     .form
@@ -7900,6 +7943,10 @@ mod tests {
                     .form
                     .sliders
                     .insert("opt_slider".into(), missing_slider.clone());
+                shell
+                    .form
+                    .sliders
+                    .insert("clamped_slider".into(), clamped_slider.clone());
                 shell
                     .form
                     .inputs
@@ -7921,13 +7968,15 @@ mod tests {
                     .font_selects
                     .insert("opt_font".into(), opt_font.clone());
 
-                // 模拟回滚后可选字段在 draft 中缺失，仅保留合法的 invalid_num 基准值与 bg_opacity 回滚值
-                shell.form.draft = json!({ "invalid_num": 42, "bg_opacity": 0.5 });
+                // 模拟回滚后可选字段在 draft 中缺失，仅保留合法的 invalid_num 基准值、bg_opacity 回滚值与越界值
+                shell.form.draft =
+                    json!({ "invalid_num": 42, "bg_opacity": 0.5, "clamped_slider": 1.5 });
                 shell.sync_widgets_to_draft_in_place(window, cx);
 
                 assert_eq!(opt_input.read(cx).value().as_ref(), "");
                 assert!((opacity_slider.read(cx).value().end() - 0.5).abs() < 1e-5);
                 assert!((missing_slider.read(cx).value().end() - 0.2).abs() < 1e-5);
+                assert!((clamped_slider.read(cx).value().end() - 1.0).abs() < 1e-5);
                 assert_eq!(opt_color.read(cx).value(), None);
                 assert_eq!(opt_select.read(cx).selected_value(), None);
                 assert_eq!(opt_font.read(cx).selected_value(), None);
@@ -7936,6 +7985,23 @@ mod tests {
                     "half-typed-bad",
                     "处于 invalid_fields 的无关编辑框应保留用户可见输入"
                 );
+
+                // effect action 将滑块字段清空为 Value::Null 时应将滑块回落到 min，避免与读数脱节
+                shell.write_action_value(
+                    &[Segment::Key("bg_opacity".to_string())],
+                    serde_json::Value::Null,
+                    window,
+                    cx,
+                );
+                assert!((opacity_slider.read(cx).value().end() - 0.0).abs() < 1e-5);
+                // effect action 写入越界值时应钳制到 [min, max]
+                shell.write_action_value(
+                    &[Segment::Key("clamped_slider".to_string())],
+                    serde_json::json!(9.9),
+                    window,
+                    cx,
+                );
+                assert!((clamped_slider.read(cx).value().end() - 1.0).abs() < 1e-5);
             });
         })
         .expect("verify sync_widgets_to_draft_in_place clears missing keys");
