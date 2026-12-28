@@ -35,6 +35,7 @@ use serde_json::Value;
 use crate::corner::border_inner_radius;
 use crate::theme;
 
+use super::super::chrome;
 use super::super::model_picker::ModelSelectionHealth;
 use super::super::schema::{self, Segment};
 use super::super::shell::{Category, SettingsShell};
@@ -417,7 +418,6 @@ impl SettingsShell {
         } else {
             self.category_components(self.category())
         };
-        let immediate = schema::is_immediate(&schema.contribution);
         let title = self.tr(&component.component_name);
         let description = self.tr(&component.component_description);
         let muted = cx.theme().muted_foreground;
@@ -426,13 +426,12 @@ impl SettingsShell {
         let reset_armed = self.reset_armed();
         let show_enable_toggle = with_chrome && component.component_type != ComponentType::Core;
 
-        let auto_save_hint = immediate.then(|| {
-            div()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(muted)
-                .child(self.tr("settings.autoSave"))
-        });
+        let save_indicator = chrome::render_save_indicator(
+            self.form.save_state,
+            self.tr("settings.saving").into(),
+            self.tr("settings.saved").into(),
+            cx,
+        );
 
         let scope_name = plugin_scope
             .as_ref()
@@ -484,7 +483,9 @@ impl SettingsShell {
                 .underline()
                 .w_full()
                 .selected_index(selected_ix)
-                .when_some(auto_save_hint, |this, hint| this.suffix(hint.pl_3()))
+                .when_some(save_indicator, |this, indicator| {
+                    this.suffix(div().flex_shrink_0().pl_3().child(indicator))
+                })
                 .children(
                     tabs.into_iter()
                         .map(|tab| Tab::new().label(self.tr(&tab.component_name))),
@@ -535,7 +536,7 @@ impl SettingsShell {
                         .child(scope_id),
                 )
                 .child(div().flex_1())
-                .when_some(auto_save_hint, |this, hint| this.child(hint))
+                .when_some(save_indicator, |this, indicator| this.child(indicator))
                 .into_any_element()
         } else if with_chrome {
             h_flex()
@@ -549,7 +550,7 @@ impl SettingsShell {
                 .justify_between()
                 .gap_3()
                 .child(div().text_lg().font_semibold().child(title.clone()))
-                .when_some(auto_save_hint, |this, hint| this.child(hint))
+                .when_some(save_indicator, |this, indicator| this.child(indicator))
                 .into_any_element()
         } else {
             h_flex()
@@ -561,7 +562,7 @@ impl SettingsShell {
                 .justify_between()
                 .gap_3()
                 .child(div().text_lg().font_semibold().child(title.clone()))
-                .when_some(auto_save_hint, |this, hint| this.child(hint))
+                .when_some(save_indicator, |this, indicator| this.child(indicator))
                 .into_any_element()
         };
 
@@ -1206,6 +1207,10 @@ impl SettingsShell {
         let inline_hint = self
             .field_validation_error(path)
             .map(|key| (self.tr(key), cx.theme().danger))
+            .or_else(|| {
+                self.field_backend_error(path)
+                    .map(|error| (error.to_string(), cx.theme().danger))
+            })
             .or_else(|| {
                 (matches!(&widget_kind, WidgetHint::Hotkey { .. })
                     && self.hotkey_need_modifier_hint(path))
@@ -2224,7 +2229,10 @@ impl SettingsShell {
                 let text = value_text(item);
                 let kind = text_kind(items_schema);
                 let input = self.ensure_array_input(&item_path, &text, kind, window, cx);
-                let item_error = self.field_validation_error(&item_path);
+                let item_error = self
+                    .field_validation_error(&item_path)
+                    .map(|key| self.tr(key))
+                    .or_else(|| self.field_backend_error(&item_path).map(str::to_string));
                 let danger = cx.theme().danger;
                 v_flex()
                     .w_full()
@@ -2235,8 +2243,8 @@ impl SettingsShell {
                             .w_full()
                             .disabled(read_only),
                     )
-                    .when_some(item_error, |this, err_key| {
-                        this.child(render_inline_field_hint(self.tr(err_key), danger))
+                    .when_some(item_error, |this, err_text| {
+                        this.child(render_inline_field_hint(err_text, danger))
                     })
                     .into_any_element()
             };

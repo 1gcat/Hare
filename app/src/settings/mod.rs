@@ -2,6 +2,7 @@
 
 mod about;
 mod assistant;
+mod chrome;
 mod debug;
 mod form;
 mod model_picker;

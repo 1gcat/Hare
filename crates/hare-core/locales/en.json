@@ -585,6 +585,10 @@
       "updateSourceTag": "Source: {source}"
     },
     "save": "Apply",
+    "saving": "Saving…",
+    "saved": "Saved",
+    "invalidInputBar": "Invalid input — changes are not saved",
+    "restoreLastValid": "Restore last valid value",
     "searchPlaceholder": "Search settings",
     "searchNoResults": "No matching settings",
     "discard": "Discard changes",

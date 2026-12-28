@@ -585,6 +585,10 @@
       "updateSourceTag": "來源：{source}"
     },
     "save": "應用",
+    "saving": "正在儲存…",
+    "saved": "已儲存",
+    "invalidInputBar": "存在無效輸入，修改尚未儲存",
+    "restoreLastValid": "恢復上次有效值",
     "searchPlaceholder": "搜尋設定項",
     "searchNoResults": "沒有符合的設定項",
     "discard": "丟棄修改",

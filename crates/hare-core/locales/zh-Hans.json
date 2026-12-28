@@ -585,6 +585,10 @@
       "updateSourceTag": "来源：{source}"
     },
     "save": "应用",
+    "saving": "正在保存…",
+    "saved": "已保存",
+    "invalidInputBar": "存在无效输入，修改尚未保存",
+    "restoreLastValid": "恢复上次有效值",
     "searchPlaceholder": "搜索设置项",
     "searchNoResults": "没有匹配的设置项",
     "discard": "丢弃修改",

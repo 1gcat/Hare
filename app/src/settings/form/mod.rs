@@ -36,6 +36,7 @@ use crate::hotkey::{RecordedHotkeyOutcome, record_hotkey_keystroke};
 use crate::search::{decode_icon, decode_image_bytes};
 use crate::theme;
 
+use super::chrome::{SAVED_INDICATOR_TTL_MS, SaveIndicator};
 use super::model_picker::{
     ModelPickerItem, ModelPickerLabels, ModelSelectionHealth, build_model_picker_items,
 };
@@ -188,6 +189,15 @@ impl SelectItem for SelectOptionItem {
         let needle = query.to_lowercase();
         self.label.to_lowercase().contains(&needle) || self.value.to_lowercase().contains(&needle)
     }
+}
+
+/// 编辑提交节奏：区分离散控件的零延迟立即写盘与文本输入的防抖写盘。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditCommitCadence {
+    /// 离散控件（开关、下拉、选色、字体、模型、快捷键、路径/图片、动作回写）：立即入队保存。
+    Instant,
+    /// 文本、数值或颜色手工输入：延迟指定毫秒数防抖保存。
+    Debounced(u64),
 }
 
 /// 字段输入类型（仅限 `settings::form` 模块使用）。
@@ -567,6 +577,14 @@ pub(in crate::settings) struct ComponentForm {
     pub(super) reset_armed: bool,
     /// 即时保存防抖递增修订号（用于丢弃过时防抖和刷新后校验一致性）。
     pub(in crate::settings) immediate_revision: u64,
+    /// 当前组件顶栏静默保存状态指示器。
+    pub(super) save_state: SaveIndicator,
+    /// 「已保存」轻提示自动消隐定时器修订号（防止旧定时器误清除新一轮保存提示）。
+    saved_fade_revision: u64,
+    /// 最近一次被用户编辑的字段路径（用于在即时保存失败时把后端错误就近挂回对应字段）。
+    pub(super) last_edited_path: Option<FieldPath>,
+    /// 最近一次即时保存被后端拒绝时记录的 `(字段路径, 错误文本)`，在下次编辑或重载时清除。
+    pub(super) last_backend_error: Option<(FieldPath, String)>,
     /// 表单异步保存单调递增修订号（配合 `persist_queue` 防止陈旧写盘回调覆盖状态）。
     save_revision: u64,
     /// 当前组件表单加载代际（切换组件、弃稿重载或重置时递增，隔离旧组件在途保存回调）。
@@ -625,6 +643,10 @@ impl ComponentForm {
             dirty: false,
             reset_armed: false,
             immediate_revision: 0,
+            save_state: SaveIndicator::Idle,
+            saved_fade_revision: 0,
+            last_edited_path: None,
+            last_backend_error: None,
             save_revision: 0,
             load_epoch: 0,
             persist_queue: FormPersistQueue::default(),
@@ -730,6 +752,10 @@ impl ComponentForm {
         self.image_errors.clear();
         self.dirty = false;
         self.reset_armed = false;
+        self.save_state = SaveIndicator::Idle;
+        self.saved_fade_revision = self.saved_fade_revision.wrapping_add(1);
+        self.last_edited_path = None;
+        self.last_backend_error = None;
     }
 
     /// 清空插件原生 schema 子页上下文与表单编辑态。
@@ -904,11 +930,13 @@ impl ComponentForm {
                     let text = input.read(cx).value().to_string();
                     this.apply_text(path.clone(), text, kind, window, cx);
                 }
+                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                    this.flush_form_immediate_edits(window, cx);
+                }
                 InputEvent::Focus => {
                     this.form.hotkey_recording = None;
                     cx.notify();
                 }
-                _ => {}
             },
         );
         self.field_subscriptions.push(subscription);
@@ -1061,10 +1089,37 @@ impl ComponentForm {
             load_epoch: self.load_epoch,
             flush,
         };
+        if is_immediate {
+            self.save_state = SaveIndicator::Saving;
+            self.saved_fade_revision = self.saved_fade_revision.wrapping_add(1);
+        }
         if let Some(to_dispatch) = self.persist_queue.enqueue(req) {
             self.dispatch_save_request(to_dispatch, window, cx);
         }
+        if is_immediate {
+            cx.notify();
+        }
         Ok(())
+    }
+
+    /// 立即取消待执行防抖并提交当前脏草稿（仅对无非法输入的即时保存组件生效）。
+    ///
+    /// 参数：`target` - 可选的冲刷收尾目标（关窗或退出插件子页）；`window`/`cx` - GPUI 上下文。
+    /// 返回：已触发冲刷提交返回 `true`；非即时保存、无脏修改或存在非法输入时返回 `false`。
+    pub(in crate::settings) fn flush_immediate_edits(
+        &mut self,
+        target: Option<FlushTarget>,
+        window: &mut Window,
+        cx: &mut Context<SettingsShell>,
+    ) -> bool {
+        if !self.dirty || !self.is_current_component_immediate() || !self.invalid_fields.is_empty()
+        {
+            return false;
+        }
+        self.immediate_revision = self.immediate_revision.wrapping_add(1);
+        let revision = self.immediate_revision;
+        let _ = self.submit_save_with_flush(target.map(|t| (t, revision)), window, cx);
+        true
     }
 
     /// 将单条队列保存请求派发到 `hare_core::runtime::spawn` 执行 `ConfigManager::apply_settings`。
@@ -1162,14 +1217,7 @@ impl SettingsSubView for ComponentForm {
         window: &mut Window,
         cx: &mut Context<SettingsShell>,
     ) -> bool {
-        if !self.dirty || !self.is_current_component_immediate() || !self.invalid_fields.is_empty()
-        {
-            return false;
-        }
-        self.immediate_revision = self.immediate_revision.wrapping_add(1);
-        let revision = self.immediate_revision;
-        let _ = self.submit_save_with_flush(Some((target, revision)), window, cx);
-        true
+        self.flush_immediate_edits(Some(target), window, cx)
     }
 
     fn discard(&mut self, window: &mut Window, cx: &mut Context<SettingsShell>) {
@@ -1244,9 +1292,14 @@ impl SettingsShell {
                 let still_active = self.form.selected_component.as_deref()
                     == Some(completed.component_id.as_str())
                     && self.form.load_epoch == completed.load_epoch;
-                if still_active && let Some(error) = prior_error {
-                    let title = self.tr("settings.saveFailed");
-                    self.push_settings_error_toast("form-save", &title, &error, window, cx);
+                if still_active {
+                    if let Some(error) = prior_error {
+                        let title = self.tr("settings.saveFailed");
+                        self.push_settings_error_toast("form-save", &title, &error, window, cx);
+                    }
+                    if next.is_immediate {
+                        self.form.save_state = SaveIndicator::Saving;
+                    }
                 }
                 self.form.dispatch_save_request(next, window, cx);
                 cx.notify();
@@ -1268,6 +1321,7 @@ impl SettingsShell {
                     .contribution
                     .strip_transient(self.form.draft.clone())
                     != self.form.saved;
+                self.form.last_backend_error = None;
                 let action = resolve_post_flush_action(
                     true,
                     self.page() == Page::Component && same_component,
@@ -1280,13 +1334,38 @@ impl SettingsShell {
                 );
                 match action {
                     PostFlushAction::HideWindow => {
+                        self.form.save_state = SaveIndicator::Idle;
                         self.host.hide_settings_window();
                     }
                     PostFlushAction::ExitPluginSubpage => {
+                        self.form.save_state = SaveIndicator::Idle;
                         self.exit_plugin_component_subpage_now(window, cx);
                     }
                     PostFlushAction::StayOpen => {
-                        if !completed.is_immediate {
+                        if completed.is_immediate {
+                            if !self.form.dirty && self.form.invalid_fields.is_empty() {
+                                self.form.save_state = SaveIndicator::Saved;
+                                self.form.saved_fade_revision =
+                                    self.form.saved_fade_revision.wrapping_add(1);
+                                let fade_rev = self.form.saved_fade_revision;
+                                cx.spawn_in(window, async move |this, cx| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(SAVED_INDICATOR_TTL_MS))
+                                        .await;
+                                    let _ = this.update_in(cx, |this, _window, cx| {
+                                        if this.form.saved_fade_revision == fade_rev
+                                            && this.form.save_state == SaveIndicator::Saved
+                                        {
+                                            this.form.save_state = SaveIndicator::Idle;
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
+                            } else {
+                                self.form.save_state = SaveIndicator::Idle;
+                            }
+                        } else {
                             self.push_settings_success_toast(
                                 "form-save-ok",
                                 None,
@@ -1310,7 +1389,21 @@ impl SettingsShell {
                 if !same_component || !same_epoch {
                     return;
                 }
-                if let Some(last_saved) = last_succeeded_values {
+                if completed.is_immediate {
+                    apply_immediate_save_failure(
+                        &mut self.form.draft,
+                        &mut self.form.saved,
+                        &mut self.form.dirty,
+                        &mut self.form.save_state,
+                        &mut self.form.last_backend_error,
+                        self.form.last_edited_path.as_ref(),
+                        last_succeeded_values,
+                        &error,
+                    );
+                    self.form.saved_fade_revision = self.form.saved_fade_revision.wrapping_add(1);
+                    self.form.invalid_fields.clear();
+                    self.sync_widgets_to_draft_in_place(window, cx);
+                } else if let Some(last_saved) = last_succeeded_values {
                     self.form.saved = last_saved;
                     self.form.dirty = completed
                         .contribution
@@ -1572,6 +1665,15 @@ impl SettingsShell {
         self.set_component_enabled(&component.component_id, !component.enabled, window, cx);
     }
 
+    /// 在输入框失焦或按下回车时，立即冲刷当前即时保存组件的待落盘修改。
+    pub(super) fn flush_form_immediate_edits(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.form.flush_immediate_edits(None, window, cx);
+    }
+
     /// 保存当前组件设置。
     pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_with_flush(None, window, cx);
@@ -1723,7 +1825,8 @@ impl SettingsShell {
         self.set_value(path, value, window, cx);
     }
 
-    /// 字符串输入框变更；数值与颜色格式校验结果就地写入 `invalid_fields` 并在字段下方内联呈现。
+    /// 字符串输入框变更；文本/数值/颜色按顶层 300ms、数组条目 450ms 防抖提交，
+    /// 数值与颜色格式校验结果就地写入 `invalid_fields` 并在字段下方内联呈现。
     pub(super) fn apply_text(
         &mut self,
         path: FieldPath,
@@ -1732,13 +1835,18 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let in_array_scope = path
+            .iter()
+            .any(|segment| matches!(segment, Segment::Index(_)));
+        let cadence = EditCommitCadence::Debounced(if in_array_scope { 450 } else { 300 });
         match kind {
             TextKind::Text => {
                 self.form.invalid_fields.remove(&path_id(&path));
-                self.set_value(&path, Value::String(text), window, cx);
+                self.set_value_with_cadence(&path, Value::String(text), cadence, window, cx);
             }
             TextKind::Number { nullable } | TextKind::Integer { nullable } => {
                 let is_integer = matches!(kind, TextKind::Integer { .. });
+                self.record_field_edited(&path);
                 if apply_numeric_edit(
                     &mut self.form.draft,
                     &mut self.form.invalid_fields,
@@ -1747,13 +1855,17 @@ impl SettingsShell {
                     is_integer,
                     nullable,
                 ) {
-                    self.mark_draft_changed(window, cx);
+                    self.mark_draft_changed(cadence, window, cx);
                 } else {
                     self.form.immediate_revision = self.form.immediate_revision.wrapping_add(1);
+                    if self.form.save_state == SaveIndicator::Saved {
+                        self.form.save_state = SaveIndicator::Idle;
+                    }
                     cx.notify();
                 }
             }
             TextKind::Color => {
+                self.record_field_edited(&path);
                 if let Some(hsla) = apply_color_edit(
                     &mut self.form.draft,
                     &mut self.form.invalid_fields,
@@ -1766,9 +1878,12 @@ impl SettingsShell {
                             state.set_value(hsla, window, cx);
                         });
                     }
-                    self.mark_draft_changed(window, cx);
+                    self.mark_draft_changed(cadence, window, cx);
                 } else {
                     self.form.immediate_revision = self.form.immediate_revision.wrapping_add(1);
+                    if self.form.save_state == SaveIndicator::Saved {
+                        self.form.save_state = SaveIndicator::Idle;
+                    }
                     cx.notify();
                 }
             }
@@ -1836,6 +1951,15 @@ impl SettingsShell {
     /// 读取指定字段当前的内联格式校验错误 i18n key（覆盖颜色、浮点数与整数输入）。
     pub(super) fn field_validation_error(&self, path: &[Segment]) -> Option<&'static str> {
         self.form.invalid_fields.get(&path_id(path)).copied()
+    }
+
+    /// 读取指定字段最近一次即时保存被后端拒绝时挂回的错误信息。
+    pub(super) fn field_backend_error(&self, path: &[Segment]) -> Option<&str> {
+        self.form
+            .last_backend_error
+            .as_ref()
+            .filter(|(err_path, _)| err_path.as_slice() == path)
+            .map(|(_, error)| error.as_str())
     }
 
     /// 取搜索表格查询输入框。
@@ -3271,7 +3395,7 @@ impl SettingsShell {
         self.form.load_component(window, cx);
     }
 
-    /// 写入字段值并处理脏状态与即时保存。
+    /// 写入离散字段值并立即提交保存（即时保存策略下零延迟入队）。
     pub(super) fn set_value(
         &mut self,
         path: &[Segment],
@@ -3279,16 +3403,114 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        schema::set_value(&mut self.form.draft, path, value);
-        self.mark_draft_changed(window, cx);
+        self.set_value_with_cadence(path, value, EditCommitCadence::Instant, window, cx);
     }
 
-    /// 刷新草稿脏态、重置确认态、触发即时保存防抖并通知重绘。
-    fn mark_draft_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 按指定提交节奏写入字段值，记录最近编辑路径并清除旧后端错误提示。
+    fn set_value_with_cadence(
+        &mut self,
+        path: &[Segment],
+        value: Value,
+        cadence: EditCommitCadence,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_field_edited(path);
+        schema::set_value(&mut self.form.draft, path, value);
+        self.mark_draft_changed(cadence, window, cx);
+    }
+
+    /// 记录最近编辑的字段路径，并在新编辑发生时清除上一轮即时保存失败的内联错误提示。
+    fn record_field_edited(&mut self, path: &[Segment]) {
+        self.form.last_edited_path = Some(path.to_vec());
+        self.form.last_backend_error = None;
+    }
+
+    /// 刷新草稿脏态、重置确认态、按节奏触发即时保存并通知重绘。
+    fn mark_draft_changed(
+        &mut self,
+        cadence: EditCommitCadence,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.form.dirty = self.form.draft != self.form.saved;
         self.form.reset_armed = false;
-        self.schedule_immediate_save(window, cx);
+        self.schedule_immediate_save(cadence, window, cx);
         cx.notify();
+    }
+
+    /// 在即时保存失败回滚后，就地把现存输入/颜色/下拉/字体/模型控件同步回 `self.form.draft`，
+    /// 不重建实体以保留当前输入焦点与事件订阅。
+    fn sync_widgets_to_draft_in_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let inputs: Vec<(String, Entity<InputState>)> = self
+            .form
+            .inputs
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (key, input) in inputs {
+            if let Some(val) = resolve_value_at_path_id(&self.form.draft, &key) {
+                let text = value_text(val);
+                if input.read(cx).value().as_ref() != text {
+                    input.update(cx, |state, cx| {
+                        state.set_value(text, window, cx);
+                    });
+                }
+            }
+        }
+        let pickers: Vec<(String, Entity<ColorPickerState>)> = self
+            .form
+            .color_pickers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (key, picker) in pickers {
+            if let Some(val) = resolve_value_at_path_id(&self.form.draft, &key) {
+                let text = value_text(val);
+                if let Some(hsla) = parse_color_edit(&text) {
+                    picker.update(cx, |state, cx| {
+                        state.set_value(hsla, window, cx);
+                    });
+                }
+            }
+        }
+        let selects: Vec<(String, Entity<SelectState<SearchableVec<SelectOptionItem>>>)> = self
+            .form
+            .select_states
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (key, select) in selects {
+            if let Some(val) = resolve_value_at_path_id(&self.form.draft, &key) {
+                let current = val.as_str().unwrap_or_default().to_string();
+                select.update(cx, |state, cx| {
+                    if current.is_empty() {
+                        state.set_selected_index(None, window, cx);
+                    } else {
+                        state.set_selected_value(&current, window, cx);
+                    }
+                });
+            }
+        }
+        let font_selects: Vec<(String, Entity<SelectState<SearchableVec<String>>>)> = self
+            .form
+            .font_selects
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (key, select) in font_selects {
+            if let Some(val) = resolve_value_at_path_id(&self.form.draft, &key) {
+                let current = val.as_str().unwrap_or_default().to_string();
+                select.update(cx, |state, cx| {
+                    if current.is_empty() {
+                        state.set_selected_index(None, window, cx);
+                    } else {
+                        state.set_selected_value(&current, window, cx);
+                    }
+                });
+            }
+        }
+        self.refresh_form_model_pickers(window, cx);
     }
 
     /// 写入动作结果并同步已创建的文本输入框。
@@ -3337,8 +3559,14 @@ impl SettingsShell {
         self.prepare_inputs(window, cx);
     }
 
-    /// 即时保存策略下，防抖提交当前 draft；存在非法格式输入时取消在途防抖并暂缓保存。
-    fn schedule_immediate_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 即时保存策略下，按 `cadence` 零延迟直接提交或防抖提交当前 draft；
+    /// 存在非法格式输入或已回退到干净且无在途写盘状态时取消在途防抖并暂缓保存。
+    fn schedule_immediate_save(
+        &mut self,
+        cadence: EditCommitCadence,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(schema) = self.form.schema.as_ref() else {
             return;
         };
@@ -3349,18 +3577,31 @@ impl SettingsShell {
         ) {
             return;
         }
-        let revision = self.form.immediate_revision;
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(180))
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.form.immediate_revision == revision {
-                    this.save(window, cx);
-                }
-            });
-        })
-        .detach();
+        if !self.form.dirty && !self.form.is_save_in_flight(&schema.component_id) {
+            if self.form.save_state == SaveIndicator::Saved {
+                self.form.save_state = SaveIndicator::Idle;
+            }
+            return;
+        }
+        match cadence {
+            EditCommitCadence::Instant => {
+                let _ = self.form.submit_save_with_flush(None, window, cx);
+            }
+            EditCommitCadence::Debounced(delay_ms) => {
+                let revision = self.form.immediate_revision;
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(delay_ms))
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.form.immediate_revision == revision {
+                            this.save(window, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 }
 
@@ -3907,6 +4148,49 @@ pub(super) fn should_show_dirty_bar(
         return false;
     };
     !invalid_fields.is_empty() || (dirty && !is_immediate)
+}
+
+/// 按 `path_id` 键（`/` 分隔的对象键或数组下标）在 JSON 配置树中定位字段值。
+///
+/// 参数：`root` - 草稿 JSON 根节点；`id` - `path_id` 生成的稳定路径键。
+/// 返回：命中时返回字段值引用，结构不匹配或缺失时返回 `None`。
+fn resolve_value_at_path_id<'a>(root: &'a Value, id: &str) -> Option<&'a Value> {
+    if id.is_empty() {
+        return Some(root);
+    }
+    let mut current = root;
+    for segment in id.split('/') {
+        current = match current {
+            Value::Object(map) => map.get(segment)?,
+            Value::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+/// 在即时保存失败后执行纯状态回滚：恢复 `draft` 至最新已确认值、清除脏态与保存中提示，
+/// 并将后端错误文本绑定到最近编辑的字段路径用于行内展示。
+#[allow(clippy::too_many_arguments)]
+fn apply_immediate_save_failure(
+    draft: &mut Value,
+    saved: &mut Value,
+    dirty: &mut bool,
+    save_state: &mut SaveIndicator,
+    last_backend_error: &mut Option<(FieldPath, String)>,
+    last_edited_path: Option<&FieldPath>,
+    last_succeeded_values: Option<Value>,
+    error: &str,
+) {
+    if let Some(last_saved) = last_succeeded_values {
+        *saved = last_saved;
+    }
+    *draft = saved.clone();
+    *dirty = false;
+    *save_state = SaveIndicator::Idle;
+    *last_backend_error = last_edited_path
+        .cloned()
+        .map(|path| (path, error.to_string()));
 }
 
 /// 路径转稳定字符串。
@@ -5902,5 +6186,91 @@ mod tests {
         .expect("verify array add/remove clears detail_search_inputs and font_selects");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backend_save_error_rolls_back_draft_and_clears_dirty_while_exposing_inline_hint() {
+        use super::super::chrome::SaveIndicator;
+        use super::{FieldPath, Segment, apply_immediate_save_failure};
+
+        let edited_path: FieldPath = vec![Segment::Key("window_width".to_string())];
+        let mut draft = json!({ "window_width": 9999.0 });
+        let mut saved = json!({ "window_width": 800.0 });
+        let mut dirty = true;
+        let mut save_state = SaveIndicator::Saving;
+        let mut last_backend_error: Option<(FieldPath, String)> = None;
+
+        apply_immediate_save_failure(
+            &mut draft,
+            &mut saved,
+            &mut dirty,
+            &mut save_state,
+            &mut last_backend_error,
+            Some(&edited_path),
+            None,
+            "width out of range",
+        );
+        assert_eq!(draft, json!({ "window_width": 800.0 }));
+        assert_eq!(saved, json!({ "window_width": 800.0 }));
+        assert!(!dirty);
+        assert_eq!(save_state, SaveIndicator::Idle);
+        assert_eq!(
+            last_backend_error,
+            Some((edited_path.clone(), "width out of range".to_string()))
+        );
+
+        // 若同批次前序写盘已成功落盘，则回滚到 last_succeeded_values 并同步更新 saved
+        draft = json!({ "window_width": 9999.0 });
+        dirty = true;
+        save_state = SaveIndicator::Saving;
+        apply_immediate_save_failure(
+            &mut draft,
+            &mut saved,
+            &mut dirty,
+            &mut save_state,
+            &mut last_backend_error,
+            Some(&edited_path),
+            Some(json!({ "window_width": 860.0 })),
+            "still rejected",
+        );
+        assert_eq!(draft, json!({ "window_width": 860.0 }));
+        assert_eq!(saved, json!({ "window_width": 860.0 }));
+        assert!(!dirty);
+        assert_eq!(save_state, SaveIndicator::Idle);
+        assert_eq!(
+            last_backend_error,
+            Some((edited_path, "still rejected".to_string()))
+        );
+    }
+
+    #[test]
+    fn dirty_bar_hidden_for_immediate_valid_draft_and_shown_for_staged_or_invalid() {
+        let empty = HashMap::new();
+        let invalid = HashMap::from([("accent_color".to_string(), "settings.colorInvalid")]);
+
+        assert!(!should_show_dirty_bar(
+            Page::Component,
+            true,
+            &empty,
+            Some(true)
+        ));
+        assert!(should_show_dirty_bar(
+            Page::Component,
+            true,
+            &empty,
+            Some(false)
+        ));
+        assert!(should_show_dirty_bar(
+            Page::Component,
+            false,
+            &invalid,
+            Some(true)
+        ));
+        assert!(should_show_dirty_bar(
+            Page::Component,
+            true,
+            &invalid,
+            Some(true)
+        ));
     }
 }

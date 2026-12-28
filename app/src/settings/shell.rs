@@ -37,7 +37,7 @@ use hare_core::core::host::Host as _;
 use hare_core::core::model::MODEL_CONFIG_ID;
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
-use hare_plugin_api::config::ComponentType;
+use hare_plugin_api::config::{ComponentType, SettingsContribution};
 use hare_plugin_api::plugin::{PluginInfo, PluginKind, PluginRuntimeState};
 use serde_json::Value;
 
@@ -1132,7 +1132,15 @@ impl SettingsShell {
         }
         let guard = self.active_subview().guard_state();
         if should_flush_immediate_on_navigation(self.page, guard) {
-            self.models_flush_connection_edits(None, window, cx);
+            match self.page {
+                Page::Models => {
+                    let _ = self.models_flush_connection_edits(None, window, cx);
+                }
+                Page::Component => {
+                    let _ = self.form.flush_immediate_edits(None, window, cx);
+                }
+                _ => {}
+            }
             return true;
         }
         let Some(kind) = resolve_navigation_guard(guard) else {
@@ -1741,14 +1749,27 @@ impl SettingsShell {
                     cx.notify();
                 }
                 if self.form.selected_component.as_deref() == Some(component_id.as_str()) {
-                    if !self.form.has_pending_edits() && !self.form.is_save_in_flight(&component_id)
+                    let latest = self.state.get_config_manager().get_settings(&component_id);
+                    let contribution = self
+                        .form
+                        .schema
+                        .as_ref()
+                        .filter(|schema| schema.component_id == component_id)
+                        .map(|schema| &schema.contribution);
+                    if should_ignore_self_echo_config_event(
+                        self.form.selected_component.as_deref(),
+                        &component_id,
+                        &self.form.saved,
+                        latest.as_ref(),
+                        contribution,
+                    ) {
+                        // 自身即时保存回声：保留当前输入实体与焦点，不重载表单。
+                    } else if !self.form.has_pending_edits()
+                        && !self.form.is_save_in_flight(&component_id)
                     {
                         self.load_component(window, cx);
                     } else if component_id == WINDOW_BEHAVIOR_CONFIG_ID
-                        && let Some(latest) = self
-                            .state
-                            .get_config_manager()
-                            .get_settings(WINDOW_BEHAVIOR_CONFIG_ID)
+                        && let Some(latest) = latest
                         && let Some(dirty) = sync_window_position_in_buffers(
                             self.form.selected_component.as_deref(),
                             &mut self.form.draft,
@@ -2229,8 +2250,14 @@ impl SettingsShell {
             .into_any_element()
     }
 
-    /// 底部脏状态吸附保存条（手动保存组件有未保存修改，或存在未修正的非法颜色输入时出现）。
+    /// 底部脏状态吸附操作条：手动保存组件展示应用/丢弃条；即时保存组件仅在存在非法输入时展示恢复上次有效值条。
     fn render_dirty_bar(&self, bottom_right_radius: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let is_immediate_invalid = self.form.is_current_component_immediate();
+        let message = self.tr(if is_immediate_invalid {
+            "settings.invalidInputBar"
+        } else {
+            "settings.unsavedIndicator"
+        });
         h_flex()
             .flex_shrink_0()
             .px_6()
@@ -2245,21 +2272,35 @@ impl SettingsShell {
                 div()
                     .flex_1()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.tr("settings.unsavedIndicator")),
+                    .text_color(if is_immediate_invalid {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .child(message),
             )
-            .child(
-                Button::new("settings-discard")
-                    .label(self.tr("settings.discard"))
-                    .outline()
-                    .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx))),
-            )
-            .child(
-                Button::new("settings-save")
-                    .label(self.tr("settings.save"))
-                    .primary()
-                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-            )
+            .when(is_immediate_invalid, |this| {
+                this.child(
+                    Button::new("settings-restore-last-valid")
+                        .label(self.tr("settings.restoreLastValid"))
+                        .outline()
+                        .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx))),
+                )
+            })
+            .when(!is_immediate_invalid, |this| {
+                this.child(
+                    Button::new("settings-discard")
+                        .label(self.tr("settings.discard"))
+                        .outline()
+                        .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx))),
+                )
+                .child(
+                    Button::new("settings-save")
+                        .label(self.tr("settings.save"))
+                        .primary()
+                        .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                )
+            })
             .into_any_element()
     }
 }
@@ -2367,9 +2408,34 @@ pub(super) fn resolve_close_guard(page: Page, guard: SubViewGuardState) -> Close
 
 /// 判断切页导航时是否应直接即时冲刷并放行跳转（不弹丢弃确认框）。
 ///
-/// 仅用于 `Page::Models` 的即时防抖连接输入；其他页面走 `resolve_navigation_guard`。
+/// 覆盖 `Page::Models` 与 `Page::Component` 的即时保存脏态且无非法输入场景。
 pub(super) fn should_flush_immediate_on_navigation(page: Page, guard: SubViewGuardState) -> bool {
-    page == Page::Models && guard.dirty && guard.is_immediate && !guard.has_invalid_input
+    matches!(page, Page::Models | Page::Component)
+        && guard.dirty
+        && guard.is_immediate
+        && !guard.has_invalid_input
+}
+
+/// 判断收到的 `HostEvent::ConfigChanged` 是否为当前组件自身即时保存的回声事件。
+///
+/// 参数：`selected_component` - 当前表单选中组件 ID；`event_component` - 事件携带的组件 ID；
+/// `saved` - 当前表单已确认落盘的配置快照；`latest_from_config` - `ConfigManager` 最新快照；
+/// `contribution` - 当前组件的 schema 契约（用于复用唯一权威 `strip_transient`）。
+/// 返回：仅当组件匹配且剔除瞬态字段后的最新快照等于 `saved` 时返回 `true`，提示跳过重载以保护输入焦点。
+pub(super) fn should_ignore_self_echo_config_event(
+    selected_component: Option<&str>,
+    event_component: &str,
+    saved: &Value,
+    latest_from_config: Option<&Value>,
+    contribution: Option<&SettingsContribution>,
+) -> bool {
+    if selected_component != Some(event_component) {
+        return false;
+    }
+    let (Some(latest), Some(contribution)) = (latest_from_config, contribution) else {
+        return false;
+    };
+    contribution.strip_transient(latest.clone()) == *saved
 }
 
 /// 基于子视图守卫快照裁决切页/导航是否需要弹窗确认丢弃（允许直接跳转时返回 `None`）。
@@ -3471,7 +3537,7 @@ mod tests {
             Page::Models,
             dirty_models
         ));
-        assert!(!super::should_flush_immediate_on_navigation(
+        assert!(super::should_flush_immediate_on_navigation(
             Page::Component,
             dirty_models
         ));
@@ -3582,5 +3648,147 @@ mod tests {
             }
         );
         assert!(!queue.is_busy());
+    }
+
+    #[test]
+    fn self_echo_config_changed_does_not_reload_or_drop_focus() {
+        use hare_plugin_api::config::{
+            EffectActionBinding, FieldAction, FieldUiMetadata, SchemaNode, SettingDefinition,
+            SettingsContribution,
+        };
+
+        use super::should_ignore_self_echo_config_event;
+
+        let contrib = SettingsContribution::from_entries(vec![
+            SettingDefinition {
+                key: "theme".to_string(),
+                schema: SchemaNode::string(),
+                ui: FieldUiMetadata {
+                    pointer: "/theme".into(),
+                    label: "Theme".into(),
+                    description: String::new(),
+                    note: None,
+                    group: None,
+                    order: 0,
+                    visible: true,
+                    read_only: false,
+                    sensitive: false,
+                    visible_when: None,
+                    widget: None,
+                    action: None,
+                    detail_action: None,
+                    drop: None,
+                },
+            },
+            SettingDefinition {
+                key: "preview_only".to_string(),
+                schema: SchemaNode::string(),
+                ui: FieldUiMetadata {
+                    pointer: "/preview_only".into(),
+                    label: "Preview".into(),
+                    description: String::new(),
+                    note: None,
+                    group: None,
+                    order: 1,
+                    visible: true,
+                    read_only: false,
+                    sensitive: false,
+                    visible_when: None,
+                    widget: None,
+                    action: Some(FieldAction::Effect(EffectActionBinding {
+                        action: "preview".into(),
+                        component: None,
+                        field_mapping: Vec::new(),
+                        transient: true,
+                    })),
+                    detail_action: None,
+                    drop: None,
+                },
+            },
+        ])
+        .expect("build contribution");
+
+        let saved = json!({ "theme": "dark" });
+        let echo_latest = json!({ "theme": "dark", "preview_only": "temp" });
+        let diverged_latest = json!({ "theme": "light", "preview_only": "temp" });
+
+        assert!(should_ignore_self_echo_config_event(
+            Some("appearance-config"),
+            "appearance-config",
+            &saved,
+            Some(&echo_latest),
+            Some(&contrib),
+        ));
+        assert!(!should_ignore_self_echo_config_event(
+            Some("appearance-config"),
+            "appearance-config",
+            &saved,
+            Some(&diverged_latest),
+            Some(&contrib),
+        ));
+        assert!(!should_ignore_self_echo_config_event(
+            Some("general-config"),
+            "appearance-config",
+            &saved,
+            Some(&echo_latest),
+            Some(&contrib),
+        ));
+        assert!(!should_ignore_self_echo_config_event(
+            Some("appearance-config"),
+            "appearance-config",
+            &saved,
+            None,
+            Some(&contrib),
+        ));
+        assert!(!should_ignore_self_echo_config_event(
+            Some("appearance-config"),
+            "appearance-config",
+            &saved,
+            Some(&echo_latest),
+            None,
+        ));
+    }
+
+    #[test]
+    fn should_flush_immediate_on_navigation_covers_immediate_component_page() {
+        let immediate_dirty = SubViewGuardState {
+            dirty: true,
+            is_immediate: true,
+            has_invalid_input: false,
+            ..Default::default()
+        };
+        let immediate_invalid = SubViewGuardState {
+            dirty: true,
+            is_immediate: true,
+            has_invalid_input: true,
+            ..Default::default()
+        };
+        let staged_dirty = SubViewGuardState {
+            dirty: true,
+            is_immediate: false,
+            has_invalid_input: false,
+            ..Default::default()
+        };
+
+        assert!(super::should_flush_immediate_on_navigation(
+            Page::Component,
+            immediate_dirty
+        ));
+        assert!(super::should_flush_immediate_on_navigation(
+            Page::Models,
+            immediate_dirty
+        ));
+        assert!(!super::should_flush_immediate_on_navigation(
+            Page::Component,
+            immediate_invalid
+        ));
+        assert!(!super::should_flush_immediate_on_navigation(
+            Page::Component,
+            staged_dirty
+        ));
+        assert!(!super::should_flush_immediate_on_navigation(
+            Page::Plugins,
+            immediate_dirty
+        ));
     }
 }

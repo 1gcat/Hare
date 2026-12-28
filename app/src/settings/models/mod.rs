@@ -25,6 +25,7 @@ use hare_core::core::model::{
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
 
+use super::chrome::{SAVED_INDICATOR_TTL_MS, SaveIndicator};
 use super::shell::{
     FlushTarget, Page, PostFlushAction, SettingsShell, SettingsSubView, SubViewEscapeEffect,
     SubViewGuardState, resolve_post_flush_action, tr,
@@ -32,9 +33,6 @@ use super::shell::{
 
 /// 连接输入框（`base_url` / `api_key`）自动防抖保存延迟（毫秒）。
 const CONNECTION_DEBOUNCE_MS: u64 = 500;
-
-/// 保存成功状态轻提示自动消隐延迟（毫秒）。
-const SAVED_INDICATOR_TTL_MS: u64 = 1600;
 
 /// 左侧提供商列表达到该数量及以上时展示筛选输入框。
 pub(super) const PROVIDER_FILTER_MIN_COUNT: usize = 4;
@@ -70,20 +68,6 @@ pub(super) enum ModelKindFilter {
     Chat,
     /// 仅显示向量（embedding）模型。
     Embedding,
-}
-
-/// 模型管理页顶部的即时保存状态指示器。
-///
-/// 仅限 `settings::models` 内部使用，反映防抖写盘与落盘确认进度。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum SaveIndicator {
-    /// 空闲态：无在途保存且无需展示刚保存提示。
-    #[default]
-    Idle,
-    /// 保存中：正在将修改写入 `ConfigManager`（展示 `settings.models.saving`）。
-    Saving,
-    /// 已保存：最近一次即时保存已成功落盘（展示 `settings.models.saved`）。
-    Saved,
 }
 
 /// 提供商连通性探测的运行状态枚举。

@@ -34,11 +34,11 @@ use hare_core::core::model::{
 use hare_plugin_api::services::model::{ChatCapability, EmbeddingCapability, ModelSimilarity};
 
 use super::super::assistant::{PENCIL_SVG, TRASH_SVG};
+use super::super::chrome;
 use super::super::shell::SettingsShell;
 use super::{
     ConnectionTestStatus, ModelKindFilter, ModelsSelection, PROVIDER_FILTER_MIN_COUNT,
-    SaveIndicator, find_plan_for_provider, find_preset_endpoint_for_provider,
-    provider_requires_api_key,
+    find_plan_for_provider, find_preset_endpoint_for_provider, provider_requires_api_key,
 };
 
 /// 空配置状态页展示的高频厂商预设快捷入口顺序。
@@ -172,44 +172,21 @@ impl SettingsShell {
 
     /// 渲染右侧详情顶栏与「全部模型」顶栏共用的静默保存指示器（空闲时返回 `None`）。
     pub(super) fn render_models_save_indicator(&self, cx: &App) -> Option<AnyElement> {
-        let muted = cx.theme().muted_foreground;
-        match self.models.save_state {
-            SaveIndicator::Idle => None,
-            SaveIndicator::Saving => {
-                let label: SharedString = self.tr("settings.models.saving").into();
-                Some(
-                    h_flex()
-                        .id("models-save-indicator")
-                        .aria_label(label.clone())
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_1p5()
-                        .child(Spinner::new().xsmall())
-                        .child(div().text_xs().text_color(muted).child(label))
-                        .test_support()
-                        .into_any_element(),
-                )
-            }
-            SaveIndicator::Saved => {
-                let label: SharedString = self.tr("settings.models.saved").into();
-                Some(
-                    h_flex()
-                        .id("models-save-indicator")
-                        .aria_label(label.clone())
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            Icon::new(IconName::Check)
-                                .xsmall()
-                                .text_color(cx.theme().success),
-                        )
-                        .child(div().text_xs().text_color(muted).child(label))
-                        .test_support()
-                        .into_any_element(),
-                )
-            }
-        }
+        let indicator = chrome::render_save_indicator(
+            self.models.save_state,
+            self.tr("settings.models.saving").into(),
+            self.tr("settings.models.saved").into(),
+            cx,
+        )?;
+        Some(
+            h_flex()
+                .id("models-save-indicator")
+                .flex_shrink_0()
+                .items_center()
+                .child(indicator)
+                .test_support()
+                .into_any_element(),
+        )
     }
 
     /// 渲染空状态引导页（无任何模型提供商时展示常用厂商快捷添加按钮与自定义入口）。
