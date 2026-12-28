@@ -343,6 +343,8 @@ struct QueuedFormSaveRequest {
     save_revision: u64,
     /// 发起本次保存时的表单加载代际（`load_component` / `reset` / `discard` 时递增）。
     load_epoch: u64,
+    /// 发起本次保存时对应的最近编辑字段路径（供异步失败回滚时精准归因与局部恢复，避免读取后续可变状态）。
+    edited_path: Option<FieldPath>,
     /// 若由关窗/退出子页冲刷发起，携带 `(目标, 发起时 immediate_revision)`；普通保存为 `None`。
     flush: Option<(FlushTarget, u64)>,
 }
@@ -1087,6 +1089,7 @@ impl ComponentForm {
             is_immediate,
             save_revision: self.save_revision,
             load_epoch: self.load_epoch,
+            edited_path: self.last_edited_path.clone(),
             flush,
         };
         if is_immediate {
@@ -1390,18 +1393,24 @@ impl SettingsShell {
                     return;
                 }
                 if completed.is_immediate {
+                    let mut rollback_state = ImmediateRollbackState {
+                        draft: &mut self.form.draft,
+                        saved: &mut self.form.saved,
+                        dirty: &mut self.form.dirty,
+                        save_state: &mut self.form.save_state,
+                        immediate_revision: &mut self.form.immediate_revision,
+                        invalid_fields: &mut self.form.invalid_fields,
+                        last_backend_error: &mut self.form.last_backend_error,
+                        last_edited_path: self.form.last_edited_path.as_ref(),
+                    };
                     apply_immediate_save_failure(
-                        &mut self.form.draft,
-                        &mut self.form.saved,
-                        &mut self.form.dirty,
-                        &mut self.form.save_state,
-                        &mut self.form.last_backend_error,
-                        self.form.last_edited_path.as_ref(),
+                        &mut rollback_state,
+                        &completed.contribution,
+                        completed.edited_path.as_ref(),
                         last_succeeded_values,
                         &error,
                     );
                     self.form.saved_fade_revision = self.form.saved_fade_revision.wrapping_add(1);
-                    self.form.invalid_fields.clear();
                     self.sync_widgets_to_draft_in_place(window, cx);
                 } else if let Some(last_saved) = last_succeeded_values {
                     self.form.saved = last_saved;
@@ -3441,6 +3450,9 @@ impl SettingsShell {
 
     /// 在即时保存失败回滚后，就地把现存输入/颜色/下拉/字体/模型控件同步回 `self.form.draft`，
     /// 不重建实体以保留当前输入焦点与事件订阅。
+    ///
+    /// 若某个可选字段在回滚后的 `draft` 中已不存在，则将对应输入框置空、清空颜色选择器或取消下拉选中；
+    /// 仍保留在 `invalid_fields` 中的无关非法编辑字段会被跳过，避免破坏用户尚未提交的输入提示。
     fn sync_widgets_to_draft_in_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let inputs: Vec<(String, Entity<InputState>)> = self
             .form
@@ -3449,13 +3461,16 @@ impl SettingsShell {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (key, input) in inputs {
-            if let Some(val) = resolve_value_at_path_id(&self.form.draft, &key) {
-                let text = value_text(val);
-                if input.read(cx).value().as_ref() != text {
-                    input.update(cx, |state, cx| {
-                        state.set_value(text, window, cx);
-                    });
-                }
+            if self.form.invalid_fields.contains_key(&key) {
+                continue;
+            }
+            let text = resolve_value_at_path_id(&self.form.draft, &key)
+                .map(value_text)
+                .unwrap_or_default();
+            if input.read(cx).value().as_ref() != text {
+                input.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                });
             }
         }
         let pickers: Vec<(String, Entity<ColorPickerState>)> = self
@@ -3465,13 +3480,20 @@ impl SettingsShell {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (key, picker) in pickers {
-            if let Some(val) = resolve_value_at_path_id(&self.form.draft, &key) {
-                let text = value_text(val);
-                if let Some(hsla) = parse_color_edit(&text) {
-                    picker.update(cx, |state, cx| {
-                        state.set_value(hsla, window, cx);
-                    });
-                }
+            if self.form.invalid_fields.contains_key(&key) {
+                continue;
+            }
+            let text = resolve_value_at_path_id(&self.form.draft, &key)
+                .map(value_text)
+                .unwrap_or_default();
+            if let Some(hsla) = parse_color_edit(&text) {
+                picker.update(cx, |state, cx| {
+                    state.set_value(hsla, window, cx);
+                });
+            } else {
+                picker.update(cx, |state, cx| {
+                    state.clear_value(window, cx);
+                });
             }
         }
         let selects: Vec<(String, Entity<SelectState<SearchableVec<SelectOptionItem>>>)> = self
@@ -3481,16 +3503,20 @@ impl SettingsShell {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (key, select) in selects {
-            if let Some(val) = resolve_value_at_path_id(&self.form.draft, &key) {
-                let current = val.as_str().unwrap_or_default().to_string();
-                select.update(cx, |state, cx| {
-                    if current.is_empty() {
-                        state.set_selected_index(None, window, cx);
-                    } else {
-                        state.set_selected_value(&current, window, cx);
-                    }
-                });
+            if self.form.invalid_fields.contains_key(&key) {
+                continue;
             }
+            let current = resolve_value_at_path_id(&self.form.draft, &key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            select.update(cx, |state, cx| {
+                if current.is_empty() {
+                    state.set_selected_index(None, window, cx);
+                } else {
+                    state.set_selected_value(&current, window, cx);
+                }
+            });
         }
         let font_selects: Vec<(String, Entity<SelectState<SearchableVec<String>>>)> = self
             .form
@@ -3499,16 +3525,20 @@ impl SettingsShell {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (key, select) in font_selects {
-            if let Some(val) = resolve_value_at_path_id(&self.form.draft, &key) {
-                let current = val.as_str().unwrap_or_default().to_string();
-                select.update(cx, |state, cx| {
-                    if current.is_empty() {
-                        state.set_selected_index(None, window, cx);
-                    } else {
-                        state.set_selected_value(&current, window, cx);
-                    }
-                });
+            if self.form.invalid_fields.contains_key(&key) {
+                continue;
             }
+            let current = resolve_value_at_path_id(&self.form.draft, &key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            select.update(cx, |state, cx| {
+                if current.is_empty() {
+                    state.set_selected_index(None, window, cx);
+                } else {
+                    state.set_selected_value(&current, window, cx);
+                }
+            });
         }
         self.refresh_form_model_pickers(window, cx);
     }
@@ -3594,7 +3624,7 @@ impl SettingsShell {
                         .timer(Duration::from_millis(delay_ms))
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| {
-                        if this.form.immediate_revision == revision {
+                        if this.form.immediate_revision == revision && this.form.dirty {
                             this.save(window, cx);
                         }
                     });
@@ -4169,26 +4199,123 @@ fn resolve_value_at_path_id<'a>(root: &'a Value, id: &str) -> Option<&'a Value> 
     Some(current)
 }
 
-/// 在即时保存失败后执行纯状态回滚：恢复 `draft` 至最新已确认值、清除脏态与保存中提示，
-/// 并将后端错误文本绑定到最近编辑的字段路径用于行内展示。
-#[allow(clippy::too_many_arguments)]
-fn apply_immediate_save_failure(
+/// 即时保存失败回滚时需更新的表单状态引用集合（仅限 `settings::form` 内部与单元测试使用）。
+struct ImmediateRollbackState<'a> {
+    /// 当前本地编辑草稿 JSON。
+    draft: &'a mut Value,
+    /// 最近一次已确认落盘的配置快照 JSON。
+    saved: &'a mut Value,
+    /// 表单是否存在尚未落盘的修改。
+    dirty: &'a mut bool,
+    /// 当前顶栏保存状态指示器。
+    save_state: &'a mut SaveIndicator,
+    /// 防抖递增修订号（失败时递增以作废已排队的旧防抖回调）。
+    immediate_revision: &'a mut u64,
+    /// 非法格式字段映射表（局部回滚时仅移除被回滚字段自身及其子路径条目）。
+    invalid_fields: &'a mut HashMap<String, &'static str>,
+    /// 最近一次即时保存失败时挂回对应字段的错误信息。
+    last_backend_error: &'a mut Option<(FieldPath, String)>,
+    /// 当前表单记录的最近一次用户编辑字段路径。
+    last_edited_path: Option<&'a FieldPath>,
+}
+
+/// 将 `draft` 中指定路径的字段值恢复为 `saved` 中对应的值；
+/// 若 `saved` 中缺失该键则移除 `draft` 中的对应键（涉及缺失数组下标时回退恢复顶层字段，避免下标错位）。
+///
+/// 参数：`draft` - 待修改的草稿 JSON；`saved` - 已确认落盘的基准快照；`path` - 待回滚字段路径。
+/// 返回：实际完成回滚的字段路径（供清理匹配的 `invalid_fields` 条目）。
+fn restore_field_from_saved<'a>(
     draft: &mut Value,
-    saved: &mut Value,
-    dirty: &mut bool,
-    save_state: &mut SaveIndicator,
-    last_backend_error: &mut Option<(FieldPath, String)>,
-    last_edited_path: Option<&FieldPath>,
+    saved: &Value,
+    path: &'a [Segment],
+) -> &'a [Segment] {
+    if let Some(saved_value) = schema::value_at(saved, path) {
+        schema::set_value(draft, path, saved_value.clone());
+        return path;
+    }
+    if path.is_empty() {
+        *draft = saved.clone();
+        return path;
+    }
+    if path.iter().any(|seg| matches!(seg, Segment::Index(_))) {
+        let top = &path[..1];
+        if let Some(saved_top) = schema::value_at(saved, top) {
+            schema::set_value(draft, top, saved_top.clone());
+        } else if let (Some(Segment::Key(key)), Some(map)) = (top.first(), draft.as_object_mut()) {
+            map.remove(key);
+        }
+        return top;
+    }
+    let parent = &path[..path.len() - 1];
+    if let (Some(Segment::Key(leaf)), Some(parent_val)) = (path.last(), value_at_mut(draft, parent))
+        && let Some(map) = parent_val.as_object_mut()
+    {
+        map.remove(leaf);
+    }
+    path
+}
+
+/// 在 JSON 树中按 `path` 获取可变引用（缺失时不创建容器）。
+///
+/// 参数：`root` - JSON 根节点；`path` - 字段路径。
+/// 返回：命中时返回可变引用，否则返回 `None`。
+fn value_at_mut<'a>(root: &'a mut Value, path: &[Segment]) -> Option<&'a mut Value> {
+    let mut current = root;
+    for segment in path {
+        current = match segment {
+            Segment::Key(key) => current.get_mut(key)?,
+            Segment::Index(index) => current.get_mut(*index)?,
+        };
+    }
+    Some(current)
+}
+
+/// 在即时保存失败后执行纯状态回滚，并作废挂起的旧防抖定时器。
+///
+/// 当在途写盘失败期间用户尚未编辑其他字段时，完整回滚 `draft` 至最新已确认 `saved` 并清空 `invalid_fields`；
+/// 若用户已在途期间编辑了其他字段 `B`，则仅局部回滚失败请求记录的 `failed_edited_path`，
+/// 保留 `B` 的未提交编辑与 `invalid_fields`，并将后端错误准确归因给 `failed_edited_path`。
+///
+/// 参数：
+/// - `state`：需更新的表单可变状态引用集合；
+/// - `contribution`：组件配置契约（用于剥离瞬态字段后重算 `dirty`）；
+/// - `failed_edited_path`：失败请求入队时快照的编辑字段路径；
+/// - `last_succeeded_values`：同批次前序写盘已成功落盘的快照（存在时同步推进 `saved`）；
+/// - `error`：后端返回的错误描述文本。
+///
+/// 返回：无。
+fn apply_immediate_save_failure(
+    state: &mut ImmediateRollbackState<'_>,
+    contribution: &SettingsContribution,
+    failed_edited_path: Option<&FieldPath>,
     last_succeeded_values: Option<Value>,
     error: &str,
 ) {
     if let Some(last_saved) = last_succeeded_values {
-        *saved = last_saved;
+        *state.saved = last_saved;
     }
-    *draft = saved.clone();
-    *dirty = false;
-    *save_state = SaveIndicator::Idle;
-    *last_backend_error = last_edited_path
+    *state.immediate_revision = state.immediate_revision.wrapping_add(1);
+    *state.save_state = SaveIndicator::Idle;
+
+    let preserved_newer_edit =
+        failed_edited_path.is_some() && failed_edited_path != state.last_edited_path;
+    if preserved_newer_edit {
+        let failed_path = failed_edited_path.expect("checked is_some above");
+        let reverted = restore_field_from_saved(state.draft, state.saved, failed_path);
+        let reverted_id = path_id(reverted);
+        let reverted_prefix = format!("{reverted_id}/");
+        state
+            .invalid_fields
+            .retain(|key, _| key != &reverted_id && !key.starts_with(&reverted_prefix));
+        *state.dirty = contribution.strip_transient(state.draft.clone()) != *state.saved;
+    } else {
+        *state.draft = state.saved.clone();
+        *state.dirty = false;
+        state.invalid_fields.clear();
+    }
+
+    *state.last_backend_error = failed_edited_path
+        .or(state.last_edited_path)
         .cloned()
         .map(|path| (path, error.to_string()));
 }
@@ -5805,6 +5932,7 @@ mod tests {
                 is_immediate: true,
                 save_revision: rev,
                 load_epoch: 1,
+                edited_path: None,
                 flush,
             }
         };
@@ -6190,22 +6318,34 @@ mod tests {
 
     #[test]
     fn backend_save_error_rolls_back_draft_and_clears_dirty_while_exposing_inline_hint() {
-        use super::super::chrome::SaveIndicator;
-        use super::{FieldPath, Segment, apply_immediate_save_failure};
+        use hare_plugin_api::config::SettingsContribution;
 
+        use super::super::chrome::SaveIndicator;
+        use super::{FieldPath, ImmediateRollbackState, Segment, apply_immediate_save_failure};
+
+        let contrib = SettingsContribution::from_entries(Vec::new()).expect("empty contribution");
         let edited_path: FieldPath = vec![Segment::Key("window_width".to_string())];
         let mut draft = json!({ "window_width": 9999.0 });
         let mut saved = json!({ "window_width": 800.0 });
         let mut dirty = true;
         let mut save_state = SaveIndicator::Saving;
+        let mut immediate_revision = 10_u64;
+        let mut invalid_fields = HashMap::new();
         let mut last_backend_error: Option<(FieldPath, String)> = None;
 
+        let mut rollback = ImmediateRollbackState {
+            draft: &mut draft,
+            saved: &mut saved,
+            dirty: &mut dirty,
+            save_state: &mut save_state,
+            immediate_revision: &mut immediate_revision,
+            invalid_fields: &mut invalid_fields,
+            last_backend_error: &mut last_backend_error,
+            last_edited_path: Some(&edited_path),
+        };
         apply_immediate_save_failure(
-            &mut draft,
-            &mut saved,
-            &mut dirty,
-            &mut save_state,
-            &mut last_backend_error,
+            &mut rollback,
+            &contrib,
             Some(&edited_path),
             None,
             "width out of range",
@@ -6214,6 +6354,7 @@ mod tests {
         assert_eq!(saved, json!({ "window_width": 800.0 }));
         assert!(!dirty);
         assert_eq!(save_state, SaveIndicator::Idle);
+        assert_eq!(immediate_revision, 11);
         assert_eq!(
             last_backend_error,
             Some((edited_path.clone(), "width out of range".to_string()))
@@ -6223,12 +6364,19 @@ mod tests {
         draft = json!({ "window_width": 9999.0 });
         dirty = true;
         save_state = SaveIndicator::Saving;
+        let mut rollback = ImmediateRollbackState {
+            draft: &mut draft,
+            saved: &mut saved,
+            dirty: &mut dirty,
+            save_state: &mut save_state,
+            immediate_revision: &mut immediate_revision,
+            invalid_fields: &mut invalid_fields,
+            last_backend_error: &mut last_backend_error,
+            last_edited_path: Some(&edited_path),
+        };
         apply_immediate_save_failure(
-            &mut draft,
-            &mut saved,
-            &mut dirty,
-            &mut save_state,
-            &mut last_backend_error,
+            &mut rollback,
+            &contrib,
             Some(&edited_path),
             Some(json!({ "window_width": 860.0 })),
             "still rejected",
@@ -6237,10 +6385,303 @@ mod tests {
         assert_eq!(saved, json!({ "window_width": 860.0 }));
         assert!(!dirty);
         assert_eq!(save_state, SaveIndicator::Idle);
+        assert_eq!(immediate_revision, 12);
         assert_eq!(
             last_backend_error,
             Some((edited_path, "still rejected".to_string()))
         );
+    }
+
+    #[test]
+    fn backend_save_error_preserves_newer_edit_invalid_fields_and_attributes_failed_path() {
+        use hare_plugin_api::config::SettingsContribution;
+
+        use super::super::chrome::SaveIndicator;
+        use super::{FieldPath, ImmediateRollbackState, Segment, apply_immediate_save_failure};
+
+        let contrib = SettingsContribution::from_entries(Vec::new()).expect("empty contribution");
+        let path_a: FieldPath = vec![Segment::Key("toggle_a".to_string())];
+        let path_b: FieldPath = vec![Segment::Key("note_b".to_string())];
+        let path_opt: FieldPath = vec![Segment::Key("optional_flag".to_string())];
+        let path_c: FieldPath = vec![Segment::Key("accent_color".to_string())];
+
+        // 场景 1：保存 A 在途期间用户编辑了字段 B（且 C 存在非法输入），A 失败后仅回滚 A、保留 B/C 并准确归因给 A
+        let mut draft = json!({ "toggle_a": true, "note_b": "draft-b", "accent_color": "#d94826" });
+        let mut saved =
+            json!({ "toggle_a": false, "note_b": "saved-b", "accent_color": "#d94826" });
+        let mut dirty = true;
+        let mut save_state = SaveIndicator::Saving;
+        let mut immediate_revision = 4_u64;
+        let mut invalid_fields =
+            HashMap::from([("accent_color".to_string(), "settings.colorInvalid")]);
+        let mut last_backend_error: Option<(FieldPath, String)> = None;
+
+        let mut rollback = ImmediateRollbackState {
+            draft: &mut draft,
+            saved: &mut saved,
+            dirty: &mut dirty,
+            save_state: &mut save_state,
+            immediate_revision: &mut immediate_revision,
+            invalid_fields: &mut invalid_fields,
+            last_backend_error: &mut last_backend_error,
+            last_edited_path: Some(&path_b),
+        };
+        apply_immediate_save_failure(
+            &mut rollback,
+            &contrib,
+            Some(&path_a),
+            None,
+            "toggle_a rejected",
+        );
+
+        assert_eq!(draft["toggle_a"], false);
+        assert_eq!(draft["note_b"], "draft-b");
+        assert!(dirty, "保留未提交字段 B 后表单应仍为脏态");
+        assert_eq!(save_state, SaveIndicator::Idle);
+        assert_eq!(
+            immediate_revision, 5,
+            "失败必须递增 immediate_revision 以作废挂起的旧防抖定时器"
+        );
+        assert_eq!(
+            invalid_fields.get("accent_color").copied(),
+            Some("settings.colorInvalid"),
+            "无关字段的非法输入标记不得被清除"
+        );
+        assert_eq!(
+            last_backend_error,
+            Some((path_a, "toggle_a rejected".to_string())),
+            "错误必须归因给失败请求自身的 edited_path，而不是后续编辑的 B"
+        );
+
+        // 场景 2：可选字段在 saved 中原本缺失，局部回滚时应从 draft 中移除该键（使 widget 回退到空值/未选中）
+        let mut draft_opt = json!({ "optional_flag": "bad", "note_b": "draft-b" });
+        let mut saved_opt = json!({ "note_b": "saved-b" });
+        let mut dirty_opt = true;
+        let mut save_state_opt = SaveIndicator::Saving;
+        let mut rev_opt = 9_u64;
+        let mut invalid_opt = HashMap::from([("optional_flag".to_string(), "settings.invalid")]);
+        let mut err_opt: Option<(FieldPath, String)> = None;
+
+        let mut rollback_opt = ImmediateRollbackState {
+            draft: &mut draft_opt,
+            saved: &mut saved_opt,
+            dirty: &mut dirty_opt,
+            save_state: &mut save_state_opt,
+            immediate_revision: &mut rev_opt,
+            invalid_fields: &mut invalid_opt,
+            last_backend_error: &mut err_opt,
+            last_edited_path: Some(&path_c),
+        };
+        apply_immediate_save_failure(
+            &mut rollback_opt,
+            &contrib,
+            Some(&path_opt),
+            None,
+            "optional_flag rejected",
+        );
+        assert!(
+            draft_opt.get("optional_flag").is_none(),
+            "saved 缺失的可选字段回滚后应从 draft 移除"
+        );
+        assert_eq!(draft_opt["note_b"], "draft-b");
+        assert!(!invalid_opt.contains_key("optional_flag"));
+        assert_eq!(rev_opt, 10);
+        assert_eq!(
+            err_opt,
+            Some((path_opt, "optional_flag rejected".to_string()))
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn sync_widgets_to_draft_in_place_reverts_missing_keys_and_skips_invalid_fields(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::component::color_picker::ColorPickerState;
+        use gpui_kit::component::input::InputState;
+        use gpui_kit::component::select::{SearchableVec, SelectState};
+        use gpui_kit::{
+            AppContext as _, Bounds, Point, WindowBounds, WindowOptions, hsla, px, size,
+        };
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::storage::storage_service::StorageService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use super::SelectOptionItem;
+        use crate::host::GpuiHost;
+        use crate::settings::shell::SettingsShell;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-form-sync-missing-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService) as Arc<dyn StorageService>)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build HostApi"),
+        );
+        state.set_core_handle(Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        )));
+        state.set_host_api(host_api);
+        let locales_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(800.), px(600.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| SettingsShell::new(state.clone(), host.clone(), None, window, cx))
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                let opt_input =
+                    cx.new(|cx| InputState::new(window, cx).default_value("rejected-text"));
+                let invalid_input =
+                    cx.new(|cx| InputState::new(window, cx).default_value("half-typed-bad"));
+                let opt_color = cx.new(|cx| {
+                    ColorPickerState::new(window, cx).default_value(hsla(0.1, 0.8, 0.5, 1.0))
+                });
+                let opt_select = cx.new(|cx| {
+                    SelectState::new(
+                        SearchableVec::new(vec![SelectOptionItem {
+                            value: "a".to_string(),
+                            label: "A".to_string(),
+                            detail: None,
+                        }]),
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+                opt_select.update(cx, |s, cx| {
+                    s.set_selected_value(&"a".to_string(), window, cx);
+                });
+                let opt_font = cx.new(|cx| {
+                    SelectState::new(
+                        SearchableVec::new(vec!["Inter".to_string()]),
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+                opt_font.update(cx, |s, cx| {
+                    s.set_selected_value(&"Inter".to_string(), window, cx);
+                });
+
+                shell
+                    .form
+                    .inputs
+                    .insert("opt_text".into(), opt_input.clone());
+                shell
+                    .form
+                    .inputs
+                    .insert("invalid_num".into(), invalid_input.clone());
+                shell
+                    .form
+                    .invalid_fields
+                    .insert("invalid_num".into(), "settings.invalidNumber");
+                shell
+                    .form
+                    .color_pickers
+                    .insert("opt_color".into(), opt_color.clone());
+                shell
+                    .form
+                    .select_states
+                    .insert("opt_select".into(), opt_select.clone());
+                shell
+                    .form
+                    .font_selects
+                    .insert("opt_font".into(), opt_font.clone());
+
+                // 模拟回滚后可选字段在 draft 中缺失，仅保留合法的 invalid_num 基准值
+                shell.form.draft = json!({ "invalid_num": 42 });
+                shell.sync_widgets_to_draft_in_place(window, cx);
+
+                assert_eq!(opt_input.read(cx).value().as_ref(), "");
+                assert_eq!(opt_color.read(cx).value(), None);
+                assert_eq!(opt_select.read(cx).selected_value(), None);
+                assert_eq!(opt_font.read(cx).selected_value(), None);
+                assert_eq!(
+                    invalid_input.read(cx).value().as_ref(),
+                    "half-typed-bad",
+                    "处于 invalid_fields 的无关编辑框应保留用户可见输入"
+                );
+            });
+        })
+        .expect("verify sync_widgets_to_draft_in_place clears missing keys");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
