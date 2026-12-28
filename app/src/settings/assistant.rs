@@ -3026,8 +3026,8 @@ fn civil_month_day_from_days(days_since_epoch: i64) -> (u32, u32) {
 
 /// 构造「问 AI」说明书中单个可配置组件在设置窗内的层级面包屑路径。
 ///
-/// 对 `Category::Models`、`Category::Assistant` 与 `smart-trigger-config` 返回两级路径
-/// `"{root} › {category}"`（分别对应模型管理工作台、问 AI 与插件列表页），
+/// 对 `Category::Models`、`Category::Assistant`、`Category::Hotkeys` 与 `smart-trigger-config`
+/// 返回两级路径 `"{root} › {category}"`（分别对应模型管理工作台、问 AI、快捷键与插件列表页），
 /// 对搜索管道与插件子页补齐分组页签与插件「配置」层级。
 fn format_navigation_path(
     root: &str,
@@ -3040,7 +3040,9 @@ fn format_navigation_path(
 ) -> String {
     let name = tr_fn(&component.component_name);
     match category_kind {
-        Category::Models | Category::Assistant => format!("{root} › {category}"),
+        Category::Models | Category::Assistant | Category::Hotkeys => {
+            format!("{root} › {category}")
+        }
         Category::Plugins if component.component_id == SMART_TRIGGER_CONFIG_ID => {
             format!("{root} › {category}")
         }
@@ -3586,6 +3588,35 @@ mod tests {
             |k| k.to_string(),
         );
         assert_eq!(smart_trigger_path, "设置 › 插件");
+    }
+
+    #[test]
+    fn format_navigation_path_uses_two_levels_for_hotkeys_category() {
+        let hotkey_comp = hare_core::core::config::models::ComponentInfo {
+            component_id: hare_core::core::config::HOTKEY_CONFIG_ID.to_string(),
+            component_name: "components.hotkey-config.name".to_string(),
+            component_description: "components.hotkey-config.description".to_string(),
+            component_type: hare_plugin_api::config::ComponentType::Core,
+            priority: 40,
+            enabled: true,
+            default_enabled: true,
+        };
+        let path = super::format_navigation_path(
+            "设置",
+            super::Category::Hotkeys,
+            "快捷键",
+            &hotkey_comp,
+            &[],
+            "配置",
+            |k| {
+                if k == "components.hotkey-config.name" {
+                    "快捷键".to_string()
+                } else {
+                    k.to_string()
+                }
+            },
+        );
+        assert_eq!(path, "设置 › 快捷键");
     }
 
     #[gpui_kit::test]

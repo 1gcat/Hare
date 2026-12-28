@@ -261,12 +261,13 @@
       "noModelPoolHint": "模型池暂无可用对话模型，请先前往模型管理添加并启用"
     },
     "sidebar": {
-      "general": "常规设置",
-      "appearance": "外观设置",
-      "models": "模型管理",
+      "general": "常规",
+      "hotkeys": "快捷键",
+      "appearance": "外观",
+      "models": "模型",
       "plugins": "插件",
-      "pipeline": "搜索管道",
-      "debug": "调试工具",
+      "pipeline": "搜索",
+      "debug": "调试",
       "about": "关于",
       "assistant": "问 AI",
       "groupCore": "基础",

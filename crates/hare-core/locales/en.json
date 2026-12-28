@@ -261,12 +261,13 @@
       "noModelPoolHint": "No enabled chat models in the model pool yet. Add and enable one in Model Management."
     },
     "sidebar": {
-      "general": "General Settings",
+      "general": "General",
+      "hotkeys": "Shortcuts",
       "appearance": "Appearance",
-      "models": "Model Management",
-      "pipeline": "Search Pipeline",
+      "models": "Models",
+      "pipeline": "Search",
       "plugins": "Plugins",
-      "debug": "Debug Tools",
+      "debug": "Debug",
       "about": "About",
       "assistant": "Ask AI",
       "groupCore": "Core",

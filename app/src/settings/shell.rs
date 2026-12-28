@@ -31,7 +31,8 @@ use hare_core::core::config::appearance_settings::{
 };
 use hare_core::core::config::models::ComponentInfo;
 use hare_core::core::config::{
-    ConfigManager, GENERAL_CONFIG_ID, SMART_TRIGGER_CONFIG_ID, WINDOW_BEHAVIOR_CONFIG_ID,
+    ConfigManager, GENERAL_CONFIG_ID, HOTKEY_CONFIG_ID, SMART_TRIGGER_CONFIG_ID,
+    WINDOW_BEHAVIOR_CONFIG_ID,
 };
 use hare_core::core::host::Host as _;
 use hare_core::core::model::MODEL_CONFIG_ID;
@@ -58,6 +59,9 @@ use super::{CloseSettings, CloseSettingsWindow, SETTINGS_KEY_CONTEXT};
 
 /// 「问 AI」提问框输入触发说明书直达检索的防抖延迟（毫秒）。
 const ASSISTANT_MANUAL_SEARCH_DEBOUNCE_MS: u64 = 80;
+
+/// 侧栏「快捷键」分类使用的 Lucide 24×24 键盘图标 SVG（`gpui-kit-assets` 默认图标集未收录 `keyboard.svg`）。
+const KEYBOARD_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01" /><path d="M12 12h.01" /><path d="M14 8h.01" /><path d="M16 12h.01" /><path d="M18 8h.01" /><path d="M6 8h.01" /><path d="M7 16h10" /><path d="M8 12h.01" /><rect width="20" height="16" x="2" y="4" rx="2" /></svg>"#;
 
 /// 单次主题模式异步落盘完成后的串行队列流转指令（仅限 `settings::shell` 内部与单元测试使用）。
 #[derive(Debug, PartialEq, Eq)]
@@ -177,6 +181,8 @@ pub(super) enum Page {
 pub(super) enum Category {
     /// 常规设置。
     Core,
+    /// 快捷键设置。
+    Hotkeys,
     /// 外观设置。
     Appearance,
     /// 模型管理。
@@ -854,6 +860,7 @@ impl SettingsShell {
     pub(super) fn category_label(&self, category: Category) -> String {
         self.tr(match category {
             Category::Core => "settings.sidebar.general",
+            Category::Hotkeys => "settings.sidebar.hotkeys",
             Category::Appearance => "settings.sidebar.appearance",
             Category::Models => "settings.sidebar.models",
             Category::Pipeline => "settings.sidebar.pipeline",
@@ -1682,6 +1689,9 @@ impl SettingsShell {
 
     /// 按组件 id 归类。
     pub(super) fn category_for_component(&self, component_id: &str) -> Category {
+        if component_id == HOTKEY_CONFIG_ID {
+            return Category::Hotkeys;
+        }
         if matches!(component_id, APPEARANCE_CONFIG_ID | "icon-override-config") {
             return Category::Appearance;
         }
@@ -2056,6 +2066,7 @@ impl SettingsShell {
         list = list.child(self.render_sidebar_group_label("settings.sidebar.groupCore", false, cx));
         for category in [
             Category::Core,
+            Category::Hotkeys,
             Category::Appearance,
             Category::Models,
             Category::Pipeline,
@@ -2131,7 +2142,7 @@ impl SettingsShell {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select_category(category, window, cx);
             }))
-            .child(Icon::new(icon).size_4())
+            .child(icon.size_4())
             .child(div().min_w_0().truncate().child(label))
             .when(show_update_dot, |this| {
                 this.child(
@@ -2344,16 +2355,17 @@ impl Drop for SettingsShell {
 }
 
 /// 侧栏分类图标。
-fn category_icon(category: Category) -> IconName {
+fn category_icon(category: Category) -> Icon {
     match category {
-        Category::Core => IconName::Settings,
-        Category::Appearance => IconName::Palette,
-        Category::Models => IconName::Cpu,
-        Category::Pipeline => IconName::Search,
-        Category::Plugins => IconName::LayoutDashboard,
-        Category::About => IconName::Info,
-        Category::Assistant => IconName::Bot,
-        Category::Debug => IconName::Inspector,
+        Category::Core => Icon::new(IconName::Settings),
+        Category::Hotkeys => Icon::empty().data(KEYBOARD_SVG),
+        Category::Appearance => Icon::new(IconName::Palette),
+        Category::Models => Icon::new(IconName::Cpu),
+        Category::Pipeline => Icon::new(IconName::Search),
+        Category::Plugins => Icon::new(IconName::LayoutDashboard),
+        Category::About => Icon::new(IconName::Info),
+        Category::Assistant => Icon::new(IconName::Bot),
+        Category::Debug => Icon::new(IconName::Inspector),
     }
 }
 
@@ -3790,5 +3802,172 @@ mod tests {
             Page::Plugins,
             immediate_dirty
         ));
+    }
+
+    #[gpui_kit::test]
+    async fn hotkey_config_routes_to_top_level_hotkeys_category(cx: &mut gpui_kit::TestAppContext) {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::config::general_config::GeneralConfigComponent;
+        use hare_core::builtin_plugin::config::hotkey_config::HotkeyConfigComponent;
+        use hare_core::builtin_plugin::config::window_behavior_config::WindowBehaviorConfigComponent;
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::{
+            GENERAL_CONFIG_ID, HOTKEY_CONFIG_ID, WINDOW_BEHAVIOR_CONFIG_ID,
+        };
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::runtime;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+
+        use super::Category;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-settings-hotkeys-cat-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        cx.executor().allow_parking();
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api.clone());
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        let i18n = I18nManager::load(locales_dir);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+
+        let cm = Arc::new(ConfigManager::new(dir.clone()));
+        runtime::block_on(async {
+            cm.register(Arc::new(GeneralConfigComponent::new(host_api.clone())))
+                .await
+                .expect("register general-config");
+            cm.register(Arc::new(WindowBehaviorConfigComponent::new()))
+                .await
+                .expect("register window-behavior-config");
+            cm.register(Arc::new(HotkeyConfigComponent::new(host_api)))
+                .await
+                .expect("register hotkey-config");
+        });
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(cm);
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(crate::host::GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let state_for_win = state.clone();
+        let host_for_win = host;
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(960.), px(640.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        super::SettingsShell::new(state_for_win, host_for_win, None, window, cx)
+                    })
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+
+        cx.update_window(window, |_, window, cx| {
+            let shell = view.read(cx);
+            assert_eq!(
+                shell.category_for_component(HOTKEY_CONFIG_ID),
+                Category::Hotkeys
+            );
+            assert_eq!(
+                shell.category_for_component(GENERAL_CONFIG_ID),
+                Category::Core
+            );
+            assert_eq!(
+                shell.category_for_component(WINDOW_BEHAVIOR_CONFIG_ID),
+                Category::Core
+            );
+
+            let core_ids: Vec<String> = shell
+                .category_components(Category::Core)
+                .into_iter()
+                .map(|c| c.component_id)
+                .collect();
+            assert!(!core_ids.iter().any(|id| id == HOTKEY_CONFIG_ID));
+            assert!(core_ids.iter().any(|id| id == GENERAL_CONFIG_ID));
+            assert!(core_ids.iter().any(|id| id == WINDOW_BEHAVIOR_CONFIG_ID));
+
+            let hotkey_ids: Vec<String> = shell
+                .category_components(Category::Hotkeys)
+                .into_iter()
+                .map(|c| c.component_id)
+                .collect();
+            assert_eq!(hotkey_ids, vec![HOTKEY_CONFIG_ID.to_string()]);
+
+            view.update(cx, |shell, cx| {
+                shell.select_category(Category::Hotkeys, window, cx);
+            });
+            window.render_frame(cx);
+            let shell = view.read(cx);
+            assert_eq!(shell.category(), Category::Hotkeys);
+            assert_eq!(shell.page(), Page::Component);
+            assert_eq!(shell.selected_component(), Some(HOTKEY_CONFIG_ID));
+        })
+        .expect("verify hotkey category routing");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
