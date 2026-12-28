@@ -11,6 +11,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::ColorPicker;
 use gpui_kit::component::input::{Input, NumberInput};
 use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::slider::Slider;
@@ -68,7 +69,7 @@ struct OwnedField {
 }
 
 impl SettingsShell {
-    /// 搜索管道：可折叠细线步骤带 + 底线分组页签 + 左右主从面板。
+    /// 搜索管道：顶栏说明 Popover + 带启用计数的分组页签 + 精简主从面板。
     ///
     /// 参数：`window`/`cx` - GPUI 窗口与 `SettingsShell` 视图上下文。
     /// 返回：搜索管道设置页元素。
@@ -120,30 +121,40 @@ impl SettingsShell {
         ];
 
         let active = self.pipeline_group().to_string();
-        let items = self
-            .category_components(Category::Pipeline)
-            .into_iter()
+        let all_pipeline_items = self.category_components(Category::Pipeline);
+        let items = all_pipeline_items
+            .iter()
             .filter(|item| pipeline_type_key(&item.component_type) == active)
+            .cloned()
             .collect::<Vec<_>>();
         let selected_in_group = self
             .selected_component()
             .is_some_and(|id| items.iter().any(|item| item.component_id == id));
-        let expanded = self.pipeline_flow_expanded();
+        let show_component_id = self.debug_enabled();
         let groups = GROUPS
             .into_iter()
-            .map(|(key, label)| (key, self.tr(label)))
+            .map(|(key, label)| {
+                let enabled_count = all_pipeline_items
+                    .iter()
+                    .filter(|item| pipeline_type_key(&item.component_type) == key && item.enabled)
+                    .count();
+                (key, self.tr(label), enabled_count)
+            })
             .collect::<Vec<_>>();
         let steps = STEPS
             .into_iter()
             .map(|(label, desc)| (self.tr(label), self.tr(desc)))
             .collect::<Vec<_>>();
         let title = self.tr("settings.sidebar.pipeline");
+        let flow_button = self.tr("settings.pipelineFlow.button");
         let flow_title = self.tr("settings.pipelineFlow.title");
+        let single_engine_hint =
+            (active == "SearchEngine").then(|| self.tr("settings.pipelineSingleEngineHint"));
         let empty_text = self.tr("settings.selectComponent");
         let group_label = groups
             .iter()
-            .find(|(key, _)| *key == active)
-            .map(|(_, label)| label.clone())
+            .find(|(key, _, _)| *key == active)
+            .map(|(_, label, _)| label.clone())
             .unwrap_or_default();
 
         let muted = cx.theme().muted_foreground;
@@ -170,71 +181,72 @@ impl SettingsShell {
         };
 
         let inner_radius_lg = border_inner_radius(radius_lg);
-        let flow = v_flex()
-            .border_1()
-            .border_color(border)
-            .rounded(radius_lg)
-            .bg(secondary)
-            .child(
-                h_flex()
-                    .id("pipeline-flow-toggle")
-                    .px_3()
-                    .py_2p5()
-                    .gap_2()
-                    .items_center()
-                    .rounded_tl(inner_radius_lg)
-                    .rounded_tr(inner_radius_lg)
-                    .when(!expanded, |this| {
-                        this.rounded_bl(inner_radius_lg).rounded_br(inner_radius_lg)
-                    })
-                    .hover(move |style| style.bg(list_hover))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_pipeline_flow(cx)))
-                    .child(
-                        Icon::new(if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .small()
-                        .text_color(muted),
-                    )
-                    .child(div().text_sm().font_medium().child(flow_title)),
+        let flow_mono = mono.clone();
+        let flow_popover = Popover::new("pipeline-flow-popover")
+            .anchor(Anchor::TopRight)
+            .trigger(
+                Button::new("pipeline-flow-trigger")
+                    .icon(IconName::Info)
+                    .label(flow_button)
+                    .ghost()
+                    .small(),
             )
-            .when(expanded, |this| {
-                this.child(
-                    h_flex()
-                        .flex_wrap()
-                        .items_start()
-                        .gap_x_4()
-                        .gap_y_3()
-                        .px_3()
-                        .py_3()
-                        .border_t_1()
-                        .border_color(border)
-                        .children(steps.into_iter().enumerate().map(|(index, (label, desc))| {
-                            v_flex()
-                                .gap_1()
-                                .w_48()
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_baseline()
-                                        .child(
-                                            div()
-                                                .font_family(mono.clone())
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child(format!("{:02}", index + 1)),
-                                        )
-                                        .child(div().text_sm().font_medium().child(label)),
-                                )
-                                .child(div().text_xs().text_color(muted).child(desc))
-                                .into_any_element()
-                        })),
-                )
-            });
+            .content(move |_, _, cx| {
+                let pop_muted = cx.theme().muted_foreground;
+                let pop_border = cx.theme().border;
+                let pop_fg = cx.theme().foreground;
+                v_flex()
+                    .w(rems(30.))
+                    .gap_3()
+                    .child(
+                        div()
+                            .pb_2()
+                            .border_b_1()
+                            .border_color(pop_border)
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(pop_fg)
+                            .child(flow_title.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_start()
+                            .gap_x_4()
+                            .gap_y_3()
+                            .children(steps.iter().enumerate().map(|(index, (label, desc))| {
+                                v_flex()
+                                    .w(rems(13.5))
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_baseline()
+                                            .child(
+                                                div()
+                                                    .font_family(flow_mono.clone())
+                                                    .text_xs()
+                                                    .text_color(pop_muted)
+                                                    .child(format!("{:02}", index + 1)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .text_color(pop_fg)
+                                                    .child(label.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(pop_muted).child(desc.clone()),
+                                    )
+                                    .into_any_element()
+                            })),
+                    )
+            })
+            .into_any_element();
 
-        let group_keys: Vec<&'static str> = groups.iter().map(|(key, _)| *key).collect();
+        let group_keys: Vec<&'static str> = groups.iter().map(|(key, _, _)| *key).collect();
         let active_ix = group_keys
             .iter()
             .position(|key| *key == active)
@@ -244,7 +256,18 @@ impl SettingsShell {
             .menu(true)
             .w_full()
             .selected_index(active_ix)
-            .children(groups.into_iter().map(|(_, label)| Tab::new().label(label)))
+            .children(groups.into_iter().map(|(_, label, enabled_count)| {
+                let aria = format!("{label} {enabled_count}");
+                Tab::new().aria_label(aria).child(
+                    h_flex().items_center().gap_1().child(label).child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(muted)
+                            .child(enabled_count.to_string()),
+                    ),
+                )
+            }))
             .on_click(cx.listener(move |this, ix: &usize, window, cx| {
                 if let Some(key) = group_keys.get(*ix) {
                     this.set_pipeline_group(key, window, cx);
@@ -254,6 +277,7 @@ impl SettingsShell {
         let mut list = v_flex().gap_0p5().p_1p5();
         for item in &items {
             let id = item.component_id.clone();
+            let tooltip_id = id.clone();
             let name = self.tr(&item.component_name);
             let enabled = item.enabled;
             let selected = self.selected_component() == Some(id.as_str());
@@ -261,7 +285,8 @@ impl SettingsShell {
             list = list.child(
                 h_flex()
                     .id(format!("pipeline-item-{id}"))
-                    .min_h_12()
+                    .when(show_component_id, |this| this.min_h_12())
+                    .when(!show_component_id, |this| this.min_h_10())
                     .px_2p5()
                     .py_2()
                     .gap_2p5()
@@ -272,6 +297,7 @@ impl SettingsShell {
                         this.hover(move |style| style.bg(list_hover))
                     })
                     .when(!enabled, |this| this.opacity(0.55))
+                    .tooltip(move |window, cx| Tooltip::new(tooltip_id.clone()).build(window, cx))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -291,14 +317,16 @@ impl SettingsShell {
                                     .when(!selected, |this| this.font_medium())
                                     .child(name.clone()),
                             )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(item.component_id.clone()),
-                            ),
+                            .when(show_component_id, |this| {
+                                this.child(
+                                    div()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(item.component_id.clone()),
+                                )
+                            }),
                     )
                     .child(
                         Switch::new(format!("pipeline-switch-{switch_id}"))
@@ -315,7 +343,12 @@ impl SettingsShell {
         v_flex()
             .size_full()
             .min_h_0()
-            .child(chrome::render_page_header(title.into(), None, None, cx))
+            .child(chrome::render_page_header(
+                title.into(),
+                None,
+                Some(flow_popover),
+                cx,
+            ))
             .child(
                 v_flex()
                     .flex_1()
@@ -323,9 +356,19 @@ impl SettingsShell {
                     .px_6()
                     .pt_4()
                     .pb_5()
-                    .gap_4()
-                    .child(flow)
+                    .gap_3()
                     .child(tabs)
+                    .when_some(single_engine_hint, |this, hint| {
+                        this.child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(Icon::new(IconName::Info).xsmall().text_color(muted))
+                                .child(div().min_w_0().child(hint)),
+                        )
+                    })
                     .child(
                         h_flex()
                             .flex_1()
@@ -337,7 +380,7 @@ impl SettingsShell {
                             .overflow_hidden()
                             .child(
                                 v_flex()
-                                    .w_56()
+                                    .w(rems(13.))
                                     .flex_shrink_0()
                                     .h_full()
                                     .min_h_0()

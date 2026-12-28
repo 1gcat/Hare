@@ -11,10 +11,14 @@ use gpui_kit::base::{Disableable as _, StyledExt as _};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::link::Link;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -23,9 +27,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Hsla, Image, ImageSource, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, WeakEntity, Window, div, img, rems,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, Focusable as _, Hsla, Image,
+    ImageSource, InteractiveElement as _, IntoElement, ObjectFit, ParentElement, Render,
+    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription,
+    WeakEntity, Window, div, img, rems,
 };
 use hare_core::core::config::{ConfigManager, SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
 use hare_core::core::host::Host;
@@ -43,12 +48,399 @@ use crate::corner::border_inner_radius;
 use crate::search::decode_icon;
 use crate::shell::{PluginUiHost, PluginView, Surface};
 
+use super::assistant::TRASH_SVG;
 use super::chrome;
 use super::form::PluginComponentScope;
 use super::shell::{
     Category, FlushTarget, Page, PendingNavigation, SettingsShell, SettingsSubView,
     SettingsToastTag, SubViewEscapeEffect, SubViewGuardState,
 };
+
+/// 插件列表类别筛选维度（与顶部分段页签下标一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PluginKindFilter {
+    /// 展示全部插件（内置 + 第三方）。
+    #[default]
+    All,
+    /// 仅展示内置插件。
+    Builtin,
+    /// 仅展示第三方插件。
+    ThirdParty,
+}
+
+/// 插件类别筛选分段页签顺序。
+const PLUGIN_KIND_FILTERS: [PluginKindFilter; 3] = [
+    PluginKindFilter::All,
+    PluginKindFilter::Builtin,
+    PluginKindFilter::ThirdParty,
+];
+
+/// 按插件类别与大小写不敏感关键词判断是否保留在插件管理表中。
+///
+/// 参数：`plugin` - 插件条目；`kind` - 类别筛选；`query` - 用户输入搜索词；
+/// `display_name` - 已本地化显示名；`display_desc` - 已本地化简介。
+/// 返回：符合类别与搜索条件返回 `true`。
+pub(super) fn matches_plugin_filter(
+    plugin: &PluginInfo,
+    kind: PluginKindFilter,
+    query: &str,
+    display_name: &str,
+    display_desc: &str,
+) -> bool {
+    let kind_ok = match kind {
+        PluginKindFilter::All => true,
+        PluginKindFilter::Builtin => plugin.kind == PluginKind::Builtin,
+        PluginKindFilter::ThirdParty => plugin.kind == PluginKind::ThirdParty,
+    };
+    if !kind_ok {
+        return false;
+    }
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    display_name.to_lowercase().contains(&needle)
+        || display_desc.to_lowercase().contains(&needle)
+        || plugin.plugin_id.to_lowercase().contains(&needle)
+}
+
+/// 插件行操作菜单（行尾 `⋯` 下拉菜单与行右键菜单共用）的本地化文案集合。
+#[derive(Clone)]
+struct PluginRowMenuLabels {
+    /// 「日志与诊断…」文案。
+    logs_and_diag: SharedString,
+    /// 「重载插件」文案。
+    reload: SharedString,
+    /// 「卸载插件…」文案。
+    uninstall: SharedString,
+}
+
+/// 组装插件行操作菜单（供行尾 `⋯` 下拉菜单与行右键菜单共用）。
+fn build_plugin_row_menu(
+    mut menu: PopupMenu,
+    view: WeakEntity<SettingsShell>,
+    plugin_id: String,
+    plugin_name: String,
+    is_third_party: bool,
+    reload_disabled: bool,
+    labels: PluginRowMenuLabels,
+) -> PopupMenu {
+    let logs_view = view.clone();
+    let logs_id = plugin_id.clone();
+    menu = menu.item(
+        PopupMenuItem::new(labels.logs_and_diag)
+            .icon(IconName::Info)
+            .on_click(move |_, window, cx| {
+                let _ = logs_view.update(cx, |this, cx| {
+                    this.open_plugin_logs_sheet(&logs_id, window, cx);
+                });
+            }),
+    );
+
+    if is_third_party {
+        let reload_view = view.clone();
+        let reload_id = plugin_id.clone();
+        menu = menu
+            .item(
+                PopupMenuItem::new(labels.reload)
+                    .icon(IconName::RotateCw)
+                    .disabled(reload_disabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = reload_view.update(cx, |this, cx| {
+                            this.reload_plugin(reload_id.clone(), window, cx);
+                        });
+                    }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(labels.uninstall)
+                    .icon(Icon::empty().data(TRASH_SVG))
+                    .danger()
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.confirm_uninstall_plugin(
+                                plugin_id.clone(),
+                                plugin_name.clone(),
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            );
+    }
+
+    menu
+}
+
+/// 右侧「日志与诊断」`Sheet` 的实时视图实体。
+///
+/// 通过观察 `SettingsShell` 实时读取 `plugin_logs`、`plugin_logs_loading` 与进程诊断字段
+/// （所有异步加载竞争保护统一收口至 `PluginsPage::begin_logs_load` / `finish_logs_load` / `close_logs`）。
+pub(super) struct PluginLogsSheetView {
+    /// 设置窗根视图弱引用。
+    shell: WeakEntity<SettingsShell>,
+    /// 观察 `SettingsShell` 变更以驱动异步日志写回与诊断刷新时的即时重绘。
+    _shell_subscription: Subscription,
+}
+
+impl PluginLogsSheetView {
+    /// 构造绑定 `SettingsShell` 变更观察的日志与诊断抽屉视图。
+    ///
+    /// 参数：`shell_entity` - 设置窗根视图实体；`cx` - 实体上下文。
+    /// 返回：初始化完成的 `PluginLogsSheetView`。
+    fn new(shell_entity: Entity<SettingsShell>, cx: &mut Context<Self>) -> Self {
+        let shell = shell_entity.downgrade();
+        let _shell_subscription = cx.observe(&shell_entity, |_, _, cx| cx.notify());
+        Self {
+            shell,
+            _shell_subscription,
+        }
+    }
+}
+
+impl Render for PluginLogsSheetView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell_entity) = self.shell.upgrade() else {
+            return v_flex().into_any_element();
+        };
+
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let danger = cx.theme().danger;
+        let group_box = cx.theme().group_box;
+        let secondary = cx.theme().secondary;
+        let radius_lg = cx.theme().radius_lg;
+        let mono = cx.theme().mono_font_family.clone();
+
+        let (
+            plugin_id,
+            log_text,
+            logs_loading,
+            state_label,
+            pid_text,
+            restarts_text,
+            last_error,
+            diag_title,
+            copy_diag_label,
+            label_plugin_id,
+            label_state,
+            label_pid,
+            label_restarts,
+            label_last_error,
+            logs_title,
+            loading_label,
+            no_logs_label,
+        ) = {
+            let shell = shell_entity.read(cx);
+            let (pid, text) = shell
+                .plugin_logs()
+                .cloned()
+                .unwrap_or_else(|| (String::new(), String::new()));
+            let plugin = shell.plugins().iter().find(|p| p.plugin_id == pid);
+            let state_label = plugin
+                .map(|p| {
+                    if p.kind == PluginKind::ThirdParty {
+                        plugin_state_label(&p.state, shell)
+                    } else {
+                        shell.tr(if p.enabled {
+                            "settings.enabled"
+                        } else {
+                            "settings.disabled"
+                        })
+                    }
+                })
+                .unwrap_or_else(|| shell.tr("settings.thirdPartyPlugins.stateUnknown"));
+            let diag = plugin.and_then(|p| p.diagnostics.as_ref());
+            let pid_text = diag
+                .and_then(|d| d.pid)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| shell.tr("settings.pluginsPage.pidNone"));
+            let restarts_text = diag
+                .map(|d| d.restart_count.to_string())
+                .unwrap_or_else(|| "0".to_string());
+            let last_error = diag.and_then(|d| d.last_error.clone());
+            (
+                pid,
+                text,
+                shell.plugins.plugin_logs_loading,
+                state_label,
+                pid_text,
+                restarts_text,
+                last_error,
+                shell.tr("settings.pluginsPage.diagnosticsTitle"),
+                shell.tr("settings.pluginsPage.copyDiagnostics"),
+                shell.tr("settings.thirdPartyPlugins.fieldPluginId"),
+                shell.tr("settings.thirdPartyPlugins.fieldRuntimeState"),
+                shell.tr("settings.thirdPartyPlugins.diagPid"),
+                shell.tr("settings.thirdPartyPlugins.diagRestarts"),
+                shell.tr("settings.thirdPartyPlugins.diagLastError"),
+                shell.tr("settings.thirdPartyPlugins.logsTitle"),
+                shell.tr("settings.loading"),
+                shell.tr("settings.thirdPartyPlugins.noLogs"),
+            )
+        };
+
+        let mut diag_copy_lines = vec![
+            format!("{label_plugin_id}: {plugin_id}"),
+            format!("{label_state}: {state_label}"),
+            format!("{label_pid}: {pid_text}"),
+            format!("{label_restarts}: {restarts_text}"),
+        ];
+        if let Some(err) = &last_error {
+            diag_copy_lines.push(format!("{label_last_error}: {err}"));
+        }
+        let diag_copy_payload = diag_copy_lines.join("\n");
+        let copy_shell = self.shell.clone();
+
+        let diag_card = v_flex()
+            .flex_shrink_0()
+            .gap_2()
+            .p_3()
+            .bg(group_box)
+            .border_1()
+            .border_color(border)
+            .rounded(radius_lg)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(fg)
+                            .child(diag_title),
+                    )
+                    .child(
+                        Button::new("plugin-diag-copy")
+                            .icon(IconName::Copy)
+                            .label(copy_diag_label)
+                            .outline()
+                            .xsmall()
+                            .on_click(move |_, window, cx| {
+                                let _ = copy_shell.update(cx, |this, cx| {
+                                    this.copy_text_with_toast(
+                                        &diag_copy_payload,
+                                        "settings.pluginsPage.copyDiagnosticsSuccess",
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    ),
+            )
+            .child(render_confirm_meta_row(
+                &label_plugin_id,
+                div()
+                    .font_family(mono.clone())
+                    .text_xs()
+                    .text_color(fg)
+                    .child(plugin_id)
+                    .into_any_element(),
+                muted,
+            ))
+            .child(render_confirm_meta_row(
+                &label_state,
+                div()
+                    .text_xs()
+                    .text_color(fg)
+                    .child(state_label)
+                    .into_any_element(),
+                muted,
+            ))
+            .child(render_confirm_meta_row(
+                &label_pid,
+                div()
+                    .font_family(mono.clone())
+                    .text_xs()
+                    .text_color(fg)
+                    .child(pid_text)
+                    .into_any_element(),
+                muted,
+            ))
+            .child(render_confirm_meta_row(
+                &label_restarts,
+                div()
+                    .font_family(mono.clone())
+                    .text_xs()
+                    .text_color(fg)
+                    .child(restarts_text)
+                    .into_any_element(),
+                muted,
+            ))
+            .when_some(last_error, |this, err| {
+                this.child(
+                    v_flex()
+                        .gap_0p5()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(border)
+                        .child(div().text_xs().text_color(muted).child(label_last_error))
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(danger)
+                                .child(err),
+                        ),
+                )
+            });
+
+        let logs_empty = log_text.trim().is_empty();
+        let logs_body = v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(fg)
+                    .child(logs_title),
+            )
+            .child(
+                div()
+                    .id("plugin-logs-sheet-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .p_3()
+                    .overflow_y_scrollbar()
+                    .rounded(radius_lg)
+                    .border_1()
+                    .border_color(border)
+                    .bg(secondary)
+                    .font_family(mono)
+                    .text_xs()
+                    .child(if logs_empty && logs_loading {
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Spinner::new().xsmall())
+                            .child(div().text_color(muted).child(loading_label))
+                            .into_any_element()
+                    } else if logs_empty {
+                        div()
+                            .text_color(muted)
+                            .child(no_logs_label)
+                            .into_any_element()
+                    } else {
+                        div().text_color(fg).child(log_text).into_any_element()
+                    }),
+            );
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .gap_3()
+            .pb_2()
+            .child(diag_card)
+            .child(logs_body)
+            .into_any_element()
+    }
+}
 
 /// 第三方插件脚本设置页状态（仅限 `settings` 模块内部使用）。
 pub(super) struct PluginSettingsState {
@@ -75,8 +467,12 @@ pub(super) struct PluginsPage {
     pub(super) plugins_with_configurable_fields: HashSet<String>,
     /// 第一候选项智能触发配置缓存（随 `reload_plugins`、`SMART_TRIGGER_CONFIG_ID` 变更与重同步刷新）。
     pub(super) smart_trigger_settings: SmartTriggerSettings,
-    /// 当前展开诊断详情行的插件 ID。
-    pub(super) expanded_plugin_diag: Option<String>,
+    /// 当前选中的插件类别筛选条件。
+    pub(super) kind_filter: PluginKindFilter,
+    /// 当前插件列表筛选查询词。
+    pub(super) filter_query: String,
+    /// 插件列表筛选输入框实体（在 `SettingsShell::new` 中初始化一次）。
+    pub(super) filter_input: Option<Entity<InputState>>,
     /// 当前打开的插件日志抽屉 `(plugin_id, 日志全文)`；未打开时为 `None`。
     pub(super) plugin_logs: Option<(String, String)>,
     /// 单调递增的插件日志加载序号，用于丢弃切换插件或关闭抽屉后迟到的异步回调。
@@ -160,7 +556,7 @@ impl PluginsPage {
 impl SettingsSubView for PluginsPage {
     fn guard_state(&self) -> SubViewGuardState {
         SubViewGuardState {
-            auxiliary_panel_open: self.plugin_logs.is_some(),
+            auxiliary_panel_open: false,
             in_subpage: self.plugin_settings.is_some(),
             ..SubViewGuardState::default()
         }
@@ -174,8 +570,10 @@ impl SettingsSubView for PluginsPage {
         false
     }
 
-    fn has_composing_input(&self, _window: &Window, _cx: &App) -> bool {
-        false
+    fn has_composing_input(&self, window: &Window, cx: &App) -> bool {
+        self.filter_input.as_ref().is_some_and(|state| {
+            state.focus_handle(cx).is_focused(window) && state.read(cx).is_composing()
+        })
     }
 
     fn try_handle_escape(
@@ -183,10 +581,6 @@ impl SettingsSubView for PluginsPage {
         _window: &mut Window,
         cx: &mut Context<SettingsShell>,
     ) -> SubViewEscapeEffect {
-        if self.close_logs() {
-            cx.notify();
-            return SubViewEscapeEffect::Consumed;
-        }
         if self.plugin_settings.is_some() {
             self.release_script_view();
             cx.notify();
@@ -332,6 +726,36 @@ struct PluginInstallErrorDialogModel {
 }
 
 impl SettingsShell {
+    /// 初始化插件管理页筛选输入框与事件订阅（仅在 `SettingsShell::new` 调用一次）。
+    ///
+    /// 参数：`window`/`cx` - GPUI 窗口与 `SettingsShell` 视图上下文。
+    pub(super) fn init_plugins_subscriptions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = self.tr("settings.pluginsPage.searchPlaceholder");
+        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let sub = cx.subscribe_in(&filter_input, window, |this, input, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.plugins.filter_query = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        self.plugins.filter_input = Some(filter_input);
+        self.subscriptions.push(sub);
+    }
+
+    /// 切换插件管理表类别筛选条件。
+    ///
+    /// 参数：`filter` - 目标类别筛选；`cx` - GPUI 视图上下文。
+    fn set_plugin_kind_filter(&mut self, filter: PluginKindFilter, cx: &mut Context<Self>) {
+        if self.plugins.kind_filter != filter {
+            self.plugins.kind_filter = filter;
+            cx.notify();
+        }
+    }
+
     /// 插件列表。
     pub(super) fn plugins(&self) -> &[PluginInfo] {
         &self.plugins.plugins
@@ -343,21 +767,6 @@ impl SettingsShell {
             .plugin_icons
             .get(plugin_id)
             .and_then(|cached| cached.as_ref().cloned())
-    }
-
-    /// 当前展开诊断详情的插件 ID。
-    pub(super) fn expanded_plugin_diag(&self) -> Option<&str> {
-        self.plugins.expanded_plugin_diag.as_deref()
-    }
-
-    /// 切换指定插件的诊断详情展开态。
-    pub(super) fn toggle_plugin_diag(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
-        if self.plugins.expanded_plugin_diag.as_deref() == Some(plugin_id) {
-            self.plugins.expanded_plugin_diag = None;
-        } else {
-            self.plugins.expanded_plugin_diag = Some(plugin_id.to_string());
-        }
-        cx.notify();
     }
 
     /// 插件日志。
@@ -404,7 +813,7 @@ impl SettingsShell {
                     .outline()
                     .on_click(cx.listener(move |toast, _, window, cx| {
                         let _ = view.update(cx, |shell, cx| {
-                            shell.show_plugin_logs(&plugin_id, cx);
+                            shell.open_plugin_logs_sheet(&plugin_id, window, cx);
                         });
                         toast.dismiss(window, cx);
                     }))
@@ -728,11 +1137,6 @@ impl SettingsShell {
         self.plugins.plugins_with_settings_entry = with_settings_entry;
         self.plugins.plugins_with_configurable_fields = with_configurable_fields;
         self.plugins.smart_trigger_settings = load_smart_trigger_settings(&config);
-        if let Some(expanded) = self.plugins.expanded_plugin_diag.as_deref()
-            && !self.plugins.plugins.iter().any(|p| p.plugin_id == expanded)
-        {
-            self.plugins.expanded_plugin_diag = None;
-        }
         cx.notify();
     }
 
@@ -1625,43 +2029,180 @@ impl SettingsShell {
         .detach();
     }
 
-    /// 关闭日志面板并递增序号作废任何在途日志加载回调。
+    /// 关闭日志抽屉并递增序号作废任何在途日志加载回调。
     pub(super) fn close_plugin_logs(&mut self, cx: &mut Context<Self>) {
         self.plugins.close_logs();
         cx.notify();
     }
 
-    /// 插件管理页：自适应按钮 + 细线表格 + 等宽日志抽屉 + 进程诊断详情。
+    /// 打开右侧「日志与诊断」`Sheet` 并触发目标插件日志的异步加载。
+    ///
+    /// 参数：`plugin_id` - 目标插件 ID；`window`/`cx` - GPUI 窗口与 `SettingsShell` 视图上下文。
+    pub(super) fn open_plugin_logs_sheet(
+        &mut self,
+        plugin_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_plugin_logs(plugin_id, cx);
+        let plugin_name = self
+            .plugins
+            .plugins
+            .iter()
+            .find(|p| p.plugin_id == plugin_id)
+            .map(|p| self.tr(&p.name))
+            .unwrap_or_else(|| plugin_id.to_string());
+        let title = self
+            .tr("settings.pluginsPage.logsSheetTitle")
+            .replace("{name}", &plugin_name);
+        let shell_entity = cx.entity();
+        let sheet_view = cx.new(|cx| PluginLogsSheetView::new(shell_entity.clone(), cx));
+        let close_shell = shell_entity.downgrade();
+        let footer_shell = shell_entity.downgrade();
+        let copy_label = self.tr("settings.thirdPartyPlugins.copyLogs");
+        let refresh_label = self.tr("settings.thirdPartyPlugins.refreshLogs");
+        let open_file_label = self.tr("settings.thirdPartyPlugins.openLogFile");
+
+        window.open_sheet(cx, move |sheet, _, cx| {
+            let body = sheet_view.clone();
+            let close_shell = close_shell.clone();
+            let (log_plugin_id, log_copy_text, logs_loading) = footer_shell
+                .upgrade()
+                .map(|entity| {
+                    let guard = entity.read(cx);
+                    let (pid, text) = guard
+                        .plugin_logs()
+                        .cloned()
+                        .unwrap_or_else(|| (String::new(), String::new()));
+                    (pid, text, guard.plugins.plugin_logs_loading)
+                })
+                .unwrap_or_default();
+            let logs_empty = log_copy_text.trim().is_empty();
+            let copy_shell = footer_shell.clone();
+            let refresh_shell = footer_shell.clone();
+            let open_shell = footer_shell.clone();
+            let refresh_pid = log_plugin_id.clone();
+            let open_pid = log_plugin_id;
+
+            let footer = h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("plugin-logs-sheet-copy")
+                                .icon(IconName::Copy)
+                                .label(copy_label.clone())
+                                .outline()
+                                .small()
+                                .disabled(logs_empty || logs_loading)
+                                .on_click(move |_, window, cx| {
+                                    let _ = copy_shell.update(cx, |this, cx| {
+                                        this.copy_text_with_toast(
+                                            &log_copy_text,
+                                            "settings.thirdPartyPlugins.copyLogsSuccess",
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("plugin-logs-sheet-refresh")
+                                .icon(IconName::RotateCw)
+                                .label(refresh_label.clone())
+                                .outline()
+                                .small()
+                                .loading(logs_loading)
+                                .on_click(move |_, _, cx| {
+                                    let _ = refresh_shell.update(cx, |this, cx| {
+                                        this.show_plugin_logs(&refresh_pid, cx);
+                                    });
+                                }),
+                        ),
+                )
+                .child(
+                    Button::new("plugin-logs-sheet-open-file")
+                        .icon(IconName::ExternalLink)
+                        .label(open_file_label.clone())
+                        .outline()
+                        .small()
+                        .on_click(move |_, window, cx| {
+                            let _ = open_shell.update(cx, |this, cx| {
+                                this.open_plugin_log_file(&open_pid, window, cx);
+                            });
+                        }),
+                );
+
+            sheet
+                .title(title.clone())
+                .size(rems(32.))
+                .child(body)
+                .footer(footer)
+                .on_close(move |_, _, cx| {
+                    let _ = close_shell.update(cx, |this, cx| {
+                        this.close_plugin_logs(cx);
+                    });
+                })
+        });
+    }
+
+    /// 插件管理页：安装下拉菜单 + 类别与关键词筛选条 + 4 列清爽表格（日志与诊断统一收口右侧 `Sheet`）。
     pub(super) fn render_plugins(&self, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let danger_fg = cx.theme().danger;
+        let warning_fg = cx.theme().warning;
         let secondary = cx.theme().secondary;
         let radius = cx.theme().radius;
         let radius_lg = cx.theme().radius_lg;
-        let mono = cx.theme().mono_font_family.clone();
 
+        let install_menu_view = cx.entity().downgrade();
+        let install_zip_label = self.tr("settings.pluginsPage.installZipItem");
+        let install_dir_label = self.tr("settings.pluginsPage.installDirItem");
+        let refresh_label: SharedString = self.tr("settings.refresh").into();
         let header_actions = h_flex()
             .items_center()
             .gap_2()
             .child(
-                Button::new("settings-plugin-install")
-                    .label(self.tr("settings.thirdPartyPlugins.installPackageBtn"))
-                    .tooltip(self.tr("settings.thirdPartyPlugins.installPackageTip"))
+                Button::new("settings-plugin-install-menu")
+                    .label(self.tr("settings.pluginsPage.installMenu"))
                     .outline()
-                    .on_click(cx.listener(|this, _, window, cx| this.pick_plugin_zip(window, cx))),
-            )
-            .child(
-                Button::new("settings-plugin-install-dir")
-                    .label(self.tr("settings.thirdPartyPlugins.installDirBtn"))
-                    .tooltip(self.tr("settings.thirdPartyPlugins.installDirTip"))
-                    .outline()
-                    .on_click(cx.listener(|this, _, window, cx| this.pick_plugin_dir(window, cx))),
+                    .small()
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let zip_view = install_menu_view.clone();
+                        let dir_view = install_menu_view.clone();
+                        menu.item(
+                            PopupMenuItem::new(install_zip_label.clone())
+                                .icon(IconName::File)
+                                .on_click(move |_, window, cx| {
+                                    let _ = zip_view.update(cx, |this, cx| {
+                                        this.pick_plugin_zip(window, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(install_dir_label.clone())
+                                .icon(IconName::Folder)
+                                .on_click(move |_, window, cx| {
+                                    let _ = dir_view.update(cx, |this, cx| {
+                                        this.pick_plugin_dir(window, cx);
+                                    });
+                                }),
+                        )
+                    }),
             )
             .child(
                 Button::new("settings-plugin-refresh")
-                    .label(self.tr("settings.refresh"))
-                    .outline()
+                    .icon(IconName::RotateCw)
+                    .ghost()
+                    .small()
+                    .accessibility_label(refresh_label.clone())
+                    .tooltip(refresh_label)
                     .on_click(cx.listener(|this, _, _, cx| this.reload_plugins(cx))),
             )
             .into_any_element();
@@ -1671,114 +2212,89 @@ impl SettingsShell {
             Some(header_actions),
             cx,
         );
-        let mut page = v_flex().w_full().px_6().pt_4().pb_6().gap_4();
-
-        if let Some((plugin_id, text)) = self.plugin_logs() {
-            let log_plugin_id = plugin_id.clone();
-            let log_copy_text = text.clone();
-            let logs_empty = text.trim().is_empty();
-            let logs_loading = self.plugins.plugin_logs_loading;
-            page = page.child(
-                v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded(radius_lg)
-                    .bg(secondary)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .font_medium()
-                                    .child(format!(
-                                        "{}: {plugin_id}",
-                                        self.tr("settings.thirdPartyPlugins.logsTitle")
-                                    )),
-                            )
-                            .child(
-                                Button::new("settings-copy-logs")
-                                    .icon(IconName::Copy)
-                                    .label(self.tr("settings.thirdPartyPlugins.copyLogs"))
-                                    .outline()
-                                    .small()
-                                    .disabled(logs_empty || logs_loading)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.copy_text_with_toast(
-                                            &log_copy_text,
-                                            "settings.thirdPartyPlugins.copyLogsSuccess",
-                                            window,
-                                            cx,
-                                        )
-                                    })),
-                            )
-                            .child(
-                                Button::new("settings-refresh-logs")
-                                    .icon(IconName::RotateCw)
-                                    .label(self.tr("settings.thirdPartyPlugins.refreshLogs"))
-                                    .outline()
-                                    .small()
-                                    .loading(logs_loading)
-                                    .on_click(cx.listener({
-                                        let log_plugin_id = log_plugin_id.clone();
-                                        move |this, _, _, cx| {
-                                            this.show_plugin_logs(&log_plugin_id, cx)
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("settings-open-log-file")
-                                    .icon(IconName::ExternalLink)
-                                    .label(self.tr("settings.thirdPartyPlugins.openLogFile"))
-                                    .outline()
-                                    .small()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_plugin_log_file(&log_plugin_id, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("settings-close-logs")
-                                    .label(self.tr("settings.cancel"))
-                                    .outline()
-                                    .small()
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.close_plugin_logs(cx)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .max_h_48()
-                            .overflow_y_scrollbar()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(muted)
-                            .child(if logs_empty && logs_loading {
-                                self.tr("settings.loading")
-                            } else if logs_empty {
-                                self.tr("settings.thirdPartyPlugins.noLogs")
-                            } else {
-                                text.clone()
-                            }),
-                    ),
-            );
-        }
+        let page = v_flex().w_full().px_6().pt_4().pb_6().gap_4();
 
         if self.plugins().is_empty() {
-            return page
+            return v_flex()
+                .w_full()
+                .child(header)
                 .child(
-                    div()
-                        .py_6()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(self.tr("settings.thirdPartyPlugins.empty")),
+                    page.child(
+                        div()
+                            .py_6()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(self.tr("settings.thirdPartyPlugins.empty")),
+                    ),
+                )
+                .into_any_element();
+        }
+
+        let selected_filter_ix = PLUGIN_KIND_FILTERS
+            .iter()
+            .position(|kind| *kind == self.plugins.kind_filter)
+            .unwrap_or(0);
+        let search_placeholder: SharedString =
+            self.tr("settings.pluginsPage.searchPlaceholder").into();
+        let filter_bar = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                TabBar::new("plugin-kind-filter")
+                    .segmented()
+                    .xsmall()
+                    .selected_index(selected_filter_ix)
+                    .children([
+                        Tab::new().label(self.tr("settings.pluginsPage.filterAll")),
+                        Tab::new().label(self.tr("settings.pluginsPage.filterBuiltin")),
+                        Tab::new().label(self.tr("settings.pluginsPage.filterThirdParty")),
+                    ])
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        if let Some(filter) = PLUGIN_KIND_FILTERS.get(*ix) {
+                            this.set_plugin_kind_filter(*filter, cx);
+                        }
+                    })),
+            )
+            .when_some(self.plugins.filter_input.as_ref(), |this, input| {
+                this.child(
+                    Input::new(input)
+                        .id("plugin-filter-input")
+                        .aria_label(search_placeholder)
+                        .small()
+                        .cleanable(true)
+                        .w(rems(14.))
+                        .prefix(Icon::new(IconName::Search).xsmall().text_color(muted)),
+                )
+            });
+
+        let all_plugins = self.plugins();
+        let query = self.plugins.filter_query.as_str();
+        let kind_filter = self.plugins.kind_filter;
+        let filtered: Vec<(&PluginInfo, String, String)> =
+            all_plugins
+                .iter()
+                .filter_map(|plugin| {
+                    let name = self.tr(&plugin.name);
+                    let description = self.tr(&plugin.description);
+                    matches_plugin_filter(plugin, kind_filter, query, &name, &description)
+                        .then_some((plugin, name, description))
+                })
+                .collect();
+
+        if filtered.is_empty() {
+            return v_flex()
+                .w_full()
+                .child(header)
+                .child(
+                    page.child(filter_bar).child(
+                        div()
+                            .py_6()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(self.tr("settings.pluginsPage.emptyFiltered")),
+                    ),
                 )
                 .into_any_element();
         }
@@ -1793,7 +2309,7 @@ impl SettingsShell {
                 h_flex()
                     .h_9()
                     .px_3()
-                    .gap_2()
+                    .gap_3()
                     .items_center()
                     .rounded_tl(header_radius)
                     .rounded_tr(header_radius)
@@ -1807,28 +2323,7 @@ impl SettingsShell {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(self.tr("settings.thirdPartyPlugins.colName")),
-                    )
-                    .child(
-                        div()
-                            .w(rems(3.5))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.tr("settings.thirdPartyPlugins.colVersion")),
-                    )
-                    .child(
-                        div()
-                            .w_16()
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.tr("settings.thirdPartyPlugins.colAuthor")),
-                    )
-                    .child(
-                        div()
-                            .w(rems(5.5))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.tr("settings.thirdPartyPlugins.colState")),
+                            .child(self.tr("settings.pluginsPage.colPlugin")),
                     )
                     .child(
                         div()
@@ -1844,83 +2339,79 @@ impl SettingsShell {
                             .truncate()
                             .child(self.tr("settings.thirdPartyPlugins.colEnabled")),
                     )
-                    .child(div().w(rems(15.)).flex_shrink_0()),
+                    .child(
+                        div()
+                            .w(rems(6.5))
+                            .flex_shrink_0()
+                            .text_right()
+                            .truncate()
+                            .child(self.tr("settings.thirdPartyPlugins.colActions")),
+                    ),
             );
 
-        let all_plugins = self.plugins();
-        let total = all_plugins.len();
-        let warning_fg = cx.theme().warning;
-        for (idx, plugin) in all_plugins.iter().enumerate() {
+        let menu_labels = PluginRowMenuLabels {
+            logs_and_diag: self.tr("settings.pluginsPage.logsAndDiag").into(),
+            reload: self.tr("settings.pluginsPage.reloadPlugin").into(),
+            uninstall: self.tr("settings.pluginsPage.uninstallPlugin").into(),
+        };
+        let more_label: SharedString = self.tr("settings.pluginsPage.moreActions").into();
+        let conflict_badge_label = self.tr("settings.pluginsPage.hotkeyConflictBadge");
+        let config_label = self.tr("settings.thirdPartyPlugins.config");
+        let shell_weak = cx.entity().downgrade();
+        let total = filtered.len();
+
+        for (idx, (plugin, name, description)) in filtered.into_iter().enumerate() {
             let id = plugin.plugin_id.as_str();
             let is_third_party = plugin.kind == PluginKind::ThirdParty;
-            let diag_expanded = self.expanded_plugin_diag() == Some(id);
-            let name = self.tr(&plugin.name);
-            let description = self.tr(&plugin.description);
             let cached_icon = self.plugin_icon(id);
-            let mode_label = self.tr(match plugin.mode {
-                PluginMode::Inline => "settings.thirdPartyPlugins.modeInline",
-                PluginMode::Panel => "settings.thirdPartyPlugins.modePanel",
-            });
-            let version = if plugin.version.is_empty() {
-                String::new()
-            } else {
-                format!("v{}", plugin.version)
-            };
             let author = if is_third_party {
                 plugin.author.clone()
             } else {
                 self.tr("settings.thirdPartyPlugins.builtin")
             };
+            let mut meta_parts = Vec::new();
+            if !plugin.version.is_empty() {
+                meta_parts.push(format!("v{}", plugin.version));
+            }
+            if !author.trim().is_empty() {
+                meta_parts.push(author);
+            }
+            let meta_line = if description.is_empty() {
+                meta_parts.join(" · ")
+            } else if meta_parts.is_empty() {
+                description
+            } else {
+                format!("{} · {description}", meta_parts.join(" · "))
+            };
             let state_text = if is_third_party {
                 plugin_state_label(&plugin.state, self)
             } else {
-                self.tr(if plugin.enabled {
-                    "settings.enabled"
-                } else {
-                    "settings.disabled"
-                })
+                self.tr("settings.disabled")
             };
             let status_badge =
-                plugin_state_tag(is_third_party, &plugin.state, plugin.enabled, state_text);
-            let diag = plugin.diagnostics.as_ref();
-            let has_diag_details = diag
-                .is_some_and(|d| d.pid.is_some() || d.restart_count > 0 || d.last_error.is_some());
-            let status_tooltip = diag.and_then(|d| {
-                let mut parts = Vec::new();
-                if let Some(pid) = d.pid {
-                    parts.push(format!(
-                        "{}: {pid}",
-                        self.tr("settings.thirdPartyPlugins.diagPid")
-                    ));
-                }
-                if d.restart_count > 0 {
-                    parts.push(
-                        self.tr("settings.thirdPartyPlugins.diagRestartShort")
-                            .replace("{count}", &d.restart_count.to_string()),
-                    );
-                }
-                if let Some(ref err) = d.last_error {
-                    parts.push(format!(
-                        "{}: {err}",
-                        self.tr("settings.thirdPartyPlugins.diagLastError")
-                    ));
-                }
-                (!parts.is_empty()).then(|| parts.join(" · "))
-            });
-            let diag_inline_meta = diag.and_then(|d| {
-                let mut parts = Vec::new();
-                if let Some(pid) = d.pid {
-                    parts.push(format!("PID {pid}"));
-                }
-                if d.restart_count > 0 {
-                    parts.push(
-                        self.tr("settings.thirdPartyPlugins.diagRestartShort")
-                            .replace("{count}", &d.restart_count.to_string()),
-                    );
-                }
-                (!parts.is_empty()).then(|| parts.join(" · "))
-            });
-            let diag_last_error = diag.and_then(|d| d.last_error.as_deref());
+                scarce_plugin_state_tag(is_third_party, &plugin.state, plugin.enabled, state_text);
+            let diag_last_error = plugin
+                .diagnostics
+                .as_ref()
+                .and_then(|d| d.last_error.as_deref());
+            let hotkey_conflict = (plugin.mode == PluginMode::Panel)
+                .then(|| {
+                    plugin
+                        .hotkey
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|spec| !spec.is_empty())
+                        .and_then(|spec| {
+                            canonicalize_window_hotkey(spec).and_then(|_| {
+                                resolve_hotkey_conflict_winner(all_plugins, plugin).map(|winner| {
+                                    self.tr("settings.thirdPartyPlugins.hotkeyConflictHint")
+                                        .replace("{winner}", &self.tr(&winner.name))
+                                })
+                            })
+                        })
+                })
+                .flatten();
+
             let has_match_rules = !plugin.match_rules.is_empty();
             let smart_trigger_summary = if has_match_rules {
                 let mut labels: Vec<String> = Vec::new();
@@ -1936,60 +2427,44 @@ impl SettingsShell {
                         labels.push(trimmed.to_string());
                     }
                 }
-                if labels.is_empty() {
-                    None
-                } else {
-                    Some(format!(
+                (!labels.is_empty()).then(|| {
+                    format!(
                         "{}: {}",
                         self.tr("settings.thirdPartyPlugins.smartTriggerRulesPrefix"),
                         labels.join(" · ")
-                    ))
-                }
+                    )
+                })
             } else {
                 None
             };
             let smart_trigger_enabled = self.is_plugin_smart_trigger_enabled(id);
-            let window_hotkey_display = plugin
-                .hotkey
-                .as_deref()
-                .map(str::trim)
-                .filter(|spec| !spec.is_empty())
-                .map(|spec| {
-                    let conflict = (plugin.mode == PluginMode::Panel)
-                        .then(|| {
-                            canonicalize_window_hotkey(spec)
-                                .and_then(|_| resolve_hotkey_conflict_winner(all_plugins, plugin))
-                                .map(|winner| {
-                                    self.tr("settings.thirdPartyPlugins.hotkeyConflictHint")
-                                        .replace("{winner}", &self.tr(&winner.name))
-                                })
-                        })
-                        .flatten();
-                    (
-                        format!(
-                            "{}: {}",
-                            self.tr("settings.thirdPartyPlugins.windowHotkeyPrefix"),
-                            spec
-                        ),
-                        conflict,
-                    )
-                });
             let smart_trigger_label = format!(
                 "{} {}",
                 name,
                 self.tr("settings.thirdPartyPlugins.colSmartTrigger")
             );
+            let reload_disabled = plugin.state == PluginRuntimeState::Disabled;
+
+            let dropdown_view = shell_weak.clone();
+            let dropdown_id = id.to_string();
+            let dropdown_name = name.clone();
+            let dropdown_labels = menu_labels.clone();
+
+            let ctx_view = shell_weak.clone();
+            let ctx_id = id.to_string();
+            let ctx_name = name.clone();
+            let ctx_labels = menu_labels.clone();
+
             let mut actions = h_flex()
-                .w(rems(15.))
+                .w(rems(6.5))
                 .flex_shrink_0()
-                .flex_wrap()
-                .gap_1p5()
+                .gap_1()
                 .items_center()
                 .justify_end();
             if self.plugin_has_settings(plugin) {
                 actions = actions.child(
                     Button::new(format!("plugin-settings-{id}"))
-                        .label(self.tr("settings.thirdPartyPlugins.settings"))
+                        .label(config_label.clone())
                         .outline()
                         .small()
                         .compact()
@@ -2009,67 +2484,25 @@ impl SettingsShell {
                         })),
                 );
             }
-            if is_third_party {
-                if has_diag_details {
-                    actions = actions.child(
-                        Button::new(format!("plugin-details-{id}"))
-                            .icon(IconName::Info)
-                            .tooltip(self.tr("settings.thirdPartyPlugins.details"))
-                            .outline()
-                            .small()
-                            .compact()
-                            .on_click(cx.listener({
-                                let plugin_id = id.to_string();
-                                move |this, _, _, cx| this.toggle_plugin_diag(&plugin_id, cx)
-                            })),
-                    );
-                }
-                actions = actions
-                    .child(
-                        Button::new(format!("plugin-logs-{id}"))
-                            .label(self.tr("settings.thirdPartyPlugins.logs"))
-                            .outline()
-                            .small()
-                            .compact()
-                            .on_click(cx.listener({
-                                let plugin_id = id.to_string();
-                                move |this, _, _, cx| this.show_plugin_logs(&plugin_id, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("plugin-reload-{id}"))
-                            .label(self.tr("settings.thirdPartyPlugins.reload"))
-                            .outline()
-                            .small()
-                            .compact()
-                            .disabled(plugin.state == PluginRuntimeState::Disabled)
-                            .on_click(cx.listener({
-                                let plugin_id = id.to_string();
-                                move |this, _, window, cx| {
-                                    this.reload_plugin(plugin_id.clone(), window, cx)
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("plugin-uninstall-{id}"))
-                            .label(self.tr("settings.thirdPartyPlugins.uninstall"))
-                            .small()
-                            .compact()
-                            .outline()
-                            .on_click(cx.listener({
-                                let plugin_id = id.to_string();
-                                let plugin_name = name.clone();
-                                move |this, _, window, cx| {
-                                    this.confirm_uninstall_plugin(
-                                        plugin_id.clone(),
-                                        plugin_name.clone(),
-                                        window,
-                                        cx,
-                                    )
-                                }
-                            })),
-                    );
-            }
+            actions = actions.child(
+                Button::new(format!("plugin-more-{id}"))
+                    .icon(IconName::Ellipsis)
+                    .ghost()
+                    .small()
+                    .accessibility_label(more_label.clone())
+                    .tooltip(more_label.clone())
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        build_plugin_row_menu(
+                            menu,
+                            dropdown_view.clone(),
+                            dropdown_id.clone(),
+                            dropdown_name.clone(),
+                            is_third_party,
+                            reload_disabled,
+                            dropdown_labels.clone(),
+                        )
+                    }),
+            );
 
             let builtin_icon = cached_icon
                 .is_none()
@@ -2112,135 +2545,116 @@ impl SettingsShell {
                     },
                 });
 
-            let status_cell = div()
-                .id(format!("plugin-state-{id}"))
-                .w(rems(5.5))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .when_some(status_tooltip, |this, tip| {
-                    this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                })
-                .child(status_badge);
-
-            let row_main = h_flex()
+            let has_conflict = hotkey_conflict.is_some();
+            let row = h_flex()
+                .id(format!("plugin-row-{id}"))
                 .min_h_12()
                 .px_3()
                 .py_2()
-                .gap_2()
+                .gap_3()
                 .items_center()
-                .child(icon_box)
+                .when(idx + 1 < total, |this| {
+                    this.border_b_1().border_color(border)
+                })
                 .child(
-                    v_flex()
+                    h_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_0p5()
+                        .gap_2p5()
+                        .items_center()
+                        .child(icon_box)
                         .child(
-                            h_flex()
+                            v_flex()
+                                .flex_1()
                                 .min_w_0()
-                                .gap_1p5()
-                                .items_center()
-                                .child(div().truncate().text_sm().font_medium().child(name.clone()))
-                                .child(Tag::secondary().outline().small().child(mode_label)),
-                        )
-                        .child(div().truncate().text_xs().text_color(muted).child(
-                            if description.is_empty() {
-                                id.to_string()
-                            } else {
-                                description
-                            },
-                        ))
-                        .when_some(smart_trigger_summary, |this, summary| {
-                            this.child(div().truncate().text_xs().text_color(muted).child(summary))
-                        })
-                        .when_some(window_hotkey_display, |this, (hotkey_label, conflict)| {
-                            this.child(
-                                h_flex()
-                                    .min_w_0()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .font_family(mono.clone())
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(hotkey_label),
-                                    )
-                                    .when_some(conflict, |this, hint| {
-                                        this.child(
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
                                             div()
                                                 .truncate()
-                                                .text_xs()
-                                                .text_color(warning_fg)
-                                                .child(hint),
+                                                .text_sm()
+                                                .font_medium()
+                                                .child(name.clone()),
                                         )
-                                    }),
-                            )
+                                        .when_some(status_badge, |this, tag| this.child(tag))
+                                        .when(has_conflict, |this| {
+                                            this.child(
+                                                Tag::warning()
+                                                    .outline()
+                                                    .small()
+                                                    .child(conflict_badge_label.clone()),
+                                            )
+                                        }),
+                                )
+                                .when(!meta_line.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(meta_line),
+                                    )
+                                })
+                                .when_some(hotkey_conflict, |this, hint| {
+                                    this.child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(warning_fg)
+                                            .child(hint),
+                                    )
+                                })
+                                .when_some(diag_last_error, |this, err| {
+                                    this.child(
+                                        div().truncate().text_xs().text_color(danger_fg).child(
+                                            format!(
+                                                "{}: {err}",
+                                                self.tr("settings.thirdPartyPlugins.diagLastError")
+                                            ),
+                                        ),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(format!("plugin-smart-trigger-cell-{id}"))
+                        .w(rems(5.))
+                        .flex_shrink_0()
+                        .when_some(smart_trigger_summary, |this, tip| {
+                            this.tooltip(move |window, cx| {
+                                Tooltip::new(tip.clone()).build(window, cx)
+                            })
                         })
-                        .when_some(diag_inline_meta, |this, meta| {
-                            this.child(
-                                div()
-                                    .truncate()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(meta),
-                            )
-                        })
-                        .when_some(diag_last_error, |this, err| {
-                            this.child(div().truncate().text_xs().text_color(danger_fg).child(
-                                format!(
-                                    "{}: {err}",
-                                    self.tr("settings.thirdPartyPlugins.diagLastError")
-                                ),
-                            ))
+                        .child(if has_match_rules {
+                            Switch::new(format!("plugin-smart-trigger-{id}"))
+                                .checked(smart_trigger_enabled)
+                                .small()
+                                .accessibility_label(smart_trigger_label)
+                                .on_change(cx.listener({
+                                    let plugin_id = id.to_string();
+                                    move |this, checked, window, cx| {
+                                        this.toggle_plugin_smart_trigger(
+                                            plugin_id.clone(),
+                                            *checked,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("—")
+                                .into_any_element()
                         }),
                 )
-                .child(
-                    div()
-                        .w(rems(3.5))
-                        .flex_shrink_0()
-                        .truncate()
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .text_color(muted)
-                        .child(version),
-                )
-                .child(
-                    div()
-                        .w_16()
-                        .flex_shrink_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(author),
-                )
-                .child(status_cell)
-                .child(div().w(rems(5.)).flex_shrink_0().child(if has_match_rules {
-                    Switch::new(format!("plugin-smart-trigger-{id}"))
-                        .checked(smart_trigger_enabled)
-                        .small()
-                        .accessibility_label(smart_trigger_label)
-                        .on_change(cx.listener({
-                            let plugin_id = id.to_string();
-                            move |this, checked, window, cx| {
-                                this.toggle_plugin_smart_trigger(
-                                    plugin_id.clone(),
-                                    *checked,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }))
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("—")
-                        .into_any_element()
-                }))
                 .child(
                     div().w_12().flex_shrink_0().child(
                         Switch::new(format!("plugin-enabled-{id}"))
@@ -2263,98 +2677,26 @@ impl SettingsShell {
                             })),
                     ),
                 )
-                .child(actions);
+                .child(actions)
+                .context_menu(move |menu, _, _| {
+                    build_plugin_row_menu(
+                        menu,
+                        ctx_view.clone(),
+                        ctx_id.clone(),
+                        ctx_name.clone(),
+                        is_third_party,
+                        reload_disabled,
+                        ctx_labels.clone(),
+                    )
+                });
 
-            let mut row_wrap = v_flex()
-                .when(idx + 1 < total, |this| {
-                    this.border_b_1().border_color(border)
-                })
-                .child(row_main);
-
-            if diag_expanded && let Some(d) = diag {
-                let pid_str = d
-                    .pid
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| "—".to_string());
-                let restarts_str = d.restart_count.to_string();
-                let err_copy = d.last_error.as_deref();
-                row_wrap = row_wrap.child(
-                    v_flex()
-                        .px_3()
-                        .py_2()
-                        .gap_1()
-                        .bg(secondary)
-                        .border_t_1()
-                        .border_color(border)
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_4()
-                                .text_xs()
-                                .text_color(muted)
-                                .font_family(mono.clone())
-                                .child(format!(
-                                    "{}: {}",
-                                    self.tr("settings.thirdPartyPlugins.fieldPluginId"),
-                                    id
-                                ))
-                                .child(format!(
-                                    "{}: {}",
-                                    self.tr("settings.thirdPartyPlugins.diagPid"),
-                                    pid_str
-                                ))
-                                .child(format!(
-                                    "{}: {}",
-                                    self.tr("settings.thirdPartyPlugins.diagRestarts"),
-                                    restarts_str
-                                )),
-                        )
-                        .when_some(err_copy, |this, err| {
-                            let copy_val = err.to_string();
-                            this.child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_start()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .text_color(danger_fg)
-                                            .font_family(mono.clone())
-                                            .child(format!(
-                                                "{}: {err}",
-                                                self.tr("settings.thirdPartyPlugins.diagLastError")
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new(format!("plugin-copy-err-{id}"))
-                                            .icon(IconName::Copy)
-                                            .label(self.tr("error.copy"))
-                                            .outline()
-                                            .small()
-                                            .compact()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.copy_text_with_toast(
-                                                    &copy_val,
-                                                    "error.copied",
-                                                    window,
-                                                    cx,
-                                                )
-                                            })),
-                                    ),
-                            )
-                        }),
-                );
-            }
-
-            table = table.child(row_wrap);
+            table = table.child(row);
         }
 
         v_flex()
             .w_full()
             .child(header)
-            .child(page.child(table))
+            .child(page.child(filter_bar).child(table))
             .into_any_element()
     }
 
@@ -2534,6 +2876,25 @@ pub(super) fn plugin_state_tag(
         PluginRuntimeState::Stopped
         | PluginRuntimeState::Disabled
         | PluginRuntimeState::Unknown => Tag::secondary().outline().small().child(label),
+    }
+}
+
+/// 仅在异常或需要关注的状态下构造语义色状态徽章（健康运行/启用态返回 `None`，保持徽章稀缺）。
+///
+/// 参数：`is_third_party` - 是否为第三方插件；`state` - 运行状态；`enabled` - 启用态；`label` - 本地化标签。
+/// 返回：需要提示时返回 `Some(Tag)`，健康态返回 `None`。
+fn scarce_plugin_state_tag(
+    is_third_party: bool,
+    state: &PluginRuntimeState,
+    enabled: bool,
+    label: String,
+) -> Option<Tag> {
+    if !is_third_party {
+        return (!enabled).then(|| plugin_state_tag(false, state, false, label));
+    }
+    match state {
+        PluginRuntimeState::Running => None,
+        _ => Some(plugin_state_tag(true, state, enabled, label)),
     }
 }
 
@@ -3186,5 +3547,136 @@ mod tests {
         let loaded = load_smart_trigger_settings(&cm);
         assert!(loaded.is_plugin_enabled("translator"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_plugin(id: &str, kind: PluginKind) -> PluginInfo {
+        PluginInfo {
+            plugin_id: id.to_string(),
+            name: id.to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            author: "Hare".to_string(),
+            state: PluginRuntimeState::Running,
+            enabled: true,
+            kind,
+            priority: 100,
+            component_ids: Vec::new(),
+            hotkey: None,
+            icon: None,
+            mode: PluginMode::Inline,
+            match_rules: Vec::new(),
+            diagnostics: None,
+        }
+    }
+
+    #[test]
+    fn plugin_logs_sheet_discards_stale_load_and_respects_escape_priority() {
+        use super::super::shell::{
+            EscapeWindowInputs, SettingsEscapeOutcome, escape_context_from_guards,
+            resolve_settings_escape_action,
+        };
+
+        let mut page = PluginsPage::default();
+        let seq_a = page.begin_logs_load("plugin-a");
+        let seq_b = page.begin_logs_load("plugin-b");
+        assert!(!page.finish_logs_load(seq_a, "plugin-a".into(), "stale A".into()));
+        assert_eq!(
+            page.plugin_logs,
+            Some(("plugin-b".to_string(), String::new()))
+        );
+        assert!(page.finish_logs_load(seq_b, "plugin-b".into(), "fresh B".into()));
+        assert_eq!(
+            page.plugin_logs,
+            Some(("plugin-b".to_string(), "fresh B".to_string()))
+        );
+
+        let guard = page.guard_state();
+        assert!(!guard.auxiliary_panel_open);
+        assert_eq!(
+            resolve_settings_escape_action(escape_context_from_guards(
+                Page::Plugins,
+                guard,
+                false,
+                guard.auxiliary_panel_open,
+                EscapeWindowInputs {
+                    has_dialog_or_sheet: true,
+                    ..Default::default()
+                },
+            )),
+            SettingsEscapeOutcome::BlockOverlay
+        );
+    }
+
+    #[test]
+    fn plugin_filter_matches_all_builtin_and_third_party() {
+        let builtin = make_test_plugin("hare.translator", PluginKind::Builtin);
+        let third_party = make_test_plugin("com.example.clip", PluginKind::ThirdParty);
+
+        // 类别过滤
+        assert!(matches_plugin_filter(
+            &builtin,
+            PluginKindFilter::All,
+            "",
+            "翻译",
+            "快速翻译"
+        ));
+        assert!(matches_plugin_filter(
+            &builtin,
+            PluginKindFilter::Builtin,
+            "",
+            "翻译",
+            "快速翻译"
+        ));
+        assert!(!matches_plugin_filter(
+            &builtin,
+            PluginKindFilter::ThirdParty,
+            "",
+            "翻译",
+            "快速翻译"
+        ));
+        assert!(!matches_plugin_filter(
+            &third_party,
+            PluginKindFilter::Builtin,
+            "",
+            "Clipboard Pro",
+            "Manage clipboard history"
+        ));
+        assert!(matches_plugin_filter(
+            &third_party,
+            PluginKindFilter::ThirdParty,
+            "",
+            "Clipboard Pro",
+            "Manage clipboard history"
+        ));
+
+        // 大小写不敏感匹配：显示名、描述、plugin_id
+        assert!(matches_plugin_filter(
+            &third_party,
+            PluginKindFilter::All,
+            "CLIPBOARD",
+            "Clipboard Pro",
+            "History tool"
+        ));
+        assert!(matches_plugin_filter(
+            &third_party,
+            PluginKindFilter::ThirdParty,
+            "HISTORY",
+            "Clipboard Pro",
+            "Manage clipboard history"
+        ));
+        assert!(matches_plugin_filter(
+            &builtin,
+            PluginKindFilter::Builtin,
+            "HARE.TRANS",
+            "翻译",
+            "快速翻译"
+        ));
+        assert!(!matches_plugin_filter(
+            &builtin,
+            PluginKindFilter::Builtin,
+            "nonexistent",
+            "翻译",
+            "快速翻译"
+        ));
     }
 }

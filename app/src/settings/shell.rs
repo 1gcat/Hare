@@ -660,6 +660,7 @@ impl SettingsShell {
         };
         view.refresh_smart_trigger_settings();
         view.init_models_subscriptions(window, cx);
+        view.init_plugins_subscriptions(window, cx);
         view.init_assistant_subscriptions(window, cx);
 
         let assistant_subscription = cx.subscribe_in(
@@ -4236,15 +4237,19 @@ mod tests {
         );
 
         plugins_page.plugin_logs = Some(("demo-plugin".to_string(), "log line".to_string()));
+        assert!(!plugins_page.guard_state().auxiliary_panel_open);
         assert_eq!(
             resolve_settings_escape_action(escape_context_from_guards(
                 Page::Plugins,
                 plugins_page.guard_state(),
                 false,
                 plugins_page.guard_state().auxiliary_panel_open,
-                clean_window
+                EscapeWindowInputs {
+                    has_dialog_or_sheet: true,
+                    ..Default::default()
+                }
             )),
-            SettingsEscapeOutcome::ClosePluginLogs
+            SettingsEscapeOutcome::BlockOverlay
         );
 
         plugins_page.plugin_logs = None;
@@ -4368,13 +4373,17 @@ mod tests {
             SettingsEscapeOutcome::CloseNow
         );
 
-        // 7. 跨页残留插件日志抽屉 (`plugin_logs_open = true`)：
-        //    - 在 About / Debug / Assistant / Component 干净页均须裁决为 ClosePluginLogs（走独立分支交由 PluginsPage 收起）；
-        //    - 在 Page::Component 上若存在更高优先级的快捷键录制或调色盘弹层，则绝不被 plugin_logs_open 抢占或反转优先级。
+        // 7. 插件日志与诊断已迁移至框架右侧 `Sheet`（由 `has_dialog_or_sheet` 拦截 `Esc`）：
+        //    - `PluginsPage::guard_state().auxiliary_panel_open` 恒为 `false`；
+        //    - 当 `Sheet` 打开（`has_dialog_or_sheet = true`）时各页面统一裁决为 `BlockOverlay`。
         plugins_page.plugin_settings = None;
         plugins_page.plugin_logs = Some(("demo-plugin".to_string(), "residual log".to_string()));
         let residual_logs_open = plugins_page.guard_state().auxiliary_panel_open;
-        assert!(residual_logs_open);
+        assert!(!residual_logs_open);
+        let sheet_open_window = EscapeWindowInputs {
+            has_dialog_or_sheet: true,
+            ..Default::default()
+        };
         for (page, guard) in [
             (Page::About, about_page.guard_state()),
             (Page::Debug, debug_page.guard_state()),
@@ -4387,10 +4396,10 @@ mod tests {
                     guard,
                     false,
                     residual_logs_open,
-                    clean_window
+                    sheet_open_window
                 )),
-                SettingsEscapeOutcome::ClosePluginLogs,
-                "page {page:?} should still resolve ClosePluginLogs when plugin logs are open"
+                SettingsEscapeOutcome::BlockOverlay,
+                "page {page:?} should block outer escape when plugin logs Sheet is open"
             );
         }
         assert_eq!(

@@ -584,8 +584,6 @@ pub(in crate::settings) struct ComponentForm {
     state: Arc<AppState>,
     /// 搜索管道当前选中的分组键（如 `"DataSource"`）。
     pub(in crate::settings) pipeline_group: String,
-    /// 搜索管道流程图是否展开。
-    pub(in crate::settings) pipeline_flow_expanded: bool,
     /// 当前选中的可配置组件 id。
     pub(in crate::settings) selected_component: Option<String>,
     /// 当前组件的 schema 描述；未选中时为 `None`。
@@ -703,7 +701,6 @@ impl ComponentForm {
         Self {
             state,
             pipeline_group: "DataSource".to_string(),
-            pipeline_flow_expanded: false,
             selected_component: None,
             schema: None,
             draft: json!({}),
@@ -1513,17 +1510,6 @@ impl SettingsShell {
         self.form.schema = None;
         self.form.clear_editor_state();
         cx.notify();
-    }
-
-    /// 展开或折叠搜索管道流程图。
-    pub(super) fn toggle_pipeline_flow(&mut self, cx: &mut Context<Self>) {
-        self.form.pipeline_flow_expanded = !self.form.pipeline_flow_expanded;
-        cx.notify();
-    }
-
-    /// 搜索管道流程图是否展开。
-    pub(super) fn pipeline_flow_expanded(&self) -> bool {
-        self.form.pipeline_flow_expanded
     }
 
     /// 推进组件表单串行保存队列的完成回调：有排队快照时立即串行派发，空闲且组件与修订号一致时更新 `saved`/`dirty` 并执行冲刷收尾。
