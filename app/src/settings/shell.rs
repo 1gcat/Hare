@@ -2695,7 +2695,6 @@ impl SettingsShell {
             .px_2p5()
             .gap_2()
             .items_center()
-            .cursor_pointer()
             .rounded(cx.theme().radius)
             .text_sm()
             .when(selected, |this| {

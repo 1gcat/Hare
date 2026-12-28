@@ -1497,7 +1497,6 @@ impl SettingsShell {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_edit_model_sheet(
                             edit_provider.clone(),

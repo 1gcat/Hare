@@ -1711,7 +1711,7 @@ impl SettingsShell {
         let cancel_label = self.tr("settings.assistant.confirmDialogCancel");
         let reason_label = self.tr("settings.assistant.confirmDialogReason");
         let view = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let ok_view = view.clone();
             let proposal = proposal.clone();
             let cancel_text = cancel_label.clone();
@@ -1769,7 +1769,7 @@ impl SettingsShell {
             body = body.child(details);
 
             dialog
-                .width(px(500.))
+                .width(window.rem_size() * 31.)
                 .centered()
                 .overlay_closable(false)
                 .title(title.clone())
@@ -2320,7 +2320,6 @@ impl SettingsShell {
                         .flex_1()
                         .min_w_0()
                         .gap_0p5()
-                        .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.assistant_select_conversation(&select_id, cx);
                         }))
@@ -2588,7 +2587,6 @@ impl SettingsShell {
                             .id(format!("assistant-inter-toggle-{msg_id}"))
                             .items_center()
                             .gap_1()
-                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.assistant_toggle_intermediates(&toggle_id, cx);
                             }))

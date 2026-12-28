@@ -784,7 +784,6 @@ impl Render for AddProviderDialogView {
                             .border_1()
                             .border_color(card_border)
                             .bg(card_bg)
-                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_plan(vendor, plan, window, cx);
                             }))
