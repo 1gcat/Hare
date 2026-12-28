@@ -437,6 +437,11 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.skip_release == false)
     steps:
+      - name: Checkout release scripts
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -444,7 +449,7 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Generate latest.json manifest
+      - name: Generate latest.json manifest (GitHub)
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -452,70 +457,13 @@ jobs:
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
           REPO_PATH: ${{ github.repository }}
         run: |
-          python3 - <<'PY'
-          import datetime
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          dist = Path("dist")
-          version = os.environ["VERSION"]
-          tag = os.environ["TAG"]
-          prerelease = os.environ["IS_PRERELEASE"].lower() == "true"
-          repo = os.environ["REPO_PATH"]
-
-          expected_assets = {
-              "windows-x64-installer": f"Hare-{version}-windows-x64-setup.exe",
-              "windows-arm64-installer": f"Hare-{version}-windows-arm64-setup.exe",
-              "windows-x64-portable": f"Hare-{version}-windows-x64-portable.zip",
-              "windows-arm64-portable": f"Hare-{version}-windows-arm64-portable.zip",
-              "linux-x64-standard": f"Hare-{version}-linux-x64.tar.gz",
-              "linux-x64-portable": f"Hare-{version}-linux-x64-portable.tar.gz",
-              "linux-arm64-standard": f"Hare-{version}-linux-arm64.tar.gz",
-              "linux-arm64-portable": f"Hare-{version}-linux-arm64-portable.tar.gz",
-          }
-
-          assets = {}
-          for key, filename in expected_assets.items():
-              path = dist / filename
-              if not path.is_file():
-                  raise SystemExit(f"缺少用于生成 latest.json 的预期产物: {path}")
-              digest = hashlib.sha256()
-              with path.open("rb") as fh:
-                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                      digest.update(chunk)
-              assets[key] = {
-                  "name": filename,
-                  "url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
-                  "size": path.stat().st_size,
-                  "sha256": digest.hexdigest(),
-              }
-
-          notes_path = dist / "release_notes.txt"
-          notes = notes_path.read_text(encoding="utf-8") if notes_path.is_file() else ""
-          published_at = (
-              datetime.datetime.now(datetime.timezone.utc)
-              .replace(microsecond=0)
-              .isoformat()
-              .replace("+00:00", "Z")
-          )
-
-          manifest = {
-              "schema_version": 1,
-              "version": version,
-              "tag_name": tag,
-              "prerelease": prerelease,
-              "published_at": published_at,
-              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
-              "notes": notes,
-              "assets": assets,
-          }
-          (dist / "latest.json").write_text(
-              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-              encoding="utf-8",
-          )
-          PY
+          python3 .github/scripts/generate_manifest.py \
+            --dist-dir dist \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --prerelease "$IS_PRERELEASE" \
+            --release-base-url "https://github.com/${REPO_PATH}/releases" \
+            --output dist/latest.json
 
       - name: List release assets
         run: ls -lh dist
@@ -535,3 +483,138 @@ jobs:
           prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release-cnb:
+    name: Publish to CNB Mirror
+    needs: [prepare, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    # 仅在发版模式运行；CNB 镜像发布失败不阻断 GitHub 主发布。
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.skip_release == false)
+    continue-on-error: true
+    env:
+      CNB_REPO: "0o00o0/Hare"
+      CNB_BRANCH: "main"
+    steps:
+      - name: Check CNB credentials
+        id: cnb_check
+        shell: bash
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          if [ -z "$CNB_TOKEN" ]; then
+            echo "::notice::未配置 CNB_TOKEN，跳过 CNB 产物镜像发布"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout release scripts
+        if: steps.cnb_check.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Download all artifacts
+        if: steps.cnb_check.outputs.enabled == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate latest.json manifest (CNB)
+        if: steps.cnb_check.outputs.enabled == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          python3 .github/scripts/generate_manifest.py \
+            --dist-dir dist \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --prerelease "$IS_PRERELEASE" \
+            --release-base-url "https://cnb.cool/${CNB_REPO}/-/releases" \
+            --output dist/latest.json
+
+      - name: Ensure CNB mirror anchor branch exists
+        if: steps.cnb_check.outputs.enabled == 'true'
+        shell: bash
+        env:
+          CNB_USERNAME: ${{ secrets.CNB_USERNAME }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -euo pipefail
+          CNB_USER="${CNB_USERNAME:-cnb}"
+          askpass="$RUNNER_TEMP/cnb-askpass"
+          printf '%s\n' '#!/bin/sh' 'case "$1" in *Username*) printf "%s\n" "$CNB_USER" ;; *) printf "%s\n" "$CNB_TOKEN" ;; esac' > "$askpass"
+          chmod 700 "$askpass"
+          export CNB_USER GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+
+          repo_url="https://cnb.cool/${CNB_REPO}.git"
+          if ! git ls-remote --exit-code --heads "$repo_url" "$CNB_BRANCH" >/dev/null 2>&1; then
+            echo "CNB 镜像仓库缺少 ${CNB_BRANCH} 分支，初始化极简产物镜像锚点分支（不含源码）…"
+            init_dir="$RUNNER_TEMP/cnb-init"
+            rm -rf "$init_dir"
+            git init -b "$CNB_BRANCH" "$init_dir"
+            git -C "$init_dir" config user.name "hare-release-bot"
+            git -C "$init_dir" config user.email "hare-release-bot@users.noreply.github.com"
+            cat > "$init_dir/README.md" <<'EOF'
+          # Hare Release Mirror
+
+          本仓库仅作为 [1gcat/Hare](https://github.com/1gcat/Hare) 的发版产物与更新清单镜像，不同步源码。
+          EOF
+            git -C "$init_dir" add README.md
+            git -C "$init_dir" commit -m "chore: initialize release mirror branch"
+            git -C "$init_dir" push "$repo_url" "HEAD:refs/heads/${CNB_BRANCH}"
+          fi
+
+      - name: Publish CNB Release and upload artifacts via OpenAPI
+        if: steps.cnb_check.outputs.enabled == 'true'
+        shell: bash
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_TITLE: ${{ needs.prepare.outputs.release_title }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          python3 .github/scripts/publish_cnb_release.py \
+            --repo "$CNB_REPO" \
+            --tag "$TAG" \
+            --title "$RELEASE_TITLE" \
+            --notes-file dist/release_notes.txt \
+            --dist-dir dist \
+            --manifest dist/latest.json \
+            --target-branch "$CNB_BRANCH" \
+            --prerelease "$IS_PRERELEASE"
+
+      - name: Atomically publish latest.json to CNB raw channel (stable only)
+        if: steps.cnb_check.outputs.enabled == 'true' && needs.prepare.outputs.is_prerelease == 'false'
+        shell: bash
+        env:
+          CNB_USERNAME: ${{ secrets.CNB_USERNAME }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          CNB_USER="${CNB_USERNAME:-cnb}"
+          askpass="$RUNNER_TEMP/cnb-askpass"
+          printf '%s\n' '#!/bin/sh' 'case "$1" in *Username*) printf "%s\n" "$CNB_USER" ;; *) printf "%s\n" "$CNB_TOKEN" ;; esac' > "$askpass"
+          chmod 700 "$askpass"
+          export CNB_USER GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+
+          repo_url="https://cnb.cool/${CNB_REPO}.git"
+          mirror_dir="$RUNNER_TEMP/cnb-mirror"
+          rm -rf "$mirror_dir"
+          git clone --depth=1 --branch "$CNB_BRANCH" "$repo_url" "$mirror_dir"
+          cp dist/latest.json "$mirror_dir/latest.json"
+          git -C "$mirror_dir" config user.name "hare-release-bot"
+          git -C "$mirror_dir" config user.email "hare-release-bot@users.noreply.github.com"
+          git -C "$mirror_dir" add latest.json
+          if ! git -C "$mirror_dir" diff --cached --quiet; then
+            git -C "$mirror_dir" commit -m "chore(release): update latest.json for ${TAG}"
+            git -C "$mirror_dir" push "$repo_url" "HEAD:refs/heads/${CNB_BRANCH}"
+          else
+            echo "CNB latest.json 无变化，跳过提交"
+          fi

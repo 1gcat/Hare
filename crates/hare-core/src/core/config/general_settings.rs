@@ -3,6 +3,7 @@
 //! 属于 L2 `core/config/`：供 L4（`AppState` 调试/托盘开关、`GeneralConfigComponent`）
 //! 与 L6（`kernel` 语言、CLI 服务与唤醒复位同步）共同引用，保证单一权威来源。
 
+use crate::core::update_channel::UpdateChannel;
 use crate::utils::locale::get_default_app_language;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,12 @@ pub const LOG_LEVEL_OPTIONS: [&str; 4] = ["debug", "info", "warn", "error"];
 
 /// 允许的界面语言选项。
 pub const LANGUAGE_OPTIONS: [&str; 3] = ["zh-Hans", "zh-Hant", "en"];
+
+/// 默认更新通道（自动并发竞速择优）。
+pub const DEFAULT_UPDATE_CHANNEL: &str = "auto";
+
+/// 允许的更新通道选项。
+pub const UPDATE_CHANNEL_OPTIONS: [&str; 3] = ["auto", "cnb", "github"];
 
 /// 通用设置的强类型配置结构。
 /// 每个字段标注 `#[serde(default)]`，确保老 JSON 缺失新字段时回退到业务默认值。
@@ -47,6 +54,9 @@ pub struct GeneralSettings {
     /// 启动时是否自动检查新版本（默认启用）。
     #[serde(rename = "check_update_on_startup", default = "default_true")]
     pub check_update_on_startup: bool,
+    /// 软件更新通道，取值 `auto`（自动竞速择优）/ `cnb`（CNB 国内镜像）/ `github`（GitHub）。
+    #[serde(rename = "update_channel", default = "default_update_channel")]
+    pub update_channel: String,
 }
 
 impl Default for GeneralSettings {
@@ -60,6 +70,7 @@ impl Default for GeneralSettings {
             language: default_language(),
             enable_cli_server: true,
             check_update_on_startup: true,
+            update_channel: default_update_channel(),
         }
     }
 }
@@ -67,6 +78,35 @@ impl Default for GeneralSettings {
 /// 返回默认日志级别字符串。
 fn default_log_level() -> String {
     DEFAULT_LOG_LEVEL.to_string()
+}
+
+/// 返回默认更新通道字符串。
+fn default_update_channel() -> String {
+    DEFAULT_UPDATE_CHANNEL.to_string()
+}
+
+/// 将通用设置中的 `update_channel` 字符串转换为运行时 `UpdateChannel` 枚举。
+///
+/// 参数：`settings` - 反序列化后的通用设置结构。
+/// 返回：解析后的 `UpdateChannel`；遇到未知值时安全回退为 `UpdateChannel::Auto`。
+pub fn settings_to_update_channel(settings: &GeneralSettings) -> UpdateChannel {
+    match settings.update_channel.trim().to_ascii_lowercase().as_str() {
+        "cnb" => UpdateChannel::Cnb,
+        "github" => UpdateChannel::Github,
+        _ => UpdateChannel::Auto,
+    }
+}
+
+/// 将运行时 `UpdateChannel` 转换为持久化配置值字符串（与 `UPDATE_CHANNEL_OPTIONS` 严格一致）。
+///
+/// 参数：`channel` - 目标更新通道。
+/// 返回：对应的稳定配置键值字符串（`"auto"` / `"cnb"` / `"github"`）。
+pub const fn update_channel_to_setting_value(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Auto => "auto",
+        UpdateChannel::Cnb => "cnb",
+        UpdateChannel::Github => "github",
+    }
 }
 
 /// 默认界面语言 = 系统语言映射出的支持语言。
@@ -93,11 +133,27 @@ mod tests {
         }))
         .expect("老版本 JSON 应成功反序列化");
         assert!(legacy.check_update_on_startup);
+        assert_eq!(legacy.update_channel, DEFAULT_UPDATE_CHANNEL);
+        assert_eq!(settings_to_update_channel(&legacy), UpdateChannel::Auto);
 
         let disabled: GeneralSettings = serde_json::from_value(serde_json::json!({
-            "check_update_on_startup": false
+            "check_update_on_startup": false,
+            "update_channel": "cnb"
         }))
         .expect("显式关闭配置应成功反序列化");
         assert!(!disabled.check_update_on_startup);
+        assert_eq!(settings_to_update_channel(&disabled), UpdateChannel::Cnb);
+
+        let gh: GeneralSettings = serde_json::from_value(serde_json::json!({
+            "update_channel": "github"
+        }))
+        .expect("显式指定 github 通道应成功反序列化");
+        assert_eq!(settings_to_update_channel(&gh), UpdateChannel::Github);
+
+        let unknown: GeneralSettings = serde_json::from_value(serde_json::json!({
+            "update_channel": "unknown-mirror"
+        }))
+        .expect("未知通道值不应导致整体反序列化失败");
+        assert_eq!(settings_to_update_channel(&unknown), UpdateChannel::Auto);
     }
 }

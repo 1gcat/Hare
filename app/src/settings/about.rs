@@ -9,6 +9,7 @@ use gpui_kit::component::link::Link;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -19,7 +20,9 @@ use gpui_kit::{
 };
 use hare_core::logging::export_log_archive;
 use hare_core::runtime;
-use hare_core::updater::{CheckTrigger, InstallKind, UpdateFailureStage, UpdateState};
+use hare_core::updater::{
+    CheckTrigger, InstallKind, UpdateChannel, UpdateFailureStage, UpdateSource, UpdateState,
+};
 use hare_plugin_api::host::OpenTarget;
 
 use super::shell::{
@@ -121,6 +124,66 @@ impl SettingsShell {
     /// 取消当前正在进行的安装包下载。
     fn cancel_update_download(&self) {
         self.state.updater().cancel_download();
+    }
+
+    /// 将分发源枚举格式化为本地化短标签（用于关于页来源标识）。
+    ///
+    /// 参数：`source` - 命中的分发源（GitHub 或 CNB）。
+    /// 返回：本地化来源名称文本。
+    fn update_source_label(&self, source: UpdateSource) -> String {
+        let key = match source {
+            UpdateSource::Github => "settings.aboutPage.updateSourceGithub",
+            UpdateSource::Cnb => "settings.aboutPage.updateSourceCnb",
+        };
+        self.tr(key)
+    }
+
+    /// 切换软件更新通道：原子落盘至 `general-config`，取消旧通道在途检查并立即按新通道重新检查。
+    ///
+    /// 参数：`channel` - 目标通道；`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无；持久化失败时弹出错误通知。
+    fn select_update_channel(
+        &mut self,
+        channel: UpdateChannel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.update_channel() == channel
+            || self.state.updater().is_transfer_or_install_active()
+        {
+            return;
+        }
+        let state = self.state.clone();
+        let (tx, rx) = oneshot::channel();
+        runtime::spawn(async move {
+            let result = state
+                .set_update_channel(channel)
+                .await
+                .map_err(|e| e.to_string());
+            if result.is_ok() && state.update_channel() == channel {
+                let updater = state.updater();
+                updater.on_channel_changed(&state, channel);
+                updater.check_for_updates(&state, CheckTrigger::Manual);
+            }
+            let _ = tx.send(result);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx.await.ok();
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(Err(error)) = outcome {
+                    let title = this.tr("settings.aboutPage.updateChannelTitle");
+                    this.push_settings_error_toast(
+                        "about-update-channel-err",
+                        &title,
+                        &error,
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 当前运行形态对应的本地化标签。
@@ -267,11 +330,12 @@ impl SettingsShell {
                             .child(self.tr("settings.aboutPage.tagline")),
                     ),
             )
-            // 操作行容器：软件更新与日志导出共享统一水平细线结构。
+            // 操作行容器：软件更新、更新通道与日志导出共享统一水平细线结构。
             .child(
                 v_flex()
                     .w_full()
                     .child(self.render_update_row(cx))
+                    .child(self.render_update_channel_row(cx))
                     .child(self.render_log_row(cx)),
             )
             .child(
@@ -319,6 +383,10 @@ impl SettingsShell {
         match snapshot {
             UpdateState::Idle | UpdateState::Checking | UpdateState::UpToDate { .. } => {
                 let is_checking = matches!(snapshot, UpdateState::Checking);
+                let matched_source = match snapshot {
+                    UpdateState::UpToDate { source, .. } => Some(source),
+                    _ => None,
+                };
                 let hint = match snapshot {
                     UpdateState::Checking => self.tr("settings.aboutPage.updateChecking"),
                     UpdateState::UpToDate { .. } => self
@@ -338,10 +406,21 @@ impl SettingsShell {
                             .min_w_0()
                             .gap_1()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .child(self.tr("settings.aboutPage.updateTitle")),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .child(self.tr("settings.aboutPage.updateTitle")),
+                                    )
+                                    .when_some(matched_source, |this, source| {
+                                        let label = self
+                                            .tr("settings.aboutPage.updateSourceTag")
+                                            .replace("{source}", &self.update_source_label(source));
+                                        this.child(Tag::secondary().small().child(label))
+                                    }),
                             )
                             .child(div().text_xs().text_color(muted).child(hint)),
                     )
@@ -415,6 +494,17 @@ impl SettingsShell {
                                                 Tag::secondary()
                                                     .small()
                                                     .child(format!("v{}", release.version)),
+                                            )
+                                            .child(
+                                                Tag::secondary().small().child(
+                                                    self.tr("settings.aboutPage.updateSourceTag")
+                                                        .replace(
+                                                            "{source}",
+                                                            &self.update_source_label(
+                                                                release.source,
+                                                            ),
+                                                        ),
+                                                ),
                                             ),
                                     )
                                     .child(div().text_xs().text_color(muted).child(guidance)),
@@ -501,12 +591,16 @@ impl SettingsShell {
             }
             UpdateState::Downloading {
                 release,
+                active_source,
                 downloaded_bytes,
                 total_bytes,
             } => {
                 let title = self
                     .tr("settings.aboutPage.updateDownloadingTitle")
                     .replace("{version}", &release.version);
+                let source_tag = self
+                    .tr("settings.aboutPage.updateSourceTag")
+                    .replace("{source}", &self.update_source_label(active_source));
                 let (progress_text, progress_bar) = match total_bytes {
                     Some(total) if total > 0 => {
                         let pct =
@@ -546,8 +640,14 @@ impl SettingsShell {
                                 h_flex()
                                     .justify_between()
                                     .gap_2()
-                                    .items_baseline()
-                                    .child(div().text_sm().font_medium().child(title))
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(div().text_sm().font_medium().child(title))
+                                            .child(Tag::secondary().small().child(source_tag)),
+                                    )
                                     .child(
                                         div()
                                             .font_family(mono)
@@ -657,6 +757,67 @@ impl SettingsShell {
         }
     }
 
+    /// 关于页更新通道水平细线行（分段切换「自动择优 / CNB / GitHub」，下载或安装中禁用）。
+    fn render_update_channel_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let channels = UpdateChannel::all();
+        let current = self.state.update_channel();
+        let selected_ix = channels
+            .iter()
+            .position(|channel| *channel == current)
+            .unwrap_or(0);
+        let locked = self.state.updater().is_transfer_or_install_active();
+        let labels = [
+            self.tr("settings.aboutPage.updateChannelAuto"),
+            self.tr("settings.aboutPage.updateChannelCnb"),
+            self.tr("settings.aboutPage.updateChannelGithub"),
+        ];
+
+        h_flex()
+            .py_3()
+            .gap_3()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .child(self.tr("settings.aboutPage.updateChannelTitle")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.tr("settings.aboutPage.updateChannelHint")),
+                    ),
+            )
+            .child(
+                TabBar::new("about-update-channel")
+                    .segmented()
+                    .small()
+                    .selected_index(selected_ix)
+                    .children(
+                        labels
+                            .into_iter()
+                            .map(|label| Tab::new().label(label).disabled(locked)),
+                    )
+                    .on_click(cx.listener(move |this, ix: &usize, window, cx| {
+                        if locked {
+                            return;
+                        }
+                        if let Some(&channel) = channels.get(*ix) {
+                            this.select_update_channel(channel, window, cx);
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
     /// 关于页日志导出水平细线行。
     fn render_log_row(&self, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
@@ -751,7 +912,8 @@ mod tests {
     use hare_core::sdk::HostApi;
     use hare_core::state::app_state::AppState;
     use hare_core::updater::{
-        InstallKind, InstallerAsset, ReleaseInfo, UpdateFailureStage, UpdateManager, UpdateState,
+        DownloadMirror, InstallKind, InstallerAsset, ReleaseInfo, UpdateFailureStage,
+        UpdateManager, UpdateSource, UpdateState,
     };
     use hare_plugin_api::host::{OpenTarget, PluginHandle};
     use hare_plugin_api::mock::helpers::mock_platform_services;
@@ -970,6 +1132,7 @@ mod tests {
         let safe_release = ReleaseInfo {
             version: "0.2.1".to_string(),
             tag_name: "v0.2.1".to_string(),
+            source: UpdateSource::Github,
             release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.1".to_string(),
             published_at: Some("2026-12-28T08:00:00Z".to_string()),
             notes: r#"<a href="  https://example.com/notes  ">ReleaseNotesLink</a>"#.to_string(),
@@ -1046,6 +1209,7 @@ mod tests {
         let unsafe_release = ReleaseInfo {
             version: "0.2.2".to_string(),
             tag_name: "v0.2.2".to_string(),
+            source: UpdateSource::Github,
             release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.2".to_string(),
             published_at: Some("2026-12-28T08:00:00Z".to_string()),
             notes: "[BlockedLink](javascript:alert(1))".to_string(),
@@ -1101,7 +1265,8 @@ mod tests {
         let release = ReleaseInfo {
             version: "0.2.0".to_string(),
             tag_name: "v0.2.0".to_string(),
-            release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.0".to_string(),
+            source: UpdateSource::Cnb,
+            release_url: "https://cnb.cool/0o00o0/Hare/-/releases/tag/v0.2.0".to_string(),
             published_at: Some("2026-12-23T08:00:00Z".to_string()),
             notes: "## 更新记录\n\n### 新功能\n- 渲染 `Markdown` 更新说明 (`1a2b3c4`)\n\n**Full Changelog**: https://github.com/1gcat/Hare/compare/v0.1.5...v0.2.0"
                 .to_string(),
@@ -1156,12 +1321,22 @@ mod tests {
         let installer_release = ReleaseInfo {
             version: "0.2.0".to_string(),
             tag_name: "v0.2.0".to_string(),
-            release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.0".to_string(),
+            source: UpdateSource::Cnb,
+            release_url: "https://cnb.cool/0o00o0/Hare/-/releases/tag/v0.2.0".to_string(),
             published_at: Some("2026-12-23T08:00:00Z".to_string()),
             notes: "## 更新记录\n- 自动检查更新".to_string(),
             installer_asset: Some(InstallerAsset {
                 name: "Hare-0.2.0-windows-x64-setup.exe".to_string(),
-                download_url: "https://github.com/1gcat/Hare/releases/download/v0.2.0/Hare-0.2.0-windows-x64-setup.exe".to_string(),
+                download_urls: vec![
+                    DownloadMirror {
+                        source: UpdateSource::Cnb,
+                        url: "https://cnb.cool/0o00o0/Hare/-/releases/download/v0.2.0/Hare-0.2.0-windows-x64-setup.exe".to_string(),
+                    },
+                    DownloadMirror {
+                        source: UpdateSource::Github,
+                        url: "https://github.com/1gcat/Hare/releases/download/v0.2.0/Hare-0.2.0-windows-x64-setup.exe".to_string(),
+                    },
+                ],
                 size: 20 * 1024 * 1024,
                 sha256: "a".repeat(64),
             }),
@@ -1176,7 +1351,10 @@ mod tests {
             (InstallKind::WindowsInstaller, UpdateState::Checking),
             (
                 InstallKind::WindowsInstaller,
-                UpdateState::UpToDate { checked_at_ms: 1 },
+                UpdateState::UpToDate {
+                    checked_at_ms: 1,
+                    source: UpdateSource::Cnb,
+                },
             ),
             (
                 InstallKind::WindowsInstaller,
@@ -1198,6 +1376,7 @@ mod tests {
                 InstallKind::WindowsInstaller,
                 UpdateState::Downloading {
                     release: installer_release.clone(),
+                    active_source: UpdateSource::Github,
                     downloaded_bytes: 10 * 1024 * 1024,
                     total_bytes: Some(20 * 1024 * 1024),
                 },

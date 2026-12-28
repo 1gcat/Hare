@@ -553,7 +553,7 @@
       "editionPortable": "Portable",
       "editionStandard": "Standard",
       "updateTitle": "Updates",
-      "updateIdleHint": "Check GitHub Releases for a newer stable version",
+      "updateIdleHint": "Check for a newer stable release",
       "updateChecking": "Checking for updates…",
       "updateUpToDate": "Up to date (v{version})",
       "updateCheck": "Check for updates",
@@ -573,8 +573,16 @@
       "updateCheckFailedTitle": "Couldn’t check for updates",
       "updateDownloadFailedTitle": "Couldn’t download update",
       "updateInstallFailedTitle": "Couldn’t start installer",
-      "updateManualDownload": "Download manually on GitHub",
-      "updateRetry": "Retry"
+      "updateManualDownload": "Open release page to download",
+      "updateRetry": "Retry",
+      "updateChannelTitle": "Update channel",
+      "updateChannelHint": "Auto races mirrors for the fastest newest release and falls back on download errors",
+      "updateChannelAuto": "Auto",
+      "updateChannelCnb": "CNB",
+      "updateChannelGithub": "GitHub",
+      "updateSourceGithub": "GitHub",
+      "updateSourceCnb": "CNB Mirror",
+      "updateSourceTag": "Source: {source}"
     },
     "save": "Apply",
     "searchPlaceholder": "Search settings",
@@ -1305,6 +1313,13 @@
       "groups": {
         "general": "General"
       },
+      "options": {
+        "update_channel": {
+          "auto": "Auto (fastest)",
+          "cnb": "CNB Mirror",
+          "github": "GitHub"
+        }
+      },
       "fields": {
         "language": {
           "label": "UI Language",
@@ -1341,8 +1356,13 @@
         },
         "check_update_on_startup": {
           "label": "Check for updates on startup",
-          "desc": "Check GitHub Releases in the background for a newer stable release when Hare starts",
+          "desc": "Check in the background for a newer stable release when Hare starts",
           "note": "Fetches a read-only release manifest with no personal data. When disabled, you can still check manually from About or the tray menu."
+        },
+        "update_channel": {
+          "label": "Update channel",
+          "desc": "Choose the release mirror used to check and download stable updates; Auto races all mirrors for the fastest newest release",
+          "note": "Auto checks CNB and GitHub concurrently, picks the fastest mirror serving the newest version, and falls back automatically if a download fails."
         }
       }
     },

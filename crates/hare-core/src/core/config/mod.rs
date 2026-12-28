@@ -16,7 +16,10 @@ pub mod window_behavior_settings;
 pub use appearance_settings::{APPEARANCE_CONFIG_ID, AppearanceSettings};
 pub use bias_settings::{BiasEntry, BiasSettings};
 pub use event::{ConfigEvent, ConfigEventReceiver, ConfigEventSender, PluginConfigOp, PluginOpAck};
-pub use general_settings::{GENERAL_CONFIG_ID, GeneralSettings};
+pub use general_settings::{
+    DEFAULT_UPDATE_CHANNEL, GENERAL_CONFIG_ID, GeneralSettings, UPDATE_CHANNEL_OPTIONS,
+    settings_to_update_channel, update_channel_to_setting_value,
+};
 pub use hotkey_settings::{
     ActionHotkeys, HOTKEY_CONFIG_ID, HotkeySettings, parse_hotkey_string,
     settings_to_action_hotkeys, settings_to_hotkey_config,

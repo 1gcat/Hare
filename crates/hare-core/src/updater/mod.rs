@@ -1,26 +1,35 @@
-//! 版本更新检查与升级编排模块。
+//! 版本更新检查、多源竞速择优与升级编排模块。
 
 pub mod download;
 pub mod manifest;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hare_plugin_api::services::shell::InstallerLaunchResult;
 use parking_lot::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+pub use self::manifest::{
+    CNB_MANIFEST_URL, CNB_REPO_SLUG, GITHUB_MANIFEST_URL, ManifestCheckOutcome, ManifestEndpoint,
+    UpdateSource, endpoints_for_channel,
+};
+pub use crate::core::update_channel::UpdateChannel;
+
 use crate::state::app_state::AppState;
 
 use self::download::{DownloadError, default_update_dir, download_verified_installer};
 use self::manifest::{
-    DEFAULT_MANIFEST_URL, ManifestCheckOutcome, evaluate_manifest_with_url_policy,
-    fetch_latest_manifest,
+    MANIFEST_REQUEST_TIMEOUT, RACE_GRACE_WINDOW, RaceConfig, RaceError, build_update_http_client,
+    race_and_evaluate_manifests,
 };
 
 /// 当前程序的发行形态（编译期单一权威，不持久化）。
+///
+/// 供 `UpdateManager`、`manifest` 与设置「关于」页决定资产键名与自动安装能力。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallKind {
     /// Windows Inno Setup 安装版，支持自动下载、静默安装与降权重启。
@@ -35,6 +44,7 @@ pub enum InstallKind {
 
 impl InstallKind {
     /// 返回当前编译产物对应的发行形态。
+    ///
     /// 返回：由 `cfg!(windows)` 与 `cfg!(feature = "portable")` 共同决定的唯一形态。
     pub fn current() -> Self {
         #[cfg(all(windows, not(feature = "portable")))]
@@ -66,6 +76,7 @@ impl InstallKind {
     }
 
     /// 构造静态 `latest.json` 清单中的资产键名。
+    ///
     /// 参数：`arch` - 规范化架构标识（`x64` / `arm64`）。
     /// 返回：形如 `windows-x64-installer` 的资产键名。
     pub fn asset_key(self, arch: &str) -> String {
@@ -79,6 +90,7 @@ impl InstallKind {
 }
 
 /// 解析当前编译目标的发布架构标识。
+///
 /// 返回：`x86_64` 返回 `Some("x64")`，`aarch64` 返回 `Some("arm64")`，其余架构返回 `None`。
 pub fn current_arch_label() -> Option<&'static str> {
     match std::env::consts::ARCH {
@@ -88,13 +100,28 @@ pub fn current_arch_label() -> Option<&'static str> {
     }
 }
 
+/// 单个经安全校验的镜像下载候选地址。
+///
+/// 隶属 `InstallerAsset`，按清单竞速实测耗时升序排列，供 `download_verified_installer`
+/// 按序尝试并在远端故障时自动切换备用源。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadMirror {
+    /// 该下载地址所属分发源。
+    pub source: UpdateSource,
+    /// 经 HTTPS 与域名白名单校验的下载地址。
+    pub url: String,
+}
+
 /// 经安全校验的 Windows 安装包资产元数据。
+///
+/// 隶属 `ReleaseInfo`，由 `updater::manifest` 评估并经跨源互验产出，
+/// 供 `UpdateManager::download_and_install` 与 `download_verified_installer` 消费。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallerAsset {
     /// 安装包精确文件名（如 `Hare-0.1.4-windows-x64-setup.exe`）。
     pub name: String,
-    /// 下载地址（经安全校验）。
-    pub download_url: String,
+    /// 按竞速优先级排序的候选下载地址列表（首项为主源，后续为同版本校验一致的备用源）。
+    pub download_urls: Vec<DownloadMirror>,
     /// 预期文件字节数（严格大于 0）。
     pub size: u64,
     /// 预期小写 64 位 SHA-256 十六进制摘要。
@@ -102,13 +129,17 @@ pub struct InstallerAsset {
 }
 
 /// 检测到的可用新版本信息。
+///
+/// 由 `updater::manifest` 产出并保存在 `UpdateState` 中，供设置「关于」页渲染更新说明与操作入口。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
     /// 规范化语义版本号（不含 `v` 前缀，如 `0.1.4`）。
     pub version: String,
-    /// GitHub Release 标签名（如 `v0.1.4`）。
+    /// 发布标签名（如 `v0.1.4`）。
     pub tag_name: String,
-    /// GitHub Release 网页地址（经 HTTPS 校验）。
+    /// 本次竞速胜出的主分发源。
+    pub source: UpdateSource,
+    /// 发布页网页地址（经 HTTPS 与域名白名单校验，指向主分发源）。
     pub release_url: String,
     /// ISO-8601 发布时间（可选）。
     pub published_at: Option<String>,
@@ -130,9 +161,11 @@ pub enum UpdateFailureStage {
 }
 
 /// 版本更新状态机（由 `UpdateManager` 独占维护，单一权威）。
+///
+/// 由 `UpdateManager` 产生并经 `snapshot()` 供设置「关于」页与托盘状态消费。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateState {
-    /// 尚未检查过或启动静默失败后回退。
+    /// 尚未检查过、切换通道后重置，或启动静默失败后回退。
     #[default]
     Idle,
     /// 正在请求更新清单。
@@ -141,6 +174,8 @@ pub enum UpdateState {
     UpToDate {
         /// 最近一次确认时间（Unix 毫秒时间戳）。
         checked_at_ms: u64,
+        /// 本次确认已最新的响应源。
+        source: UpdateSource,
     },
     /// 发现更高稳定版本。
     Available(ReleaseInfo),
@@ -148,6 +183,8 @@ pub enum UpdateState {
     Downloading {
         /// 目标发布信息。
         release: ReleaseInfo,
+        /// 当前实际传输中的分发源（发生故障转移时会同步切换为备用源）。
+        active_source: UpdateSource,
         /// 已下载字节数。
         downloaded_bytes: u64,
         /// 总字节数（可选）。
@@ -179,6 +216,9 @@ pub enum CheckTrigger {
 }
 
 /// 版本检查与安装升级状态机管理器（由 `AppState` 持有）。
+///
+/// 内部使用 `RwLock`/`Mutex` 维护异步更新状态与取消令牌，
+/// 严格遵守 `state -> {last_applied_channel, check_cancel, download_cancel}` 锁序且绝不跨 `.await` 持锁。
 pub struct UpdateManager {
     /// 当前运行版本（默认 `env!("CARGO_PKG_VERSION")`）。
     current_version: String,
@@ -186,16 +226,26 @@ pub struct UpdateManager {
     install_kind: InstallKind,
     /// 当前发布架构标签（`x64` / `arm64` / `None`）。
     arch_label: Option<&'static str>,
-    /// 候选静态清单端点列表（按序尝试，为未来镜像预留扩展位）。
-    manifest_urls: Vec<String>,
+    /// 测试环境静态覆盖端点；生产为 `None`（每次检查按 `AppState::update_channel()` 动态生成）。
+    endpoints_override: Option<Vec<ManifestEndpoint>>,
+    /// 单端点清单请求超时。
+    request_timeout: Duration,
+    /// 多源竞速短宽限窗口。
+    grace_window: Duration,
     /// 安装包下载与握手临时目录。
     update_dir: PathBuf,
     /// 仅测试环境允许本地回环 `http://127.0.0.1` 清单与下载地址，生产恒为 `false`。
     allow_loopback_http: bool,
-    /// 复用 HTTP 客户端。
+    /// 复用 HTTP 客户端（启用严格重定向域名白名单）。
     client: reqwest::Client,
     /// 当前更新状态（短持锁读写，严禁跨 `.await` 持锁）。
     state: RwLock<UpdateState>,
+    /// 单调递增的检查世代号，用于丢弃已被通道切换取消或过期的异步检查结果。
+    check_generation: AtomicU64,
+    /// 最近一次已应用或已检查的通道（仅用于在 `general-config` 变更时忽略与更新通道无关的修改）。
+    last_applied_channel: Mutex<Option<UpdateChannel>>,
+    /// 当前在途检查任务的取消令牌。
+    check_cancel: Mutex<Option<CancellationToken>>,
     /// 当前在途下载任务的取消令牌。
     download_cancel: Mutex<Option<CancellationToken>>,
 }
@@ -207,26 +257,28 @@ impl Default for UpdateManager {
 }
 
 impl UpdateManager {
-    /// 创建生产环境更新管理器（指向 GitHub Releases 静态 `latest.json`）。
+    /// 创建生产环境更新管理器（按配置动态竞速 CNB / GitHub 静态 `latest.json`）。
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .build()
-            .expect("build https-only reqwest client");
         Self {
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             install_kind: InstallKind::current(),
             arch_label: current_arch_label(),
-            manifest_urls: vec![DEFAULT_MANIFEST_URL.to_string()],
+            endpoints_override: None,
+            request_timeout: MANIFEST_REQUEST_TIMEOUT,
+            grace_window: RACE_GRACE_WINDOW,
             update_dir: default_update_dir(),
             allow_loopback_http: false,
-            client,
+            client: build_update_http_client(false),
             state: RwLock::new(UpdateState::Idle),
+            check_generation: AtomicU64::new(0),
+            last_applied_channel: Mutex::new(None),
+            check_cancel: Mutex::new(None),
             download_cancel: Mutex::new(None),
         }
     }
 
     /// 以指定发行形态与初始状态构造更新管理器（供跨 crate UI 测试构造确定态）。
+    ///
     /// 参数：`install_kind` - 模拟的发行形态；`initial_state` - 初始状态快照。
     /// 返回：带指定初始状态的 `UpdateManager`。
     pub fn with_initial_state(install_kind: InstallKind, initial_state: UpdateState) -> Self {
@@ -237,24 +289,29 @@ impl UpdateManager {
         }
     }
 
-    /// 测试专用构造函数：注入版本、发行形态、本地清单地址与临时目录。
+    /// 测试专用构造函数：注入版本、发行形态、本地清单端点与临时目录。
     #[cfg(test)]
     pub(crate) fn new_for_test(
         current_version: &str,
         install_kind: InstallKind,
         arch_label: Option<&'static str>,
-        manifest_urls: Vec<String>,
+        endpoints: Vec<ManifestEndpoint>,
         update_dir: PathBuf,
     ) -> Self {
         Self {
             current_version: current_version.to_string(),
             install_kind,
             arch_label,
-            manifest_urls,
+            endpoints_override: Some(endpoints),
+            request_timeout: Duration::from_secs(5),
+            grace_window: Duration::from_millis(120),
             update_dir,
             allow_loopback_http: true,
-            client: reqwest::Client::new(),
+            client: build_update_http_client(true),
             state: RwLock::new(UpdateState::Idle),
+            check_generation: AtomicU64::new(0),
+            last_applied_channel: Mutex::new(None),
+            check_cancel: Mutex::new(None),
             download_cancel: Mutex::new(None),
         }
     }
@@ -283,11 +340,74 @@ impl UpdateManager {
         )
     }
 
+    /// 当前是否处于下载或安装中（供设置页禁用通道切换控件）。
+    pub fn is_transfer_or_install_active(&self) -> bool {
+        matches!(
+            *self.state.read(),
+            UpdateState::Downloading { .. } | UpdateState::Installing { .. }
+        )
+    }
+
+    /// 在内核完成配置加载后记录初始更新通道，避免后续修改无关通用设置项时误触发通道重置。
+    ///
+    /// 参数：`channel` - 启动时从 `ConfigManager` 读取的初始通道。
+    /// 返回：无。
+    pub fn sync_initial_channel(&self, channel: UpdateChannel) {
+        let _state_guard = self.state.read();
+        let mut last = self.last_applied_channel.lock();
+        if last.is_none() {
+            *last = Some(channel);
+        }
+    }
+
+    /// 响应通用设置中的 `update_channel` 变更：仅当通道真实变化时取消在途检查并重置非活跃态。
+    ///
+    /// 若当前正在下载或安装则不打断在途任务，仅更新已记录通道供下次检查生效。
+    /// 参数：`state` - 应用状态；`channel` - 变更后的最新通道。
+    /// 返回：通道确实发生变化返回 `true`，与上次通道相同（无关通用配置变更）返回 `false`。
+    pub fn on_channel_changed(&self, state: &Arc<AppState>, channel: UpdateChannel) -> bool {
+        let should_notify = {
+            let mut guard = self.state.write();
+            let mut last = self.last_applied_channel.lock();
+            if *last == Some(channel) {
+                return false;
+            }
+            *last = Some(channel);
+            drop(last);
+
+            if matches!(
+                *guard,
+                UpdateState::Downloading { .. } | UpdateState::Installing { .. }
+            ) {
+                return true;
+            }
+
+            self.check_generation.fetch_add(1, Ordering::SeqCst);
+            if let Some(token) = self.check_cancel.lock().take() {
+                token.cancel();
+            }
+            let was_idle = matches!(*guard, UpdateState::Idle);
+            *guard = UpdateState::Idle;
+            !was_idle
+        };
+
+        let host = state.get_host();
+        if should_notify {
+            host.tray_set_update_available(None);
+        }
+        host.emit_update_state_changed();
+        info!(channel = ?channel, "更新通道已切换，已重置旧通道检查状态");
+        true
+    }
+
     /// 发起一次异步版本更新检查（防重入：在 `Checking`/`Downloading`/`Installing` 态静默忽略）。
-    /// 参数：`state` - 应用状态（用于推送事件、更新托盘与按需发系统通知）；`trigger` - 启动检查或手动检查。
-    /// 返回：无；实际检查在进程级 tokio runtime 异步执行。
+    ///
+    /// 参数：`state` - 应用状态（用于读取当前通道、推送事件、更新托盘与按需发系统通知）；`trigger` - 启动检查或手动检查。
+    /// 返回：无；实际竞速检查在进程级 tokio runtime 异步执行。
     pub fn check_for_updates(self: &Arc<Self>, state: &Arc<AppState>, trigger: CheckTrigger) {
-        {
+        let channel = state.update_channel();
+        let cancel = CancellationToken::new();
+        let generation = {
             let mut guard = self.state.write();
             if trigger == CheckTrigger::Startup && !matches!(*guard, UpdateState::Idle) {
                 return;
@@ -300,51 +420,105 @@ impl UpdateManager {
             ) {
                 return;
             }
+            *self.last_applied_channel.lock() = Some(channel);
+            let generation = self.check_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            *self.check_cancel.lock() = Some(cancel.clone());
             *guard = UpdateState::Checking;
-        }
+            generation
+        };
+
         let host = state.get_host();
         host.emit_update_state_changed();
 
+        let endpoints = self
+            .endpoints_override
+            .clone()
+            .unwrap_or_else(|| endpoints_for_channel(channel));
         let manager = self.clone();
         let app_state = state.clone();
+
         crate::runtime::spawn(async move {
-            let fetch_result = fetch_latest_manifest(
-                &manager.client,
-                &manager.manifest_urls,
-                &manager.current_version,
-            )
-            .await
-            .and_then(|manifest| {
-                evaluate_manifest_with_url_policy(
-                    &manifest,
-                    &manager.current_version,
-                    manager.install_kind,
-                    manager.arch_label,
-                    manager.allow_loopback_http,
-                )
-            });
+            let race_config = RaceConfig {
+                current_version: &manager.current_version,
+                install_kind: manager.install_kind,
+                arch_label: manager.arch_label,
+                allow_loopback_http: manager.allow_loopback_http,
+                request_timeout: manager.request_timeout,
+                grace_window: manager.grace_window,
+            };
+            let race_result =
+                race_and_evaluate_manifests(&manager.client, &endpoints, &race_config, &cancel)
+                    .await;
 
             let host = app_state.get_host();
-            match fetch_result {
-                Ok(ManifestCheckOutcome::UpToDate) => {
-                    *manager.state.write() = UpdateState::UpToDate {
-                        checked_at_ms: unix_now_ms(),
-                    };
+            let post_action = {
+                let mut guard = manager.state.write();
+                if manager.check_generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                *manager.check_cancel.lock() = None;
+
+                match race_result {
+                    Ok(ManifestCheckOutcome::UpToDate { source }) => {
+                        *guard = UpdateState::UpToDate {
+                            checked_at_ms: unix_now_ms(),
+                            source,
+                        };
+                        info!(
+                            current = %manager.current_version,
+                            source = source.display_name(),
+                            "检查更新完成：当前已是最新版本"
+                        );
+                        CheckPostAction::ClearTray
+                    }
+                    Ok(ManifestCheckOutcome::Available(release)) => {
+                        let release = *release;
+                        let version = release.version.clone();
+                        let source = release.source;
+                        *guard = UpdateState::Available(release);
+                        info!(
+                            current = %manager.current_version,
+                            latest = %version,
+                            source = source.display_name(),
+                            kind = ?manager.install_kind,
+                            "检查更新发现新版本"
+                        );
+                        CheckPostAction::Available { version }
+                    }
+                    Err(RaceError::Cancelled) => {
+                        return;
+                    }
+                    Err(RaceError::AllFailed(error)) => {
+                        warn!(trigger = ?trigger, error = %error, "检查更新失败");
+                        match trigger {
+                            CheckTrigger::Startup => {
+                                *guard = UpdateState::Idle;
+                                CheckPostAction::EmitOnly
+                            }
+                            CheckTrigger::Manual => {
+                                *guard = UpdateState::Failed {
+                                    stage: UpdateFailureStage::Check,
+                                    message: error,
+                                    release: None,
+                                };
+                                CheckPostAction::ClearTray
+                            }
+                        }
+                    }
+                }
+            };
+
+            match post_action {
+                CheckPostAction::ClearTray => {
                     host.tray_set_update_available(None);
                     host.emit_update_state_changed();
-                    info!(current = %manager.current_version, "检查更新完成：当前已是最新版本");
                 }
-                Ok(ManifestCheckOutcome::Available(release)) => {
-                    let version = release.version.clone();
-                    *manager.state.write() = UpdateState::Available(release);
+                CheckPostAction::EmitOnly => {
+                    host.emit_update_state_changed();
+                }
+                CheckPostAction::Available { version } => {
                     host.tray_set_update_available(Some(&version));
                     host.emit_update_state_changed();
-                    info!(
-                        current = %manager.current_version,
-                        latest = %version,
-                        kind = ?manager.install_kind,
-                        "检查更新发现新版本"
-                    );
                     if trigger == CheckTrigger::Startup {
                         let i18n = app_state.get_i18n_manager();
                         let lang = i18n.current_language();
@@ -357,28 +531,11 @@ impl UpdateManager {
                         host.notify(&title, &body);
                     }
                 }
-                Err(error) => {
-                    warn!(trigger = ?trigger, error = %error, "检查更新失败");
-                    match trigger {
-                        CheckTrigger::Startup => {
-                            *manager.state.write() = UpdateState::Idle;
-                        }
-                        CheckTrigger::Manual => {
-                            *manager.state.write() = UpdateState::Failed {
-                                stage: UpdateFailureStage::Check,
-                                message: error,
-                                release: None,
-                            };
-                            host.tray_set_update_available(None);
-                        }
-                    }
-                    host.emit_update_state_changed();
-                }
             }
         });
     }
 
-    /// 触发 Windows 安装版的自动下载、SHA-256 校验、安装程序启动与优雅退出流程。
+    /// 触发 Windows 安装版的自动下载（含备用源故障转移）、SHA-256 校验、安装程序启动与优雅退出流程。
     ///
     /// 仅当发行形态为 `WindowsInstaller`、当前状态持有有效 `InstallerAsset` 且不在途时生效。
     /// 参数：`state` - 应用状态。
@@ -404,11 +561,17 @@ impl UpdateManager {
             let Some(asset) = release.installer_asset.clone() else {
                 return;
             };
+            let initial_source = asset
+                .download_urls
+                .first()
+                .map(|m| m.source)
+                .unwrap_or(release.source);
             // 在释放 state 写锁前安装取消令牌（严格遵守 state -> download_cancel 锁序），
             // 消除切换到 Downloading 态后 cancel_download 观测不到令牌的空窗。
             *self.download_cancel.lock() = Some(cancel.clone());
             *guard = UpdateState::Downloading {
                 release: release.clone(),
+                active_source: initial_source,
                 downloaded_bytes: 0,
                 total_bytes: Some(asset.size),
             };
@@ -433,6 +596,7 @@ impl UpdateManager {
                 move |progress| {
                     *progress_manager.state.write() = UpdateState::Downloading {
                         release: progress_release.clone(),
+                        active_source: progress.active_source,
                         downloaded_bytes: progress.downloaded_bytes,
                         total_bytes: progress.total_bytes,
                     };
@@ -519,6 +683,19 @@ impl UpdateManager {
             token.cancel();
         }
     }
+}
+
+/// 检查结束释放锁后需执行的宿主副作用指令（仅限本文件内使用）。
+enum CheckPostAction {
+    /// 清空托盘新版本标记并广播状态变化。
+    ClearTray,
+    /// 仅广播状态变化（不改动托盘标记）。
+    EmitOnly,
+    /// 更新托盘新版本标记、广播状态变化并按触发来源决定是否发系统通知。
+    Available {
+        /// 发现的最新语义版本号。
+        version: String,
+    },
 }
 
 /// 统一处理「检查更新」应用级命令（托盘菜单与内置搜索命令共用）。
@@ -643,6 +820,13 @@ mod tests {
             .collect()
     }
 
+    fn single_endpoint(url: String) -> Vec<ManifestEndpoint> {
+        vec![ManifestEndpoint {
+            source: UpdateSource::Github,
+            url,
+        }]
+    }
+
     fn build_test_state(
         updater: Arc<UpdateManager>,
         shell: Arc<StubShellExecutor>,
@@ -739,7 +923,7 @@ mod tests {
             "0.1.3",
             InstallKind::WindowsInstaller,
             Some("x64"),
-            vec![format!("http://{addr}/latest.json")],
+            single_endpoint(format!("http://{addr}/latest.json")),
             dir.path().to_path_buf(),
         ));
         let shell = Arc::new(StubShellExecutor::default());
@@ -774,7 +958,7 @@ mod tests {
             "0.1.3",
             InstallKind::WindowsInstaller,
             Some("x64"),
-            vec![format!("http://{addr}/latest.json")],
+            single_endpoint(format!("http://{addr}/latest.json")),
             dir.path().to_path_buf(),
         ));
         let shell = Arc::new(StubShellExecutor::default());
@@ -804,7 +988,7 @@ mod tests {
             "0.1.3",
             InstallKind::WindowsInstaller,
             Some("x64"),
-            vec![format!("http://{addr}/latest.json")],
+            single_endpoint(format!("http://{addr}/latest.json")),
             dir.path().to_path_buf(),
         ));
         let shell = Arc::new(StubShellExecutor::default());
@@ -823,6 +1007,58 @@ mod tests {
         })
         .await;
         assert!(host.notifications.lock().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn channel_change_cancels_in_flight_check_and_ignores_unchanged_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"setup-slow".to_vec();
+        let manifest_body =
+            make_manifest_json("0.2.0", format!("http://{addr}/setup.exe"), &payload);
+        let app = Router::new().route(
+            "/latest.json",
+            get(move || {
+                let body = manifest_body.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    body
+                }
+            }),
+        );
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            single_endpoint(format!("http://{addr}/latest.json")),
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        let (state, _) = build_test_state(updater.clone(), shell);
+
+        updater.sync_initial_channel(UpdateChannel::Auto);
+        updater.check_for_updates(&state, CheckTrigger::Manual);
+        wait_until(|| matches!(updater.snapshot(), UpdateState::Checking)).await;
+
+        // 相同通道重复触发应忽略，不打断在途检查。
+        assert!(!updater.on_channel_changed(&state, UpdateChannel::Auto));
+        assert!(matches!(updater.snapshot(), UpdateState::Checking));
+
+        // 切换到真实不同的通道应立刻取消在途检查并回到 Idle，且过期响应不会回写。
+        assert!(updater.on_channel_changed(&state, UpdateChannel::Cnb));
+        assert!(matches!(updater.snapshot(), UpdateState::Idle));
+
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(
+            matches!(updater.snapshot(), UpdateState::Idle),
+            "已取消的旧通道检查结果绝不能回写覆盖状态机"
+        );
         server.abort();
     }
 
@@ -858,7 +1094,7 @@ mod tests {
             "0.1.3",
             InstallKind::WindowsInstaller,
             Some("x64"),
-            vec![format!("http://{addr}/latest.json")],
+            single_endpoint(format!("http://{addr}/latest.json")),
             dir.path().to_path_buf(),
         ));
         let shell = Arc::new(StubShellExecutor::default());
@@ -910,7 +1146,7 @@ mod tests {
             "0.1.3",
             InstallKind::WindowsInstaller,
             Some("x64"),
-            vec![format!("http://{addr}/latest.json")],
+            single_endpoint(format!("http://{addr}/latest.json")),
             dir.path().to_path_buf(),
         ));
         let shell = Arc::new(StubShellExecutor::default());
@@ -966,7 +1202,7 @@ mod tests {
             "0.1.3",
             InstallKind::WindowsInstaller,
             Some("x64"),
-            vec![format!("http://{addr}/latest.json")],
+            single_endpoint(format!("http://{addr}/latest.json")),
             dir.path().to_path_buf(),
         ));
         let shell = Arc::new(StubShellExecutor::default());
@@ -1022,7 +1258,7 @@ mod tests {
             "0.1.3",
             InstallKind::WindowsInstaller,
             Some("x64"),
-            vec![format!("http://{addr}/latest.json")],
+            single_endpoint(format!("http://{addr}/latest.json")),
             dir.path().to_path_buf(),
         ));
         let shell = Arc::new(StubShellExecutor::default());
@@ -1067,7 +1303,7 @@ mod tests {
             "0.1.3",
             InstallKind::WindowsInstaller,
             Some("x64"),
-            vec![format!("http://{addr}/latest.json")],
+            single_endpoint(format!("http://{addr}/latest.json")),
             dir.path().to_path_buf(),
         ));
         let shell = Arc::new(StubShellExecutor::default());
@@ -1111,12 +1347,13 @@ mod tests {
             "0.1.3",
             InstallKind::WindowsInstaller,
             Some("x64"),
-            vec![format!("http://{addr}/latest.json")],
+            single_endpoint(format!("http://{addr}/latest.json")),
             dir.path().to_path_buf(),
         ));
         let failed_release = ReleaseInfo {
             version: "0.2.0".to_string(),
             tag_name: "v0.2.0".to_string(),
+            source: UpdateSource::Github,
             release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.0".to_string(),
             published_at: None,
             notes: String::new(),
@@ -1181,7 +1418,7 @@ mod tests {
             "0.1.3",
             InstallKind::WindowsInstaller,
             Some("x64"),
-            vec![format!("http://{addr}/latest.json")],
+            single_endpoint(format!("http://{addr}/latest.json")),
             dir.path().to_path_buf(),
         ));
         let shell = Arc::new(StubShellExecutor::default());
@@ -1244,7 +1481,7 @@ mod tests {
             "0.1.3",
             InstallKind::WindowsInstaller,
             Some("x64"),
-            vec![format!("http://{addr}/latest.json")],
+            single_endpoint(format!("http://{addr}/latest.json")),
             dir.path().to_path_buf(),
         ));
         let shell = Arc::new(StubShellExecutor::default());
@@ -1288,6 +1525,12 @@ mod tests {
             "components.general-config.fields.check_update_on_startup.label",
             "components.general-config.fields.check_update_on_startup.desc",
             "components.general-config.fields.check_update_on_startup.note",
+            "components.general-config.fields.update_channel.label",
+            "components.general-config.fields.update_channel.desc",
+            "components.general-config.fields.update_channel.note",
+            "components.general-config.options.update_channel.auto",
+            "components.general-config.options.update_channel.cnb",
+            "components.general-config.options.update_channel.github",
             "tray.checkUpdate",
             "tray.updateAvailable",
             "updater.notifyTitle",
@@ -1318,6 +1561,14 @@ mod tests {
             "settings.aboutPage.updateInstallFailedTitle",
             "settings.aboutPage.updateManualDownload",
             "settings.aboutPage.updateRetry",
+            "settings.aboutPage.updateChannelTitle",
+            "settings.aboutPage.updateChannelHint",
+            "settings.aboutPage.updateChannelAuto",
+            "settings.aboutPage.updateChannelCnb",
+            "settings.aboutPage.updateChannelGithub",
+            "settings.aboutPage.updateSourceGithub",
+            "settings.aboutPage.updateSourceCnb",
+            "settings.aboutPage.updateSourceTag",
         ];
         for lang in ["zh-Hans", "zh-Hant", "en"] {
             for key in keys {

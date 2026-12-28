@@ -1,6 +1,6 @@
 use crate::core::config::general_settings::{
-    DEFAULT_LOG_LEVEL, GENERAL_CONFIG_ID, GeneralSettings, LANGUAGE_OPTIONS, LOG_LEVEL_OPTIONS,
-    default_language,
+    DEFAULT_LOG_LEVEL, DEFAULT_UPDATE_CHANNEL, GENERAL_CONFIG_ID, GeneralSettings,
+    LANGUAGE_OPTIONS, LOG_LEVEL_OPTIONS, UPDATE_CHANNEL_OPTIONS, default_language,
 };
 use crate::core::config::setting_builders::SchemaBuilder;
 use crate::sdk::HostApi;
@@ -137,6 +137,30 @@ impl Configurable for GeneralConfigComponent {
             .order(7)
             .default(true)
             .build(),
+            SchemaBuilder::select(
+                "update_channel",
+                t_key!("general-config", "fields.update_channel.label"),
+                t_key!("general-config", "fields.update_channel.desc"),
+            )
+            .note(t_key!("general-config", "fields.update_channel.note"))
+            .group(t_key!("general-config", "groups.general"))
+            .order(8)
+            .options_with_labels(&[
+                (
+                    "auto",
+                    t_key!("general-config", "options.update_channel.auto"),
+                ),
+                (
+                    "cnb",
+                    t_key!("general-config", "options.update_channel.cnb"),
+                ),
+                (
+                    "github",
+                    t_key!("general-config", "options.update_channel.github"),
+                ),
+            ])
+            .default(DEFAULT_UPDATE_CHANNEL)
+            .build(),
         ]
     }
 
@@ -172,6 +196,14 @@ impl Configurable for GeneralConfigComponent {
             return Err(ConfigError::ValidationFailed(format!(
                 "无效的日志级别: {}",
                 level
+            )));
+        }
+        if let Some(channel) = settings.get("update_channel").and_then(|v| v.as_str())
+            && !UPDATE_CHANNEL_OPTIONS.contains(&channel)
+        {
+            return Err(ConfigError::ValidationFailed(format!(
+                "无效的更新通道: {}",
+                channel
             )));
         }
         Ok(())

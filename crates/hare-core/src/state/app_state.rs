@@ -8,11 +8,12 @@ use crate::core::config::exclusion_settings::{
 };
 use crate::core::config::{
     ConfigManager, GENERAL_CONFIG_ID, GeneralSettings, SMART_TRIGGER_CONFIG_ID,
-    SmartTriggerSettings,
+    SmartTriggerSettings, settings_to_update_channel, update_channel_to_setting_value,
 };
 use crate::core::host::{Host, NoopHost};
 use crate::core::i18n::I18nManager;
 use crate::core::model::ModelManager;
+use crate::core::update_channel::UpdateChannel;
 use crate::plugin_framework::plugin_manager::PluginManager;
 use crate::plugin_framework::{
     PluginRegistry, SessionDispatcher, build_exclusion_settings_with_candidate,
@@ -289,6 +290,38 @@ impl AppState {
     /// 启动时是否自动检查新版本（直接读取 `GeneralSettings.check_update_on_startup`）。
     pub fn is_check_update_on_startup(&self) -> bool {
         self.load_general_settings().check_update_on_startup
+    }
+
+    /// 当前软件更新通道策略（直接读取 `GeneralSettings.update_channel`，单一权威）。
+    pub fn update_channel(&self) -> UpdateChannel {
+        settings_to_update_channel(&self.load_general_settings())
+    }
+
+    /// 原子切换软件更新通道并持久化到 `general-config`，保留其他通用设置字段不变。
+    ///
+    /// 参数：`channel` - 目标更新通道（`Auto` / `Cnb` / `Github`）。
+    /// 返回：发生真实变更返回 `Ok(true)`，与当前配置相同返回 `Ok(false)`；未初始化或落盘失败返回 `ConfigError`。
+    pub async fn set_update_channel(&self, channel: UpdateChannel) -> Result<bool, ConfigError> {
+        let cm = self
+            .try_get_config_manager()
+            .ok_or_else(|| ConfigError::ApplyFailed("ConfigManager 未初始化".to_string()))?;
+        let target = update_channel_to_setting_value(channel).to_string();
+        cm.update_settings_atomic(GENERAL_CONFIG_ID, move |value| {
+            let mut settings =
+                serde_json::from_value::<GeneralSettings>(value.clone()).unwrap_or_default();
+            if settings.update_channel == target && !value.is_null() {
+                return false;
+            }
+            settings.update_channel = target.clone();
+            match serde_json::to_value(&settings) {
+                Ok(serialized) => {
+                    *value = serialized;
+                    true
+                }
+                Err(_) => false,
+            }
+        })
+        .await
     }
 
     /// 获取版本更新管理器（状态机唯一权威）。

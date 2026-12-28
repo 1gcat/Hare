@@ -553,7 +553,7 @@
       "editionPortable": "便携版",
       "editionStandard": "标准版",
       "updateTitle": "软件更新",
-      "updateIdleHint": "检查 GitHub Releases 是否有新的稳定版本",
+      "updateIdleHint": "检查是否有新的稳定版本",
       "updateChecking": "正在检查更新…",
       "updateUpToDate": "当前已是最新版本（v{version}）",
       "updateCheck": "检查更新",
@@ -573,8 +573,16 @@
       "updateCheckFailedTitle": "检查更新失败",
       "updateDownloadFailedTitle": "下载更新失败",
       "updateInstallFailedTitle": "启动安装失败",
-      "updateManualDownload": "前往 GitHub 手动下载",
-      "updateRetry": "重试"
+      "updateManualDownload": "前往发布页手动下载",
+      "updateRetry": "重试",
+      "updateChannelTitle": "更新通道",
+      "updateChannelHint": "自动模式会并发竞速择优，下载失败时自动切换备用源",
+      "updateChannelAuto": "自动择优",
+      "updateChannelCnb": "CNB",
+      "updateChannelGithub": "GitHub",
+      "updateSourceGithub": "GitHub",
+      "updateSourceCnb": "CNB 镜像",
+      "updateSourceTag": "来源：{source}"
     },
     "save": "应用",
     "searchPlaceholder": "搜索设置项",
@@ -1305,6 +1313,13 @@
       "groups": {
         "general": "通用"
       },
+      "options": {
+        "update_channel": {
+          "auto": "自动择优",
+          "cnb": "CNB 国内镜像",
+          "github": "GitHub"
+        }
+      },
       "fields": {
         "language": {
           "label": "界面语言",
@@ -1341,8 +1356,13 @@
         },
         "check_update_on_startup": {
           "label": "启动时检查更新",
-          "desc": "程序启动后在后台检查 GitHub Releases 是否有新的稳定版本",
+          "desc": "程序启动后在后台检查是否有新的稳定版本",
           "note": "仅拉取只读版本清单，不上传个人数据；关闭后仍可在「关于」页或托盘菜单手动检查"
+        },
+        "update_channel": {
+          "label": "更新通道",
+          "desc": "选择检查与下载稳定版本时使用的分发源，默认自动并发竞速择优",
+          "note": "自动模式会并发检测 CNB 与 GitHub，优先取最新版本中响应更快的源，下载失败时自动回退备用源"
         }
       }
     },

@@ -9,3 +9,4 @@ pub mod host;
 pub mod i18n;
 pub mod model;
 pub mod session_state;
+pub mod update_channel;

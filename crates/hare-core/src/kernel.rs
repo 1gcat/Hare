@@ -570,6 +570,10 @@ pub(crate) async fn init_plugin_system(
                         if component_id == GENERAL_CONFIG_ID {
                             sync_backend_language(&state_for_events, &cm_for_events);
                             sync_tray_visibility(&state_for_events);
+                            state_for_events.updater().on_channel_changed(
+                                &state_for_events,
+                                state_for_events.update_channel(),
+                            );
                             let state_for_cli = state_for_events.clone();
                             let data_dir = data_dir_for_events.clone();
                             runtime::spawn(async move {
@@ -749,6 +753,8 @@ pub(crate) async fn init_plugin_system(
     sync_backend_theme(&state.get_host_api(), &config_manager);
     // 持久化语言在配置加载后才可知：同步后端翻译服务并重建托盘菜单
     sync_backend_language(state, &config_manager);
+    // 记录持久化更新通道，避免后续修改无关通用配置项时误触发更新状态重置
+    state.updater().sync_initial_channel(state.update_channel());
     // 同步持久化窗口行为与动作快捷键快照到 SessionDispatcher 内存缓存
     session_dispatcher.sync_cached_settings();
     // 同步持久化智能触发禁用列表到 SessionDispatcher（与 SmartTriggerConfigComponent 同源）
