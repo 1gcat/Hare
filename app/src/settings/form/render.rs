@@ -45,6 +45,11 @@ use super::{
     text_kind, value_text,
 };
 
+/// 模型选择器在水平行中的下拉框宽度（`rem`），相对常规 `w_64`（16rem）更宽以容纳「提供商 · 模型名」。
+const MODEL_PICKER_INLINE_WIDTH_REMS: f32 = 22.;
+/// 模型选择器在非内联堆叠布局中的最大宽度（`rem`）。
+const MODEL_PICKER_STACKED_MAX_WIDTH_REMS: f32 = 28.;
+
 /// 渲染时使用的字段副本，避免在可变借用视图时继续借用 schema（仅限 `settings::form::render` 使用）。
 #[derive(Clone)]
 struct OwnedField {
@@ -620,66 +625,71 @@ impl SettingsShell {
                 )
         });
 
-        let reset_footer = h_flex()
-            .w_full()
-            .mt_4()
-            .pt_4()
-            .border_t_1()
-            .border_color(border)
-            .items_center()
-            .justify_between()
-            .gap_4()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_medium()
-                            .when(reset_armed, |this| this.text_color(cx.theme().danger))
-                            .child(if reset_armed {
-                                self.tr("settings.resetConfirmTitle")
-                            } else {
-                                self.tr("settings.resetSectionTitle")
-                            }),
-                    )
-                    .child(div().text_xs().text_color(muted).child(if reset_armed {
-                        self.tr("settings.resetConfirmContent")
-                    } else {
-                        self.tr("settings.resetSectionDesc")
-                            .replace("{name}", &title)
-                    })),
-            )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_2()
-                    .when(reset_armed, |this| {
-                        this.child(
-                            Button::new("settings-reset-cancel")
-                                .label(self.tr("settings.resetConfirmNegative"))
-                                .outline()
-                                .small()
-                                .on_click(cx.listener(|this, _, _, cx| this.cancel_reset(cx))),
+        let has_configurable_fields = !schema.contribution.properties.is_empty();
+        let reset_footer = has_configurable_fields.then(|| {
+            h_flex()
+                .w_full()
+                .mt_4()
+                .pt_4()
+                .border_t_1()
+                .border_color(border)
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .when(reset_armed, |this| this.text_color(cx.theme().danger))
+                                .child(if reset_armed {
+                                    self.tr("settings.resetConfirmTitle")
+                                } else {
+                                    self.tr("settings.resetSectionTitle")
+                                }),
                         )
-                    })
-                    .child(
-                        Button::new("settings-reset")
-                            .when(!reset_armed, |this| this.icon(IconName::RotateCw))
-                            .label(if reset_armed {
-                                self.tr("settings.resetConfirmAction")
-                            } else {
-                                self.tr("settings.reset")
-                            })
-                            .small()
-                            .when(reset_armed, |this| this.danger())
-                            .when(!reset_armed, |this| this.outline())
-                            .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx))),
-                    ),
-            );
+                        .child(div().text_xs().text_color(muted).child(if reset_armed {
+                            self.tr("settings.resetConfirmContent")
+                        } else {
+                            self.tr("settings.resetSectionDesc")
+                                .replace("{name}", &title)
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .when(reset_armed, |this| {
+                            this.child(
+                                Button::new("settings-reset-cancel")
+                                    .label(self.tr("settings.resetConfirmNegative"))
+                                    .outline()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| this.cancel_reset(cx))),
+                            )
+                        })
+                        .child(
+                            Button::new("settings-reset")
+                                .when(!reset_armed, |this| this.icon(IconName::RotateCw))
+                                .label(if reset_armed {
+                                    self.tr("settings.resetConfirmAction")
+                                } else {
+                                    self.tr("settings.reset")
+                                })
+                                .small()
+                                .when(reset_armed, |this| this.danger())
+                                .when(!reset_armed, |this| this.outline())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.reset(window, cx)),
+                                ),
+                        ),
+                )
+        });
 
         let field_filter_bar = self.field_filter().map(|filter| {
             let label = self
@@ -753,7 +763,7 @@ impl SettingsShell {
                                 })
                                 .when_some(field_filter_bar, |this, bar| this.child(bar))
                                 .child(self.render_form(window, cx))
-                                .child(reset_footer),
+                                .when_some(reset_footer, |this, footer| this.child(footer)),
                         ),
                 )
                 .into_any_element();
@@ -774,7 +784,7 @@ impl SettingsShell {
             })
             .when_some(field_filter_bar, |this, bar| this.child(bar))
             .child(self.render_form(window, cx))
-            .child(reset_footer)
+            .when_some(reset_footer, |this, footer| this.child(footer))
             .into_any_element()
     }
 
@@ -1660,7 +1670,7 @@ impl SettingsShell {
     }
 
     /// 渲染原生模型池选择器（`WidgetHint::Model`）：
-    /// - 正常态：`w_64` 可搜索下拉，与表单同列控件共享左右对齐轴线；
+    /// - 正常态：`22rem` 宽可搜索下拉（堆叠布局最大 `28rem`），与表单右侧对齐轴线一致，超长省略时悬浮展示完整气泡；
     /// - 空池态：不渲染不可打开的禁用下拉，直接展示「前往模型管理…」按钮并在行下给出一行精炼说明；
     /// - 失效态：保留可清除/可改选的下拉回显，并在行下左右两端对齐展示警示说明与「前往模型管理…」。
     #[allow(clippy::too_many_arguments)]
@@ -1725,7 +1735,7 @@ impl SettingsShell {
             let compact_row = h_flex()
                 .id(format!("settings-model-hint-{key}"))
                 .w_full()
-                .max_w(rems(24.))
+                .max_w(rems(MODEL_PICKER_STACKED_MAX_WIDTH_REMS))
                 .items_center()
                 .justify_between()
                 .gap_3()
@@ -1766,11 +1776,14 @@ impl SettingsShell {
             .disabled(read_only);
 
         let control = if inline_row {
-            div().w_64().child(select_el).into_any_element()
+            div()
+                .w(rems(MODEL_PICKER_INLINE_WIDTH_REMS))
+                .child(select_el)
+                .into_any_element()
         } else {
             div()
                 .w_full()
-                .max_w(rems(24.))
+                .max_w(rems(MODEL_PICKER_STACKED_MAX_WIDTH_REMS))
                 .child(select_el)
                 .into_any_element()
         };
@@ -1780,7 +1793,9 @@ impl SettingsShell {
             h_flex()
                 .id(format!("settings-model-hint-{key}"))
                 .w_full()
-                .when(!inline_row, |this| this.max_w(rems(24.)))
+                .when(!inline_row, |this| {
+                    this.max_w(rems(MODEL_PICKER_STACKED_MAX_WIDTH_REMS))
+                })
                 .items_center()
                 .justify_between()
                 .gap_3()

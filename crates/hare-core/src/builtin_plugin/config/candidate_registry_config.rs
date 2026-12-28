@@ -43,9 +43,9 @@ pub const CANDIDATE_REGISTRY_CONFIG_ID: &str = "candidate-registry-config";
 
 /// 候选项注册表配置组件，提供 `search_candidates` ConfigAction。
 ///
-/// 职责是供设置页面的 SearchTable 字段调用，返回已索引程序的搜索列表。
-/// 在「常规」分类的 Tab 列表中通过 `priority = 999` 与视图排序固定置末，
-/// 与 `ConfigEntry` 的 Phase A 启动注册顺序相互独立。
+/// 职责是作为内部只读数据服务供设置页面的 `SearchTable` 字段调用，返回已索引程序的搜索列表。
+/// 本身无任何可配置字段，不在设置页页签与 AI 说明书中展示；`priority = 999` 仅用于在原始组件列表
+/// （如检查器/CLI）中排在末尾，与 `ConfigEntry` 的 Phase A 启动注册顺序相互独立。
 pub struct CandidateRegistryConfig {
     /// 组件 ID、名称、类型等身份元数据。
     core: ComponentCore,
@@ -226,7 +226,11 @@ mod tests {
 
         let dispatcher = Arc::new(SessionDispatcher::new(Arc::new(PluginRegistry::new())));
         let cfg = CandidateRegistryConfig::new(dispatcher, test_host_api());
-        assert_eq!(cfg.core().priority(), 999, "设置页展示优先级应置末为 999");
+        assert_eq!(
+            cfg.core().priority(),
+            999,
+            "原始组件列表展示优先级应置末为 999"
+        );
     }
 
     /// 验证候选项注册表组件 ID 为 `candidate-registry-config`，且所有引用

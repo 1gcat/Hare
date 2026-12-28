@@ -34,6 +34,7 @@ use hare_core::core::agent::{
     AssistantHistoryMessage, AssistantHistorySnapshot, AssistantMessageRole, ComponentNavigation,
     HELP_AGENT_CONFIG_ID, ManualHit, TerminalPersistOutcome, unsaved_message_from_terminal_event,
 };
+use hare_core::core::config::SMART_TRIGGER_CONFIG_ID;
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
 use hare_plugin_api::config::ModelPickerFilter;
@@ -48,7 +49,7 @@ use super::model_picker::{
 };
 use super::shell::{
     Category, FlushTarget, Page, SettingsShell, SettingsSubView, SubViewEscapeEffect,
-    SubViewGuardState, tr,
+    SubViewGuardState, is_internal_core_component, tr,
 };
 
 /// 滚底自动跟随判定容差（物理像素）；超过该距离说明用户主动上滚查看历史。
@@ -597,6 +598,7 @@ impl SettingsShell {
             .list_plugins(config.as_ref(), self.state.get_session_dispatcher());
         self.components
             .iter()
+            .filter(|component| !is_internal_core_component(config.as_ref(), component))
             .map(|component| {
                 let category_kind = self.category_for_component(&component.component_id);
                 let category = self.category_label(category_kind);
@@ -3024,7 +3026,8 @@ fn civil_month_day_from_days(days_since_epoch: i64) -> (u32, u32) {
 
 /// 构造「问 AI」说明书中单个可配置组件在设置窗内的层级面包屑路径。
 ///
-/// 对 `Category::Models` 返回两级路径 `"{root} › {category}"`（对应专属模型管理工作台），
+/// 对 `Category::Models`、`Category::Assistant` 与 `smart-trigger-config` 返回两级路径
+/// `"{root} › {category}"`（分别对应模型管理工作台、问 AI 与插件列表页），
 /// 对搜索管道与插件子页补齐分组页签与插件「配置」层级。
 fn format_navigation_path(
     root: &str,
@@ -3038,6 +3041,9 @@ fn format_navigation_path(
     let name = tr_fn(&component.component_name);
     match category_kind {
         Category::Models | Category::Assistant => format!("{root} › {category}"),
+        Category::Plugins if component.component_id == SMART_TRIGGER_CONFIG_ID => {
+            format!("{root} › {category}")
+        }
         Category::Pipeline => {
             if let Some(group_key) = pipeline_type_label_key(&component.component_type) {
                 let group_label = tr_fn(group_key);
@@ -3560,6 +3566,26 @@ mod tests {
             |k| k.to_string(),
         );
         assert_eq!(agent_path, "设置 › 问 AI");
+
+        let smart_trigger_comp = hare_core::core::config::models::ComponentInfo {
+            component_id: hare_core::core::config::SMART_TRIGGER_CONFIG_ID.to_string(),
+            component_name: "components.smart-trigger-config.name".to_string(),
+            component_description: "components.smart-trigger-config.description".to_string(),
+            component_type: hare_plugin_api::config::ComponentType::Core,
+            priority: 52,
+            enabled: true,
+            default_enabled: true,
+        };
+        let smart_trigger_path = super::format_navigation_path(
+            "设置",
+            super::Category::Plugins,
+            "插件",
+            &smart_trigger_comp,
+            &[],
+            "配置",
+            |k| k.to_string(),
+        );
+        assert_eq!(smart_trigger_path, "设置 › 插件");
     }
 
     #[gpui_kit::test]
@@ -3637,7 +3663,9 @@ mod tests {
         state.set_core_handle(core_handle);
         let locales_dir =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
-        state.set_i18n_manager(I18nManager::load(locales_dir));
+        let i18n = I18nManager::load(locales_dir);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
         state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
 
         let cm = Arc::new(ConfigManager::new(dir.clone()));
@@ -3892,6 +3920,244 @@ mod tests {
             assert!(window.has_active_sheet(cx));
         })
         .expect("verify disabled fallback and select_component routing");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn hidden_internal_core_and_smart_trigger_routing_and_empty_form_reset(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::config::candidate_registry_config::{
+            CANDIDATE_REGISTRY_CONFIG_ID, CandidateRegistryConfig,
+        };
+        use hare_core::builtin_plugin::config::general_config::GeneralConfigComponent;
+        use hare_core::builtin_plugin::config::smart_trigger_config::SmartTriggerConfigComponent;
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::{ConfigManager, GENERAL_CONFIG_ID, SMART_TRIGGER_CONFIG_ID};
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::plugin_framework::{PluginRegistry, SessionDispatcher};
+        use hare_core::runtime;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::config::{
+            ComponentCore, ComponentType, Configurable, SettingDefinition,
+        };
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{StubModelService, StubParameterResolver, StubStorageService};
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::host::GpuiHost;
+        use crate::settings::shell::{Category, Page, SettingsShell};
+
+        /// 无配置字段的管道执行器测试桩：验证空表单不渲染「重置为默认」区域。
+        struct EmptyExecutorStub {
+            core: ComponentCore,
+        }
+
+        impl Configurable for EmptyExecutorStub {
+            fn core(&self) -> &ComponentCore {
+                &self.core
+            }
+
+            fn setting_schema(&self) -> Vec<SettingDefinition> {
+                Vec::new()
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-core-routing-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        cx.executor().allow_parking();
+
+        let state = Arc::new(AppState::new());
+        let platform = mock_platform_services();
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api.clone());
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        let i18n = I18nManager::load(locales_dir);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+
+        let dispatcher = Arc::new(SessionDispatcher::new(Arc::new(PluginRegistry::new())));
+        let cm = Arc::new(ConfigManager::new(dir.clone()));
+        runtime::block_on(async {
+            cm.register(Arc::new(CandidateRegistryConfig::new(
+                dispatcher.clone(),
+                host_api.clone(),
+            )))
+            .await
+            .expect("register candidate-registry-config");
+            cm.register(Arc::new(SmartTriggerConfigComponent::new(
+                dispatcher.feedback_store(),
+            )))
+            .await
+            .expect("register smart-trigger-config");
+            cm.register(Arc::new(GeneralConfigComponent::new(host_api.clone())))
+                .await
+                .expect("register general-config");
+            cm.register(Arc::new(EmptyExecutorStub {
+                core: ComponentCore::new(
+                    "empty-executor".to_string(),
+                    "空执行器".to_string(),
+                    "无配置字段".to_string(),
+                    ComponentType::ActionExecutor,
+                    1,
+                ),
+            }))
+            .await
+            .expect("register empty-executor");
+        });
+        let pm = Arc::new(PluginManager::new());
+        pm.init_host_manager(&dir, std::collections::HashSet::new());
+        state.set_plugin_manager(pm);
+        state.set_config_manager(cm);
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let state_for_win = state.clone();
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(960.), px(640.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| SettingsShell::new(state_for_win, host, None, window, cx))
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+
+        cx.update_window(window, |_, window, cx| {
+            let shell = view.read(cx);
+            // 1. 常规设置页签仅含真正可配置的 Core 组件，排除 candidate-registry-config 与 smart-trigger-config
+            let core_ids: Vec<String> = shell
+                .category_components(Category::Core)
+                .into_iter()
+                .map(|c| c.component_id)
+                .collect();
+            assert_eq!(core_ids, vec![GENERAL_CONFIG_ID.to_string()]);
+            assert_eq!(
+                shell.category_for_component(SMART_TRIGGER_CONFIG_ID),
+                Category::Plugins
+            );
+            assert_eq!(shell.selected_component(), Some(GENERAL_CONFIG_ID));
+
+            // 2. AI 说明书导航排除 candidate-registry-config，且 smart-trigger-config 指向「设置 › 插件」
+            let nav = shell.assistant_navigation();
+            assert!(
+                !nav.iter()
+                    .any(|entry| entry.component_id == CANDIDATE_REGISTRY_CONFIG_ID),
+                "AI 说明书导航不得包含内部只读服务组件 candidate-registry-config"
+            );
+            let smart_nav = nav
+                .iter()
+                .find(|entry| entry.component_id == SMART_TRIGGER_CONFIG_ID)
+                .expect("AI 说明书导航应保留 smart-trigger-config");
+            assert_eq!(smart_nav.path, "设置 › 插件");
+
+            // 3. 尝试跳转内部服务组件应静默忽略，保持当前页不变
+            view.update(cx, |shell, cx| {
+                shell.select_component(CANDIDATE_REGISTRY_CONFIG_ID, None, window, cx);
+            });
+            assert_eq!(view.read(cx).category(), Category::Core);
+            assert_eq!(view.read(cx).selected_component(), Some(GENERAL_CONFIG_ID));
+
+            // 4. 跳转 smart-trigger-config 应直达「插件」列表页而非裸表单
+            view.update(cx, |shell, cx| {
+                shell.select_component(
+                    SMART_TRIGGER_CONFIG_ID,
+                    Some("disabled_plugins".to_string()),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).category(), Category::Plugins);
+            assert_eq!(view.read(cx).page(), Page::Plugins);
+
+            // 5. 无可配置字段的组件不渲染「重置为默认」，有字段的组件正常渲染
+            view.update(cx, |shell, cx| {
+                shell.select_component("empty-executor", None, window, cx);
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("settings-reset").is_none(),
+                "无可配置字段的组件不得渲染重置为默认按钮"
+            );
+
+            view.update(cx, |shell, cx| {
+                shell.select_component(GENERAL_CONFIG_ID, None, window, cx);
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("settings-reset").is_some(),
+                "含可配置字段的组件应渲染重置为默认按钮"
+            );
+        })
+        .expect("verify hidden core, smart-trigger routing, and empty-form reset footer");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

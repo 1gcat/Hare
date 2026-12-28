@@ -12,7 +12,9 @@
 
 use crate::core::config::ConfigManager;
 use crate::core::i18n::I18nManager;
-use hare_plugin_api::config::{FieldUiMetadata, SchemaKind, SchemaNode, VisibleWhen};
+use hare_plugin_api::config::{
+    ComponentType, FieldUiMetadata, SchemaKind, SchemaNode, VisibleWhen,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -141,7 +143,8 @@ impl SettingsManual {
     /// 构建说明书。
     ///
     /// 参数：config - 配置管理器（schema 来源）；i18n - 后端翻译服务（文案来源）。
-    /// 返回：说明书；某组件 schema 校验失败时只保留其组件级条目（不中断构建）。
+    /// 返回：说明书；纯内部无配置字段的 `ComponentType::Core` 服务组件（如 `candidate-registry-config`）
+    /// 不纳入说明书；某组件 schema 校验失败时只保留其组件级条目（不中断构建）。
     pub fn build(config: &ConfigManager, i18n: &I18nManager) -> Self {
         let lang = i18n.current_language();
         let mut components = Vec::new();
@@ -151,6 +154,12 @@ impl SettingsManual {
             let description = i18n.t(&lang, &info.component_description);
             if let Some(schema) = config.get_component_schema(&info.component_id) {
                 let contribution = schema.contribution;
+                // 核心组件没有启用开关；若同时没有任何可配置字段，说明它是纯内部数据/动作服务组件，
+                // 设置页不展示且用户无任何可改项，不进入说明书与 AI 引用白名单。
+                if info.component_type == ComponentType::Core && contribution.properties.is_empty()
+                {
+                    continue;
+                }
                 let mut component_fields = Vec::new();
                 collect_fields(
                     &contribution.ui,
@@ -974,5 +983,92 @@ mod tests {
         assert!(hits[0].score > hits[1].score);
         assert_eq!(manual.search("BM25_", 10)[0].field_key, "bm25_k1");
         assert!(manual.search("   ", 10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn build_skips_empty_core_service_components_but_keeps_configurable_core_and_empty_pipeline()
+     {
+        use crate::core::config::setting_builders::SchemaBuilder;
+        use hare_plugin_api::config::{ComponentCore, Configurable, SettingDefinition};
+        use std::sync::Arc;
+
+        struct StubComponent {
+            core: ComponentCore,
+            with_field: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl Configurable for StubComponent {
+            fn core(&self) -> &ComponentCore {
+                &self.core
+            }
+
+            fn setting_schema(&self) -> Vec<SettingDefinition> {
+                if self.with_field {
+                    vec![
+                        SchemaBuilder::boolean("enabled_flag", "开关", "测试字段")
+                            .default(true)
+                            .build(),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cm = ConfigManager::new(dir.path().to_path_buf());
+        cm.register(Arc::new(StubComponent {
+            core: ComponentCore::new(
+                "candidate-registry-config".to_string(),
+                "候选项注册表".to_string(),
+                "内部只读查询组件".to_string(),
+                ComponentType::Core,
+                999,
+            ),
+            with_field: false,
+        }))
+        .await
+        .unwrap();
+        cm.register(Arc::new(StubComponent {
+            core: ComponentCore::new(
+                "general-config".to_string(),
+                "通用".to_string(),
+                "通用配置".to_string(),
+                ComponentType::Core,
+                10,
+            ),
+            with_field: true,
+        }))
+        .await
+        .unwrap();
+        cm.register(Arc::new(StubComponent {
+            core: ComponentCore::new(
+                "path-executor".to_string(),
+                "路径执行器".to_string(),
+                "管道执行器".to_string(),
+                ComponentType::ActionExecutor,
+                20,
+            ),
+            with_field: false,
+        }))
+        .await
+        .unwrap();
+
+        let i18n = test_i18n(serde_json::json!({}));
+        let manual = SettingsManual::build(&cm, &i18n);
+
+        assert!(
+            !manual.has_component("candidate-registry-config"),
+            "无配置字段的 Core 内部服务组件不得进入说明书"
+        );
+        assert!(
+            manual.has_component("general-config"),
+            "含配置字段的 Core 组件应保留在说明书中"
+        );
+        assert!(
+            manual.has_component("path-executor"),
+            "无配置字段的非 Core 管道组件仍有启用开关，应保留在说明书中"
+        );
     }
 }

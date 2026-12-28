@@ -3760,25 +3760,12 @@ pub(super) fn array_item_path_mode(schema: &SchemaNode) -> Option<PathMode> {
     }
 }
 
-/// 候选项注册表组件 ID（与后端 `hare_core::builtin_plugin::config::candidate_registry_config::CANDIDATE_REGISTRY_CONFIG_ID` 保持一致）。
-const CANDIDATE_REGISTRY_CONFIG_ID: &str = "candidate-registry-config";
-
-/// 对分类下的组件页签进行稳定排序：常规组件按 `(priority, component_id)` 升序，
-/// `candidate-registry-config` 固定排在末尾（即便存在更高 priority 的组件）。
+/// 对分类下的组件页签进行稳定排序：按 `(priority, component_id)` 升序。
 ///
 /// 参数：components - 待排序的组件列表切片。
 pub(in crate::settings) fn sort_category_components(components: &mut [ComponentInfo]) {
     components.sort_by(|a, b| {
-        (
-            a.component_id == CANDIDATE_REGISTRY_CONFIG_ID,
-            a.priority,
-            a.component_id.as_str(),
-        )
-            .cmp(&(
-                b.component_id == CANDIDATE_REGISTRY_CONFIG_ID,
-                b.priority,
-                b.component_id.as_str(),
-            ))
+        (a.priority, a.component_id.as_str()).cmp(&(b.priority, b.component_id.as_str()))
     });
 }
 
@@ -4113,12 +4100,12 @@ mod tests {
     };
 
     use super::{
-        CANDIDATE_REGISTRY_CONFIG_ID, Page, Segment, apply_color_edit, apply_numeric_edit,
-        array_item_path_mode, build_select_items, font_source_key, has_pending_component_edits,
-        is_inline_row_widget, is_transient_effect_button_only, matches_field_filter,
-        parse_action_feedback, parse_color_edit, should_schedule_immediate_save,
-        should_show_dirty_bar, should_write_effect_field, sort_category_components,
-        sync_window_position_in_buffers, validate_can_save,
+        Page, Segment, apply_color_edit, apply_numeric_edit, array_item_path_mode,
+        build_select_items, font_source_key, has_pending_component_edits, is_inline_row_widget,
+        is_transient_effect_button_only, matches_field_filter, parse_action_feedback,
+        parse_color_edit, should_schedule_immediate_save, should_show_dirty_bar,
+        should_write_effect_field, sort_category_components, sync_window_position_in_buffers,
+        validate_can_save,
     };
 
     /// 同组件多个字体字段未显式指定组件时应落到同一个来源键，避免重复枚举系统字体。
@@ -4534,18 +4521,23 @@ mod tests {
     }
 
     #[test]
-    fn core_category_places_general_first_and_candidate_registry_last() {
+    fn sort_category_components_orders_by_priority_then_id() {
         let mut comps = vec![
-            mock_core_component(CANDIDATE_REGISTRY_CONFIG_ID, 5),
-            mock_core_component("future-z-config", 1200),
+            mock_core_component("window-behavior-config", 20),
+            mock_core_component("auto-refresh-config", 40),
             mock_core_component("general-config", 10),
             mock_core_component("hotkey-config", 40),
         ];
         sort_category_components(&mut comps);
-        assert_eq!(comps.first().unwrap().component_id, "general-config");
+        let ids: Vec<&str> = comps.iter().map(|c| c.component_id.as_str()).collect();
         assert_eq!(
-            comps.last().unwrap().component_id,
-            CANDIDATE_REGISTRY_CONFIG_ID
+            ids,
+            vec![
+                "general-config",
+                "window-behavior-config",
+                "auto-refresh-config",
+                "hotkey-config",
+            ]
         );
     }
 
@@ -5373,6 +5365,11 @@ mod tests {
             assert!(
                 window.try_find("settings-model-goto-model_id").is_some(),
                 "应展示「前往模型管理…」跳转按钮"
+            );
+            let select_width = window.find("settings-model-model_id").bounds().size.width;
+            assert!(
+                select_width >= px(350.) && select_width <= px(354.),
+                "内联模型选择下拉框宽度应加宽至 22rem（352px），实际为 {select_width:?}"
             );
             let select = view.read(cx).form.model_selects["model_id"].clone();
             assert_eq!(

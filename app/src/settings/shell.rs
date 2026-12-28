@@ -492,9 +492,10 @@ impl SettingsShell {
             window,
             cx,
         );
-        let components = state.get_config_manager().get_all_components();
-        let cached_theme_mode = read_theme_mode(&state.get_config_manager());
-        let selected_component = default_component_id(&components);
+        let config = state.get_config_manager();
+        let components = config.get_all_components();
+        let cached_theme_mode = read_theme_mode(&config);
+        let selected_component = default_component_id(&config, &components);
 
         let event_receiver = host.subscribe();
         let event_task = cx.spawn_in(window, async move |this, cx| {
@@ -819,12 +820,16 @@ impl SettingsShell {
         window.push_notification(note, cx);
     }
 
-    /// 当前分类中的组件（已按展示优先级稳定排序，且 `candidate-registry-config` 固定置末）。
+    /// 当前分类中的可见组件（过滤无配置项的内部核心服务组件，按展示优先级稳定排序）。
     pub(super) fn category_components(&self, category: Category) -> Vec<ComponentInfo> {
+        let config = self.state.get_config_manager();
         let mut components: Vec<ComponentInfo> = self
             .components
             .iter()
-            .filter(|component| self.category_for_component(&component.component_id) == category)
+            .filter(|component| {
+                !is_internal_core_component(&config, component)
+                    && self.category_for_component(&component.component_id) == category
+            })
             .cloned()
             .collect();
         sort_category_components(&mut components);
@@ -1324,6 +1329,13 @@ impl SettingsShell {
             cx.notify();
             return;
         }
+        if self.is_internal_core_component_id(component_id) {
+            return;
+        }
+        if component_id == SMART_TRIGGER_CONFIG_ID {
+            self.select_category(Category::Plugins, window, cx);
+            return;
+        }
         let target_category = self.category_for_component(component_id);
         if target_category == Category::Models {
             self.select_category(Category::Models, window, cx);
@@ -1651,6 +1663,15 @@ impl SettingsShell {
         .detach();
     }
 
+    /// 判断指定组件 id 是否为无配置项的内部核心服务组件（无设置页入口）。
+    fn is_internal_core_component_id(&self, component_id: &str) -> bool {
+        let config = self.state.get_config_manager();
+        self.components
+            .iter()
+            .find(|component| component.component_id == component_id)
+            .is_some_and(|component| is_internal_core_component(&config, component))
+    }
+
     /// 按组件 id 归类。
     pub(super) fn category_for_component(&self, component_id: &str) -> Category {
         if matches!(component_id, APPEARANCE_CONFIG_ID | "icon-override-config") {
@@ -1661,6 +1682,9 @@ impl SettingsShell {
         }
         if component_id == HELP_AGENT_CONFIG_ID {
             return Category::Assistant;
+        }
+        if component_id == SMART_TRIGGER_CONFIG_ID {
+            return Category::Plugins;
         }
         let Some(component) = self
             .components
@@ -2481,27 +2505,43 @@ pub(super) fn should_handle_unfocused_escape(
         && key.eq_ignore_ascii_case("escape")
 }
 
+/// 判断核心组件是否为无任何可配置项的纯内部服务组件（如 `candidate-registry-config`）。
+///
+/// 核心组件没有启用开关；当其 schema 不含任何配置字段时，用户无任何可操作项，
+/// 不在设置页页签与 AI 说明书导航中展示（后端仍保持注册以响应跨组件 `ConfigAction`）。
+/// 参数：`config` - 配置管理器；`component` - 待判定的组件元信息。
+/// 返回：属于纯内部核心服务组件返回 `true`，否则返回 `false`。
+pub(super) fn is_internal_core_component(
+    config: &ConfigManager,
+    component: &ComponentInfo,
+) -> bool {
+    component.component_type == ComponentType::Core
+        && config
+            .get_component_schema(&component.component_id)
+            .is_some_and(|schema| schema.contribution.properties.is_empty())
+}
+
 /// 取默认组件。
-/// 参数：`components` - 全部组件。
-/// 返回：优先 `general-config`，其次第一个核心组件，最后第一个组件。
-fn default_component_id(components: &[ComponentInfo]) -> Option<String> {
-    let is_dedicated = |component: &&ComponentInfo| {
+/// 参数：`config` - 配置管理器；`components` - 全部组件。
+/// 返回：排除专属页组件与内部核心服务组件后，优先 `general-config`，其次第一个核心组件，最后第一个可见组件。
+fn default_component_id(config: &ConfigManager, components: &[ComponentInfo]) -> Option<String> {
+    let is_excluded = |component: &&ComponentInfo| {
         matches!(
             component.component_id.as_str(),
-            MODEL_CONFIG_ID | HELP_AGENT_CONFIG_ID
-        )
+            MODEL_CONFIG_ID | HELP_AGENT_CONFIG_ID | SMART_TRIGGER_CONFIG_ID
+        ) || is_internal_core_component(config, component)
     };
     components
         .iter()
-        .filter(|component| !is_dedicated(component))
-        .find(|component| component.component_id == "general-config")
+        .filter(|component| !is_excluded(component))
+        .find(|component| component.component_id == GENERAL_CONFIG_ID)
         .or_else(|| {
             components
                 .iter()
-                .filter(|component| !is_dedicated(component))
+                .filter(|component| !is_excluded(component))
                 .find(|component| component.component_type == ComponentType::Core)
         })
-        .or_else(|| components.iter().find(|component| !is_dedicated(component)))
+        .or_else(|| components.iter().find(|component| !is_excluded(component)))
         .map(|component| component.component_id.clone())
 }
 
