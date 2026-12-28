@@ -1324,7 +1324,10 @@ impl SettingsShell {
                     .contribution
                     .strip_transient(self.form.draft.clone())
                     != self.form.saved;
-                self.form.last_backend_error = None;
+                clear_backend_error_on_save_success(
+                    &mut self.form.last_backend_error,
+                    completed.edited_path.as_ref(),
+                );
                 let action = resolve_post_flush_action(
                     true,
                     self.page() == Page::Component && same_component,
@@ -4270,11 +4273,13 @@ fn value_at_mut<'a>(root: &'a mut Value, path: &[Segment]) -> Option<&'a mut Val
     Some(current)
 }
 
-/// 在即时保存失败后执行纯状态回滚，并作废挂起的旧防抖定时器。
+/// 在即时保存失败后执行纯状态回滚，并按需作废挂起的旧防抖定时器。
 ///
-/// 当在途写盘失败期间用户尚未编辑其他字段时，完整回滚 `draft` 至最新已确认 `saved` 并清空 `invalid_fields`；
-/// 若用户已在途期间编辑了其他字段 `B`，则仅局部回滚失败请求记录的 `failed_edited_path`，
-/// 保留 `B` 的未提交编辑与 `invalid_fields`，并将后端错误准确归因给 `failed_edited_path`。
+/// 当在途写盘失败期间用户尚未编辑其他字段时，完整回滚 `draft` 至最新已确认 `saved`、清空 `invalid_fields`
+/// 并递增 `immediate_revision` 以作废旧防抖；若用户已在途期间编辑了其他字段 `B`，则仅局部回滚失败请求记录的
+/// `failed_edited_path`，保留 `B` 的未提交编辑与无关 `invalid_fields`，并将后端错误准确归因给
+/// `failed_edited_path`。当局部回滚后仍有有效未提交修改（`dirty && invalid_fields.is_empty()`）时，
+/// 保留 `immediate_revision` 不变以免打断字段 `B` 已排队的防抖保存定时器；否则递增以作废陈旧回调。
 ///
 /// 参数：
 /// - `state`：需更新的表单可变状态引用集合；
@@ -4294,7 +4299,6 @@ fn apply_immediate_save_failure(
     if let Some(last_saved) = last_succeeded_values {
         *state.saved = last_saved;
     }
-    *state.immediate_revision = state.immediate_revision.wrapping_add(1);
     *state.save_state = SaveIndicator::Idle;
 
     let preserved_newer_edit =
@@ -4314,10 +4318,33 @@ fn apply_immediate_save_failure(
         state.invalid_fields.clear();
     }
 
+    if !(preserved_newer_edit && *state.dirty && state.invalid_fields.is_empty()) {
+        *state.immediate_revision = state.immediate_revision.wrapping_add(1);
+    }
+
     *state.last_backend_error = failed_edited_path
         .or(state.last_edited_path)
         .cloned()
         .map(|path| (path, error.to_string()));
+}
+
+/// 在异步保存成功后，仅当本次成功保存覆盖了出错字段（或为无单一字段路径的整表单提交）时清除 `last_backend_error`。
+///
+/// 参数：`last_backend_error` - 当前挂在某个字段上的后端错误；
+/// `succeeded_edited_path` - 本次成功保存请求入队时快照的编辑字段路径（`None` 表示整表单提交）。
+/// 返回：无。
+fn clear_backend_error_on_save_success(
+    last_backend_error: &mut Option<(FieldPath, String)>,
+    succeeded_edited_path: Option<&FieldPath>,
+) {
+    let should_clear = match (last_backend_error.as_ref(), succeeded_edited_path) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some((err_path, _)), Some(saved_path)) => err_path == saved_path,
+    };
+    if should_clear {
+        *last_backend_error = None;
+    }
 }
 
 /// 路径转稳定字符串。
@@ -6485,11 +6512,104 @@ mod tests {
         );
         assert_eq!(draft_opt["note_b"], "draft-b");
         assert!(!invalid_opt.contains_key("optional_flag"));
-        assert_eq!(rev_opt, 10);
+        assert_eq!(
+            rev_opt, 9,
+            "局部回滚后仍有有效脏修改 B 时不得递增 immediate_revision，以免打断 B 的防抖保存"
+        );
         assert_eq!(
             err_opt,
             Some((path_opt, "optional_flag rejected".to_string()))
         );
+    }
+
+    #[test]
+    fn partial_rollback_keeps_valid_debounce_revision_and_success_clears_matching_error_only() {
+        use hare_plugin_api::config::SettingsContribution;
+
+        use super::super::chrome::SaveIndicator;
+        use super::{
+            FieldPath, ImmediateRollbackState, Segment, apply_immediate_save_failure,
+            clear_backend_error_on_save_success,
+        };
+
+        let contrib = SettingsContribution::from_entries(Vec::new()).expect("empty contribution");
+        let path_a: FieldPath = vec![Segment::Key("toggle_a".to_string())];
+        let path_b: FieldPath = vec![Segment::Key("text_b".to_string())];
+
+        // (a1) preserved_newer_edit && dirty && invalid_fields.is_empty() -> 不递增 immediate_revision，保留 B 的防抖定时器
+        let mut draft = json!({ "toggle_a": true, "text_b": "new-b" });
+        let mut saved = json!({ "toggle_a": false, "text_b": "old-b" });
+        let mut dirty = true;
+        let mut save_state = SaveIndicator::Saving;
+        let mut immediate_revision = 7_u64;
+        let mut invalid_fields = HashMap::new();
+        let mut last_backend_error: Option<(FieldPath, String)> = None;
+
+        let mut rollback = ImmediateRollbackState {
+            draft: &mut draft,
+            saved: &mut saved,
+            dirty: &mut dirty,
+            save_state: &mut save_state,
+            immediate_revision: &mut immediate_revision,
+            invalid_fields: &mut invalid_fields,
+            last_backend_error: &mut last_backend_error,
+            last_edited_path: Some(&path_b),
+        };
+        apply_immediate_save_failure(
+            &mut rollback,
+            &contrib,
+            Some(&path_a),
+            None,
+            "toggle_a failed",
+        );
+        assert!(dirty);
+        assert!(invalid_fields.is_empty());
+        assert_eq!(immediate_revision, 7);
+        assert_eq!(
+            last_backend_error,
+            Some((path_a.clone(), "toggle_a failed".to_string()))
+        );
+
+        // (a2) preserved_newer_edit 但回滚 A 后已无有效脏修改 (!dirty) -> 递增 immediate_revision 作废陈旧防抖
+        let mut draft_clean = json!({ "toggle_a": true, "text_b": "old-b" });
+        let mut saved_clean = json!({ "toggle_a": false, "text_b": "old-b" });
+        let mut dirty_clean = true;
+        let mut state_clean = SaveIndicator::Saving;
+        let mut rev_clean = 15_u64;
+        let mut invalid_clean = HashMap::new();
+        let mut err_clean: Option<(FieldPath, String)> = None;
+
+        let mut rollback_clean = ImmediateRollbackState {
+            draft: &mut draft_clean,
+            saved: &mut saved_clean,
+            dirty: &mut dirty_clean,
+            save_state: &mut state_clean,
+            immediate_revision: &mut rev_clean,
+            invalid_fields: &mut invalid_clean,
+            last_backend_error: &mut err_clean,
+            last_edited_path: Some(&path_b),
+        };
+        apply_immediate_save_failure(
+            &mut rollback_clean,
+            &contrib,
+            Some(&path_a),
+            None,
+            "toggle_a failed",
+        );
+        assert!(!dirty_clean);
+        assert_eq!(rev_clean, 16);
+
+        // (b) IdleSucceeded 保存 B 不得清除 A 的错误；保存 A 或整表单保存 (None) 应清除 A 的错误
+        let mut err = Some((path_a.clone(), "toggle_a failed".to_string()));
+        clear_backend_error_on_save_success(&mut err, Some(&path_b));
+        assert_eq!(err, Some((path_a.clone(), "toggle_a failed".to_string())));
+
+        clear_backend_error_on_save_success(&mut err, Some(&path_a));
+        assert_eq!(err, None);
+
+        let mut err_whole = Some((path_a, "toggle_a failed".to_string()));
+        clear_backend_error_on_save_success(&mut err_whole, None);
+        assert_eq!(err_whole, None);
     }
 
     #[gpui_kit::test]
