@@ -5,6 +5,7 @@
 //! manifest schema, and error codes.
 
 pub mod codec;
+pub mod display_sanitize;
 pub mod error;
 pub mod jsonrpc;
 pub mod manifest;

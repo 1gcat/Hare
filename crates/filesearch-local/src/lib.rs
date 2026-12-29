@@ -116,9 +116,64 @@ struct NormalizedRoot {
     volume_key: VolumeKey,
 }
 
+/// 无损剥离 Windows verbatim 路径前缀（`\\?\C:\...` 与 `\\?\UNC\server\share\...`）。
+///
+/// 仅在 Windows 下逐组件重建 `PathBuf`，全程不调用 `to_string_lossy()` 以无损保留孤立
+/// UTF-16 代理项；`\\?\Volume{GUID}\` 等特殊设备前缀及非 Windows 平台均原样返回。
+///
+/// 参数：`path` - 待规范化的原始路径。
+/// 返回：剥离盘符或 UNC verbatim 前缀后的路径。
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::path::{Component, Prefix};
+
+        let mut components = path.components();
+        let Some(Component::Prefix(prefix_comp)) = components.next() else {
+            return path.to_path_buf();
+        };
+
+        let mut out = OsString::new();
+        match prefix_comp.kind() {
+            Prefix::VerbatimDisk(drive) => {
+                out.push(format!("{}:\\", drive as char));
+                let mut result = PathBuf::from(out);
+                for comp in components {
+                    if !matches!(comp, Component::RootDir) {
+                        result.push(comp.as_os_str());
+                    }
+                }
+                result
+            }
+            Prefix::VerbatimUNC(server, share) => {
+                out.push("\\\\");
+                out.push(server);
+                out.push("\\");
+                out.push(share);
+                let mut result = PathBuf::from(out);
+                for comp in components {
+                    if !matches!(comp, Component::RootDir) {
+                        result.push(comp.as_os_str());
+                    }
+                }
+                result
+            }
+            Prefix::Verbatim(_) | Prefix::DeviceNS(_) | Prefix::UNC(_, _) | Prefix::Disk(_) => {
+                path.to_path_buf()
+            }
+        }
+    }
+}
+
 /// 将用户配置的根目录路径规范化为 `(清理后路径, 规范对比键, 带尾部分隔符的挂载前缀)`。
 fn normalize_root_path(raw: &Path) -> Option<(PathBuf, Box<[u8]>, String)> {
-    let text = raw.to_string_lossy();
+    let stripped_raw = strip_verbatim_prefix(raw);
+    let text = stripped_raw.to_string_lossy();
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -185,7 +240,9 @@ fn normalize_roots_and_hash(
         let mut vol_bytes = [0u8; 16];
         vol_bytes.copy_from_slice(&digest.as_bytes()[..16]);
 
-        let canonical_root = fs::canonicalize(&root_path).ok();
+        let canonical_root = fs::canonicalize(&root_path)
+            .ok()
+            .map(|p| strip_verbatim_prefix(&p));
         normalized.push(NormalizedRoot {
             root_path,
             canonical_root,
@@ -2119,5 +2176,65 @@ mod tests {
         let expected = (1 + INITIAL_FILES + EXTRA_FILES - REMOVED_FILES) as u64;
         assert_eq!(vol.entry_count(), expected);
         assert!(!vol.has_orphans());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_verbatim_prefix_handles_disk_unc_volume_and_lone_surrogates() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\foo")),
+            PathBuf::from(r"C:\foo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\a")),
+            PathBuf::from(r"\\server\share\a")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share")),
+            PathBuf::from(r"\\server\share")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\Volume{1234}\a")),
+            PathBuf::from(r"\\?\Volume{1234}\a")
+        );
+
+        // 孤立 UTF-16 代理项 0xD800 经 strip_verbatim_prefix 后须按原始代码单元无损保留（不替换为 U+FFFD）。
+        let mut wide: Vec<u16> = r"\\?\C:\dir\".encode_utf16().collect();
+        wide.push(0xD800);
+        wide.extend("x.txt".encode_utf16());
+        let raw_path = PathBuf::from(OsString::from_wide(&wide));
+        let stripped = strip_verbatim_prefix(&raw_path);
+        let actual_wide: Vec<u16> = stripped.as_os_str().encode_wide().collect();
+        let mut expected_wide: Vec<u16> = r"C:\dir\".encode_utf16().collect();
+        expected_wide.push(0xD800);
+        expected_wide.extend("x.txt".encode_utf16());
+        assert_eq!(actual_wide, expected_wide);
+        assert!(!actual_wide.contains(&0xFFFD));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_roots_strips_verbatim_prefix_and_dedups() {
+        let temp = TempDir::new().expect("create tempdir");
+        let verbatim = PathBuf::from(format!(r"\\?\{}", temp.path().display()));
+        let excludes = ExcludeMatcher::default();
+        let (roots, _) =
+            normalize_roots_and_hash(&[temp.path().to_path_buf(), verbatim], &excludes);
+        assert_eq!(roots.len(), 1);
+        assert!(!roots[0].root_path.to_string_lossy().starts_with(r"\\?\"));
+        if let Some(canonical) = &roots[0].canonical_root {
+            assert!(!canonical.to_string_lossy().starts_with(r"\\?\"));
+        }
     }
 }

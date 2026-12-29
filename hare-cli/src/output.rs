@@ -7,6 +7,7 @@
 //!   转义 → 按显示宽度截断 → 按显示宽度补齐
 //! 确保终端控制字符不会被解释，且表格列对齐不受 CJK/emoji 影响。
 
+use hare_plugin_protocol::display_sanitize::escape_terminal_text;
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -247,7 +248,7 @@ pub fn format_plugin_info(value: &Value) -> String {
             let args_str: Vec<String> = args
                 .iter()
                 .filter_map(|v| v.as_str())
-                .map(escape_terminal_text)
+                .map(|s| escape_terminal_text(s).into_owned())
                 .collect();
             out.push_str(&format!("    参数: {}\n", args_str.join(" ")));
         }
@@ -263,7 +264,7 @@ pub fn format_plugin_info(value: &Value) -> String {
             let list: Vec<String> = provides
                 .iter()
                 .filter_map(|v| v.as_str())
-                .map(escape_terminal_text)
+                .map(|s| escape_terminal_text(s).into_owned())
                 .collect();
             out.push_str(&format!("    能力: {}\n", list.join(", ")));
         } else {
@@ -502,7 +503,7 @@ fn extract_schema_rows(
                     .get("default")
                     .map_or_else(|| "-".to_string(), val_compact);
                 let desc = format_schema_description(ui, Some(node));
-                rows.push((name, ftype, default_str, desc));
+                rows.push((name.into_owned(), ftype.into_owned(), default_str, desc));
             }
         }
         Some(Value::Array(props)) => {
@@ -520,7 +521,7 @@ fn extract_schema_rows(
                     .get("default")
                     .map_or_else(|| "-".to_string(), val_compact);
                 let desc = format_schema_description(ui, Some(item));
-                rows.push((name, ftype, default_str, desc));
+                rows.push((name.into_owned(), ftype.into_owned(), default_str, desc));
             }
         }
         _ => {}
@@ -546,8 +547,8 @@ fn format_schema_description(ui: Option<&Value>, node: Option<&Value>) -> String
         .map(escape_terminal_text);
     match (label, description) {
         (Some(l), Some(d)) if l != d => format!("{l} — {d}"),
-        (Some(l), _) => l,
-        (None, Some(d)) => d,
+        (Some(l), _) => l.into_owned(),
+        (None, Some(d)) => d.into_owned(),
         (None, None) => String::new(),
     }
 }
@@ -608,34 +609,6 @@ pub fn format_ping(value: &Value) -> String {
 enum Align {
     Left,
     Right,
-}
-
-/// 转义字符串中的终端控制字符为可见表示。
-///
-/// 将所有 C0 控制字符（U+0000–U+001F）和 DEL（U+007F）替换为可见转义形式，
-/// 防止它们被终端解释。按规范顺序：先转义再测宽再截断。
-fn escape_terminal_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\x1b' => out.push_str("\\x1b"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x00'..='\x08' | '\x0b'..='\x0c' | '\x0e'..='\x1f' => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\u{{{:04X}}}", c as u32);
-            }
-            '\x7f' => out.push_str("\\u{007F}"),
-            // 其他 Unicode 控制字符（如 U+0085、U+200E 等）
-            c if c.is_control() => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\u{{{:04X}}}", c as u32);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 /// 返回字符串在终端中的显示宽度（列数）；仅测试断言使用。
@@ -888,6 +861,23 @@ mod tests {
                 escaped
             );
         }
+    }
+
+    #[test]
+    fn test_escape_bidi_and_invisible_chars() {
+        let escaped = escape_terminal_text("report\u{202E}fdp.exe\u{200E}\u{2067}");
+        assert!(
+            escaped.contains("\\u{202E}")
+                && escaped.contains("\\u{200E}")
+                && escaped.contains("\\u{2067}"),
+            "expected escaped Bidi markers, got: {escaped:?}"
+        );
+        assert!(
+            !escaped
+                .chars()
+                .any(|c| matches!(c, '\u{202E}' | '\u{200E}' | '\u{2067}')),
+            "raw Bidi char leaked in output: {escaped:?}"
+        );
     }
 
     // ── truncate_display_width ──
