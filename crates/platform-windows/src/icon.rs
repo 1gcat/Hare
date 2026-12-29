@@ -5,7 +5,7 @@ use base64::prelude::*;
 use core::mem::MaybeUninit;
 use hare_plugin_api::common::image_utils::ImageUtils;
 use hare_plugin_api::host::HostApiError;
-use hare_plugin_api::services::icon::IconExtractor;
+use hare_plugin_api::services::icon::{ExtractedIcon, IconExtractor};
 use image::RgbaImage;
 use parking_lot::RwLock;
 use scraper::{Html, Selector};
@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use tracing::{debug, warn};
 use url::Url;
-use windows::Win32::Foundation::GetLastError;
+use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, GetLastError};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
     GetObjectW, HBITMAP, HDC, HGDIOBJ, RGBQUAD, ReleaseDC,
@@ -32,12 +32,82 @@ use windows::Win32::UI::WindowsAndMessaging::{IMAGE_ICON, LR_LOADFROMFILE, LoadI
 use windows_core::BOOL;
 use windows_core::PCWSTR;
 
-/// 网页 favicon HTML 响应体的最大读取字节数（2 MiB），超限时仅保留前缀解析 `<head>`。
-const MAX_FAVICON_HTML_BYTES: usize = 2 * 1024 * 1024;
+/// 网页 favicon HTML 响应体的最大读取字节数（128 KiB），超限或遇 `</head>` 时立即截断停止读取。
+const MAX_FAVICON_HTML_BYTES: usize = 128 * 1024;
 /// 网页 favicon 图片字节流的最大允许大小（4 MiB），超限时拒绝加载以防内存膨胀。
 const MAX_FAVICON_ICON_BYTES: usize = 4 * 1024 * 1024;
+/// HTML 头部结束标签字节序列（用于 ASCII 大小写无关早停）。
+const HEAD_END_TAG: &[u8] = b"</head>";
 /// 网页 favicon HTTP 请求默认 User-Agent。
 const FAVICON_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+/// 判断 Win32 图标提取错误码是否属于瞬态共享/锁定冲突（仅此类错误允许短退避重试）。
+///
+/// 参数：`code` - Win32 错误码（来自 `GetLastError().0` 或还原后的 `HRESULT_FROM_WIN32`）。
+/// 返回：仅当错误码为 `ERROR_SHARING_VIOLATION` (32) 或 `ERROR_LOCK_VIOLATION` (33) 时返回 `true`。
+fn is_retryable_win32_icon_error(code: u32) -> bool {
+    code == ERROR_SHARING_VIOLATION.0 || code == ERROR_LOCK_VIOLATION.0
+}
+
+/// 从 `windows_core::Error` 中提取 Win32 错误码（仅解包 `FACILITY_WIN32` 对应的 HRESULT）。
+///
+/// 参数：`err` - Win32 API 返回的错误。
+/// 返回：对应的 Win32 错误码；非 `FACILITY_WIN32` 时返回原始 HRESULT 位模式以免误判。
+fn win32_error_code_from_error(err: &windows_core::Error) -> u32 {
+    let hr = err.code().0 as u32;
+    if (hr & 0xFFFF_0000) == 0x8007_0000 {
+        hr & 0x0000_FFFF
+    } else {
+        hr
+    }
+}
+
+/// 快速校验字节载荷是否可能是有效图标（非空、非 HTML，且匹配已知位图魔数或前缀含 `<svg`）。
+///
+/// 参数：`data` - 原始图像字节。
+/// 返回：疑似合法图标返回 `true`（完整解码与光栅化留给 `process_extracted_icon_to_webp` 单趟执行）。
+fn looks_like_favicon_image(data: &[u8]) -> bool {
+    if data.is_empty() || ImageUtils::is_html_content(data) {
+        return false;
+    }
+    if image::guess_format(data).is_ok() {
+        return true;
+    }
+    std::str::from_utf8(data).is_ok_and(|text| {
+        let head = text.trim_start();
+        let end = head.floor_char_boundary(head.len().min(512));
+        head[..end].to_ascii_lowercase().contains("<svg")
+    })
+}
+
+/// 在 HTML 字节缓冲中以 ASCII 大小写无关方式查找 `</head>` 结束位置。
+///
+/// 参数：`buf` - 已读取的 HTML 字节切片。
+/// 返回：命中时返回紧随 `>` 之后的字节偏移，用于丢弃正文；未命中返回 `None`。
+fn find_head_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(HEAD_END_TAG.len())
+        .position(|window| window.eq_ignore_ascii_case(HEAD_END_TAG))
+        .map(|pos| pos + HEAD_END_TAG.len())
+}
+
+/// 将一段 HTML 响应分块追加到 `buf`，在遇到 ASCII 大小写无关 `</head>`（含跨块拆分）
+/// 或达到 `max_bytes` 上限时立即截断并通知调用方停止继续读取响应体。
+///
+/// 参数：`buf` - 累积缓冲区；`chunk` - 新到达的字节分块；`max_bytes` - 最大读取字节上限。
+/// 返回：已遇到 `</head>` 或达到字节上限应停止读取时返回 `true`，否则返回 `false`。
+fn append_head_chunk(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
+    let prev_len = buf.len();
+    let remaining = max_bytes.saturating_sub(prev_len);
+    let hit_limit = chunk.len() > remaining;
+    let take = if hit_limit { remaining } else { chunk.len() };
+    buf.extend_from_slice(&chunk[..take]);
+    let search_start = prev_len.saturating_sub(HEAD_END_TAG.len() - 1);
+    if let Some(rel_end) = find_head_end(&buf[search_start..]) {
+        buf.truncate(search_start + rel_end);
+        return true;
+    }
+    hit_limit || buf.len() >= max_bytes
+}
 
 /// GDI `HBITMAP` RAII 守卫 — 析构时调用 `DeleteObject` 释放位图句柄。
 ///
@@ -188,12 +258,14 @@ async fn read_response_bounded(
                 reason: format!("Failed to read response chunk: {}", e),
             })?
     {
-        let remaining = max_bytes.saturating_sub(buf.len());
-        if chunk.len() > remaining {
-            if truncate_on_limit {
-                buf.extend_from_slice(&chunk[..remaining]);
+        if truncate_on_limit {
+            if append_head_chunk(&mut buf, &chunk, max_bytes) {
                 break;
             }
+            continue;
+        }
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if chunk.len() > remaining {
             return Err(HostApiError::IconExtractionFailed {
                 request: request_label.to_string(),
                 reason: format!("Response body exceeded limit of {} bytes", max_bytes),
@@ -286,30 +358,10 @@ impl WindowsIconExtractor {
         *self.enable_online.write() = enable_online;
     }
 
-    /// 将 CPU 密集型 RGBA → PNG 编码卸载到 blocking 线程池，避免阻塞异步运行时。
-    /// 参数：`rgba_image` - 待编码 RGBA 图像；`request_label` - 错误上下文标识。
-    /// 返回：PNG 编码字节；任务取消或编码失败返回 `HostApiError::IconExtractionFailed`。
-    async fn encode_rgba_to_png(
-        rgba_image: RgbaImage,
-        request_label: &str,
-    ) -> Result<Vec<u8>, HostApiError> {
-        let label = request_label.to_string();
-        tokio::task::spawn_blocking(move || ImageUtils::rgba_image_to_png(&rgba_image))
-            .await
-            .map_err(|e| HostApiError::IconExtractionFailed {
-                request: label.clone(),
-                reason: format!("PNG encoding task failed: {e}"),
-            })?
-            .map_err(|e| HostApiError::IconExtractionFailed {
-                request: label,
-                reason: e.to_string(),
-            })
-    }
-
     // ===== Windows API 图标提取 =====
 
-    /// 从路径加载图标 PNG 数据。
-    async fn load_image_from_path(&self, icon_path: &str) -> Result<Vec<u8>, HostApiError> {
+    /// 从路径加载图标载荷（位图原语直出 `Rgba`，图像文件直出 `Encoded` 以免 PNG 往返编解码）。
+    async fn load_image_from_path(&self, icon_path: &str) -> Result<ExtractedIcon, HostApiError> {
         let file_type = get_file_type(icon_path);
         match file_type {
             FileType::Ico => {
@@ -323,7 +375,7 @@ impl WindowsIconExtractor {
                             icon_path
                         ),
                     })?;
-                Self::encode_rgba_to_png(rgba_image, icon_path).await
+                Ok(ExtractedIcon::Rgba(rgba_image))
             }
             FileType::Image => {
                 debug!("Detected image file, loading directly: {}", icon_path);
@@ -333,19 +385,14 @@ impl WindowsIconExtractor {
                         reason: format!("Failed to read image file: {}", e),
                     }
                 })?;
-                ImageUtils::convert_image_to_png(file_content)
-                    .await
-                    .map_err(|e| HostApiError::IconExtractionFailed {
-                        request: icon_path.to_string(),
-                        reason: e.to_string(),
-                    })
+                Ok(ExtractedIcon::Encoded(file_content))
             }
             FileType::UrlShortcut => {
                 debug!(
                     "Detected URL shortcut file, parsing icon info: {}",
                     icon_path
                 );
-                let rgba_image = Self::extract_icon_from_url_file(icon_path)
+                Self::extract_icon_from_url_file(icon_path)
                     .await
                     .ok_or_else(|| HostApiError::IconExtractionFailed {
                         request: icon_path.to_string(),
@@ -353,8 +400,7 @@ impl WindowsIconExtractor {
                             "Failed to extract icon from URL shortcut file: {}",
                             icon_path
                         ),
-                    })?;
-                Self::encode_rgba_to_png(rgba_image, icon_path).await
+                    })
             }
             FileType::Program | FileType::Other => {
                 debug!(
@@ -376,19 +422,19 @@ impl WindowsIconExtractor {
                                 icon_path
                             ),
                         })?;
-                Self::encode_rgba_to_png(rgba_image, icon_path).await
+                Ok(ExtractedIcon::Rgba(rgba_image))
             }
         }
     }
 
-    /// 从 ICO 文件中提取最大尺寸的图标。
+    /// 从 ICO 文件中提取最大尺寸的图标（仅在共享/锁定冲突时短退避重试 1 次）。
     async fn extract_largest_icon_from_ico_file(file_path: &str) -> Option<RgbaImage> {
-        const MAX_RETRIES: u32 = 3;
+        const MAX_RETRIES: u32 = 1;
         let file_path = file_path.to_string();
         for attempt in 0..=MAX_RETRIES {
             let result = tokio::task::spawn_blocking({
                 let file_path = file_path.clone();
-                move || {
+                move || -> Result<RgbaImage, bool> {
                     let _com_guard = unsafe { ComGuard::init() };
 
                     let wide_file_path = get_u16_vec(file_path.clone());
@@ -407,11 +453,12 @@ impl WindowsIconExtractor {
                     let hicon_handle = match hicon_result {
                         Ok(handle) => handle,
                         Err(e) => {
+                            let code = win32_error_code_from_error(&e);
                             warn!(
-                                "LoadImageW failed for ICO file: {}, error: {:?} (attempt {})",
-                                file_path, e, attempt + 1
+                                "LoadImageW failed for ICO file: {}, error: {:?} (code {}, attempt {})",
+                                file_path, e, code, attempt + 1
                             );
-                            return None;
+                            return Err(is_retryable_win32_icon_error(code));
                         }
                     };
 
@@ -421,7 +468,7 @@ impl WindowsIconExtractor {
                             "LoadImageW returned invalid handle for ICO file: {}, error: {:?} (attempt {})",
                             file_path, last_error, attempt + 1
                         );
-                        return None;
+                        return Err(is_retryable_win32_icon_error(last_error.0));
                     }
 
                     let hicon = HICON(hicon_handle.0);
@@ -431,27 +478,27 @@ impl WindowsIconExtractor {
                         if let Err(e) = DestroyIcon(hicon) {
                             warn!("Failed to destroy icon: {:?}", e);
                         }
-                        image_result.ok()
+                        image_result.map_err(|_| false)
                     }
                 }
             })
             .await
             .ok()?;
 
-            if result.is_some() {
-                return result;
-            }
-
-            if attempt < MAX_RETRIES {
-                use rand::{RngExt, rng};
-                let delay_ms = rng().random_range(50..=250);
-                tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                debug!(
-                    "Retrying largest icon extraction for ICO file: {} (attempt {}/{})",
-                    file_path,
-                    attempt + 1,
-                    MAX_RETRIES + 1
-                );
+            match result {
+                Ok(img) => return Some(img),
+                Err(true) if attempt < MAX_RETRIES => {
+                    use rand::{RngExt, rng};
+                    let delay_ms = rng().random_range(50..=100);
+                    tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+                    debug!(
+                        "Retrying largest icon extraction for ICO file: {} (attempt {}/{})",
+                        file_path,
+                        attempt + 1,
+                        MAX_RETRIES + 1
+                    );
+                }
+                Err(_) => return None,
             }
         }
 
@@ -463,14 +510,14 @@ impl WindowsIconExtractor {
         None
     }
 
-    /// 从文件提取 HICON。
+    /// 从文件提取 HICON 并转换为 `RgbaImage`（仅在共享/锁定冲突时短退避重试 1 次）。
     async fn extract_icon_from_file(file_path: &str) -> Option<RgbaImage> {
-        const MAX_RETRIES: u32 = 3;
+        const MAX_RETRIES: u32 = 1;
         let file_path = file_path.to_string();
         for attempt in 0..=MAX_RETRIES {
             let result = tokio::task::spawn_blocking({
                 let file_path = file_path.clone();
-                move || {
+                move || -> Result<RgbaImage, bool> {
                     let _com_guard = unsafe { ComGuard::init() };
 
                     let wide_file_path = get_u16_vec(file_path.clone());
@@ -491,16 +538,18 @@ impl WindowsIconExtractor {
                             "SHGetFileInfoW failed for: {}, error: {:?}",
                             file_path, last_error
                         );
-                        return None;
+                        return Err(is_retryable_win32_icon_error(last_error.0));
                     }
 
                     if sh_file_info.hIcon.is_invalid() {
+                        let last_error = unsafe { GetLastError() };
                         warn!(
-                            "Invalid icon handle for: {} (attempt {})",
+                            "Invalid icon handle for: {}, error: {:?} (attempt {})",
                             file_path,
+                            last_error,
                             attempt + 1
                         );
-                        return None;
+                        return Err(is_retryable_win32_icon_error(last_error.0));
                     }
 
                     let hicon = sh_file_info.hIcon;
@@ -510,27 +559,27 @@ impl WindowsIconExtractor {
                         if let Err(e) = DestroyIcon(hicon) {
                             warn!("Failed to destroy icon: {:?}", e);
                         }
-                        image_result.ok()
+                        image_result.map_err(|_| false)
                     }
                 }
             })
             .await
             .ok()?;
 
-            if result.is_some() {
-                return result;
-            }
-
-            if attempt < MAX_RETRIES {
-                use rand::{RngExt, rng};
-                let delay_ms = rng().random_range(50..=250);
-                tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                debug!(
-                    "Retrying icon extraction for: {} (attempt {}/{})",
-                    file_path,
-                    attempt + 1,
-                    MAX_RETRIES + 1
-                );
+            match result {
+                Ok(img) => return Some(img),
+                Err(true) if attempt < MAX_RETRIES => {
+                    use rand::{RngExt, rng};
+                    let delay_ms = rng().random_range(50..=100);
+                    tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+                    debug!(
+                        "Retrying icon extraction for: {} (attempt {}/{})",
+                        file_path,
+                        attempt + 1,
+                        MAX_RETRIES + 1
+                    );
+                }
+                Err(_) => return None,
             }
         }
 
@@ -542,8 +591,8 @@ impl WindowsIconExtractor {
         None
     }
 
-    /// 从 .url 文件提取图标。
-    async fn extract_icon_from_url_file(file_path: &str) -> Option<RgbaImage> {
+    /// 从 .url 文件提取图标载荷（位图直出 `Rgba`，图像文件直出 `Encoded`）。
+    async fn extract_icon_from_url_file(file_path: &str) -> Option<ExtractedIcon> {
         let file_path = file_path.to_string();
         let content = tokio::fs::read_to_string(&file_path).await.ok()?;
 
@@ -567,23 +616,28 @@ impl WindowsIconExtractor {
 
             if !tokio::fs::try_exists(&icon_path).await.unwrap_or(false) {
                 warn!("Icon file does not exist: {}", icon_path);
-                return Self::extract_icon_from_file(&file_path).await;
+                return Self::extract_icon_from_file(&file_path)
+                    .await
+                    .map(ExtractedIcon::Rgba);
             }
 
             let icon_path_lower = icon_path.to_lowercase();
 
             if icon_path_lower.ends_with(".ico") {
-                return Self::extract_largest_icon_from_ico_file(&icon_path).await;
+                return Self::extract_largest_icon_from_ico_file(&icon_path)
+                    .await
+                    .map(ExtractedIcon::Rgba);
             } else if icon_path_lower.ends_with(".exe")
                 || icon_path_lower.ends_with(".dll")
                 || icon_path_lower.ends_with(".icl")
             {
-                return Self::extract_icon_by_index(&icon_path, icon_index).await;
+                return Self::extract_icon_by_index(&icon_path, icon_index)
+                    .await
+                    .map(ExtractedIcon::Rgba);
             } else if let Ok(data) = tokio::fs::read(&icon_path).await
-                && let Ok(png_data) = ImageUtils::convert_image_to_png(data).await
-                && let Ok(img) = image::load_from_memory(&png_data)
+                && looks_like_favicon_image(&data)
             {
-                return Some(img.to_rgba8());
+                return Some(ExtractedIcon::Encoded(data));
             }
         }
 
@@ -591,18 +645,20 @@ impl WindowsIconExtractor {
             "No IconFile found in .url file or extraction failed, falling back to SHGetFileInfoW: {}",
             file_path
         );
-        Self::extract_icon_from_file(&file_path).await
+        Self::extract_icon_from_file(&file_path)
+            .await
+            .map(ExtractedIcon::Rgba)
     }
 
-    /// 从 exe/dll 文件中提取指定索引的图标。
+    /// 从 exe/dll 文件中提取指定索引的图标（仅在共享/锁定冲突时短退避重试 1 次）。
     async fn extract_icon_by_index(file_path: &str, icon_index: i32) -> Option<RgbaImage> {
-        const MAX_RETRIES: u32 = 3;
+        const MAX_RETRIES: u32 = 1;
         let file_path = file_path.to_string();
 
         for attempt in 0..=MAX_RETRIES {
             let result = tokio::task::spawn_blocking({
                 let file_path = file_path.clone();
-                move || {
+                move || -> Result<RgbaImage, bool> {
                     let _com_guard = unsafe { ComGuard::init() };
 
                     let wide_file_path = get_u16_vec(file_path.clone());
@@ -619,13 +675,15 @@ impl WindowsIconExtractor {
                     };
 
                     if extracted_count == 0 || large_icon.is_invalid() {
+                        let last_error = unsafe { GetLastError() };
                         warn!(
-                            "ExtractIconExW failed for: {}, index: {} (attempt {})",
+                            "ExtractIconExW failed for: {}, index: {}, error: {:?} (attempt {})",
                             file_path,
                             icon_index,
+                            last_error,
                             attempt + 1
                         );
-                        return None;
+                        return Err(is_retryable_win32_icon_error(last_error.0));
                     }
 
                     unsafe {
@@ -633,27 +691,27 @@ impl WindowsIconExtractor {
                         if let Err(e) = DestroyIcon(large_icon) {
                             warn!("Failed to destroy icon: {:?}", e);
                         }
-                        image_result.ok()
+                        image_result.map_err(|_| false)
                     }
                 }
             })
             .await
             .ok()?;
 
-            if result.is_some() {
-                return result;
-            }
-
-            if attempt < MAX_RETRIES {
-                use rand::{RngExt, rng};
-                let delay_ms = rng().random_range(50..=250);
-                tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                debug!(
-                    "Retrying icon extraction by index for: {} (attempt {}/{})",
-                    file_path,
-                    attempt + 1,
-                    MAX_RETRIES + 1
-                );
+            match result {
+                Ok(img) => return Some(img),
+                Err(true) if attempt < MAX_RETRIES => {
+                    use rand::{RngExt, rng};
+                    let delay_ms = rng().random_range(50..=100);
+                    tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+                    debug!(
+                        "Retrying icon extraction by index for: {} (attempt {}/{})",
+                        file_path,
+                        attempt + 1,
+                        MAX_RETRIES + 1
+                    );
+                }
+                Err(_) => return None,
             }
         }
 
@@ -665,8 +723,8 @@ impl WindowsIconExtractor {
         None
     }
 
-    /// 从扩展名提取系统关联图标。
-    async fn extract_icon_from_extension(ext: &str) -> Result<Vec<u8>, HostApiError> {
+    /// 从扩展名提取系统关联图标（直出 `Rgba`，失败显式报错而不吞为空图）。
+    async fn extract_icon_from_extension(ext: &str) -> Result<ExtractedIcon, HostApiError> {
         use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
         use windows::Win32::UI::Shell::SHGFI_USEFILEATTRIBUTES;
 
@@ -711,11 +769,16 @@ impl WindowsIconExtractor {
             }
         })
         .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+        .map_err(|e| HostApiError::IconExtractionFailed {
+            request: ext_for_error.clone(),
+            reason: format!("Extension icon extraction task failed: {e}"),
+        })?
+        .ok_or_else(|| HostApiError::IconExtractionFailed {
+            request: ext_for_error,
+            reason: "Failed to extract system icon for extension".to_string(),
+        })?;
 
-        Self::encode_rgba_to_png(image_buffer, &ext_for_error).await
+        Ok(ExtractedIcon::Rgba(image_buffer))
     }
 
     /// 构造请求 32bpp 顶向下 `BI_RGB` DIB 的 `BITMAPINFO`。
@@ -1026,8 +1089,8 @@ impl WindowsIconExtractor {
     /// 故障站点原本每个候选最多耗 10s，长期占用提取并发名额；总预算把单条上限压到 8s。
     const FAVICON_FETCH_BUDGET: Duration = Duration::from_secs(8);
 
-    /// 获取网站的 PNG 格式图标 (favicon)。
-    async fn fetch_website_favicon_data(&self, url: &str) -> Result<Vec<u8>, HostApiError> {
+    /// 获取网站的原始 favicon 图标载荷（免 PNG 往返编解码）。
+    async fn fetch_website_favicon_data(&self, url: &str) -> Result<ExtractedIcon, HostApiError> {
         if !self.is_network_available() {
             debug!("No network connection available");
             return Err(HostApiError::IconExtractionFailed {
@@ -1093,23 +1156,21 @@ impl WindowsIconExtractor {
             };
 
             match primary {
-                Ok(data) => match ImageUtils::convert_image_to_png(data).await {
-                    Ok(png_data) => {
-                        if index > 0 {
-                            debug!(
-                                "Successfully fetched favicon from fallback URL: {}",
-                                candidate_url
-                            );
-                        }
-                        return Ok(png_data);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Favicon found at {} but validation failed. Error: {}",
-                            candidate_url, e
+                Ok(data) if looks_like_favicon_image(&data) => {
+                    if index > 0 {
+                        debug!(
+                            "Successfully fetched favicon from fallback URL: {}",
+                            candidate_url
                         );
                     }
-                },
+                    return Ok(ExtractedIcon::Encoded(data));
+                }
+                Ok(_) => {
+                    warn!(
+                        "Favicon found at {} but payload does not look like a valid image",
+                        candidate_url
+                    );
+                }
                 Err(e) => {
                     debug!("Fetch failed for candidate {}: {}", candidate_url, e);
                 }
@@ -1144,71 +1205,21 @@ impl WindowsIconExtractor {
         }
 
         let html_bytes = read_response_bounded(response, MAX_FAVICON_HTML_BYTES, url, true).await?;
-        let html_content = String::from_utf8_lossy(&html_bytes);
-
-        let icon_url = {
+        let base_url = Url::parse(url).map_err(|e| HostApiError::IconExtractionFailed {
+            request: url.to_string(),
+            reason: format!("Invalid URL format: {}", e),
+        })?;
+        // 将 HTML 解码与 DOM 解析卸载到阻塞线程池，避免占用 Tokio worker。
+        let icon_url = tokio::task::spawn_blocking(move || {
+            let html_content = String::from_utf8_lossy(&html_bytes);
             let document = Html::parse_document(&html_content);
-            let base_url = Url::parse(url).map_err(|e| HostApiError::IconExtractionFailed {
-                request: url.to_string(),
-                reason: format!("Invalid URL format: {}", e),
-            })?;
-
-            /// 网页 HTML `<link>` 图标候选条目。
-            ///
-            /// 仅限 `fetch_favicon_primary` 内部排序选取最优 favicon。
-            #[derive(Debug)]
-            struct IconCandidate {
-                /// 解析后的绝对图标 URL（或 `data:` URI）。
-                url: String,
-                /// 估算像素边长，用于同优先级择大。
-                size: u32,
-                /// 按 rel 类型划分的优先级（数值越大越优先）。
-                priority: u8,
-            }
-
-            let mut candidates = Vec::new();
-
-            for spec in cached_icon_selectors() {
-                for element in document.select(&spec.selector) {
-                    if let Some(href) = element.value().attr("href")
-                        && let Ok(icon_url) = base_url.join(href)
-                    {
-                        let size = element
-                            .value()
-                            .attr("sizes")
-                            .map(Self::parse_icon_size)
-                            .unwrap_or(spec.default_size);
-
-                        candidates.push(IconCandidate {
-                            url: icon_url.to_string(),
-                            size,
-                            priority: spec.priority,
-                        });
-                    }
-                }
-            }
-
-            if let Some(best_candidate) =
-                candidates
-                    .iter()
-                    .max_by(|a, b| match a.priority.cmp(&b.priority) {
-                        std::cmp::Ordering::Equal => a.size.cmp(&b.size),
-                        other => other,
-                    })
-            {
-                debug!(
-                    "Selected best icon: {} (size: {}x{})",
-                    best_candidate.url, best_candidate.size, best_candidate.size
-                );
-                best_candidate.url.clone()
-            } else {
-                let default_url = base_url
-                    .join("/favicon.ico")
-                    .expect("/favicon.ico should always be joinable");
-                debug!("No icon found in HTML, falling back to: {}", default_url);
-                default_url.to_string()
-            }
-        };
+            Self::select_best_icon_url(&document, &base_url)
+        })
+        .await
+        .map_err(|e| HostApiError::IconExtractionFailed {
+            request: url.to_string(),
+            reason: format!("HTML parsing task failed: {e}"),
+        })?;
 
         debug!("Downloading favicon from: {}", icon_url);
 
@@ -1269,6 +1280,66 @@ impl WindowsIconExtractor {
         read_response_bounded(icon_response, MAX_FAVICON_ICON_BYTES, url, false).await
     }
 
+    /// 从已解析的 HTML 文档中按优先级与尺寸挑选最佳 favicon URL，缺失时回退 `/favicon.ico`。
+    /// 参数：`document` - 已解析的 HTML DOM；`base_url` - 页面基地址。
+    /// 返回：解析后的绝对图标 URL 或 `data:` URI。
+    fn select_best_icon_url(document: &Html, base_url: &Url) -> String {
+        /// 网页 HTML `<link>` 图标候选条目。
+        ///
+        /// 仅限 `select_best_icon_url` 内部排序选取最优 favicon。
+        #[derive(Debug)]
+        struct IconCandidate {
+            /// 解析后的绝对图标 URL（或 `data:` URI）。
+            url: String,
+            /// 估算像素边长，用于同优先级择大。
+            size: u32,
+            /// 按 rel 类型划分的优先级（数值越大越优先）。
+            priority: u8,
+        }
+
+        let mut candidates = Vec::new();
+        for spec in cached_icon_selectors() {
+            for element in document.select(&spec.selector) {
+                if let Some(href) = element.value().attr("href")
+                    && let Ok(icon_url) = base_url.join(href)
+                {
+                    let size = element
+                        .value()
+                        .attr("sizes")
+                        .map(Self::parse_icon_size)
+                        .unwrap_or(spec.default_size);
+
+                    candidates.push(IconCandidate {
+                        url: icon_url.to_string(),
+                        size,
+                        priority: spec.priority,
+                    });
+                }
+            }
+        }
+
+        if let Some(best_candidate) =
+            candidates
+                .iter()
+                .max_by(|a, b| match a.priority.cmp(&b.priority) {
+                    std::cmp::Ordering::Equal => a.size.cmp(&b.size),
+                    other => other,
+                })
+        {
+            debug!(
+                "Selected best icon: {} (size: {}x{})",
+                best_candidate.url, best_candidate.size, best_candidate.size
+            );
+            best_candidate.url.clone()
+        } else {
+            let default_url = base_url
+                .join("/favicon.ico")
+                .expect("/favicon.ico should always be joinable");
+            debug!("No icon found in HTML, falling back to: {}", default_url);
+            default_url.to_string()
+        }
+    }
+
     /// 解析图标尺寸字符串。
     fn parse_icon_size(sizes: &str) -> u32 {
         if sizes.eq_ignore_ascii_case("any") {
@@ -1294,11 +1365,11 @@ impl WindowsIconExtractor {
 
 #[async_trait]
 impl IconExtractor for WindowsIconExtractor {
-    async fn extract_from_path(&self, path: &str) -> Result<Vec<u8>, HostApiError> {
+    async fn extract_from_path(&self, path: &str) -> Result<ExtractedIcon, HostApiError> {
         self.load_image_from_path(path).await
     }
 
-    async fn extract_from_url(&self, url: &str) -> Result<Vec<u8>, HostApiError> {
+    async fn extract_from_url(&self, url: &str) -> Result<ExtractedIcon, HostApiError> {
         let enable_online = *self.enable_online.read();
         if !enable_online {
             return Err(HostApiError::IconExtractionFailed {
@@ -1309,7 +1380,7 @@ impl IconExtractor for WindowsIconExtractor {
         self.fetch_website_favicon_data(url).await
     }
 
-    async fn extract_from_extension(&self, ext: &str) -> Result<Vec<u8>, HostApiError> {
+    async fn extract_from_extension(&self, ext: &str) -> Result<ExtractedIcon, HostApiError> {
         Self::extract_icon_from_extension(ext).await
     }
 
@@ -1409,5 +1480,36 @@ mod tests {
         assert_eq!(img.get_pixel(0, 0).0, [255, 255, 255, 255]);
         assert_eq!(img.get_pixel(0, 1).0, [0, 0, 0, 255]);
         assert_eq!(img.get_pixel(0, 2).0, [0, 0, 0, 0]);
+    }
+
+    /// 瞬态共享/锁定冲突允许重试，确定性 Win32 错误（不存在、拒绝访问等）必须直接失败。
+    #[test]
+    fn win32_icon_retry_skips_deterministic_errors_and_allows_sharing_violation() {
+        assert!(!is_retryable_win32_icon_error(2 /* FILE_NOT_FOUND */));
+        assert!(!is_retryable_win32_icon_error(5 /* ACCESS_DENIED */));
+        assert!(is_retryable_win32_icon_error(
+            32 /* SHARING_VIOLATION */
+        ));
+        assert!(is_retryable_win32_icon_error(33 /* LOCK_VIOLATION */));
+    }
+
+    /// `find_head_end` 与 `append_head_chunk` 应对 `</head>` / `</HEAD>` 及跨分块边界立即截断并丢弃正文。
+    #[test]
+    fn find_head_end_stops_case_insensitively() {
+        let upper = b"<html><HEAD><link rel=\"icon\"></HEAD><body>huge</body></html>";
+        let upper_end = find_head_end(upper).expect("应识别大写 </HEAD>");
+        assert_eq!(
+            &upper[..upper_end],
+            b"<html><HEAD><link rel=\"icon\"></HEAD>"
+        );
+
+        let lower = b"<html><head></head><body>ignored</body></html>";
+        let lower_end = find_head_end(lower).expect("应识别小写 </head>");
+        assert_eq!(&lower[..lower_end], b"<html><head></head>");
+
+        let mut buf = Vec::new();
+        assert!(!append_head_chunk(&mut buf, b"<html><head></he", 128));
+        assert!(append_head_chunk(&mut buf, b"Ad><body>tail", 128));
+        assert_eq!(buf, b"<html><head></heAd>");
     }
 }

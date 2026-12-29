@@ -1,7 +1,6 @@
 use crate::core::config::setting_builders::SchemaBuilder;
 use crate::utils::{collapse_repeated_spaces, get_current_time};
 use async_trait::async_trait;
-use dashmap::DashMap;
 use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
 };
@@ -110,7 +109,7 @@ struct QueryAffinityState {
 struct QueryAffinityBoosterInner {
     /// 查询亲和度映射: method_text -> 该程序的查询-启动关联历史
     /// （按程序分桶；boost 前缀扫描只需遍历当前候选对应桶）
-    method_affinity: DashMap<String, Vec<QueryAffinityEntry>>,
+    method_affinity: HashMap<String, Vec<QueryAffinityEntry>>,
 }
 
 /// 单个程序的一条查询-启动关联记录
@@ -137,18 +136,24 @@ impl Default for QueryAffinityData {
 impl QueryAffinityBoosterInner {
     fn new() -> Self {
         QueryAffinityBoosterInner {
-            method_affinity: DashMap::new(),
+            method_affinity: HashMap::new(),
         }
     }
 
     /// 记录查询-程序启动关联（衰减累积 + 冷却机制）
     /// query 须已归一化（小写 + 折叠空格），record 由调用方统一归一化。
-    fn record_query_launch(&self, query: &str, method_text: &str, cooldown: i64, time_decay: i64) {
+    fn record_query_launch(
+        &mut self,
+        query: &str,
+        method_text: &str,
+        cooldown: i64,
+        time_decay: i64,
+    ) {
         let current_time = get_current_time();
         let cooldown = cooldown.max(0);
         let time_decay = time_decay.max(1);
 
-        let mut bucket = self
+        let bucket = self
             .method_affinity
             .entry(method_text.to_string())
             .or_default();
@@ -300,11 +305,7 @@ impl QueryAffinityBoosterInner {
     /// 导出运行态快照（供 ConfigManager 写入运行态文件）
     fn snapshot(&self) -> QueryAffinityState {
         QueryAffinityState {
-            method_affinity: self
-                .method_affinity
-                .iter()
-                .map(|e| (e.key().clone(), e.value().clone()))
-                .collect(),
+            method_affinity: self.method_affinity.clone(),
         }
     }
 
@@ -472,7 +473,7 @@ impl ScoreBooster for QueryAffinityBooster {
         }
         if let Some(entry) = index.get(candidate_id) {
             let method_text = entry.target.payload();
-            // 先拷贝设置标量并立即释放 settings 读锁，再获取 inner 读锁，消除与 boost() 的锁序反转。
+            // 先拷贝设置标量并立即释放 settings 读锁，再获取 inner 写锁，消除与 boost() 的锁序反转。
             let (cooldown, time_decay) = {
                 let settings = self.settings.read();
                 (
@@ -489,7 +490,7 @@ impl ScoreBooster for QueryAffinityBooster {
                 )
             };
             self.inner
-                .read()
+                .write()
                 .record_query_launch(&normalized, method_text, cooldown, time_decay);
         } else {
             error!(
@@ -578,7 +579,7 @@ mod tests {
     /// 构造 inner，向指定 method 记录若干条「完整查询 → 启动」关联
     ///（直接插记录，绕开时间衰减，聚焦前缀/精确匹配与折减曲线逻辑）。
     fn inner_with_records(records: &[(&str, &str)]) -> QueryAffinityBoosterInner {
-        let inner = QueryAffinityBoosterInner::new();
+        let mut inner = QueryAffinityBoosterInner::new();
         // 用超大衰减常数近似免衰减（测试内时间差极小，衰减≈1）
         let time_decay = 3_600_000i64;
         let cooldown = 0i64;

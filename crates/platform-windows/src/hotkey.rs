@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use dashmap::DashMap;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use hare_plugin_api::host::HostApiError;
@@ -8,6 +7,7 @@ use hare_plugin_api::services::hotkey::{
 };
 use parking_lot::{Mutex, RwLock};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -52,7 +52,7 @@ pub struct WindowsHotkeyManager {
     /// 已注册的全局快捷键（注册状态由本管理器独占维护，用于失败回滚与事件反查）
     registered: Arc<Mutex<Vec<Hotkey>>>,
     /// 上层回调注册表
-    callbacks: Arc<DashMap<String, CallbackRegistration>>,
+    callbacks: Arc<RwLock<HashMap<String, CallbackRegistration>>>,
 }
 
 /// 全局快捷键专用线程的命令 —— 注册/注销必须在持有管理器的线程执行。
@@ -189,7 +189,7 @@ impl WindowsHotkeyManager {
             is_listening: Arc::new(AtomicBool::new(false)),
             double_ctrl_listener: Arc::new(Mutex::new(None)),
             registered,
-            callbacks: Arc::new(DashMap::new()),
+            callbacks: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -326,20 +326,18 @@ fn sync_double_ctrl_listener_blocking(
     }
 }
 
-/// 先快照匹配过滤器的回调并释放 `DashMap` 分片读锁，再依次执行回调，避免回调内重入增删回调死锁。
+/// 先快照匹配过滤器的回调并释放 `RwLock` 读锁，再依次执行回调，避免回调内重入增删回调死锁。
 /// 参数：`callbacks` - 上层回调注册表；`event` - 待分发的快捷键事件。
 /// 返回：无。
 fn dispatch_registered_callbacks(
-    callbacks: &DashMap<String, CallbackRegistration>,
+    callbacks: &RwLock<HashMap<String, CallbackRegistration>>,
     event: HotkeyEvent,
 ) {
     let matched: Vec<(String, HotkeyCallback)> = callbacks
-        .iter()
-        .filter_map(|entry| {
-            let registration = entry.value();
-            matches_filter(&registration.filter, &event)
-                .then(|| (registration.id.clone(), Arc::clone(&registration.callback)))
-        })
+        .read()
+        .values()
+        .filter(|registration| matches_filter(&registration.filter, &event))
+        .map(|registration| (registration.id.clone(), Arc::clone(&registration.callback)))
         .collect();
     debug!("按键事件分发: {:?}, 匹配回调数: {}", event, matched.len());
     if matched.is_empty() {
@@ -502,7 +500,7 @@ impl HotkeyManager for WindowsHotkeyManager {
     async fn start_listening(&self) -> Result<(), HostApiError> {
         let was_listening = self.is_listening.swap(true, Ordering::AcqRel);
         let callbacks = Arc::clone(&self.callbacks);
-        info!("启动按键监听，已注册 {} 个回调", callbacks.len());
+        info!("启动按键监听，已注册 {} 个回调", callbacks.read().len());
         let dispatcher: HotkeyCallback = Arc::new(move |event| {
             dispatch_registered_callbacks(&callbacks, event);
         });
@@ -529,7 +527,7 @@ impl HotkeyManager for WindowsHotkeyManager {
     }
 
     fn register_callback(&self, id: &str, filter: HotkeyEventFilter, callback: HotkeyCallback) {
-        self.callbacks.insert(
+        self.callbacks.write().insert(
             id.to_string(),
             CallbackRegistration {
                 id: id.to_string(),
@@ -540,7 +538,7 @@ impl HotkeyManager for WindowsHotkeyManager {
     }
 
     fn unregister_callback(&self, id: &str) {
-        self.callbacks.remove(id);
+        self.callbacks.write().remove(id);
     }
 }
 
@@ -612,21 +610,21 @@ mod tests {
         assert!(validate_global_hotkey(&Hotkey::new("F5").with_alt()).is_ok());
     }
 
-    /// 按键事件分发时在回调内重入注销自身不应触发 DashMap 死锁。
+    /// 按键事件分发时在回调内重入注销自身不应触发锁死锁。
     #[test]
     fn dispatch_registered_callbacks_allows_reentrant_unregister() {
-        let callbacks = Arc::new(DashMap::<String, CallbackRegistration>::new());
+        let callbacks = Arc::new(RwLock::new(HashMap::<String, CallbackRegistration>::new()));
         let fired = Arc::new(AtomicBool::new(false));
         let callbacks_clone = Arc::clone(&callbacks);
         let fired_clone = Arc::clone(&fired);
 
-        callbacks.insert(
+        callbacks.write().insert(
             "double-ctrl".to_string(),
             CallbackRegistration {
                 id: "double-ctrl".to_string(),
                 filter: HotkeyEventFilter::DoubleCtrl,
                 callback: Arc::new(move |_| {
-                    callbacks_clone.remove("double-ctrl");
+                    callbacks_clone.write().remove("double-ctrl");
                     fired_clone.store(true, Ordering::SeqCst);
                 }),
             },
@@ -634,6 +632,6 @@ mod tests {
 
         dispatch_registered_callbacks(&callbacks, HotkeyEvent::DoubleCtrl);
         assert!(fired.load(Ordering::SeqCst));
-        assert!(callbacks.is_empty());
+        assert!(callbacks.read().is_empty());
     }
 }

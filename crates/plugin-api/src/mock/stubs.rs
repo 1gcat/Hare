@@ -18,7 +18,7 @@ use crate::services::clipboard::ClipboardManager;
 use crate::services::focus_monitor::{FocusCallback, FocusMonitor};
 use crate::services::hotkey::HotkeyManager;
 use crate::services::hotkey::types::{Hotkey, HotkeyCallback, HotkeyEventFilter};
-use crate::services::icon::icon_extractor::IconExtractor;
+use crate::services::icon::icon_extractor::{ExtractedIcon, IconExtractor};
 use crate::services::installation_monitor::{InstallationCallback, InstallationMonitor};
 use crate::services::parameter::provider::{ProviderError, SystemParameterProvider};
 use crate::services::parameter::resolver::ParameterResolver;
@@ -77,14 +77,14 @@ pub struct StubIconExtractor;
 
 #[async_trait]
 impl IconExtractor for StubIconExtractor {
-    async fn extract_from_path(&self, _path: &str) -> Result<Vec<u8>, HostApiError> {
-        Ok(vec![])
+    async fn extract_from_path(&self, _path: &str) -> Result<ExtractedIcon, HostApiError> {
+        Ok(ExtractedIcon::Encoded(vec![]))
     }
-    async fn extract_from_url(&self, _url: &str) -> Result<Vec<u8>, HostApiError> {
-        Ok(vec![])
+    async fn extract_from_url(&self, _url: &str) -> Result<ExtractedIcon, HostApiError> {
+        Ok(ExtractedIcon::Encoded(vec![]))
     }
-    async fn extract_from_extension(&self, _ext: &str) -> Result<Vec<u8>, HostApiError> {
-        Ok(vec![])
+    async fn extract_from_extension(&self, _ext: &str) -> Result<ExtractedIcon, HostApiError> {
+        Ok(ExtractedIcon::Encoded(vec![]))
     }
     fn default_app_icon_path(&self) -> &str {
         ""

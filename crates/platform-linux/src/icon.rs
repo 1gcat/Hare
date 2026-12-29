@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use hare_plugin_api::host::HostApiError;
-use hare_plugin_api::services::icon::icon_extractor::IconExtractor;
+use hare_plugin_api::services::icon::icon_extractor::{ExtractedIcon, IconExtractor};
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -268,7 +268,7 @@ fn extract_from_extension_blocking(
 
 #[async_trait]
 impl IconExtractor for LinuxIconExtractor {
-    async fn extract_from_path(&self, path: &str) -> Result<Vec<u8>, HostApiError> {
+    async fn extract_from_path(&self, path: &str) -> Result<ExtractedIcon, HostApiError> {
         let path_owned = path.to_string();
         let cache = Arc::clone(&self.theme_icon_cache);
         tokio::task::spawn_blocking(move || extract_from_path_blocking(&path_owned, &cache))
@@ -277,9 +277,10 @@ impl IconExtractor for LinuxIconExtractor {
                 request: path.to_string(),
                 reason: format!("图标读取后台任务异常退出: {e}"),
             })?
+            .map(ExtractedIcon::Encoded)
     }
 
-    async fn extract_from_url(&self, url: &str) -> Result<Vec<u8>, HostApiError> {
+    async fn extract_from_url(&self, url: &str) -> Result<ExtractedIcon, HostApiError> {
         // 简易 favicon：尝试 /favicon.ico
         let favicon = if let Ok(u) = url::Url::parse(url) {
             u.join("/favicon.ico")
@@ -325,10 +326,10 @@ impl IconExtractor for LinuxIconExtractor {
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(body)
+        Ok(ExtractedIcon::Encoded(body))
     }
 
-    async fn extract_from_extension(&self, ext: &str) -> Result<Vec<u8>, HostApiError> {
+    async fn extract_from_extension(&self, ext: &str) -> Result<ExtractedIcon, HostApiError> {
         let ext_owned = ext.to_string();
         let cache = Arc::clone(&self.theme_icon_cache);
         tokio::task::spawn_blocking(move || extract_from_extension_blocking(&ext_owned, &cache))
@@ -337,6 +338,7 @@ impl IconExtractor for LinuxIconExtractor {
                 request: ext.to_string(),
                 reason: format!("扩展名图标读取后台任务异常退出: {e}"),
             })?
+            .map(ExtractedIcon::Encoded)
     }
 
     fn default_app_icon_path(&self) -> &str {

@@ -4,14 +4,28 @@ use crate::host::error::HostApiError;
 use crate::services::icon::icon_cache::IconCacheService;
 use crate::services::icon_request::IconRequest;
 use async_trait::async_trait;
-use dashmap::DashMap;
+use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// 默认图标路径到已编码 WebP 字节的进程级缓存。
 ///
 /// 职责：按默认图标文件路径缓存读取与 WebP 编码结果，避免重复磁盘 I/O 及在 Tokio worker 上同步编码；
 /// 使用范围：仅限 `IconExtractor::load_default_icon`。
-static DEFAULT_ICON_CACHE: LazyLock<DashMap<String, Vec<u8>>> = LazyLock::new(DashMap::new);
+static DEFAULT_ICON_CACHE: LazyLock<RwLock<HashMap<String, Vec<u8>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// 平台原语提取出的图标中间载荷。
+///
+/// 位图原语（如 Win32 `HICON` 解码）直接返回 `Rgba` 以跳过无意义的 PNG 编码-解码往返；
+/// 已编码文件或网络响应字节直接返回 `Encoded`，交由 `ImageUtils::process_extracted_icon_to_webp` 单趟处理。
+#[derive(Debug)]
+pub enum ExtractedIcon {
+    /// 尚未解码的原始图像或矢量字节（PNG/JPEG/ICO/WebP/SVG 等）。
+    Encoded(Vec<u8>),
+    /// 已在平台层解码完成的直通 RGBA 像素缓冲区。
+    Rgba(image::RgbaImage),
+}
 
 /// 图标提取器 trait，定义平台原语与跨平台业务默认实现。
 /// 平台实现者只需实现 6 个原语方法，业务逻辑由默认实现提供。
@@ -20,20 +34,20 @@ static DEFAULT_ICON_CACHE: LazyLock<DashMap<String, Vec<u8>>> = LazyLock::new(Da
 pub trait IconExtractor: Send + Sync {
     // ===== 平台原语（各平台必须实现）=====
 
-    /// 从本地文件路径提取图标，返回 PNG 格式字节数据。
+    /// 从本地文件路径提取图标，返回免往返编解码的中间图标载荷。
     /// 参数：path - 文件路径（exe, lnk, url, ico, png 等）。
-    /// 返回：PNG 格式图标字节数据，失败返回 HostApiError。
-    async fn extract_from_path(&self, path: &str) -> Result<Vec<u8>, HostApiError>;
+    /// 返回：位图原语返回 `ExtractedIcon::Rgba`，图像文件返回 `ExtractedIcon::Encoded`；失败返回 HostApiError。
+    async fn extract_from_path(&self, path: &str) -> Result<ExtractedIcon, HostApiError>;
 
-    /// 从网址提取图标（favicon），返回 PNG 格式字节数据。
+    /// 从网址提取图标（favicon），返回原始图像字节或 RGBA 像素。
     /// 参数：url - 网址。
-    /// 返回：PNG 格式图标字节数据，失败返回 HostApiError。
-    async fn extract_from_url(&self, url: &str) -> Result<Vec<u8>, HostApiError>;
+    /// 返回：提取出的图标载荷，失败返回 HostApiError。
+    async fn extract_from_url(&self, url: &str) -> Result<ExtractedIcon, HostApiError>;
 
-    /// 从文件扩展名提取系统关联图标，返回 PNG 格式字节数据。
+    /// 从文件扩展名提取系统关联图标，返回免往返编解码的中间图标载荷。
     /// 参数：ext - 文件扩展名（如 ".txt", ".doc"）。
-    /// 返回：PNG 格式图标字节数据，失败返回 HostApiError。
-    async fn extract_from_extension(&self, ext: &str) -> Result<Vec<u8>, HostApiError>;
+    /// 返回：提取出的图标载荷，失败返回 HostApiError。
+    async fn extract_from_extension(&self, ext: &str) -> Result<ExtractedIcon, HostApiError>;
 
     /// 获取默认应用图标的文件路径。
     /// 参数：无。
@@ -52,29 +66,29 @@ pub trait IconExtractor: Send + Sync {
 
     // ===== 跨平台业务逻辑（默认实现）=====
 
-    /// 根据 IconRequest 提取原始图标数据。
+    /// 根据 IconRequest 提取中间图标载荷。
     /// 默认实现根据请求类型分发到对应的平台原语方法。
     /// 参数：request - 图标请求。
-    /// 返回：PNG 格式图标字节数据，失败返回 HostApiError。
-    async fn extract(&self, request: &IconRequest) -> Result<Vec<u8>, HostApiError> {
+    /// 返回：提取出的图标载荷，失败返回 HostApiError。
+    async fn extract(&self, request: &IconRequest) -> Result<ExtractedIcon, HostApiError> {
         match request {
             IconRequest::Path(p) => self.extract_from_path(p).await,
             IconRequest::Url(u) => self.extract_from_url(u).await,
             IconRequest::Extension(e) => self.extract_from_extension(e).await,
-            IconRequest::Data(data) => decode_data_url(data),
+            IconRequest::Data(data) => decode_data_url(data).map(ExtractedIcon::Encoded),
         }
     }
 
-    /// 提取图标并应用后处理：在单次阻塞任务中完成光栅化/解码 → 裁剪白边 → 等比缩放到 128×128 上限 → WebP 无损编码（VP8L）。
+    /// 提取图标并应用后处理：在单次阻塞任务中按需光栅化/解码（`Rgba` 跳过解码）→ 裁剪白边 → 等比缩放到 128×128 上限 → WebP 无损编码（VP8L）。
     /// 参数：request - 图标请求。
     /// 返回：处理后的 WebP 格式图标字节数据；提取或后处理失败返回 HostApiError。
     async fn extract_and_process(&self, request: &IconRequest) -> Result<Vec<u8>, HostApiError> {
         const MAX_ICON_SIZE: u32 = 128;
         let raw = self.extract(request).await?;
-        if raw.is_empty() {
-            return Ok(raw);
+        if matches!(&raw, ExtractedIcon::Encoded(bytes) if bytes.is_empty()) {
+            return Ok(Vec::new());
         }
-        ImageUtils::process_icon_to_webp(raw, MAX_ICON_SIZE)
+        ImageUtils::process_extracted_icon_to_webp(raw, MAX_ICON_SIZE)
             .await
             .map_err(|e| HostApiError::IconExtractionFailed {
                 request: request.get_hash_string(),
@@ -94,8 +108,8 @@ pub trait IconExtractor: Send + Sync {
         if default_path.is_empty() {
             return Vec::new();
         }
-        if let Some(cached) = DEFAULT_ICON_CACHE.get(default_path) {
-            return cached.value().clone();
+        if let Some(cached) = DEFAULT_ICON_CACHE.read().get(default_path).cloned() {
+            return cached;
         }
         let raw = tokio::fs::read(default_path).await.unwrap_or_default();
         if raw.is_empty() {
@@ -108,7 +122,9 @@ pub trait IconExtractor: Send + Sync {
         .await
         .unwrap_or_default();
         if !encoded.is_empty() {
-            DEFAULT_ICON_CACHE.insert(default_path.to_string(), encoded.clone());
+            DEFAULT_ICON_CACHE
+                .write()
+                .insert(default_path.to_string(), encoded.clone());
         }
         encoded
     }
@@ -277,21 +293,21 @@ mod tests {
 
     #[async_trait]
     impl IconExtractor for StubExtractor {
-        async fn extract_from_path(&self, _path: &str) -> Result<Vec<u8>, HostApiError> {
+        async fn extract_from_path(&self, _path: &str) -> Result<ExtractedIcon, HostApiError> {
             Err(HostApiError::IconExtractionFailed {
                 request: "path".to_string(),
                 reason: "stub".to_string(),
             })
         }
 
-        async fn extract_from_url(&self, _url: &str) -> Result<Vec<u8>, HostApiError> {
+        async fn extract_from_url(&self, _url: &str) -> Result<ExtractedIcon, HostApiError> {
             Err(HostApiError::IconExtractionFailed {
                 request: "url".to_string(),
                 reason: "stub".to_string(),
             })
         }
 
-        async fn extract_from_extension(&self, _ext: &str) -> Result<Vec<u8>, HostApiError> {
+        async fn extract_from_extension(&self, _ext: &str) -> Result<ExtractedIcon, HostApiError> {
             Err(HostApiError::IconExtractionFailed {
                 request: "extension".to_string(),
                 reason: "stub".to_string(),
@@ -359,19 +375,22 @@ mod tests {
 
         #[async_trait]
         impl IconExtractor for PathExtractor {
-            async fn extract_from_path(&self, _path: &str) -> Result<Vec<u8>, HostApiError> {
+            async fn extract_from_path(&self, _path: &str) -> Result<ExtractedIcon, HostApiError> {
                 Err(HostApiError::IconExtractionFailed {
                     request: "path".into(),
                     reason: "stub".into(),
                 })
             }
-            async fn extract_from_url(&self, _url: &str) -> Result<Vec<u8>, HostApiError> {
+            async fn extract_from_url(&self, _url: &str) -> Result<ExtractedIcon, HostApiError> {
                 Err(HostApiError::IconExtractionFailed {
                     request: "url".into(),
                     reason: "stub".into(),
                 })
             }
-            async fn extract_from_extension(&self, _ext: &str) -> Result<Vec<u8>, HostApiError> {
+            async fn extract_from_extension(
+                &self,
+                _ext: &str,
+            ) -> Result<ExtractedIcon, HostApiError> {
                 Err(HostApiError::IconExtractionFailed {
                     request: "ext".into(),
                     reason: "stub".into(),

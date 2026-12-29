@@ -1,3 +1,4 @@
+use crate::services::icon::ExtractedIcon;
 use image::DynamicImage;
 use image::GenericImageView;
 use image::ImageBuffer;
@@ -207,6 +208,51 @@ impl ImageUtils {
         img.crop_imm(border_width, border_width, new_size, new_size)
     }
 
+    /// 对内存图像执行正方形白/透明边裁剪、等比缩放至 `max_size` 上限并编码为无损 WebP。
+    ///
+    /// 参数：`img` - 已解码的内存图像；`max_size` - 输出最大宽高像素上限（为 0 时不缩放）。
+    /// 返回：WebP 字节数据；编码失败返回 `ImageUtilsError`。
+    fn finalize_dynamic_image_to_webp(
+        mut img: DynamicImage,
+        max_size: u32,
+    ) -> Result<Vec<u8>, ImageUtilsError> {
+        img = Self::trim_square_border_in_memory(img);
+
+        if max_size > 0 && (img.width() > max_size || img.height() > max_size) {
+            img = img.thumbnail(max_size, max_size);
+        }
+
+        Self::encode_dynamic_image_to_webp(&img)
+    }
+
+    /// 单趟完成图标载荷后处理：`ExtractedIcon::Encoded` 在单次 `spawn_blocking` 中解码（SVG 或光栅），
+    /// `ExtractedIcon::Rgba` 直接跳过解码，随后统一裁剪白/透明边、等比缩放并编码为无损 WebP（VP8L）。
+    ///
+    /// 参数：`icon` - 平台原语提取出的图标载荷；`max_size` - 输出最大宽高像素上限（为 0 时不缩放）。
+    /// 返回：处理后的 WebP 字节数据；输入为空、HTML、零尺寸、超限或编解码失败时返回 `ImageUtilsError`。
+    pub async fn process_extracted_icon_to_webp(
+        icon: ExtractedIcon,
+        max_size: u32,
+    ) -> Result<Vec<u8>, ImageUtilsError> {
+        match icon {
+            ExtractedIcon::Encoded(image_data) => {
+                Self::process_icon_to_webp(image_data, max_size).await
+            }
+            ExtractedIcon::Rgba(rgba) => {
+                if rgba.width() == 0 || rgba.height() == 0 {
+                    return Err(ImageUtilsError::ProcessingError(
+                        "Input RGBA image is empty".to_string(),
+                    ));
+                }
+                tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ImageUtilsError> {
+                    Self::finalize_dynamic_image_to_webp(DynamicImage::ImageRgba8(rgba), max_size)
+                })
+                .await
+                .map_err(|e| ImageUtilsError::TaskJoinError(format!("Task join error: {}", e)))?
+            }
+        }
+    }
+
     /// 单趟完成图标后处理：在单次 `spawn_blocking` 中解码（SVG 或光栅）→ 裁剪正方形白/透明边 →
     /// 等比缩放到 `max_size × max_size` 上限 → 无损 WebP（VP8L）编码。
     ///
@@ -230,7 +276,7 @@ impl ImageUtils {
         }
 
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ImageUtilsError> {
-            let mut img = if image::guess_format(&image_data).is_ok() {
+            let img = if image::guess_format(&image_data).is_ok() {
                 Self::decode_raster_image(&image_data)?.0
             } else {
                 let tree =
@@ -244,65 +290,7 @@ impl ImageUtils {
                 Self::pixmap_to_dynamic_image(&pixmap)?
             };
 
-            img = Self::trim_square_border_in_memory(img);
-
-            if max_size > 0 && (img.width() > max_size || img.height() > max_size) {
-                img = img.thumbnail(max_size, max_size);
-            }
-
-            Self::encode_dynamic_image_to_webp(&img)
-        })
-        .await
-        .map_err(|e| ImageUtilsError::TaskJoinError(format!("Task join error: {}", e)))?
-    }
-
-    /// 将图片数据转换为 PNG 格式。
-    /// 支持 SVG、BMP、JPEG、GIF、WebP 等格式自动检测并转换。
-    /// 参数：image_data - 原始图片字节数据。
-    /// 返回：PNG 格式字节数据，失败返回 ImageUtilsError。
-    pub async fn convert_image_to_png(image_data: Vec<u8>) -> Result<Vec<u8>, ImageUtilsError> {
-        if image_data.is_empty() {
-            return Err(ImageUtilsError::ProcessingError(
-                "Input image data is empty".to_string(),
-            ));
-        }
-
-        if Self::is_html_content(&image_data) {
-            return Err(ImageUtilsError::ProcessingError(
-                "Downloaded content appears to be HTML, not an image".to_string(),
-            ));
-        }
-
-        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ImageUtilsError> {
-            match usvg::Tree::from_data(&image_data, &usvg::Options::default()) {
-                Ok(tree) => {
-                    let pixmap = Self::render_svg_to_pixmap(&tree)?;
-                    let png_data = pixmap.encode_png().map_err(|e| {
-                        ImageUtilsError::ProcessingError(format!(
-                            "Failed to encode SVG as PNG: {}",
-                            e
-                        ))
-                    })?;
-                    Ok(png_data)
-                }
-                Err(_) => {
-                    let (mut img, format) = Self::decode_raster_image(&image_data)?;
-
-                    if format != ImageFormat::Png {
-                        img = DynamicImage::ImageRgba8(img.to_rgba8());
-                    }
-
-                    let mut png_data = Vec::new();
-                    let encoder = image::codecs::png::PngEncoder::new(&mut png_data);
-                    img.write_with_encoder(encoder).map_err(|e| {
-                        ImageUtilsError::ProcessingError(format!(
-                            "Failed to encode image as PNG: {}",
-                            e
-                        ))
-                    })?;
-                    Ok(png_data)
-                }
-            }
+            Self::finalize_dynamic_image_to_webp(img, max_size)
         })
         .await
         .map_err(|e| ImageUtilsError::TaskJoinError(format!("Task join error: {}", e)))?
@@ -501,14 +489,12 @@ mod tests {
     #[tokio::test]
     async fn oversized_svg_dimensions_are_clamped_safely() {
         let huge_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="50000" height="50000"><rect width="50000" height="50000" fill="#336699"/></svg>"##;
-        let png = ImageUtils::convert_image_to_png(huge_svg.to_vec())
-            .await
-            .expect("超大 SVG 应按比例钳位后成功光栅化");
-        let img = image::load_from_memory(&png).expect("应为合法 PNG");
-        assert!(img.width() <= super::MAX_SVG_DIM);
-        assert!(img.height() <= super::MAX_SVG_DIM);
-        assert_eq!(img.width(), super::MAX_SVG_DIM);
-        assert_eq!(img.height(), super::MAX_SVG_DIM);
+        let tree = usvg::Tree::from_data(huge_svg, &usvg::Options::default())
+            .expect("解析超大 SVG 应成功");
+        let pixmap =
+            ImageUtils::render_svg_to_pixmap(&tree).expect("超大 SVG 应按比例钳位后成功光栅化");
+        assert_eq!(pixmap.width(), super::MAX_SVG_DIM);
+        assert_eq!(pixmap.height(), super::MAX_SVG_DIM);
 
         let webp = ImageUtils::process_icon_to_webp(huge_svg.to_vec(), 128)
             .await
@@ -536,15 +522,10 @@ mod tests {
         png.extend_from_slice(&ihdr);
         png.extend_from_slice(&0u32.to_be_bytes());
 
-        let err = ImageUtils::process_icon_to_webp(png.clone(), 128)
+        let err = ImageUtils::process_icon_to_webp(png, 128)
             .await
             .expect_err("超过 4096px 上限的 PNG 必须被拒绝");
         assert!(matches!(err, super::ImageUtilsError::ProcessingError(_)));
-
-        let err2 = ImageUtils::convert_image_to_png(png)
-            .await
-            .expect_err("convert_image_to_png 也必须拒绝超限光栅图");
-        assert!(matches!(err2, super::ImageUtilsError::ProcessingError(_)));
     }
 
     /// 单趟 `process_icon_to_webp` 应裁剪白边、缩放至 128 以内并输出无损 WebP。
@@ -567,5 +548,25 @@ mod tests {
         let decoded = image::load_from_memory(&webp).unwrap();
         assert_eq!(decoded.width(), 128);
         assert_eq!(decoded.height(), 128);
+    }
+
+    /// `ExtractedIcon::Rgba` 应跳过 PNG 往返编解码直接输出合法无损 WebP，且尺寸不超过 128×128。
+    #[tokio::test]
+    async fn process_extracted_rgba_encodes_webp_without_png_roundtrip() {
+        let rgba = image::RgbaImage::from_pixel(32, 32, image::Rgba([20, 120, 220, 255]));
+        let webp = ImageUtils::process_extracted_icon_to_webp(
+            crate::services::icon::ExtractedIcon::Rgba(rgba),
+            128,
+        )
+        .await
+        .expect("RGBA 图标直通编码 WebP 应成功");
+        assert!(webp.starts_with(b"RIFF") && webp.len() >= 12 && &webp[8..12] == b"WEBP");
+        assert_eq!(
+            image::guess_format(&webp).unwrap(),
+            image::ImageFormat::WebP
+        );
+        let decoded = image::load_from_memory(&webp).unwrap();
+        assert!(decoded.width() <= 128 && decoded.height() <= 128);
+        assert_eq!((decoded.width(), decoded.height()), (32, 32));
     }
 }

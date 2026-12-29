@@ -6,7 +6,8 @@
 //! 使用范围：`plugin-host`（远端 `SearchEngine` / `ScoreBooster` 热路径熔断）与
 //! `hare-core`（`trigger_matcher` 与 `session_dispatcher` 触发器熔断）共享同一实现。
 
-use dashmap::DashMap;
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// 默认连续超时熔断阈值（连续 3 次超时触发熔断）。
@@ -30,10 +31,10 @@ struct CircuitState {
 ///
 /// 使用范围：`RemoteComponent` 持有实例保护远端 `SearchEngine`/`ScoreBooster`，
 /// `SessionDispatcher` 持有实例保护 `match_candidate` 与 `match_query`。
-/// 内部使用 `DashMap` 并发安全访问，不跨 `.await` 持锁。
+/// 内部使用 `parking_lot::Mutex<HashMap<...>>` 并发安全访问，不跨 `.await` 持锁。
 pub struct TriggerCircuitBreaker {
     /// 各标识当前的熔断计数与冷却截止时刻。
-    states: DashMap<String, CircuitState>,
+    states: Mutex<HashMap<String, CircuitState>>,
     /// 触发熔断所需的连续超时次数。
     threshold: u32,
     /// 触发熔断后的冷却跳过时长。
@@ -57,7 +58,7 @@ impl TriggerCircuitBreaker {
     /// 参数：`threshold` - 触发熔断的连续超时次数（至少为 1）；`cooldown` - 熔断冷却时长。
     pub fn with_config(threshold: u32, cooldown: Duration) -> Self {
         Self {
-            states: DashMap::new(),
+            states: Mutex::new(HashMap::new()),
             threshold: threshold.max(1),
             cooldown,
         }
@@ -69,6 +70,7 @@ impl TriggerCircuitBreaker {
     /// 返回：处于冷却期内返回 `true`，闭合或已过冷却期允许半开探测返回 `false`。
     pub fn is_open(&self, plugin_id: &str) -> bool {
         self.states
+            .lock()
             .get(plugin_id)
             .and_then(|state| state.open_until)
             .is_some_and(|until| Instant::now() < until)
@@ -78,13 +80,11 @@ impl TriggerCircuitBreaker {
     ///
     /// 参数：`plugin_id` - 插件或组件唯一标识。
     pub fn record_timeout(&self, plugin_id: &str) {
-        let mut entry = self
-            .states
-            .entry(plugin_id.to_string())
-            .or_insert(CircuitState {
-                consecutive_timeouts: 0,
-                open_until: None,
-            });
+        let mut states = self.states.lock();
+        let entry = states.entry(plugin_id.to_string()).or_insert(CircuitState {
+            consecutive_timeouts: 0,
+            open_until: None,
+        });
         entry.consecutive_timeouts = entry.consecutive_timeouts.saturating_add(1);
         if entry.consecutive_timeouts >= self.threshold {
             entry.open_until = Some(Instant::now() + self.cooldown);
@@ -95,14 +95,14 @@ impl TriggerCircuitBreaker {
     ///
     /// 参数：`plugin_id` - 插件或组件唯一标识。
     pub fn record_success(&self, plugin_id: &str) {
-        self.states.remove(plugin_id);
+        self.states.lock().remove(plugin_id);
     }
 
     /// 重置指定插件/组件的熔断状态（用于插件注销/重载/重启恢复）。
     ///
     /// 参数：`plugin_id` - 插件或组件唯一标识。
     pub fn reset(&self, plugin_id: &str) {
-        self.states.remove(plugin_id);
+        self.states.lock().remove(plugin_id);
     }
 }
 

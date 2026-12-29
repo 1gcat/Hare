@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use dashmap::DashMap;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use hare_plugin_api::host::HostApiError;
@@ -7,6 +6,7 @@ use hare_plugin_api::services::hotkey::{
     CallbackRegistration, Hotkey, HotkeyCallback, HotkeyEvent, HotkeyEventFilter, HotkeyManager,
 };
 use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -268,7 +268,7 @@ pub struct LinuxHotkeyManager {
     /// 已向系统注册的全局快捷键列表，互斥保护。
     registered: Mutex<Vec<Hotkey>>,
     /// 已注册的事件回调表，键为回调 ID。
-    callbacks: Arc<DashMap<String, CallbackRegistration>>,
+    callbacks: Arc<RwLock<HashMap<String, CallbackRegistration>>>,
     /// 双击 Ctrl 后台轮询线程句柄，单一互斥锁保护避免启停 TOCTOU 竞态。
     double_ctrl_thread: Mutex<Option<DoubleCtrlThread>>,
 }
@@ -337,24 +337,25 @@ fn invoke_event_callback(event: HotkeyEvent) {
     }
 }
 
-/// 匹配并快照复制目标热键回调，释放 `DashMap` 迭代锁后再逐一调用，避免回调内增删回调死锁。
+/// 匹配并快照复制目标热键回调，释放 `RwLock` 读锁后再逐一调用，避免回调内增删回调死锁。
 /// 参数：`callbacks` - 已注册回调映射表；`event` - 待分发的热键事件。
 /// 返回：无。
-fn dispatch_hotkey_event(callbacks: &DashMap<String, CallbackRegistration>, event: HotkeyEvent) {
+fn dispatch_hotkey_event(
+    callbacks: &RwLock<HashMap<String, CallbackRegistration>>,
+    event: HotkeyEvent,
+) {
     let matched_callbacks: Vec<HotkeyCallback> = callbacks
-        .iter()
-        .filter_map(|entry| {
-            let reg = entry.value();
-            let matched = match (&reg.filter, &event) {
-                (HotkeyEventFilter::All, _) => true,
-                (HotkeyEventFilter::DoubleCtrl, HotkeyEvent::DoubleCtrl) => true,
-                (HotkeyEventFilter::GlobalHotkey(filter_hk), HotkeyEvent::GlobalHotkey(hk)) => {
-                    *filter_hk == *hk
-                }
-                _ => false,
-            };
-            matched.then(|| Arc::clone(&reg.callback))
+        .read()
+        .values()
+        .filter(|reg| match (&reg.filter, &event) {
+            (HotkeyEventFilter::All, _) => true,
+            (HotkeyEventFilter::DoubleCtrl, HotkeyEvent::DoubleCtrl) => true,
+            (HotkeyEventFilter::GlobalHotkey(filter_hk), HotkeyEvent::GlobalHotkey(hk)) => {
+                *filter_hk == *hk
+            }
+            _ => false,
         })
+        .map(|reg| Arc::clone(&reg.callback))
         .collect();
     for cb in matched_callbacks {
         cb(event.clone());
@@ -628,7 +629,7 @@ impl LinuxHotkeyManager {
             double_ctrl_enabled: AtomicBool::new(false),
             is_listening: AtomicBool::new(false),
             registered: Mutex::new(Vec::new()),
-            callbacks: Arc::new(DashMap::new()),
+            callbacks: Arc::new(RwLock::new(HashMap::new())),
             double_ctrl_thread: Mutex::new(None),
         }
     }
@@ -863,7 +864,7 @@ impl HotkeyManager for LinuxHotkeyManager {
     }
 
     fn register_callback(&self, id: &str, filter: HotkeyEventFilter, callback: HotkeyCallback) {
-        self.callbacks.insert(
+        self.callbacks.write().insert(
             id.to_string(),
             CallbackRegistration {
                 id: id.to_string(),
@@ -874,7 +875,7 @@ impl HotkeyManager for LinuxHotkeyManager {
     }
 
     fn unregister_callback(&self, id: &str) {
-        self.callbacks.remove(id);
+        self.callbacks.write().remove(id);
     }
 }
 
@@ -1038,18 +1039,19 @@ mod tests {
 
     #[test]
     fn dispatch_hotkey_event_allows_reentrant_unregister() {
-        let callbacks: Arc<DashMap<String, CallbackRegistration>> = Arc::new(DashMap::new());
+        let callbacks: Arc<RwLock<HashMap<String, CallbackRegistration>>> =
+            Arc::new(RwLock::new(HashMap::new()));
         let map_ref = Arc::clone(&callbacks);
         let fired = Arc::new(AtomicBool::new(false));
         let fired_clone = Arc::clone(&fired);
 
-        callbacks.insert(
+        callbacks.write().insert(
             "self-remove".to_string(),
             CallbackRegistration {
                 id: "self-remove".to_string(),
                 filter: HotkeyEventFilter::DoubleCtrl,
                 callback: Arc::new(move |_event| {
-                    map_ref.remove("self-remove");
+                    map_ref.write().remove("self-remove");
                     fired_clone.store(true, Ordering::SeqCst);
                 }),
             },
@@ -1058,7 +1060,7 @@ mod tests {
         dispatch_hotkey_event(&callbacks, HotkeyEvent::DoubleCtrl);
 
         assert!(fired.load(Ordering::SeqCst));
-        assert!(callbacks.is_empty());
+        assert!(callbacks.read().is_empty());
     }
 
     #[test]

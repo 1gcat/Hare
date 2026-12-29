@@ -1,12 +1,12 @@
-use dashmap::DashMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// 应用内置资源路径服务。
 /// 统一管理应用内置图标资源路径，避免各模块硬编码拼接目录。
 /// 核心程序和插件均可通过 HostApi / PluginHandle 获取图标路径。
 pub struct AppResourceService {
-    /// 图标名称到文件系统路径的映射
-    icon_paths: DashMap<String, String>,
+    /// 图标名称到文件系统路径的只读映射（构造后不可变，无需锁）
+    icon_paths: HashMap<String, String>,
     /// 图标资源目录
     icons_dir: String,
 }
@@ -19,7 +19,7 @@ impl AppResourceService {
     ///
     /// 返回：初始化后的 AppResourceService。
     pub fn new(icons_dir: String) -> Self {
-        let icon_paths = DashMap::new();
+        let mut icon_paths = HashMap::new();
 
         let icons_dir_path = PathBuf::from(&icons_dir);
 
@@ -54,7 +54,7 @@ impl AppResourceService {
     ///
     /// 返回：若图标已注册则返回路径，否则返回 None。
     pub fn get_icon_path(&self, name: &str) -> Option<String> {
-        self.icon_paths.get(name).map(|v| v.value().clone())
+        self.icon_paths.get(name).cloned()
     }
 
     /// 获取图标资源目录。

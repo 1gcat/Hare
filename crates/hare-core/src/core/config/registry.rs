@@ -1,22 +1,33 @@
-use dashmap::DashMap;
 use hare_plugin_api::config::{ComponentType, Configurable};
+use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::sync::Arc;
+
+/// 注册中心受单把读写锁保护的内部索引状态。
+///
+/// 仅限 `ConfigurableRegistry` 内部使用，确保 `components` 与 `type_index` 原子一致并消除跨表锁序风险。
+struct RegistryInner {
+    /// 组件注册表：component_id → Arc<dyn Configurable>
+    components: HashMap<String, Arc<dyn Configurable>>,
+    /// 类型索引：ComponentType → [component_id]
+    type_index: HashMap<ComponentType, Vec<String>>,
+}
 
 /// 所有 Configurable 组件的注册中心。
 /// 提供按 component_id 和 ComponentType 的查找能力。
 pub struct ConfigurableRegistry {
-    /// 组件注册表：component_id → Arc<dyn Configurable>
-    components: DashMap<String, Arc<dyn Configurable>>,
-    /// 类型索引：ComponentType → [component_id]
-    type_index: DashMap<ComponentType, Vec<String>>,
+    /// 受单把读写锁保护的注册表与类型索引。
+    inner: RwLock<RegistryInner>,
 }
 
 impl ConfigurableRegistry {
     /// 创建空的注册中心
     pub fn new() -> Self {
         Self {
-            components: DashMap::new(),
-            type_index: DashMap::new(),
+            inner: RwLock::new(RegistryInner {
+                components: HashMap::new(),
+                type_index: HashMap::new(),
+            }),
         }
     }
 
@@ -30,20 +41,12 @@ impl ConfigurableRegistry {
     ) -> Result<(), Arc<dyn Configurable>> {
         let id = component.component_id().to_string();
         let component_type = component.component_type();
-
-        // 先在 components 分片锁内完成原子判重与插入，随后立即释放锁，
-        // 避免与 get_by_type（先锁 type_index 再读 components）形成反向锁序死锁。
-        {
-            use dashmap::mapref::entry::Entry;
-            match self.components.entry(id.clone()) {
-                Entry::Occupied(existing) => return Err(existing.get().clone()),
-                Entry::Vacant(slot) => {
-                    slot.insert(component);
-                }
-            }
+        let mut inner = self.inner.write();
+        if let Some(existing) = inner.components.get(&id) {
+            return Err(existing.clone());
         }
-
-        let mut ids = self.type_index.entry(component_type).or_default();
+        inner.components.insert(id.clone(), component);
+        let ids = inner.type_index.entry(component_type).or_default();
         if !ids.contains(&id) {
             ids.push(id);
         }
@@ -53,9 +56,10 @@ impl ConfigurableRegistry {
     /// 注销一个可配置组件。
     /// 同时从类型索引中移除。
     pub fn unregister(&self, component_id: &str) {
-        if let Some((_, component)) = self.components.remove(component_id) {
+        let mut inner = self.inner.write();
+        if let Some(component) = inner.components.remove(component_id) {
             let component_type = component.component_type();
-            if let Some(mut ids) = self.type_index.get_mut(&component_type) {
+            if let Some(ids) = inner.type_index.get_mut(&component_type) {
                 ids.retain(|id| id != component_id);
             }
         }
@@ -63,16 +67,18 @@ impl ConfigurableRegistry {
 
     /// 按 component_id 查找组件
     pub fn get(&self, component_id: &str) -> Option<Arc<dyn Configurable>> {
-        self.components.get(component_id).map(|r| r.value().clone())
+        self.inner.read().components.get(component_id).cloned()
     }
 
     /// 按 ComponentType 查找所有组件
     pub fn get_by_type(&self, component_type: ComponentType) -> Vec<Arc<dyn Configurable>> {
-        self.type_index
+        let inner = self.inner.read();
+        inner
+            .type_index
             .get(&component_type)
             .map(|ids| {
                 ids.iter()
-                    .filter_map(|id| self.components.get(id).map(|r| r.value().clone()))
+                    .filter_map(|id| inner.components.get(id).cloned())
                     .collect()
             })
             .unwrap_or_default()
@@ -80,17 +86,17 @@ impl ConfigurableRegistry {
 
     /// 获取所有已注册组件
     pub fn get_all(&self) -> Vec<Arc<dyn Configurable>> {
-        self.components.iter().map(|r| r.value().clone()).collect()
+        self.inner.read().components.values().cloned().collect()
     }
 
     /// 获取已注册组件数量
     pub fn len(&self) -> usize {
-        self.components.len()
+        self.inner.read().components.len()
     }
 
     /// 检查是否没有注册任何组件
     pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
+        self.inner.read().components.is_empty()
     }
 }
 
@@ -149,17 +155,23 @@ mod tests {
             .expect_err("同 ID 重复注册必须返回 Err(existing)");
         assert_eq!(existing.component_name(), "First");
 
-        let indexed = registry
-            .type_index
-            .get(&ComponentType::Plugin)
-            .expect("Plugin 类型索引应已创建");
-        assert_eq!(indexed.as_slice(), ["comp-a"]);
-        drop(indexed);
+        assert_eq!(
+            registry
+                .inner
+                .read()
+                .type_index
+                .get(&ComponentType::Plugin)
+                .expect("Plugin 类型索引应已创建")
+                .as_slice(),
+            ["comp-a"]
+        );
 
         registry.unregister("comp-a");
         assert!(registry.try_register(duplicate).is_ok());
         assert_eq!(
             registry
+                .inner
+                .read()
                 .type_index
                 .get(&ComponentType::Plugin)
                 .expect("注销重注册后应保留 Plugin 类型索引")
