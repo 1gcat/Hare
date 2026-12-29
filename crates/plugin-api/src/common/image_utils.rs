@@ -449,7 +449,7 @@ impl ImageUtils {
 
 #[cfg(test)]
 mod tests {
-    use super::ImageUtils;
+    use super::{ExtractedIcon, ImageUtils};
 
     /// 各格式的字节头（image crate 的 guess_format 只读魔数，不需要完整文件）。
     #[test]
@@ -554,12 +554,9 @@ mod tests {
     #[tokio::test]
     async fn process_extracted_rgba_encodes_webp_without_png_roundtrip() {
         let rgba = image::RgbaImage::from_pixel(32, 32, image::Rgba([20, 120, 220, 255]));
-        let webp = ImageUtils::process_extracted_icon_to_webp(
-            crate::services::icon::ExtractedIcon::Rgba(rgba),
-            128,
-        )
-        .await
-        .expect("RGBA 图标直通编码 WebP 应成功");
+        let webp = ImageUtils::process_extracted_icon_to_webp(ExtractedIcon::Rgba(rgba), 128)
+            .await
+            .expect("RGBA 图标直通编码 WebP 应成功");
         assert!(webp.starts_with(b"RIFF") && webp.len() >= 12 && &webp[8..12] == b"WEBP");
         assert_eq!(
             image::guess_format(&webp).unwrap(),

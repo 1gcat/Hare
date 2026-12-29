@@ -229,7 +229,8 @@ pub struct SessionDispatcher {
     /// 静态候选缓存中是否存在含 `{selection}` 占位符的条目（在候选刷新与写入缓存时同步更新）。
     has_static_selection_candidate: AtomicBool,
     /// 已加载且在清单中获授 `PluginPermission::Clipboard` 的第三方插件表（`plugin_id` → 组件 ID 列表）。
-    clipboard_third_party_plugins: DashMap<String, Vec<String>>,
+    /// 键数量通常仅 0–5 个，使用 `RwLock<HashMap>` 避免 `DashMap` 多分片常驻开销。
+    clipboard_third_party_plugins: RwLock<HashMap<String, Vec<String>>>,
     /// 是否存在任意 `{selection}` 消费者（静态候选含 `{selection}` 或存在已启用且持 `Clipboard` 权限的第三方插件）。
     /// 失效点：候选缓存更新、第三方插件注册/注销、插件/组件启停与配置只读端口注入时统一经 `recompute_has_selection_consumer` 刷新。
     has_selection_consumer: AtomicBool,
@@ -275,7 +276,7 @@ impl SessionDispatcher {
             inspector: RwLock::new(None),
             host: RwLock::new(None),
             has_static_selection_candidate: AtomicBool::new(false),
-            clipboard_third_party_plugins: DashMap::new(),
+            clipboard_third_party_plugins: RwLock::new(HashMap::new()),
             has_selection_consumer: AtomicBool::new(false),
         }
     }
@@ -369,7 +370,7 @@ impl SessionDispatcher {
         self.plugin_registry.unregister(plugin_id);
         self.panel_policies.remove(plugin_id);
         self.enabled_plugins.remove(plugin_id);
-        self.clipboard_third_party_plugins.remove(plugin_id);
+        self.clipboard_third_party_plugins.write().remove(plugin_id);
         self.recompute_has_selection_consumer();
         self.trigger_circuit_breaker.reset(plugin_id);
         self.query_revision.fetch_add(1, Ordering::AcqRel);
@@ -479,7 +480,10 @@ impl SessionDispatcher {
         self.plugin_registry
             .get_metadata(plugin_id)
             .is_some_and(|meta| meta.kind == PluginKind::ThirdParty)
-            && self.clipboard_third_party_plugins.contains_key(plugin_id)
+            && self
+                .clipboard_third_party_plugins
+                .read()
+                .contains_key(plugin_id)
     }
 
     /// 扫描静态候选缓存更新 `has_static_selection_candidate` 并刷新聚合门控标志。
@@ -506,9 +510,10 @@ impl SessionDispatcher {
     ) {
         if has_clipboard {
             self.clipboard_third_party_plugins
+                .write()
                 .insert(plugin_id.to_string(), component_ids);
         } else {
-            self.clipboard_third_party_plugins.remove(plugin_id);
+            self.clipboard_third_party_plugins.write().remove(plugin_id);
         }
         self.recompute_has_selection_consumer();
     }
@@ -520,20 +525,22 @@ impl SessionDispatcher {
             return;
         }
         let reader = self.config_reader();
-        let has_enabled_clipboard_plugin = self.clipboard_third_party_plugins.iter().any(|entry| {
-            let plugin_id = entry.key();
-            let comp_ids = entry.value();
-            if comp_ids.is_empty() {
-                return self.is_plugin_enabled(plugin_id);
-            }
-            comp_ids.iter().any(|cid| {
-                if let Some(mapped_pid) = self.plugin_component_to_id.get(cid) {
-                    self.is_plugin_enabled(mapped_pid.value())
-                } else {
-                    reader.as_ref().is_none_or(|r| r.is_enabled(cid))
-                }
-            })
-        });
+        let has_enabled_clipboard_plugin =
+            self.clipboard_third_party_plugins
+                .read()
+                .iter()
+                .any(|(plugin_id, comp_ids)| {
+                    if comp_ids.is_empty() {
+                        return self.is_plugin_enabled(plugin_id);
+                    }
+                    comp_ids.iter().any(|cid| {
+                        if let Some(mapped_pid) = self.plugin_component_to_id.get(cid) {
+                            self.is_plugin_enabled(mapped_pid.value())
+                        } else {
+                            reader.as_ref().is_none_or(|r| r.is_enabled(cid))
+                        }
+                    })
+                });
         self.has_selection_consumer
             .store(has_enabled_clipboard_plugin, Ordering::Release);
     }

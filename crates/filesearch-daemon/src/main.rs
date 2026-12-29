@@ -11,6 +11,9 @@
 static GLOBAL: alloc::DaemonAlloc = alloc::DaemonAlloc;
 
 #[cfg(windows)]
+use filesearch_core::init_global_rayon_pool;
+
+#[cfg(windows)]
 mod alloc;
 #[cfg(windows)]
 mod bootstrap;
@@ -48,7 +51,7 @@ fn main() -> anyhow::Result<()> {
         let avail = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(2);
-        filesearch_core::init_global_rayon_pool(daemon_global_rayon_threads(avail));
+        init_global_rayon_pool(daemon_global_rayon_threads(avail));
     }
     cli::run()
 }

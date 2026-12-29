@@ -670,7 +670,7 @@ impl SessionDispatcher {
         query_text: &str,
         user_args: &[String],
     ) -> Result<(), ConfirmError> {
-        // 候选世代校验：缓存刷新（60s 定时/安装监控/配置变更）后 id 重排，
+        // 候选世代校验：缓存刷新（安装监控/配置变更事件驱动的 `auto_refresh`）后 id 重排，
         // 旧世代确认载荷可能指向错误候选，直接拒绝。
         if candidate_generation != 0 && cached.generation() != candidate_generation {
             return Err(ConfirmError(format!(

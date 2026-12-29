@@ -30,6 +30,7 @@ use gpui_kit::{
     px, size, transparent_black,
 };
 use hare_core::core::host::Host as _;
+use hare_core::ensure_rustls_ring_provider;
 use hare_core::kernel::{self, KernelOptions, KernelPaths};
 use hare_core::logging::{LoggingGuard, init_logging};
 use hare_core::runtime;
@@ -57,7 +58,7 @@ use crate::shell::PluginUiHost;
 const APP_ID: &str = "com.hare.app";
 
 fn main() {
-    hare_core::ensure_rustls_ring_provider();
+    ensure_rustls_ring_provider();
 
     // 在主线程持有 COM STA 守卫至事件循环退出，与 GPUI 的 OleInitialize/OleUninitialize 严格配对。
     #[cfg(windows)]

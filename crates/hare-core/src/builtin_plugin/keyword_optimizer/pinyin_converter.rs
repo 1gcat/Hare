@@ -1,5 +1,6 @@
 use crate::core::config::setting_builders::SchemaBuilder;
 use async_trait::async_trait;
+use filesearch_core::pinyin::char_pinyin;
 use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
 };
@@ -21,7 +22,7 @@ fn convert_to_pinyin(input: &str) -> String {
     let mut prev_is_han = false;
 
     for c in input.chars() {
-        if let Some(pinyin) = filesearch_core::pinyin::char_pinyin(c) {
+        if let Some(pinyin) = char_pinyin(c) {
             if !prev_is_han && !result.is_empty() {
                 result.push(' ');
             }

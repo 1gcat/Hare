@@ -14,11 +14,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use filesearch_core::VolumeKey;
 use filesearch_core::snapshot::{
     DEFAULT_COMPRESSION_LEVEL, EncodedSnapshot, FAST_COMPRESSION_LEVEL, encode_snapshot,
 };
 use filesearch_core::source::{SyncCursor, VolumeStatus};
+use filesearch_core::{VolumeIndex, VolumeKey};
 use filesearch_winfs::{DeviceEvent, DeviceNotification, VolumeInfo, WinError};
 use parking_lot::{Condvar, Mutex};
 
@@ -330,7 +330,7 @@ fn save_background_volume(state: &VolumeState, cancel: &AtomicBool) -> Result<bo
 /// 直接借用 `&VolumeIndex` 全链路零缓冲流式编码压缩，将关机落盘峰值额外内存压至 ~256 KiB。
 fn save_shutdown_volume<W>(state: &VolumeState, cancel: &AtomicBool, write_fn: &W) -> Result<bool>
 where
-    W: Fn(&VolumeState, &SyncCursor, &filesearch_core::VolumeIndex, &AtomicBool) -> Result<bool>,
+    W: Fn(&VolumeState, &SyncCursor, &VolumeIndex, &AtomicBool) -> Result<bool>,
 {
     if cancel.load(Ordering::Acquire) {
         return Ok(false);
@@ -383,7 +383,7 @@ fn save_dirty_snapshots_with_budget<W>(
     write_fn: W,
 ) -> ShutdownSaveReport
 where
-    W: Fn(&VolumeState, &SyncCursor, &filesearch_core::VolumeIndex, &AtomicBool) -> Result<bool>
+    W: Fn(&VolumeState, &SyncCursor, &VolumeIndex, &AtomicBool) -> Result<bool>
         + Send
         + Sync
         + 'static,
@@ -1437,6 +1437,7 @@ fn cancel_stuck_io(tail: &TailHandle, stalled_secs: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use filesearch_core::snapshot::save_streaming_atomic;
 
     const NOW: u64 = 86_400;
     const C: &str = r"\\?\Volume{0000000c-0000-0000-0000-000000000000}\";
@@ -1641,14 +1642,8 @@ mod tests {
             Duration::from_secs(3),
             move |state, cursor, index, cancel| {
                 let path = bootstrap::snapshot_path_in(&dir_fast, state.volume_key);
-                filesearch_core::snapshot::save_streaming_atomic(
-                    &path,
-                    cursor,
-                    index,
-                    FAST_COMPRESSION_LEVEL,
-                    Some(cancel),
-                )
-                .map_err(|e| anyhow::anyhow!("{e}"))
+                save_streaming_atomic(&path, cursor, index, FAST_COMPRESSION_LEVEL, Some(cancel))
+                    .map_err(|e| anyhow::anyhow!("{e}"))
             },
         );
         assert_eq!(

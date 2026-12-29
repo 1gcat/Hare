@@ -32,6 +32,7 @@ use super::store::{
     NameMerge, NamePair, NameRoom, NameStore, NameStoreSnapshotOwned, NameStoreSnapshotRef,
     SIZE_UNKNOWN,
 };
+use crate::fold::{fold, fold_exact, fold_exact_into};
 use crate::layout::LayoutFile;
 use crate::query::budget::Budget;
 use crate::query::engine::{execute_volume_query, parse_spec_at};
@@ -1478,9 +1479,9 @@ impl VolumeIndex {
             if raw_is_ascii && cand_raw.is_ascii() {
                 return cand_raw.eq_ignore_ascii_case(raw_name);
             }
-            let target = exact_target.get_or_insert_with(|| crate::fold::fold_exact(raw_name));
+            let target = exact_target.get_or_insert_with(|| fold_exact(raw_name));
             exact_scratch.clear();
-            crate::fold::fold_exact_into(cand_raw, exact_scratch);
+            fold_exact_into(cand_raw, exact_scratch);
             exact_scratch.as_slice() == target.as_slice()
         };
 
@@ -1493,7 +1494,7 @@ impl VolumeIndex {
             }
             &ascii_folded[..raw_name.len()]
         } else {
-            owned_folded = crate::fold::fold(raw_name);
+            owned_folded = fold(raw_name);
             &owned_folded
         };
         for d in self.child_dirs(parent, dir_folded) {

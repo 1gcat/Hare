@@ -789,7 +789,7 @@ fn setup_panic_hook() {
 
             let backtrace = std::backtrace::Backtrace::force_capture();
             let _ = writeln!(file, "\n堆栈跟踪:");
-            let _ = writeln!(file, "{:?}", backtrace);
+            let _ = writeln!(file, "{}", backtrace);
 
             let _ = writeln!(file, "\n系统信息:");
             let _ = writeln!(file, "应用版本: {}", env!("CARGO_PKG_VERSION"));

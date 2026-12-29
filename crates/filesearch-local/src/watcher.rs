@@ -33,7 +33,7 @@ use crate::walker::{
     ExcludeMatcher, ParentChildLookupCache, strip_relative_components, system_time_to_filetime,
     walk_created_subtree,
 };
-use crate::{WRITE_BATCH_CHUNK, bump_mutation_gen};
+use crate::{CoordinatorMsg, WRITE_BATCH_CHUNK, bump_mutation_gen};
 
 /// 突发事件短合并等待窗口（兼顾瞬时写聚合与低延迟响应）。
 pub(crate) const COALESCE_WINDOW: Duration = Duration::from_millis(25);
@@ -979,11 +979,11 @@ pub(crate) enum RecvOutcome {
 
 /// 从统一消息通道 `msg_rx` 阻塞等待事件或控制指令，并在收到首条 `Watch` 事件后按 [`COALESCE_WINDOW`] 短窗口聚合。
 ///
-/// 参数：`msg_rx` 为统一 [`crate::CoordinatorMsg`] 接收端；`stop` 为协作者停止标志；
+/// 参数：`msg_rx` 为统一 [`CoordinatorMsg`] 接收端；`stop` 为协作者停止标志；
 /// `next_deadline` 为最近精确维护截止时间（`None` 时调用 `recv()` 零轮询阻塞）。
 /// 返回：聚合后的 [`RecvOutcome`]。
 pub(crate) fn recv_coalesced_events(
-    msg_rx: &mpsc::Receiver<crate::CoordinatorMsg>,
+    msg_rx: &mpsc::Receiver<CoordinatorMsg>,
     stop: &AtomicBool,
     next_deadline: Option<Duration>,
 ) -> RecvOutcome {
@@ -1003,9 +1003,9 @@ pub(crate) fn recv_coalesced_events(
         },
     };
     let first = match first_msg {
-        crate::CoordinatorMsg::Watch(ev) => ev,
-        crate::CoordinatorMsg::Rescan => return RecvOutcome::Rescan,
-        crate::CoordinatorMsg::Shutdown => return RecvOutcome::Shutdown,
+        CoordinatorMsg::Watch(ev) => ev,
+        CoordinatorMsg::Rescan => return RecvOutcome::Rescan,
+        CoordinatorMsg::Shutdown => return RecvOutcome::Shutdown,
     };
 
     let mut batch = vec![first];
@@ -1021,9 +1021,9 @@ pub(crate) fn recv_coalesced_events(
             break;
         }
         match msg_rx.recv_timeout(remaining) {
-            Ok(crate::CoordinatorMsg::Watch(ev)) => batch.push(ev),
-            Ok(crate::CoordinatorMsg::Rescan) => return RecvOutcome::Rescan,
-            Ok(crate::CoordinatorMsg::Shutdown) => return RecvOutcome::Shutdown,
+            Ok(CoordinatorMsg::Watch(ev)) => batch.push(ev),
+            Ok(CoordinatorMsg::Rescan) => return RecvOutcome::Rescan,
+            Ok(CoordinatorMsg::Shutdown) => return RecvOutcome::Shutdown,
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
         }
     }

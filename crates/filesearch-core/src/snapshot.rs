@@ -1031,6 +1031,7 @@ mod tests {
     use crate::proto::SortMode;
     use crate::query::QuerySpec;
     use crate::source::{CompactName, EntryId, EntryRecord, VolumeDelta};
+    use crate::test_rng::Rng;
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -1504,7 +1505,7 @@ mod tests {
     fn streaming_zstd_frame_detector_matches_libzstd_across_block_types() {
         // 覆盖三种 RFC 8878 块类型：全零输入（RLE 块）、高熵伪随机（Raw 块）与多块大输入（Compressed 块）。
         let rle_input = vec![0x5Au8; 512 * 1024];
-        let mut rng = crate::test_rng::Rng::new(0x1234_5678_9ABC_DEF0);
+        let mut rng = Rng::new(0x1234_5678_9ABC_DEF0);
         let raw_input: Vec<u8> = (0..200_000).map(|_| rng.u8()).collect();
         let compressed_input: Vec<u8> = (0..400_000).map(|i| ((i / 17) ^ (i % 29)) as u8).collect();
 

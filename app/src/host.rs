@@ -1533,7 +1533,7 @@ mod tests {
         );
     }
 
-    /// 非 Wayland 平台调用 `hide_settings_window` 同样应置 `settings_visible = false`、
+    /// 非 Wayland 平台调用 `hide_settings_window` 同样应置 `settings_state.visible = false`、
     /// 递增代际号并广播 `ApplySettingsWindowVisibility(false)` 以触发关窗销毁。
     #[test]
     fn hide_settings_window_publishes_close_event_on_non_wayland() {

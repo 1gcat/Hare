@@ -959,7 +959,15 @@ fn run_service() -> Result<()> {
     ))?;
 
     let engine_thread = std::thread::spawn(move || -> Result<()> {
-        struct ExitNotify(Arc<(Mutex<bool>, Condvar)>, Arc<AtomicBool>);
+        /// 后台引擎线程退出通知守卫：在 `Drop` 时置位完成标志并唤醒等待引擎退出的线程。
+        ///
+        /// 仅限 `run_service` 的引擎线程闭包内使用，保证正常返回、报错或 panic 都会发出退出通知。
+        struct ExitNotify(
+            /// 与等待方共享的 `(停止/退出状态互斥锁, 条件变量)` 句柄，避免丢失唤醒。
+            Arc<(Mutex<bool>, Condvar)>,
+            /// 标记引擎线程已退出的原子布尔标志（在 `Drop` 中以 `Release` 语义置为 `true`）。
+            Arc<AtomicBool>,
+        );
         impl Drop for ExitNotify {
             fn drop(&mut self) {
                 self.1.store(true, Ordering::Release);
@@ -968,6 +976,8 @@ fn run_service() -> Result<()> {
             }
         }
         let _exit = ExitNotify(engine_exit_signal, engine_exit_done);
+        // 显式重绑定使 `ready_tx` 声明在 `_exit` 之后，按逆序析构先断开 `ready_tx` 让 `ready_rx` 感知断连，
+        // 再执行 `ExitNotify::drop` 置位 `engine_done` 并唤醒等待者。
         let ready_tx = ready_tx;
         let served = serve(stop_rx, &ready_tx, &engine_stop_signal);
         if let Err(e) = &served {

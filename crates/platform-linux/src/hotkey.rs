@@ -112,7 +112,7 @@ struct DoubleCtrlThread {
 
 /// 双击 Ctrl 键位状态机。
 ///
-/// 仅限本文件 (`hotkey.rs`) 内使用，负责从 `XQueryKeymap` 轮询快照中识别纯粹的
+/// 仅限本文件 (`hotkey.rs`) 内使用，负责从按键状态位图（XInput2 维护或 `XQueryKeymap` 回退采样）中识别纯粹的
 /// 双击 Control 动作，并在检测到任意非 Control 键按下时立即复位，防止 `Ctrl+C` -> `Ctrl+V` 误触。
 struct DoubleCtrlDetector {
     /// 上一次采样时 Control 修饰键是否处于按下状态。
@@ -269,7 +269,7 @@ pub struct LinuxHotkeyManager {
     registered: Mutex<Vec<Hotkey>>,
     /// 已注册的事件回调表，键为回调 ID。
     callbacks: Arc<RwLock<HashMap<String, CallbackRegistration>>>,
-    /// 双击 Ctrl 后台轮询线程句柄，单一互斥锁保护避免启停 TOCTOU 竞态。
+    /// 双击 Ctrl 后台监听线程句柄（优先 XInput2 事件驱动，不可用时回退轮询），单一互斥锁保护避免启停 TOCTOU 竞态。
     double_ctrl_thread: Mutex<Option<DoubleCtrlThread>>,
 }
 

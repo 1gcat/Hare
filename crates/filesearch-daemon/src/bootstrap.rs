@@ -13,7 +13,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use filesearch_core::index::{FrnMap, NTFS_ROOT_FRN};
 use filesearch_core::layout::{RECOMMENDED_LAYOUT_FLAGS, walk_layout_buffer};
-use filesearch_core::snapshot::{SnapshotError, load_verified};
+use filesearch_core::snapshot::{SnapshotError, load_verified, save_streaming_atomic};
 use filesearch_core::source::{SyncCursor, VolumeStatus};
 use filesearch_core::usn::{
     JournalInfo as CoreJournalInfo, ParsedUsnRecord, Resync, SavedCursor, validate_cursor,
@@ -589,14 +589,8 @@ pub(crate) fn save_volume_snapshot_streaming(
     let snap_dir = ensure_daemon_snapshot_dir()?;
     let snap_path = snapshot_path_in(&snap_dir, key);
     verify_snapshot_file_not_reparse(&snap_path)?;
-    filesearch_core::snapshot::save_streaming_atomic(
-        &snap_path,
-        cursor,
-        index,
-        compression_level,
-        cancel,
-    )
-    .with_context(|| format!("streaming snapshot {}", snap_path.display()))
+    save_streaming_atomic(&snap_path, cursor, index, compression_level, cancel)
+        .with_context(|| format!("streaming snapshot {}", snap_path.display()))
 }
 
 /// 查询并在必要时创建或扩容卷上的 USN 变更日志。

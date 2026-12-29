@@ -93,11 +93,11 @@ enum LinuxTrayState {
         /// 最新游戏模式勾选状态。
         game: bool,
     },
-    /// 后台托盘线程已启动，后续命令经通道投递并经 `glib::MainContext::default().invoke` 唤醒。
+    /// 后台托盘线程已启动，后续命令经通道投递并经 `glib::idle_add_once` 异步投递唤醒。
     Started {
         /// 托盘命令发送端。
         commands: Sender<TrayCommand>,
-        /// GTK 是否已初始化并由托盘线程持有默认 `MainContext`（决定是否需要 `invoke` 唤醒）。
+        /// GTK 是否已初始化且托盘线程已就绪（决定是否需要经 `glib::idle_add_once` 投递唤醒回调）。
         gtk_ready: Arc<AtomicBool>,
         /// 托盘后台线程句柄；`shutdown` 汇合后置为 `None`。
         handle: Option<JoinHandle<()>>,
@@ -108,14 +108,14 @@ enum LinuxTrayState {
 
 /// 绑定在 Linux GTK 托盘线程上的命令通道与图标句柄。
 ///
-/// 仅在托盘线程的 `thread_local!` 中持有，供 `glib::MainContext::default().invoke` 回调安全排空命令。
+/// 仅在托盘线程的 `thread_local!` 中持有，供 `glib::idle_add_once` 投递至 GTK 主循环线程的回调安全排空命令。
 #[cfg(target_os = "linux")]
 struct LinuxTrayContext {
     /// 托盘命令接收端。
     commands: Receiver<TrayCommand>,
     /// 当前托盘图标与菜单句柄。
     tray: Option<(TrayIcon, TrayItems)>,
-    /// 与宿主共享的 GTK 就绪标志；退出时复位以防线程结束后继续调用 `invoke`。
+    /// 与宿主共享的 GTK 就绪标志；退出时复位以防线程结束后继续调用 `glib::idle_add_once`。
     gtk_ready: Arc<AtomicBool>,
 }
 
@@ -420,7 +420,7 @@ fn install_tray_event_handlers() {
     }));
 }
 
-/// 在 Linux 启动 GTK 托盘后台线程并等待 `gtk::init()` 与默认 `MainContext` 所有权建立完成。
+/// 在 Linux 启动 GTK 托盘后台线程并等待 `gtk::init()` 与托盘上下文初始化完成。
 /// 参数：`icon_path` - 图标文件路径；`labels` - 初始文案；`visible`/`game` - 初始状态。
 /// 返回：成功时返回 `LinuxTrayState::Started`；线程创建失败时返回 `Err`。
 #[cfg(target_os = "linux")]
@@ -455,8 +455,8 @@ fn spawn_linux_tray(
     })
 }
 
-/// 向 Linux 托盘线程发送命令；若 GTK 主循环已就绪，则经 `glib::MainContext::default().invoke` 立即唤醒排空。
-/// 参数：`commands` - 命令发送端；`gtk_ready` - GTK 默认上下文就绪标志；`command` - 待投递命令。
+/// 向 Linux 托盘线程发送命令；若 GTK 已就绪，则经 `glib::idle_add_once` 异步投递至默认 `MainContext` 唤醒排空（绝不在调用线程同步执行）。
+/// 参数：`commands` - 命令发送端；`gtk_ready` - GTK 就绪标志；`command` - 待投递命令。
 /// 返回：无。
 #[cfg(target_os = "linux")]
 fn send_linux_command(
@@ -465,7 +465,7 @@ fn send_linux_command(
     command: TrayCommand,
 ) {
     if commands.send(command).is_ok() && gtk_ready.load(Ordering::Acquire) {
-        gtk::glib::MainContext::default().invoke(drain_linux_tray_commands);
+        let _ = gtk::glib::idle_add_once(drain_linux_tray_commands);
     }
 }
 
@@ -490,7 +490,7 @@ fn drain_linux_tray_commands() {
     }
 }
 
-/// Linux 托盘线程主体：初始化 GTK 并运行 `gtk::main()`，零空闲轮询等待菜单事件与跨线程 `invoke` 唤醒。
+/// Linux 托盘线程主体：初始化 GTK 并运行 `gtk::main()`，零空闲轮询等待菜单事件与跨线程 `glib::idle_add_once` 唤醒。
 /// 参数：`icon_path` - 图标路径；`labels` - 初始文案；`visible`/`game` - 初始状态；
 ///       `commands` - 宿主命令通道；`gtk_ready` - 就绪标志；`ready_tx` - 启动完成握手通道。
 /// 返回：无。
@@ -504,7 +504,7 @@ fn run_linux(
     gtk_ready: Arc<AtomicBool>,
     ready_tx: mpsc::SyncSender<bool>,
 ) {
-    // tray-icon/muda 在 Linux 依赖 GTK；初始化成功后本线程持有默认 glib::MainContext。
+    // tray-icon/muda 在 Linux 依赖 GTK；默认 MainContext 所有权要到 gtk::main() 才建立，因此跨线程唤醒必须使用 glib::idle_add_once 而非 invoke。
     if let Err(error) = gtk::init() {
         tracing::warn!("初始化 GTK 失败，系统托盘不可用: {error}");
         let _ = ready_tx.send(false);
