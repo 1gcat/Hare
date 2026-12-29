@@ -26,6 +26,7 @@ use super::model::{
     resolve_builtin_plugin_icon, resolve_file_search_icon,
 };
 use super::view::{SearchView, tr};
+use crate::image_cache::BoundedImageRegistry;
 
 /// 单次查询后台异步补图的最大并发数。
 const ICON_FETCH_CONCURRENCY: usize = 8;
@@ -160,7 +161,7 @@ impl SearchView {
                     self.query = raw.clone();
                     self.query_seq = self.query_seq.wrapping_add(1);
                     self.query_task = None;
-                    self.icon_task = None;
+                    self.clear_icon_tasks();
                     self.confirm_in_flight = false;
                     self.panel_query_dirty = true;
                     let delay = Duration::from_millis(debounce_ms);
@@ -204,7 +205,7 @@ impl SearchView {
         self.query = raw.clone();
         self.query_seq = self.query_seq.wrapping_add(1);
         let seq = self.query_seq;
-        self.icon_task = None;
+        self.clear_icon_tasks();
         self.status = None;
         self.confirm_in_flight = confirm;
         if raw.is_empty()
@@ -220,10 +221,17 @@ impl SearchView {
         cx.notify();
 
         let state = self.state.clone();
+        let eager_icon_limit = self.metrics.max_visible_results.saturating_add(4);
         let task = cx.spawn_in(window, async move |this, cx| {
-            let outcome = run_on_backend(query_backend(state, raw, confirm, is_paste))
-                .await
-                .unwrap_or_else(Err);
+            let outcome = run_on_backend(query_backend(
+                state,
+                raw,
+                confirm,
+                is_paste,
+                eager_icon_limit,
+            ))
+            .await
+            .unwrap_or_else(Err);
             let _ = this.update_in(cx, |this, window, cx| {
                 this.apply_query_result(seq, outcome, window, cx);
             });
@@ -307,7 +315,13 @@ impl SearchView {
                 } else if dropped_sub_focus && self.plugin_view.is_none() {
                     self.ensure_valid_focus(window, cx);
                 }
-                self.icon_task = None;
+                self.clear_icon_tasks();
+                for item in &self.results {
+                    if let Some(SearchItemIcon::Raster(ref image)) = item.icon {
+                        BoundedImageRegistry::register_icon(Arc::clone(image), Some(window), cx);
+                    }
+                }
+                self.deferred_icons = outcome.deferred_icons.into_iter().collect();
                 if !outcome.pending_icons.is_empty() {
                     let core = self.state.get_core_handle();
                     let pending_icons = outcome.pending_icons;
@@ -316,12 +330,12 @@ impl SearchView {
                         fetch_icon_batches(core, pending_icons, batch_tx).await;
                     });
                     let abort_handle = handle.abort_handle();
-                    self.icon_task = Some(cx.spawn(async move |this, cx| {
+                    self.icon_task = Some(cx.spawn_in(window, async move |this, cx| {
                         let _abort_guard = AbortOnDrop(Some(abort_handle));
                         while let Some(batch) = batch_rx.recv().await {
                             if this
-                                .update(cx, |this, cx| {
-                                    this.apply_query_icon_batch(seq, batch, cx);
+                                .update_in(cx, |this, window, cx| {
+                                    this.apply_query_icon_batch(seq, batch, window, cx);
                                 })
                                 .is_err()
                             {
@@ -440,7 +454,7 @@ impl SearchView {
                             self.list_refresh_on_hotkey_change = refresh_on_hotkey_change;
                             self.panel_query_dirty = false;
                             self.panel_debounce_task = None;
-                            self.icon_task = None;
+                            self.clear_icon_tasks();
                             self.results.clear();
                             self.selected = 0;
                             self.selected_action = 0;
@@ -888,13 +902,90 @@ impl SearchView {
         })
     }
 
+    /// 取消在途首屏与滚动延迟补图任务，并清空待补图与在途去重集合。
+    pub(super) fn clear_icon_tasks(&mut self) {
+        self.icon_task = None;
+        self.lazy_icon_task = None;
+        self.deferred_icons.clear();
+        self.queued_lazy_icons.clear();
+        self.lazy_icons_in_flight.clear();
+        self.lazy_icon_flush_scheduled = false;
+    }
+
+    /// 从延迟补图队列中取出当前可见 `range` 内尚未拉取的图标请求。
+    ///
+    /// 参数：`range` - `uniform_list` 本帧渲染的行下标区间。
+    /// 返回：若需在渲染结束后调度一次 `flush_lazy_icons` 返回 `true`，否则返回 `false`。
+    pub(super) fn take_deferred_icons_for_range(&mut self, range: &std::ops::Range<usize>) -> bool {
+        if self.deferred_icons.is_empty() {
+            return false;
+        }
+        let mut added = false;
+        for index in range.clone() {
+            let Some(item) = self.results.get(index) else {
+                continue;
+            };
+            if item.icon.is_some() || self.lazy_icons_in_flight.contains(&item.id) {
+                continue;
+            }
+            if let Some(request) = self.deferred_icons.remove(&item.id) {
+                self.queued_lazy_icons.push((item.id, request));
+                added = true;
+            }
+        }
+        if added && !self.lazy_icon_flush_scheduled {
+            self.lazy_icon_flush_scheduled = true;
+            return true;
+        }
+        false
+    }
+
+    /// 消费已入队的延迟补图请求并以单飞任务在后台拉取，完成后自动续拉队列中新增的可见行。
+    pub(super) fn flush_lazy_icons(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.lazy_icon_flush_scheduled = false;
+        if self.lazy_icon_task.is_some() || self.queued_lazy_icons.is_empty() {
+            return;
+        }
+        let seq = self.query_seq;
+        let pending_icons = std::mem::take(&mut self.queued_lazy_icons);
+        for &(id, _) in &pending_icons {
+            self.lazy_icons_in_flight.insert(id);
+        }
+        let core = self.state.get_core_handle();
+        let (batch_tx, mut batch_rx) = mpsc::unbounded_channel();
+        let handle = runtime::spawn(async move {
+            fetch_icon_batches(core, pending_icons, batch_tx).await;
+        });
+        let abort_handle = handle.abort_handle();
+        self.lazy_icon_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let _abort_guard = AbortOnDrop(Some(abort_handle));
+            while let Some(batch) = batch_rx.recv().await {
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.apply_query_icon_batch(seq, batch, window, cx);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.query_seq != seq {
+                    return;
+                }
+                this.lazy_icon_task = None;
+                this.flush_lazy_icons(window, cx);
+            });
+        }));
+    }
+
     /// 清空所有本地会话状态与输入。
     pub(super) fn reset_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_drag_state();
         self.bounds_save_task = None;
         self.query_seq = self.query_seq.wrapping_add(1);
         self.query_task = None;
-        self.icon_task = None;
+        self.clear_icon_tasks();
         self.cancel_confirm_task();
         self.wake_seq = self.wake_seq.wrapping_add(1);
         self.wake_task = None;
@@ -974,7 +1065,7 @@ impl SearchView {
                     // `wake_task` 保持独立，避免唤醒过程中推送的 `SessionStateEvent::Plugin` 自取消。
                     self.query_seq = self.query_seq.wrapping_add(1);
                     self.query_task = None;
-                    self.icon_task = None;
+                    self.clear_icon_tasks();
                     self.mode = mode;
                     self.panel = Some(*panel);
                     self.list_plugin_id = None;
@@ -1110,12 +1201,13 @@ async fn fetch_icon_batches_with<F, Fut>(
     }
 }
 
-/// 后台执行一次查询并转换图标。
+/// 后台执行一次查询并仅对首屏 `eager_icon_limit` 条结果预取/解码图标。
 async fn query_backend(
     state: Arc<AppState>,
     raw_query: String,
     confirm: bool,
     is_paste: bool,
+    eager_icon_limit: usize,
 ) -> Result<QueryOutcome, String> {
     let dispatcher = state.get_session_dispatcher().clone();
     let host_api = state.get_host_api();
@@ -1143,6 +1235,7 @@ async fn query_backend(
         QueryResponse::List { results } => {
             let mut items = Vec::with_capacity(results.len());
             let mut pending = Vec::new();
+            let mut deferred = Vec::new();
             for (index, item) in results.into_iter().enumerate() {
                 let view_id = resolve_view_item_id(item.id, item.plugin_trigger.is_some(), index);
                 let icon = if let Some(kind) = resolve_file_search_icon(&item.target_type) {
@@ -1153,7 +1246,7 @@ async fn query_backend(
                     &item.icon,
                 ) {
                     Some(SearchItemIcon::BuiltinPlugin(builtin))
-                } else {
+                } else if index < eager_icon_limit {
                     match host_api.get_icon(&item.icon, CacheLevel::CacheOnly).await {
                         Ok(data) => decode_image_bytes(data).map(SearchItemIcon::Raster),
                         Err(_) => {
@@ -1161,6 +1254,9 @@ async fn query_backend(
                             None
                         }
                     }
+                } else {
+                    deferred.push((view_id, item.icon.clone()));
+                    None
                 };
                 let mut mapped = SearchItem::from_list_item(item, icon);
                 mapped.id = view_id;
@@ -1175,6 +1271,7 @@ async fn query_backend(
                 inline: None,
                 panel: None,
                 pending_icons: pending,
+                deferred_icons: deferred,
                 owner_plugin_id: list_owner,
                 list_interaction,
                 list_input_match,
@@ -1189,6 +1286,7 @@ async fn query_backend(
             inline: None,
             panel: None,
             pending_icons: Vec::new(),
+            deferred_icons: Vec::new(),
             owner_plugin_id: list_owner,
             list_interaction,
             list_input_match,
@@ -1223,6 +1321,7 @@ async fn query_backend(
                 plugin_id: routed.plugin_id,
             }),
             pending_icons: Vec::new(),
+            deferred_icons: Vec::new(),
             owner_plugin_id: None,
             list_interaction,
             list_input_match,
@@ -1244,6 +1343,7 @@ async fn query_backend(
             }),
             panel: None,
             pending_icons: Vec::new(),
+            deferred_icons: Vec::new(),
             owner_plugin_id: None,
             list_interaction: None,
             list_input_match: None,

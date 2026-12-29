@@ -27,6 +27,7 @@ tray-icon = "0.28.0"
 url = { workspace = true }
 raw-window-handle = "0.6.2"
 image = { workspace = true }
+lru.workspace = true
 
 hare-plugin-api = { workspace = true, features = ["host-utils"] }
 hare-plugin-protocol = { workspace = true }

@@ -47,6 +47,7 @@ use hare_plugin_protocol::PluginPermission;
 
 use crate::builtin_icons::{BuiltinPluginIcon, tinted_badge_alphas};
 use crate::corner::border_inner_radius;
+use crate::image_cache::BoundedImageRegistry;
 use crate::search::decode_icon;
 use crate::shell::{PluginUiHost, PluginView, Surface};
 
@@ -1214,7 +1215,7 @@ impl SettingsShell {
         ) {
             return;
         }
-        self.reset_plugin_component_subpage_state(cx);
+        self.reset_plugin_component_subpage_state(Some(window), cx);
     }
 
     /// 释放当前第三方插件脚本设置视图、设置页桥接绑定及 `Surface::Settings` 运行时。
@@ -1328,6 +1329,19 @@ impl SettingsShell {
                     .is_some_and(|entry| !entry.trim().is_empty())
             {
                 with_settings_entry.insert(plugin.plugin_id.clone());
+            }
+        }
+        for (plugin_id, maybe_img) in &icons {
+            let slot = format!("settings:plugin:{plugin_id}");
+            if let Some(img) = maybe_img {
+                BoundedImageRegistry::retain_slot(slot, Arc::clone(img), None, cx);
+            } else {
+                BoundedImageRegistry::release_slot(&slot, None, cx);
+            }
+        }
+        for old_id in self.plugins.plugin_icons.keys() {
+            if !icons.contains_key(old_id) {
+                BoundedImageRegistry::release_slot(&format!("settings:plugin:{old_id}"), None, cx);
             }
         }
         self.plugins.plugin_icons = icons;

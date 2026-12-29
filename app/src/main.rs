@@ -10,6 +10,7 @@ mod corner;
 mod deeplink;
 mod host;
 mod hotkey;
+mod image_cache;
 mod platform;
 mod search;
 mod settings;
@@ -72,6 +73,7 @@ fn main() {
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.set_global(image_cache::BoundedImageRegistry::new());
             settings::register_keybindings(cx);
 
             let state = Arc::new(AppState::new());

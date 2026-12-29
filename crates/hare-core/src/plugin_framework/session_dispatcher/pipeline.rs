@@ -5,6 +5,7 @@ use hare_plugin_api::services::icon_request::IconRequest;
 use hare_plugin_api::{
     CachedCandidateData, CandidateId, ExecutionTarget, PluginContext, PluginMode, SearchCandidate,
 };
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -90,6 +91,59 @@ impl SessionDispatcher {
         let guard = self.cached_candidates.read();
         let candidates = guard.get_candidates();
         (candidates.len(), candidates.to_vec())
+    }
+
+    /// 提取当前候选项中最常用/最近访问的前 `limit` 个图标缓存键（`"<blake3>.webp"`）。
+    ///
+    /// 参数：`limit` - 最大返回键数（按图标键去重后截断）。
+    /// 返回：按空查询评分（含历史频次与时间衰减增强器）排序的图标缓存键列表；评分不足时以缓存顺序补齐。
+    pub async fn top_candidate_icon_keys(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let cached = self.cached_candidates.read().clone();
+        let pipeline = self.search_pipeline.read().clone();
+        let ordered_ids: Vec<CandidateId> = match pipeline {
+            Some(pipeline) => {
+                let index = cached.shared_index();
+                pipeline
+                    .search_all(&index, "")
+                    .await
+                    .into_iter()
+                    .map(|scored| scored.candidate_id)
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let mut keys = Vec::with_capacity(limit.min(cached.get_candidates().len()));
+        let mut seen = HashSet::with_capacity(limit);
+        let mut push_icon = |icon: &IconRequest| -> bool {
+            if icon.is_empty() || keys.len() >= limit {
+                return keys.len() >= limit;
+            }
+            let key = icon.get_hash_string() + ".webp";
+            if seen.insert(key.clone()) {
+                keys.push(key);
+            }
+            keys.len() >= limit
+        };
+        let mut full = false;
+        for id in ordered_ids {
+            if let Some(candidate) = cached.get_candidate(id)
+                && push_icon(&candidate.icon)
+            {
+                full = true;
+                break;
+            }
+        }
+        if !full {
+            for candidate in cached.get_candidates() {
+                if push_icon(&candidate.icon) {
+                    break;
+                }
+            }
+        }
+        keys
     }
 
     /// 生成沉浸式插件候选项：启用的 Panel 形态插件 → 完整候选。

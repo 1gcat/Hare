@@ -477,7 +477,12 @@ impl SearchView {
         uniform_list(
             "results-scroll",
             self.results.len(),
-            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                if this.take_deferred_icons_for_range(&range) {
+                    cx.defer_in(window, |this, window, cx| {
+                        this.flush_lazy_icons(window, cx);
+                    });
+                }
                 let row_stride = px(this.metrics.item_height + 2.0);
                 range
                     .filter_map(|index| {

@@ -17,6 +17,7 @@ host-utils = [
     "dep:tiny-skia",
     "dep:blake3",
     "dep:bincode-next",
+    "dep:lru",
     "dep:tokio",
     "tokio/sync",
     "tokio/time",
@@ -37,6 +38,7 @@ tracing.workspace = true
 blake3 = { workspace = true, optional = true }
 bincode-next = { workspace = true, optional = true }
 dashmap.workspace = true
+lru = { workspace = true, optional = true }
 parking_lot.workspace = true
 image = { workspace = true, optional = true }
 resvg = { workspace = true, optional = true }

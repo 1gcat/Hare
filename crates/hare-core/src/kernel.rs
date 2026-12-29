@@ -224,11 +224,10 @@ pub async fn init(
     state.set_host_api(host_api.clone());
     info!("HostApi 初始化完成");
 
-    // 预载图标文件缓存到内存（L1），消除冷启动后首次查询的磁盘读；
-    // 后台执行不阻塞后续初始化，查询路径 L1 未命中时仍回退按需读 L2。
-    let host_api_for_preload = host_api.clone();
+    // 后台惰性校验并按预算清理超限 L2 磁盘图标缓存（不预载全量目录到 L1 内存）。
+    let host_api_for_cleanup = host_api.clone();
     runtime::spawn(async move {
-        host_api_for_preload.preload_icon_cache().await;
+        host_api_for_cleanup.cleanup_icon_cache_l2_if_needed().await;
     });
 
     // 将核心程序对于平台的操作也视为是一个插件，共用同一套pluginhandle
@@ -333,11 +332,18 @@ pub async fn init(
     //    合并触发一次候选项刷新并再次推送 candidates-ready。
     let dispatcher_for_warmup = state.get_session_dispatcher().clone();
     let host_for_warmup = state.get_host();
+    let host_api_for_preheat = host_api.clone();
     runtime::spawn(async move {
         dispatcher_for_warmup.refresh_candidates().await;
         let count = dispatcher_for_warmup.get_cached_candidates_count();
         info!("候选项预热完成，共 {} 个", count);
         host_for_warmup.emit_candidates_ready();
+
+        // 仅按高频/最近顺序预热至多 MAX_PREHEAT_KEYS（100）个候选图标，受 L1 字节预算约束。
+        let top_keys = dispatcher_for_warmup
+            .top_candidate_icon_keys(hare_plugin_api::services::icon::icon_cache::MAX_PREHEAT_KEYS)
+            .await;
+        host_api_for_preheat.preheat_icon_cache(top_keys).await;
     });
 
     let pm_for_third_party = plugin_manager.clone();

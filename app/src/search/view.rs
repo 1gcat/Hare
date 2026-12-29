@@ -1,6 +1,7 @@
 //! 搜索主视图核心骨架：窗口生命周期、`on_host_event`、`sync_appearance` 与 `gpui-shell` 面板桥接。
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -20,11 +21,13 @@ use hare_core::core::host::Host as _;
 use hare_core::kernel;
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
+use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::{PanelInteraction, PanelQueryTrigger, PluginRuntimeState};
 use tokio::sync::broadcast;
 use tokio::sync::oneshot;
 
 use crate::host::{GpuiHost, HostEvent};
+use crate::image_cache::BoundedImageRegistry;
 use crate::platform;
 use crate::shell::{PluginUiHost, PluginView, Surface, session_snapshot};
 use crate::theme::{self, SearchPalette};
@@ -155,6 +158,16 @@ pub struct SearchView {
     pub(super) query_task: Option<Task<()>>,
     /// 当前查询列表的受限并发异步补图与分批回填任务（新查询、重置或切换面板时丢弃并中止）。
     pub(super) icon_task: Option<Task<()>>,
+    /// 超出首屏预留边距（`max_visible_results + 4`）的延迟补图映射表，仅在滚动进入视口后按需拉取。
+    pub(super) deferred_icons: HashMap<u64, IconRequest>,
+    /// 已从 `deferred_icons` 移出、等待后台单飞延迟补图任务消费的请求队列。
+    pub(super) queued_lazy_icons: Vec<(u64, IconRequest)>,
+    /// 正在或已尝试通过延迟补图拉取的视图项 ID 集合（防止失败图标在滚动渲染中无限重试）。
+    pub(super) lazy_icons_in_flight: HashSet<u64>,
+    /// 本轮事件循环是否已调度 `flush_lazy_icons`。
+    pub(super) lazy_icon_flush_scheduled: bool,
+    /// 当前滚动延迟补图的单飞后台任务。
+    pub(super) lazy_icon_task: Option<Task<()>>,
     /// 当前确认任务。
     pub(super) confirm_task: Option<Task<()>>,
     /// 窗口内热键唤醒插件的异步任务（与 `query_task` 隔离）。
@@ -299,6 +312,11 @@ impl SearchView {
             active: false,
             query_task: None,
             icon_task: None,
+            deferred_icons: HashMap::new(),
+            queued_lazy_icons: Vec::new(),
+            lazy_icons_in_flight: HashSet::new(),
+            lazy_icon_flush_scheduled: false,
+            lazy_icon_task: None,
             confirm_task: None,
             wake_task: None,
             _subscriptions: vec![input_subscription, focus_lost, activation, bounds_observer],
@@ -522,13 +540,15 @@ impl SearchView {
         }
     }
 
-    /// 批量回填指定查询序号对应的已解码位图图标，每批仅触发一次重绘；丢弃过期查询并保护语义矢量图标不被覆写。
-    /// 参数：`seq` - 发起补图时的查询序号；`batch` - `(视图项 ID, 已解码位图)` 批次；`cx` - 视图上下文。
+    /// 批量回填指定查询序号对应的已解码位图图标，注册到 `BoundedImageRegistry` 并每批仅触发一次重绘；
+    /// 丢弃过期查询并保护语义矢量图标不被覆写。
+    /// 参数：`seq` - 发起补图时的查询序号；`batch` - `(视图项 ID, 已解码位图)` 批次；`window`/`cx` - GPUI 上下文。
     /// 返回：无。
     pub(super) fn apply_query_icon_batch(
         &mut self,
         seq: u64,
         batch: Vec<(u64, Arc<Image>)>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if seq != self.query_seq || batch.is_empty() {
@@ -536,12 +556,14 @@ impl SearchView {
         }
         let mut changed = false;
         for (id, image) in batch {
+            self.lazy_icons_in_flight.remove(&id);
             if let Some(item) = self.results.iter_mut().find(|item| item.id == id)
                 && !item
                     .icon
                     .as_ref()
                     .is_some_and(SearchItemIcon::is_theme_adaptive)
             {
+                BoundedImageRegistry::register_icon(Arc::clone(&image), Some(window), cx);
                 item.icon = Some(SearchItemIcon::Raster(image));
                 changed = true;
             }
@@ -551,16 +573,28 @@ impl SearchView {
         }
     }
 
-    /// 将解码后的位图图标写入指定列表项；命中主题自适应语义矢量图标时保持原样避免覆写。
-    /// 参数：`id` - 列表项 ID；`icon` - 图标 data URL；`cx` - 视图上下文。
-    fn apply_raster_icon_to_item(&mut self, id: u64, icon: &str, cx: &mut Context<Self>) {
+    /// 将解码后的位图图标写入指定列表项并注册到 `BoundedImageRegistry`；命中主题自适应语义矢量图标时保持原样避免覆写。
+    /// 参数：`id` - 列表项 ID；`icon` - 图标 data URL；`window`/`cx` - GPUI 上下文。
+    fn apply_raster_icon_to_item(
+        &mut self,
+        id: u64,
+        icon: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.deferred_icons.remove(&id);
+        self.lazy_icons_in_flight.remove(&id);
         if let Some(item) = self.results.iter_mut().find(|item| item.id == id)
             && !item
                 .icon
                 .as_ref()
                 .is_some_and(SearchItemIcon::is_theme_adaptive)
         {
-            item.icon = decode_icon(icon).map(SearchItemIcon::Raster);
+            let decoded = decode_icon(icon);
+            if let Some(ref image) = decoded {
+                BoundedImageRegistry::register_icon(Arc::clone(image), Some(window), cx);
+            }
+            item.icon = decoded.map(SearchItemIcon::Raster);
             cx.notify();
         }
     }
@@ -583,7 +617,7 @@ impl SearchView {
                 {
                     return;
                 }
-                self.apply_raster_icon_to_item(id, &icon, cx);
+                self.apply_raster_icon_to_item(id, &icon, window, cx);
             }
             HostEvent::CandidatesReady => {
                 if self.mode == Mode::Search {
@@ -640,6 +674,8 @@ impl SearchView {
                 } else {
                     // Wayland：xdg_toplevel.set_minimized 无法恢复，销毁后由 OpenMainWindow 重建。
                     tracing::info!("ApplyMainWindowVisibility(false): remove_window");
+                    self.bg_image = None;
+                    BoundedImageRegistry::release_slot("search:bg", Some(window), cx);
                     self.release_panel_script_view();
                     self.host.mark_main_window_closed();
                     window.remove_window();
@@ -836,10 +872,12 @@ impl SearchView {
         let seq = self.bg_image_seq;
         if source.is_empty() {
             self.bg_image = None;
+            BoundedImageRegistry::release_slot("search:bg", Some(window), cx);
             return;
         }
         if source.starts_with("http://") || source.starts_with("https://") {
             self.bg_image = None;
+            BoundedImageRegistry::release_slot("search:bg", Some(window), cx);
             return;
         }
         let (sender, receiver) = oneshot::channel();
@@ -860,9 +898,19 @@ impl SearchView {
         }
         cx.spawn_in(window, async move |this, cx| {
             let image = receiver.await.ok().flatten();
-            let _ = this.update_in(cx, |this, _window, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this.bg_image_seq != seq {
                     return;
+                }
+                if let Some(ref img) = image {
+                    BoundedImageRegistry::retain_slot(
+                        "search:bg",
+                        Arc::clone(img),
+                        Some(window),
+                        cx,
+                    );
+                } else {
+                    BoundedImageRegistry::release_slot("search:bg", Some(window), cx);
                 }
                 this.bg_image = image;
                 cx.notify();

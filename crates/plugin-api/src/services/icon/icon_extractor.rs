@@ -6,13 +6,14 @@ use crate::services::icon_request::IconRequest;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// 默认图标路径到已编码 WebP 字节的进程级缓存。
 ///
 /// 职责：按默认图标文件路径缓存读取与 WebP 编码结果，避免重复磁盘 I/O 及在 Tokio worker 上同步编码；
 /// 使用范围：仅限 `IconExtractor::load_default_icon`。
-static DEFAULT_ICON_CACHE: LazyLock<RwLock<HashMap<String, Vec<u8>>>> =
+/// 失效点与触发者：进程内静态只读默认图标资产（数量极少），随进程退出释放。
+static DEFAULT_ICON_CACHE: LazyLock<RwLock<HashMap<String, Arc<[u8]>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// 平台原语提取出的图标中间载荷。
@@ -109,7 +110,7 @@ pub trait IconExtractor: Send + Sync {
             return Vec::new();
         }
         if let Some(cached) = DEFAULT_ICON_CACHE.read().get(default_path).cloned() {
-            return cached;
+            return cached.to_vec();
         }
         let raw = tokio::fs::read(default_path).await.unwrap_or_default();
         if raw.is_empty() {
@@ -124,7 +125,7 @@ pub trait IconExtractor: Send + Sync {
         if !encoded.is_empty() {
             DEFAULT_ICON_CACHE
                 .write()
-                .insert(default_path.to_string(), encoded.clone());
+                .insert(default_path.to_string(), Arc::from(encoded.as_slice()));
         }
         encoded
     }
@@ -152,7 +153,7 @@ pub trait IconExtractor: Send + Sync {
             && let Some(data) = cache.get_l1(&hash_key)
             && is_raster_icon(&data)
         {
-            return Ok(data);
+            return Ok(data.to_vec());
         }
 
         // L2 查询：命中回填 L1，供后续查询免磁盘读
@@ -209,7 +210,7 @@ async fn write_back_cache(
     level: CacheLevel,
 ) {
     if level == CacheLevel::Full {
-        cache.set_l1(hash_key, icon_data.to_vec());
+        cache.set_l1(hash_key, Arc::<[u8]>::from(icon_data));
     }
 
     if level == CacheLevel::Full || level == CacheLevel::SkipMemory {

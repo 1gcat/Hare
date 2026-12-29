@@ -345,12 +345,20 @@ impl HostApi {
         Ok(())
     }
 
-    /// 预载图标文件缓存到内存（L1），消除冷启动后首次查询的磁盘读。
+    /// 预热指定热点图标键到 L1 内存缓存（数量与总字节数均受 `IconCacheService` 上限约束）。
+    ///
+    /// 参数：`keys` - 按使用频次/最近访问排序的缓存键列表（如 `"<blake3>.webp"`）。
+    /// 返回：无。
+    pub async fn preheat_icon_cache(&self, keys: Vec<String>) {
+        self.icon_cache.preheat_l1_keys(keys).await;
+    }
+
+    /// 惰性执行 L2 磁盘图标缓存超限清理（单飞保护，仅删除超预算的最旧 `.webp` 文件）。
+    ///
     /// 参数：无。
     /// 返回：无。
-    /// 特性：启动阶段调用一次；并行读取当前格式条目，失败条目静默跳过。
-    pub async fn preload_icon_cache(&self) {
-        self.icon_cache.preload_l1().await;
+    pub async fn cleanup_icon_cache_l2_if_needed(&self) {
+        self.icon_cache.cleanup_l2_if_needed().await;
     }
 
     /// 查询当前平台支持的能力集合。

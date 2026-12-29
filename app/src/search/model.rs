@@ -319,8 +319,10 @@ pub struct QueryOutcome {
     pub inline: Option<InlineState>,
     /// 插件面板状态。
     pub panel: Option<PanelState>,
-    /// 尚未解析、需要后台补图的候选。
+    /// 尚未解析、需要后台补图的候选（首屏 `max_visible_results + 4` 范围内）。
     pub pending_icons: Vec<(u64, IconRequest)>,
+    /// 超出首屏预留边距的延迟补图候选（仅在滚动进入视口后按需拉取与解码）。
+    pub deferred_icons: Vec<(u64, IconRequest)>,
     /// 行内列表/空响应的归属插件 id（None 表示宿主默认搜索或非列表响应）。
     pub owner_plugin_id: Option<String>,
     /// 行内列表/空响应对应插件的交互策略（仅 owner_plugin_id 为 Some 时存在）。
