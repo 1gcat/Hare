@@ -44,7 +44,7 @@ use hare_plugin_api::config::{ComponentType, SettingsContribution};
 use hare_plugin_api::plugin::{PluginInfo, PluginKind, PluginRuntimeState};
 use serde_json::Value;
 
-use crate::host::{GpuiHost, HostEvent};
+use crate::host::{GpuiHost, HostEvent, SettingsCloseDecision};
 use crate::shell::{PluginUiHost, Surface};
 use crate::theme;
 
@@ -504,6 +504,10 @@ pub struct SettingsShell {
     pub(super) host: Arc<GpuiHost>,
     /// 当前设置窗口句柄，用于过滤应用级 `observe_keystrokes` 回调。
     window_handle: AnyWindowHandle,
+    /// 本设置窗实例在 `GpuiHost` 中绑定的单调令牌（防旧 `Drop` 误清或卸载新窗状态）。
+    instance_token: Option<u64>,
+    /// 本实例是否已执行过宿主销毁路径或因绑定前取消而放弃所有权（避免 `Drop` 重复释放脚本视图）。
+    closed_by_host: bool,
     /// 根视图焦点句柄，用于承载 `SettingsWindow` 上下文并兜底空焦点按键。
     pub(super) focus_handle: FocusHandle,
     /// 记录本次按键循环中 `Escape` Capture 阶段是否命中输入法组合态。
@@ -623,6 +627,8 @@ impl SettingsShell {
             state,
             host,
             window_handle,
+            instance_token: None,
+            closed_by_host: false,
             focus_handle,
             ime_escape_consumed: false,
             components,
@@ -845,6 +851,22 @@ impl SettingsShell {
         });
 
         view
+    }
+
+    /// 绑定当前设置窗在宿主中的唯一实例令牌。
+    ///
+    /// 参数：`token` - `GpuiHost::attach_settings` 返回的非零实例令牌。
+    /// 返回：无。
+    pub(crate) fn set_instance_token(&mut self, token: u64) {
+        self.instance_token = Some(token);
+    }
+
+    /// 标记当前设置窗在完成宿主绑定前已被取消，阻止 `Drop` 误清理后续新窗口的宿主状态或脚本视图。
+    ///
+    /// 返回：无。
+    pub(crate) fn mark_closed_without_attach(&mut self) {
+        self.instance_token = None;
+        self.closed_by_host = true;
     }
 
     /// 根视图焦点句柄。
@@ -2404,18 +2426,36 @@ impl SettingsShell {
                 }
             }
             HostEvent::ApplySettingsWindowVisibility(false) => {
-                if self.host.is_settings_window_visible_flag() {
-                    tracing::info!(
-                        "ApplySettingsWindowVisibility(false): 已被后续 show 取消，改为激活"
-                    );
-                    window.activate_window();
+                if self.closed_by_host {
                     return;
                 }
-                tracing::info!("ApplySettingsWindowVisibility(false): remove_window");
-                self.release_plugin_settings_view();
-                window.blur(cx);
-                self.host.mark_settings_window_closed();
-                window.remove_window();
+                let Some(token) = self.instance_token else {
+                    return;
+                };
+                match self.host.try_begin_close_settings(token) {
+                    SettingsCloseDecision::KeepVisible => {
+                        tracing::info!(
+                            "ApplySettingsWindowVisibility(false): 已被后续 show 取消，改为激活"
+                        );
+                        window.activate_window();
+                    }
+                    SettingsCloseDecision::IgnoreStale => {
+                        tracing::debug!(
+                            token,
+                            "ApplySettingsWindowVisibility(false): 忽略过期实例令牌"
+                        );
+                    }
+                    SettingsCloseDecision::Close => {
+                        tracing::info!(
+                            token,
+                            "ApplySettingsWindowVisibility(false): remove_window"
+                        );
+                        self.closed_by_host = true;
+                        self.release_plugin_settings_view();
+                        window.blur(cx);
+                        window.remove_window();
+                    }
+                }
             }
             HostEvent::ApplyMainWindowVisibility(_) | HostEvent::MainWindowShown => {}
             HostEvent::PluginInstalled { plugin_id, .. } => {
@@ -3129,8 +3169,12 @@ impl Render for SettingsShell {
 
 impl Drop for SettingsShell {
     fn drop(&mut self) {
-        self.plugins.release_script_view();
-        self.host.mark_settings_window_closed();
+        if let Some(token) = self.instance_token
+            && self.host.mark_settings_window_closed_if_token(token)
+            && !self.closed_by_host
+        {
+            self.plugins.release_script_view();
+        }
     }
 }
 

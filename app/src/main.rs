@@ -538,7 +538,7 @@ fn open_settings_window(
     });
 
     cx.spawn(async move |cx| {
-        let Ok((handle, _view)) = opened.await else {
+        let Ok((handle, view)) = opened.await else {
             tracing::error!("打开 GPUI 设置窗口失败");
             return;
         };
@@ -568,21 +568,33 @@ fn open_settings_window(
                     .unwrap_or(0);
                 (hwnd, false)
             };
-            let still_want_visible = host.is_settings_window_visible_flag();
-            tracing::info!(hwnd, wayland, still_want_visible, "打开设置窗完成");
-            host.attach_settings(hwnd, wayland);
-            if !still_want_visible {
-                tracing::info!("设置窗启动即隐藏：remove_window 销毁设置窗");
-                host.mark_settings_window_closed();
-                let _ = handle.update(cx, |_, window, _| {
-                    window.remove_window();
-                });
-            } else if wayland {
-                let _ = handle.update(cx, |_, window, _| {
-                    window.activate_window();
-                });
-            } else {
-                host.finish_initial_settings_window_visibility(hwnd, true);
+            match host.attach_settings(hwnd, wayland) {
+                None => {
+                    tracing::info!(
+                        hwnd,
+                        wayland,
+                        "设置窗绑定前已被隐藏：remove_window 销毁设置窗"
+                    );
+                    view.update(cx, |shell, _| {
+                        shell.mark_closed_without_attach();
+                    });
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                }
+                Some(token) => {
+                    tracing::info!(hwnd, wayland, token, "打开设置窗完成");
+                    view.update(cx, |shell, _| {
+                        shell.set_instance_token(token);
+                    });
+                    if wayland {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.activate_window();
+                        });
+                    } else {
+                        host.finish_initial_settings_window_visibility(hwnd, true);
+                    }
+                }
             }
         });
     })

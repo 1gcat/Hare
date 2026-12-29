@@ -106,6 +106,34 @@ pub enum HostEvent {
     ApplySettingsWindowVisibility(bool),
 }
 
+/// 设置窗关闭裁决结果（由 `GpuiHost::try_begin_close_settings` 在状态锁内原子产生）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsCloseDecision {
+    /// 已原子将设置窗标记为关闭并清空句柄，调用方应释放脚本视图、`blur` 并 `remove_window`。
+    Close,
+    /// 关闭前已有新的 `show_settings_window` 将期望可见状态置回 `true`，调用方应中止销毁并激活窗口。
+    KeepVisible,
+    /// 实例令牌已过期或窗口已关闭，调用方应直接忽略本次关闭事件。
+    IgnoreStale,
+}
+
+/// 设置窗受单把互斥锁保护的生命周期状态，消除 `visible`、`alive` 与实例令牌之间的跨线程 TOCTOU。
+#[derive(Debug, Default)]
+struct SettingsWindowState {
+    /// 最近一次期望的可见状态（用于销毁前 ABA 守卫及初始显隐对照）。
+    visible: bool,
+    /// 当前是否存在活跃且已绑定的设置窗实例。
+    alive: bool,
+    /// 单调递增的设置窗显隐切换代际；每次显示、隐藏或关闭递增，用于取消过时前台任务。
+    visibility_gen: u64,
+    /// 单调递增的设置窗实例令牌计数；绑定新设置窗时分配非零新值，防旧 `Drop` 误清新窗状态。
+    next_instance_token: u64,
+    /// 当前活跃设置窗的实例令牌（未存活时为 `0`）。
+    active_token: u64,
+    /// 当前活跃设置窗是否为原生 Wayland 后端。
+    wayland: bool,
+}
+
 /// GPUI 宿主：窗口操作经 GPUI 前台执行器延迟到主线程执行，跨线程事件走广播通道。
 pub struct GpuiHost {
     /// 交给 GPUI 前台任务执行的命令通道。
@@ -116,7 +144,7 @@ pub struct GpuiHost {
     events: broadcast::Sender<HostEvent>,
     /// 顶层窗口句柄；未绑定前为 0。
     hwnd: Arc<AtomicIsize>,
-    /// 设置窗口句柄；未绑定前为 0。
+    /// 设置窗口句柄；未绑定前为 0（所有写入均在 `settings_state` 锁内完成）。
     settings_hwnd: Arc<AtomicIsize>,
     /// 设置窗口标题；窗口绑定前暂存，绑定后立即应用。
     settings_title: Mutex<Option<String>>,
@@ -124,20 +152,16 @@ pub struct GpuiHost {
     visible: Arc<AtomicBool>,
     /// 搜索主窗口显隐切换代际；每次显示或隐藏递增，用于取消过时前台任务与防 ABA 竞态。
     main_visibility_gen: Arc<AtomicU64>,
-    /// 设置窗最近一次期望的可见状态（用于销毁前 ABA 守卫及初始显隐对照）。
-    settings_visible: Arc<AtomicBool>,
-    /// 设置窗口显隐切换代际；每次显示或隐藏递增，用于取消过时前台任务与防 ABA 竞态。
+    /// 设置窗口原子生命周期状态（`visible`、`alive`、代际与实例令牌）。
+    settings_state: Arc<Mutex<SettingsWindowState>>,
+    /// 设置窗口显隐切换代际的锁外镜像（仅在持有 `settings_state` 锁时同步更新，供 Linux 异步重试读取）。
     settings_visibility_gen: Arc<AtomicU64>,
     /// 显示后短暂忽略失焦隐藏（单调时钟毫秒值，0 表示未抑制）。
     ignore_deactivate_until_ms: AtomicU64,
     /// 搜索主窗口是否为原生 Wayland（无 X11 hwnd）。
     wayland_main: AtomicBool,
-    /// 设置窗口是否为原生 Wayland（无 X11 hwnd）。
-    wayland_settings: AtomicBool,
     /// 搜索主窗口的 GPUI 窗口是否仍存在（Wayland 隐藏会 remove_window）。
     main_alive: AtomicBool,
-    /// 设置窗口的 GPUI 窗口是否仍存在。
-    settings_alive: AtomicBool,
     /// 当前是否处于深色模式（新窗口绑定时自动同步 DWM 深色属性）。
     dark_mode: Arc<AtomicBool>,
     /// 系统托盘；初始化前或图标创建失败时为 None。
@@ -172,13 +196,11 @@ impl GpuiHost {
             settings_title: Mutex::new(None),
             visible: Arc::new(AtomicBool::new(false)),
             main_visibility_gen: Arc::new(AtomicU64::new(0)),
-            settings_visible: Arc::new(AtomicBool::new(false)),
+            settings_state: Arc::new(Mutex::new(SettingsWindowState::default())),
             settings_visibility_gen: Arc::new(AtomicU64::new(0)),
             ignore_deactivate_until_ms: AtomicU64::new(0),
             wayland_main: AtomicBool::new(false),
-            wayland_settings: AtomicBool::new(false),
             main_alive: AtomicBool::new(false),
-            settings_alive: AtomicBool::new(false),
             dark_mode: Arc::new(AtomicBool::new(false)),
             tray: Mutex::new(None),
             tray_icon: Mutex::new(String::new()),
@@ -207,7 +229,10 @@ impl GpuiHost {
 
     /// 设置窗口 GPUI 实体是否仍存活。
     pub fn is_settings_window_alive(&self) -> bool {
-        self.settings_alive.load(Ordering::Acquire)
+        self.settings_state
+            .lock()
+            .expect("settings state lock poisoned")
+            .alive
     }
 
     /// 取出并复位「打开设置窗后直达关于页」的一次性待处理标志。
@@ -222,10 +247,52 @@ impl GpuiHost {
         self.hwnd.store(0, Ordering::Release);
     }
 
-    /// 标记设置窗口已销毁（全平台 `remove_window` 前或视图 `Drop` 时调用）。
-    pub fn mark_settings_window_closed(&self) {
-        self.settings_alive.store(false, Ordering::Release);
+    /// 在状态锁内原子裁决是否允许关闭指定令牌对应的设置窗实例。
+    ///
+    /// 仅当 `state.alive && state.active_token == token && !state.visible` 时才原子置为未存活、
+    /// 清空 `active_token` 与 `settings_hwnd` 并递增显隐代际以作废过时前台显示任务。
+    ///
+    /// 参数：`token` - 调用方 `SettingsShell` 绑定的实例令牌。
+    /// 返回：`SettingsCloseDecision` 指示立即销毁、中止销毁并激活，或忽略过期令牌。
+    pub fn try_begin_close_settings(&self, token: u64) -> SettingsCloseDecision {
+        let mut state = self
+            .settings_state
+            .lock()
+            .expect("settings state lock poisoned");
+        if !state.alive || state.active_token != token {
+            return SettingsCloseDecision::IgnoreStale;
+        }
+        if state.visible {
+            return SettingsCloseDecision::KeepVisible;
+        }
+        state.alive = false;
+        state.active_token = 0;
+        state.visibility_gen = state.visibility_gen.wrapping_add(1);
+        self.settings_visibility_gen
+            .store(state.visibility_gen, Ordering::Release);
         self.settings_hwnd.store(0, Ordering::Release);
+        SettingsCloseDecision::Close
+    }
+
+    /// 仅当 `token` 仍为当前活跃设置窗实例令牌时将其标记为已销毁（供 `SettingsShell::drop` 兜底）。
+    ///
+    /// 参数：`token` - 正在析构的 `SettingsShell` 实例令牌。
+    /// 返回：若确实清理了当前活跃实例则返回 `true`；若已被新窗口接管或此前已关闭则返回 `false`。
+    pub fn mark_settings_window_closed_if_token(&self, token: u64) -> bool {
+        let mut state = self
+            .settings_state
+            .lock()
+            .expect("settings state lock poisoned");
+        if !state.alive || state.active_token != token {
+            return false;
+        }
+        state.alive = false;
+        state.active_token = 0;
+        state.visibility_gen = state.visibility_gen.wrapping_add(1);
+        self.settings_visibility_gen
+            .store(state.visibility_gen, Ordering::Release);
+        self.settings_hwnd.store(0, Ordering::Release);
+        true
     }
 
     /// 搜索窗是否已校准为原生 Wayland（以 RawWindowHandle 为准；销毁后标志仍保留）。
@@ -235,7 +302,10 @@ impl GpuiHost {
 
     /// 设置窗是否已校准为原生 Wayland。
     pub fn is_wayland_settings(&self) -> bool {
-        self.wayland_settings.load(Ordering::Acquire)
+        self.settings_state
+            .lock()
+            .expect("settings state lock poisoned")
+            .wayland
     }
 
     /// 搜索主窗口期望可见标志（同步读取宿主标志位，不探测原生窗口是否 mapped）。
@@ -247,7 +317,58 @@ impl GpuiHost {
 
     /// 设置窗期望可见标志（不探测原生是否 mapped）。
     pub fn is_settings_window_visible_flag(&self) -> bool {
-        self.settings_visible.load(Ordering::Acquire)
+        self.settings_state
+            .lock()
+            .expect("settings state lock poisoned")
+            .visible
+    }
+
+    /// 在状态锁内原子切换设置窗期望可见态为 `true`，按当前存活态决定新建或复用窗口。
+    ///
+    /// 返回：复用了已存活设置窗返回 `true`；已发送 `OpenSettingsWindow` 按需建窗返回 `false`。
+    fn show_settings_window_inner(&self) -> bool {
+        // 打开设置窗时主动收起仍可见的浮动搜索窗，避免 X11 override-redirect 弹窗滞留在设置窗上方遮挡交互。
+        if self.visible.load(Ordering::Acquire) {
+            self.hide_main_window();
+        }
+        let (expected_gen, alive, wayland) = {
+            let mut state = self
+                .settings_state
+                .lock()
+                .expect("settings state lock poisoned");
+            state.visibility_gen = state.visibility_gen.wrapping_add(1);
+            let expected_gen = state.visibility_gen;
+            self.settings_visibility_gen
+                .store(expected_gen, Ordering::Release);
+            state.visible = true;
+            (expected_gen, state.alive, state.wayland)
+        };
+        if !alive {
+            tracing::info!("show_settings_window: 按需创建设置窗");
+            let _ = self.commands.send(HostCommand::OpenSettingsWindow);
+            return false;
+        }
+        if wayland {
+            tracing::info!("show_settings_window: Wayland 窗口仍存活，请求 activate");
+            self.publish(HostEvent::ApplySettingsWindowVisibility(true));
+            return true;
+        }
+        let hwnd = self.settings_hwnd.clone();
+        let settings_state = self.settings_state.clone();
+        self.run_on_foreground(move || {
+            let h = {
+                let state = settings_state.lock().expect("settings state lock poisoned");
+                if state.visibility_gen != expected_gen || !state.alive {
+                    return;
+                }
+                hwnd.load(Ordering::Acquire)
+            };
+            if !platform::is_window_visible(h) {
+                platform::center_window_on_active_monitor(h);
+            }
+            platform::show_window(h);
+        });
+        true
     }
 
     /// 通知搜索视图主窗口已显示（重建后补焦点）。
@@ -321,24 +442,37 @@ impl GpuiHost {
     /// 参数：hwnd - 设置窗口句柄；want_visible - 绑定瞬间期望的初始可见状态。
     /// 返回：无。
     pub fn finish_initial_settings_window_visibility(&self, hwnd: isize, want_visible: bool) {
-        let expected_gen = self.settings_visibility_gen.load(Ordering::Acquire);
-        let current_visible = self.settings_visible.load(Ordering::Acquire);
-        let effective_visible = if expected_gen == 0 {
-            want_visible
-        } else {
-            current_visible
+        let (expected_gen, effective_visible) = {
+            let state = self
+                .settings_state
+                .lock()
+                .expect("settings state lock poisoned");
+            let effective = if state.visibility_gen == 0 {
+                want_visible
+            } else {
+                state.visible
+            };
+            (state.visibility_gen, effective)
         };
-        let settings_visible = self.settings_visible.clone();
-        let visibility_gen = self.settings_visibility_gen.clone();
+        let settings_state = self.settings_state.clone();
         self.run_on_foreground(move || {
-            if visibility_gen.load(Ordering::Acquire) != expected_gen {
-                return;
-            }
-            if effective_visible && (expected_gen == 0 || settings_visible.load(Ordering::Acquire))
-            {
-                platform::show_window(hwnd);
-            } else if !effective_visible && !settings_visible.load(Ordering::Acquire) {
-                platform::hide_window(hwnd);
+            let should_show = {
+                let state = settings_state.lock().expect("settings state lock poisoned");
+                if state.visibility_gen != expected_gen {
+                    return;
+                }
+                if effective_visible && (expected_gen == 0 || state.visible) {
+                    Some(true)
+                } else if !effective_visible && !state.visible {
+                    Some(false)
+                } else {
+                    None
+                }
+            };
+            match should_show {
+                Some(true) => platform::show_window(hwnd),
+                Some(false) => platform::hide_window(hwnd),
+                None => {}
             }
         });
         #[cfg(target_os = "linux")]
@@ -394,17 +528,38 @@ impl GpuiHost {
         });
     }
 
-    /// 绑定设置窗口句柄。
-    /// 参数：hwnd - 设置窗口顶层 X11 句柄（Wayland 为 0）；wayland - 是否为原生 Wayland 窗口。
-    /// 返回：无；若标题或应用图标已由宿主初始化则投递到主线程应用。
-    pub fn attach_settings(&self, hwnd: isize, wayland: bool) {
-        self.settings_hwnd.store(hwnd, Ordering::Release);
-        self.wayland_settings.store(wayland, Ordering::Release);
-        self.settings_alive.store(true, Ordering::Release);
-        tracing::info!(hwnd, wayland, "绑定设置窗");
+    /// 原子检查期望可见状态并绑定新创建的设置窗口句柄。
+    ///
+    /// 若在异步建窗期间 `hide_settings_window` 已将期望状态置为 `false`，则保持 `alive = false`、
+    /// `settings_hwnd = 0` 并返回 `None`，避免产生隐藏僵尸窗口。
+    ///
+    /// 参数：`hwnd` - 设置窗口顶层 X11/Win32 句柄（Wayland 为 `0`）；`wayland` - 是否为原生 Wayland 窗口。
+    /// 返回：仍期望可见时返回新分配的非零实例令牌 `Some(token)`；若建窗期间已被隐藏则返回 `None`。
+    pub fn attach_settings(&self, hwnd: isize, wayland: bool) -> Option<u64> {
+        let token = {
+            let mut state = self
+                .settings_state
+                .lock()
+                .expect("settings state lock poisoned");
+            state.wayland = wayland;
+            if !state.visible {
+                state.alive = false;
+                state.active_token = 0;
+                self.settings_hwnd.store(0, Ordering::Release);
+                tracing::info!(hwnd, wayland, "绑定设置窗前已被隐藏：放弃绑定并销毁");
+                return None;
+            }
+            state.next_instance_token = state.next_instance_token.wrapping_add(1).max(1);
+            let token = state.next_instance_token;
+            state.alive = true;
+            state.active_token = token;
+            self.settings_hwnd.store(hwnd, Ordering::Release);
+            token
+        };
+        tracing::info!(hwnd, wayland, token, "绑定设置窗");
         if wayland {
             tracing::info!("设置窗绑定为 Wayland 后端：显隐将销毁/重建 toplevel");
-            return;
+            return Some(token);
         }
         let title = self
             .settings_title
@@ -427,6 +582,7 @@ impl GpuiHost {
                 platform::set_window_title(hwnd, &title);
             }
         });
+        Some(token)
     }
 
     /// 广播系统深浅色主题变化事件。
@@ -685,49 +841,29 @@ impl Host for GpuiHost {
     }
 
     fn show_settings_window(&self) {
-        // 打开设置窗时主动收起仍可见的浮动搜索窗，避免 X11 override-redirect 弹窗滞留在设置窗上方遮挡交互。
-        if self.visible.load(Ordering::Acquire) {
-            self.hide_main_window();
-        }
-        let expected_gen = self.settings_visibility_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.settings_visible.store(true, Ordering::Release);
-        if !self.settings_alive.load(Ordering::Acquire) {
-            tracing::info!("show_settings_window: 按需创建设置窗");
-            let _ = self.commands.send(HostCommand::OpenSettingsWindow);
-            return;
-        }
-        if self.wayland_settings.load(Ordering::Acquire) {
-            tracing::info!("show_settings_window: Wayland 窗口仍存活，请求 activate");
-            self.publish(HostEvent::ApplySettingsWindowVisibility(true));
-            return;
-        }
-        let hwnd = self.settings_hwnd.clone();
-        let visibility_gen = self.settings_visibility_gen.clone();
-        self.run_on_foreground(move || {
-            if visibility_gen.load(Ordering::Acquire) != expected_gen {
-                return;
-            }
-            let h = hwnd.load(Ordering::Acquire);
-            if !platform::is_window_visible(h) {
-                platform::center_window_on_active_monitor(h);
-            }
-            platform::show_window(h);
-        });
+        let _ = self.show_settings_window_inner();
     }
 
     fn show_settings_about(&self) {
         self.pending_settings_about.store(true, Ordering::Release);
-        let already_alive = self.settings_alive.load(Ordering::Acquire);
-        self.show_settings_window();
-        if already_alive {
+        if self.show_settings_window_inner() {
             self.publish(HostEvent::NavigateSettingsAbout);
         }
     }
 
     fn hide_settings_window(&self) {
-        self.settings_visibility_gen.fetch_add(1, Ordering::AcqRel);
-        self.settings_visible.store(false, Ordering::Release);
-        if self.settings_alive.load(Ordering::Acquire) {
+        let should_publish = {
+            let mut state = self
+                .settings_state
+                .lock()
+                .expect("settings state lock poisoned");
+            state.visibility_gen = state.visibility_gen.wrapping_add(1);
+            self.settings_visibility_gen
+                .store(state.visibility_gen, Ordering::Release);
+            state.visible = false;
+            state.alive
+        };
+        if should_publish {
             tracing::info!("hide_settings_window: 请求销毁设置窗");
             self.publish(HostEvent::ApplySettingsWindowVisibility(false));
         }
@@ -1082,7 +1218,8 @@ mod tests {
         let foreground = ForegroundExecutor::new(dispatcher.clone()).to_send();
         let (command_tx, _command_rx) = mpsc::unbounded_channel();
         let host = GpuiHost::new(command_tx, foreground);
-        host.attach_settings(hwnd.0 as isize, false);
+        host.settings_state.lock().unwrap().visible = true;
+        assert!(host.attach_settings(hwnd.0 as isize, false).is_some());
 
         {
             // 模拟 GPUI `on_input` 回调正在可变借用 App。
@@ -1167,7 +1304,8 @@ mod tests {
             clean_messages: AtomicUsize::new(0),
         });
         let hwnd = create_probe_window(&probe);
-        host.attach_settings(hwnd.0 as isize, false);
+        host.settings_state.lock().unwrap().visible = true;
+        assert!(host.attach_settings(hwnd.0 as isize, false).is_some());
         dispatcher.drain_main_thread();
         assert_eq!(dispatcher.pending_count(), 0);
         {
@@ -1263,7 +1401,11 @@ mod tests {
         ));
 
         // 2. 设置窗已存活时：既置位标志又广播 NavigateSettingsAbout 事件。
-        host.settings_alive.store(true, Ordering::Release);
+        {
+            let mut state = host.settings_state.lock().unwrap();
+            state.alive = true;
+            state.active_token = 1;
+        }
         host.show_settings_about();
         assert!(host.take_pending_settings_about());
         let received = events.try_recv().expect("已存活设置窗应收到跳转关于页事件");
@@ -1336,7 +1478,11 @@ mod tests {
             let _settings_borrow = settings_probe.app.borrow_mut();
             host.attach(main_hwnd.0 as isize, false);
             host.finish_initial_main_window_visibility(main_hwnd.0 as isize, true);
-            host.attach_settings(settings_hwnd.0 as isize, false);
+            host.settings_state.lock().unwrap().visible = true;
+            assert!(
+                host.attach_settings(settings_hwnd.0 as isize, false)
+                    .is_some()
+            );
             host.finish_initial_settings_window_visibility(settings_hwnd.0 as isize, true);
         }
 
@@ -1395,19 +1541,141 @@ mod tests {
         let foreground = ForegroundExecutor::new(dispatcher).to_send();
         let (command_tx, _command_rx) = mpsc::unbounded_channel();
         let host = GpuiHost::new(command_tx, foreground);
-        host.wayland_settings.store(false, Ordering::Release);
-        host.settings_alive.store(true, Ordering::Release);
-        host.settings_visible.store(true, Ordering::Release);
-        let gen_before = host.settings_visibility_gen.load(Ordering::Acquire);
+        let gen_before = {
+            let mut state = host.settings_state.lock().unwrap();
+            state.wayland = false;
+            state.alive = true;
+            state.visible = true;
+            state.active_token = 1;
+            state.visibility_gen
+        };
         let mut events = host.subscribe();
 
         host.hide_settings_window();
 
         assert!(!host.is_settings_window_visible_flag());
-        assert!(host.settings_visibility_gen.load(Ordering::Acquire) > gen_before);
+        assert!(host.settings_state.lock().unwrap().visibility_gen > gen_before);
         assert!(matches!(
             events.try_recv(),
             Ok(HostEvent::ApplySettingsWindowVisibility(false))
         ));
+    }
+
+    /// 旧设置窗 `Drop` 携带过期实例令牌调用 `mark_settings_window_closed_if_token` 时，
+    /// 不得误清新打开设置窗的 `alive` 与 `settings_hwnd`。
+    #[test]
+    fn stale_token_mark_settings_window_closed_does_not_clobber_new_window() {
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher).to_send();
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+
+        host.show_settings_window();
+        let token1 = host
+            .attach_settings(1001, false)
+            .expect("first attach should succeed");
+        host.hide_settings_window();
+        assert_eq!(
+            host.try_begin_close_settings(token1),
+            super::SettingsCloseDecision::Close
+        );
+
+        host.show_settings_window();
+        let token2 = host
+            .attach_settings(2002, false)
+            .expect("second attach should succeed");
+        assert_ne!(token1, token2);
+
+        assert!(
+            !host.mark_settings_window_closed_if_token(token1),
+            "过期令牌不得清理新窗口状态"
+        );
+        assert!(host.is_settings_window_alive());
+        assert_eq!(host.settings_hwnd.load(Ordering::Acquire), 2002);
+        assert_eq!(host.settings_state.lock().unwrap().active_token, token2);
+
+        assert!(host.mark_settings_window_closed_if_token(token2));
+        assert!(!host.is_settings_window_alive());
+        assert_eq!(host.settings_hwnd.load(Ordering::Acquire), 0);
+    }
+
+    /// 在异步建窗完成前调用 `hide_settings_window`，`attach_settings` 应原子返回 `None`
+    /// 并保持 `alive == false`、`settings_hwnd == 0`，避免产生隐藏僵尸窗口。
+    #[test]
+    fn attach_settings_returns_none_when_hidden_before_attach() {
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher).to_send();
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+        let mut events = host.subscribe();
+
+        // 非 Wayland 后端。
+        host.show_settings_window();
+        host.hide_settings_window();
+        assert_eq!(host.attach_settings(1001, false), None);
+        assert!(!host.is_settings_window_alive());
+        assert!(!host.is_settings_window_visible_flag());
+        assert_eq!(host.settings_hwnd.load(Ordering::Acquire), 0);
+        assert!(events.try_recv().is_err());
+
+        // Wayland 后端。
+        host.show_settings_window();
+        host.hide_settings_window();
+        assert_eq!(host.attach_settings(0, true), None);
+        assert!(!host.is_settings_window_alive());
+        assert!(!host.is_settings_window_visible_flag());
+        assert_eq!(host.settings_hwnd.load(Ordering::Acquire), 0);
+        assert!(events.try_recv().is_err());
+    }
+
+    /// `try_begin_close_settings` 应与 `show_settings_window` 原子互斥：
+    /// 恢复可见时中止关闭并保留 `alive == true`；关闭生效后 `show_settings_window` 立即派发 `OpenSettingsWindow`。
+    #[test]
+    fn try_begin_close_settings_is_atomic_with_show_settings_window() {
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher).to_send();
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+
+        host.show_settings_window();
+        assert!(matches!(
+            command_rx.try_recv(),
+            Ok(super::HostCommand::OpenSettingsWindow)
+        ));
+        let token = host
+            .attach_settings(1001, false)
+            .expect("attach should succeed");
+
+        // 1. hide 后在关闭裁决前发生 show：中止销毁并保留窗口存活。
+        host.hide_settings_window();
+        host.show_settings_window();
+        assert_eq!(
+            host.try_begin_close_settings(token),
+            super::SettingsCloseDecision::KeepVisible
+        );
+        assert!(host.is_settings_window_alive());
+        assert_eq!(host.settings_hwnd.load(Ordering::Acquire), 1001);
+        assert!(command_rx.try_recv().is_err());
+
+        // 2. hide 后关闭裁决生效：原子置 alive = false，随后 show 立即触发 OpenSettingsWindow。
+        host.hide_settings_window();
+        assert_eq!(
+            host.try_begin_close_settings(token),
+            super::SettingsCloseDecision::Close
+        );
+        assert!(!host.is_settings_window_alive());
+        assert_eq!(host.settings_hwnd.load(Ordering::Acquire), 0);
+
+        host.show_settings_window();
+        assert!(matches!(
+            command_rx.try_recv(),
+            Ok(super::HostCommand::OpenSettingsWindow)
+        ));
+
+        // 3. 再次以旧令牌裁决应被判定为过期忽略。
+        assert_eq!(
+            host.try_begin_close_settings(token),
+            super::SettingsCloseDecision::IgnoreStale
+        );
     }
 }
