@@ -542,13 +542,12 @@ impl SearchView {
 
     /// 批量回填指定查询序号对应的已解码位图图标，注册到 `BoundedImageRegistry` 并每批仅触发一次重绘；
     /// 丢弃过期查询并保护语义矢量图标不被覆写。
-    /// 参数：`seq` - 发起补图时的查询序号；`batch` - `(视图项 ID, 已解码位图)` 批次；`window`/`cx` - GPUI 上下文。
+    /// 参数：`seq` - 发起补图时的查询序号；`batch` - `(视图项 ID, 已解码位图)` 批次；`cx` - 视图上下文。
     /// 返回：无。
     pub(super) fn apply_query_icon_batch(
         &mut self,
         seq: u64,
         batch: Vec<(u64, Arc<Image>)>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if seq != self.query_seq || batch.is_empty() {
@@ -563,7 +562,7 @@ impl SearchView {
                     .as_ref()
                     .is_some_and(SearchItemIcon::is_theme_adaptive)
             {
-                BoundedImageRegistry::register_icon(Arc::clone(&image), Some(window), cx);
+                BoundedImageRegistry::register_icon(Arc::clone(&image), cx);
                 item.icon = Some(SearchItemIcon::Raster(image));
                 changed = true;
             }
@@ -574,14 +573,8 @@ impl SearchView {
     }
 
     /// 将解码后的位图图标写入指定列表项并注册到 `BoundedImageRegistry`；命中主题自适应语义矢量图标时保持原样避免覆写。
-    /// 参数：`id` - 列表项 ID；`icon` - 图标 data URL；`window`/`cx` - GPUI 上下文。
-    fn apply_raster_icon_to_item(
-        &mut self,
-        id: u64,
-        icon: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// 参数：`id` - 列表项 ID；`icon` - 图标 data URL；`cx` - 视图上下文。
+    fn apply_raster_icon_to_item(&mut self, id: u64, icon: &str, cx: &mut Context<Self>) {
         self.deferred_icons.remove(&id);
         self.lazy_icons_in_flight.remove(&id);
         if let Some(item) = self.results.iter_mut().find(|item| item.id == id)
@@ -592,7 +585,7 @@ impl SearchView {
         {
             let decoded = decode_icon(icon);
             if let Some(ref image) = decoded {
-                BoundedImageRegistry::register_icon(Arc::clone(image), Some(window), cx);
+                BoundedImageRegistry::register_icon(Arc::clone(image), cx);
             }
             item.icon = decoded.map(SearchItemIcon::Raster);
             cx.notify();
@@ -617,7 +610,7 @@ impl SearchView {
                 {
                     return;
                 }
-                self.apply_raster_icon_to_item(id, &icon, window, cx);
+                self.apply_raster_icon_to_item(id, &icon, cx);
             }
             HostEvent::CandidatesReady => {
                 if self.mode == Mode::Search {
@@ -675,7 +668,7 @@ impl SearchView {
                     // Wayland：xdg_toplevel.set_minimized 无法恢复，销毁后由 OpenMainWindow 重建。
                     tracing::info!("ApplyMainWindowVisibility(false): remove_window");
                     self.bg_image = None;
-                    BoundedImageRegistry::release_slot("search:bg", Some(window), cx);
+                    BoundedImageRegistry::release_slot("search:bg", cx);
                     self.release_panel_script_view();
                     self.host.mark_main_window_closed();
                     window.remove_window();
@@ -872,12 +865,12 @@ impl SearchView {
         let seq = self.bg_image_seq;
         if source.is_empty() {
             self.bg_image = None;
-            BoundedImageRegistry::release_slot("search:bg", Some(window), cx);
+            BoundedImageRegistry::release_slot("search:bg", cx);
             return;
         }
         if source.starts_with("http://") || source.starts_with("https://") {
             self.bg_image = None;
-            BoundedImageRegistry::release_slot("search:bg", Some(window), cx);
+            BoundedImageRegistry::release_slot("search:bg", cx);
             return;
         }
         let (sender, receiver) = oneshot::channel();
@@ -898,19 +891,14 @@ impl SearchView {
         }
         cx.spawn_in(window, async move |this, cx| {
             let image = receiver.await.ok().flatten();
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_in(cx, |this, _window, cx| {
                 if this.bg_image_seq != seq {
                     return;
                 }
                 if let Some(ref img) = image {
-                    BoundedImageRegistry::retain_slot(
-                        "search:bg",
-                        Arc::clone(img),
-                        Some(window),
-                        cx,
-                    );
+                    BoundedImageRegistry::retain_slot("search:bg", Arc::clone(img), cx);
                 } else {
-                    BoundedImageRegistry::release_slot("search:bg", Some(window), cx);
+                    BoundedImageRegistry::release_slot("search:bg", cx);
                 }
                 this.bg_image = image;
                 cx.notify();

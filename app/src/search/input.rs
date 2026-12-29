@@ -2350,7 +2350,7 @@ mod tests {
                 // 2. 过期 query_seq 的异步补图批次必须丢弃，不得写入当前列表。
                 let decoded_png =
                     crate::search::model::decode_icon(TINY_PNG_DATA_URL).expect("decode tiny png");
-                search.apply_query_icon_batch(11, vec![(2, decoded_png.clone())], window, cx);
+                search.apply_query_icon_batch(11, vec![(2, decoded_png.clone())], cx);
                 assert!(search.results[1].icon.is_none());
 
                 // 3. 当前 query_seq 的补图批次可正常回填位图行，但依然不得覆盖语义矢量图标与内置插件矢量图标。
@@ -2361,7 +2361,6 @@ mod tests {
                         (2, decoded_png.clone()),
                         (3, decoded_png),
                     ],
-                    window,
                     cx,
                 );
                 assert!(matches!(

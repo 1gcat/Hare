@@ -833,11 +833,7 @@ impl ComponentForm {
     }
 
     /// 清空当前组件表单关联的草稿、输入控件缓存、图片槽位与非法颜色标记（不改变页面与导航归属）。
-    pub(in crate::settings) fn clear_editor_state(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut App,
-    ) {
+    pub(in crate::settings) fn clear_editor_state(&mut self, cx: &mut App) {
         self.hotkey_recording = None;
         self.draft = json!({});
         self.saved = json!({});
@@ -856,7 +852,7 @@ impl ComponentForm {
         self.fonts_attempted.clear();
         self.font_errors.clear();
         self.images.clear();
-        BoundedImageRegistry::release_slots_with_prefix("settings:form:", window, cx);
+        BoundedImageRegistry::release_slots_with_prefix("settings:form:", cx);
         self.image_loading.clear();
         self.image_attempted.clear();
         self.image_errors.clear();
@@ -873,16 +869,12 @@ impl ComponentForm {
     }
 
     /// 清空插件原生 schema 子页上下文与表单编辑态。
-    pub(in crate::settings) fn clear_plugin_subpage_state(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut App,
-    ) {
+    pub(in crate::settings) fn clear_plugin_subpage_state(&mut self, cx: &mut App) {
         self.load_epoch = self.load_epoch.wrapping_add(1);
         self.plugin_component_scope = None;
         self.selected_component = None;
         self.schema = None;
-        self.clear_editor_state(window, cx);
+        self.clear_editor_state(cx);
     }
 
     /// 选择组件后重新加载 schema、配置值并预创建所有输入控件；切换至不同组件时将滚动位置归零。
@@ -912,7 +904,7 @@ impl ComponentForm {
                 self.appearance_preview_dark = cx.theme().mode.is_dark();
             }
         }
-        self.clear_editor_state(Some(window), cx);
+        self.clear_editor_state(cx);
         if switching_component {
             self.scroll_handle.set_offset(gpui_kit::Point::default());
         }
@@ -1471,7 +1463,7 @@ impl SettingsSubView for ComponentForm {
                 return SubViewEscapeEffect::Consumed;
             }
             if !self.has_pending_edits() {
-                self.clear_plugin_subpage_state(Some(window), cx);
+                self.clear_plugin_subpage_state(cx);
                 return SubViewEscapeEffect::ExitToPluginsPage;
             }
         }
@@ -1525,7 +1517,7 @@ impl SettingsShell {
         self.form.pipeline_group = group.to_string();
         self.form.selected_component = None;
         self.form.schema = None;
-        self.form.clear_editor_state(Some(window), cx);
+        self.form.clear_editor_state(cx);
         cx.notify();
     }
 
@@ -1860,12 +1852,8 @@ impl SettingsShell {
     }
 
     /// 清空插件原生 schema 子页状态并回到插件管理列表。
-    pub(super) fn reset_plugin_component_subpage_state(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        self.form.clear_plugin_subpage_state(window, cx);
+    pub(super) fn reset_plugin_component_subpage_state(&mut self, cx: &mut Context<Self>) {
+        self.form.clear_plugin_subpage_state(cx);
         self.page = Page::Plugins;
         self.reload_plugins(cx);
     }
@@ -1876,7 +1864,7 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reset_plugin_component_subpage_state(Some(window), cx);
+        self.reset_plugin_component_subpage_state(cx);
         self.focus_handle.focus(window, cx);
     }
 
@@ -3511,7 +3499,7 @@ impl SettingsShell {
             });
             cx.spawn_in(window, async move |this, cx| {
                 let result = receiver.await;
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = this.update_in(cx, |this, _window, cx| {
                     if !should_apply_loaded_image(
                         this.form.selected_component.as_deref(),
                         &expected_component_id,
@@ -3526,7 +3514,6 @@ impl SettingsShell {
                         BoundedImageRegistry::retain_slot(
                             format!("settings:form:{key}"),
                             Arc::clone(&image),
-                            Some(window),
                             cx,
                         );
                         this.form.images.insert(key, image);
@@ -3551,7 +3538,7 @@ impl SettingsShell {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_in(cx, |this, _window, cx| {
                 if !should_apply_loaded_image(
                     this.form.selected_component.as_deref(),
                     &expected_component_id,
@@ -3567,18 +3554,13 @@ impl SettingsShell {
                         BoundedImageRegistry::retain_slot(
                             format!("settings:form:{key}"),
                             Arc::clone(&image),
-                            Some(window),
                             cx,
                         );
                         this.form.images.insert(key, image);
                     }
                     Ok(Ok(None)) => {
                         this.form.image_errors.remove(&key);
-                        BoundedImageRegistry::release_slot(
-                            &format!("settings:form:{key}"),
-                            Some(window),
-                            cx,
-                        );
+                        BoundedImageRegistry::release_slot(&format!("settings:form:{key}"), cx);
                     }
                     Ok(Err(error)) => {
                         this.form.image_errors.insert(key, error);
@@ -3609,15 +3591,10 @@ impl SettingsShell {
     }
 
     /// 清除图片预览缓存、对应注册表槽位与失败态，供重新上传、重试加载或清空字段使用。
-    pub(super) fn clear_image(
-        &mut self,
-        path: &[Segment],
-        window: Option<&mut Window>,
-        cx: &mut App,
-    ) {
+    pub(super) fn clear_image(&mut self, path: &[Segment], cx: &mut App) {
         let key = path_id(path);
         self.form.images.remove(&key);
-        BoundedImageRegistry::release_slot(&format!("settings:form:{key}"), window, cx);
+        BoundedImageRegistry::release_slot(&format!("settings:form:{key}"), cx);
         self.form.image_loading.remove(&key);
         self.form.image_attempted.remove(&key);
         self.form.image_errors.remove(&key);
@@ -3853,7 +3830,7 @@ impl SettingsShell {
                 }
                 match result {
                     Ok(Ok(id)) => {
-                        this.clear_image(&path, Some(window), cx);
+                        this.clear_image(&path, cx);
                         this.set_value(&path, Value::String(id), window, cx);
                         this.push_settings_success_toast(
                             format!("image-upload-{}", path_id(&path)),

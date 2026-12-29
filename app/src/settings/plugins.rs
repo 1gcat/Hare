@@ -1215,7 +1215,7 @@ impl SettingsShell {
         ) {
             return;
         }
-        self.reset_plugin_component_subpage_state(Some(window), cx);
+        self.reset_plugin_component_subpage_state(cx);
     }
 
     /// 释放当前第三方插件脚本设置视图、设置页桥接绑定及 `Surface::Settings` 运行时。
@@ -1334,14 +1334,14 @@ impl SettingsShell {
         for (plugin_id, maybe_img) in &icons {
             let slot = format!("settings:plugin:{plugin_id}");
             if let Some(img) = maybe_img {
-                BoundedImageRegistry::retain_slot(slot, Arc::clone(img), None, cx);
+                BoundedImageRegistry::retain_slot(slot, Arc::clone(img), cx);
             } else {
-                BoundedImageRegistry::release_slot(&slot, None, cx);
+                BoundedImageRegistry::release_slot(&slot, cx);
             }
         }
         for old_id in self.plugins.plugin_icons.keys() {
             if !icons.contains_key(old_id) {
-                BoundedImageRegistry::release_slot(&format!("settings:plugin:{old_id}"), None, cx);
+                BoundedImageRegistry::release_slot(&format!("settings:plugin:{old_id}"), cx);
             }
         }
         self.plugins.plugin_icons = icons;

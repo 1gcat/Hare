@@ -1312,8 +1312,8 @@ impl SettingsShell {
                                 .outline()
                                 .when(compact, |this| this.small())
                                 .disabled(read_only)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.clear_image(&path_for_retry, Some(window), cx);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.clear_image(&path_for_retry, cx);
                                     cx.notify();
                                 })),
                         )
@@ -1358,7 +1358,7 @@ impl SettingsShell {
                                 .when(compact, |this| this.small())
                                 .disabled(read_only)
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.clear_image(&path, Some(window), cx);
+                                    this.clear_image(&path, cx);
                                     this.set_value(&path, Value::String(String::new()), window, cx);
                                 })),
                         )

@@ -2453,11 +2453,7 @@ impl SettingsShell {
                         );
                         self.closed_by_host = true;
                         self.release_plugin_settings_view();
-                        BoundedImageRegistry::release_slots_with_prefix(
-                            "settings:",
-                            Some(window),
-                            cx,
-                        );
+                        BoundedImageRegistry::release_slots_with_prefix("settings:", cx);
                         window.blur(cx);
                         window.remove_window();
                     }
@@ -2491,7 +2487,7 @@ impl SettingsShell {
                     .as_ref()
                     .is_some_and(|scope| scope.plugin_id == plugin_id)
                 {
-                    self.form.clear_plugin_subpage_state(Some(window), cx);
+                    self.form.clear_plugin_subpage_state(cx);
                     self.page = Page::Plugins;
                 }
                 self.components = self.state.get_config_manager().get_all_components();
@@ -2595,7 +2591,7 @@ impl SettingsShell {
                 .iter()
                 .any(|plugin| plugin.plugin_id == scope.plugin_id);
             if !plugin_exists {
-                self.form.clear_plugin_subpage_state(Some(window), cx);
+                self.form.clear_plugin_subpage_state(cx);
                 self.page = Page::Plugins;
             }
         }

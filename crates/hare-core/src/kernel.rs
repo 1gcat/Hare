@@ -10,6 +10,7 @@ use hare_plugin_api::host::PluginSdkConfig;
 use hare_plugin_api::platform::PlatformServices;
 use hare_plugin_api::services::AppResourceService;
 use hare_plugin_api::services::hotkey::types::HotkeyEventFilter;
+use hare_plugin_api::services::icon::icon_cache::MAX_PREHEAT_KEYS;
 use hare_plugin_api::services::parameter::DefaultParameterResolver;
 use hare_plugin_api::services::parameter::types::ParameterSnapshot;
 use hare_plugin_api::services::storage::local_storage::LocalStorageService;
@@ -341,7 +342,7 @@ pub async fn init(
 
         // 仅按高频/最近顺序预热至多 MAX_PREHEAT_KEYS（100）个候选图标，受 L1 字节预算约束。
         let top_keys = dispatcher_for_warmup
-            .top_candidate_icon_keys(hare_plugin_api::services::icon::icon_cache::MAX_PREHEAT_KEYS)
+            .top_candidate_icon_keys(MAX_PREHEAT_KEYS)
             .await;
         host_api_for_preheat.preheat_icon_cache(top_keys).await;
     });

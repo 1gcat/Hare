@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use gpui_kit::{App, Global, Image, Window};
+use gpui_kit::{App, Global, Image};
 use lru::LruCache;
 
 /// 搜索结果位图图标在 GPUI 图像资产缓存与图集中的 LRU 容量上限。
@@ -123,8 +123,7 @@ impl ImageRegistryState {
 ///   插件列表图标 `"settings:plugin:<id>"`，经 `retain_slot` / `release_slot` / `release_slots_with_prefix` 管理）。
 ///
 /// 失效与回收规则：
-/// - 仅当图像的 `slot_refs == 0` **且** 不在 `icon_lru` 中时，才执行
-///   `window.drop_image(render_img)`（若传入 `Some(window)`）+ `image.remove_asset(cx)`；
+/// - 仅当图像的 `slot_refs == 0` **且** 不在 `icon_lru` 中时，才执行 `image.remove_asset(cx)`；
 /// - 跨窗口共享同一张壁纸时（如 `"search:bg"` 与 `"settings:form:bg_image"`），关闭设置窗口仅递减引用计数，
 ///   不会误删仍在搜索窗显示中的图像资产。
 pub struct BoundedImageRegistry {
@@ -148,82 +147,69 @@ impl BoundedImageRegistry {
         }
     }
 
-    /// 注册或刷新搜索结果位图图标；若发生 LRU 淘汰且无槽位引用，则立即回收 GPUI 图集与资产缓存。
+    /// 注册或刷新搜索结果位图图标；若发生 LRU 淘汰且无槽位引用，则立即从 GPUI 资产缓存移除。
     ///
-    /// 参数：`img` - 待登记图像；`window` - 当前窗口（提供时同步释放 GPU 图集条目）；`cx` - GPUI 应用上下文。
-    pub fn register_icon(img: Arc<Image>, window: Option<&mut Window>, cx: &mut App) {
+    /// 参数：`img` - 待登记图像；`cx` - GPUI 应用上下文。
+    pub fn register_icon(img: Arc<Image>, cx: &mut App) {
         let evicted = cx
             .default_global::<BoundedImageRegistry>()
             .state
             .register_icon(img);
         if let Some(evicted) = evicted {
-            evict_image(evicted, window, cx);
+            evict_image(evicted, cx);
         }
     }
 
     /// 绑定或替换命名槽位图像，并回收不再被任何槽位或 LRU 持有的旧图像。
     ///
-    /// 参数：`slot_key` - 命名槽位键；`img` - 目标图像；`window` - 可选窗口句柄；`cx` - GPUI 应用上下文。
-    pub fn retain_slot(
-        slot_key: impl Into<String>,
-        img: Arc<Image>,
-        window: Option<&mut Window>,
-        cx: &mut App,
-    ) {
+    /// 参数：`slot_key` - 命名槽位键；`img` - 目标图像；`cx` - GPUI 应用上下文。
+    pub fn retain_slot(slot_key: impl Into<String>, img: Arc<Image>, cx: &mut App) {
         let evicted = cx
             .default_global::<BoundedImageRegistry>()
             .state
             .retain_slot(slot_key, img);
         if let Some(evicted) = evicted {
-            evict_image(evicted, window, cx);
+            evict_image(evicted, cx);
         }
     }
 
     /// 释放单个命名槽位；若目标图像不再被任何槽位或 LRU 持有，则回收其 GPUI 资产。
     ///
-    /// 参数：`slot_key` - 命名槽位键；`window` - 可选窗口句柄；`cx` - GPUI 应用上下文。
-    pub fn release_slot(slot_key: &str, window: Option<&mut Window>, cx: &mut App) {
+    /// 参数：`slot_key` - 命名槽位键；`cx` - GPUI 应用上下文。
+    pub fn release_slot(slot_key: &str, cx: &mut App) {
         let evicted = cx
             .default_global::<BoundedImageRegistry>()
             .state
             .release_slot(slot_key);
         if let Some(evicted) = evicted {
-            evict_image(evicted, window, cx);
+            evict_image(evicted, cx);
         }
     }
 
     /// 批量释放所有匹配前缀的命名槽位（例如关闭设置窗口时释放 `"settings:"`），并回收无持有者图像。
     ///
-    /// 参数：`prefix` - 槽位键前缀；`window` - 可选窗口句柄；`cx` - GPUI 应用上下文。
-    pub fn release_slots_with_prefix(prefix: &str, window: Option<&mut Window>, cx: &mut App) {
+    /// 参数：`prefix` - 槽位键前缀；`cx` - GPUI 应用上下文。
+    pub fn release_slots_with_prefix(prefix: &str, cx: &mut App) {
         let evicted = cx
             .default_global::<BoundedImageRegistry>()
             .state
             .release_slots_with_prefix(prefix);
-        if evicted.is_empty() {
-            return;
-        }
-        if let Some(window) = window {
-            for img in evicted {
-                evict_image(img, Some(window), cx);
-            }
-        } else {
-            for img in evicted {
-                evict_image(img, None, cx);
-            }
+        for img in evicted {
+            evict_image(img, cx);
         }
     }
 }
 
-/// 从当前窗口的 GPU 精灵图集（若提供 `window`）以及 GPUI 资产缓存中移除指定图像。
+/// 从 GPUI `App::loading_assets` 资产缓存中移除指定图像。
 ///
-/// 参数：`image` - 已确认无任何槽位和 LRU 引用的图像；`window` - 可选窗口句柄；`cx` - GPUI 应用上下文。
-fn evict_image(image: Arc<Image>, window: Option<&mut Window>, cx: &mut App) {
-    if let Some(window) = window
-        && let Some(render_image) = image.clone().get_render_image(window, cx)
-    {
-        let _ = window.drop_image(render_image);
-    }
+/// 不预先调用 `Image::get_render_image` / `window.drop_image`：在 `gpui 0.3.0` 中 `get_render_image`
+/// 经 `App::fetch_asset` 会为尚未绘制过的图像启动新的 `ImageDecoder::load` 后台解码任务。
+/// 仅调用 `remove_asset(cx)` 即可直接释放 `App::loading_assets` 持有的 `Arc<RenderImage>`，
+/// 随后 GPUI 的 `ImageAtlasCache::finish_frame` 会在下一帧自动淘汰不再被引用的图集瓦片，
+/// 且设置窗口关闭时 `window.remove_window()` 会直接销毁整张窗口图集。
+///
+/// 参数：`image` - 已确认无任何槽位和 LRU 引用的图像；`cx` - GPUI 应用上下文。
+fn evict_image(image: Arc<Image>, cx: &mut App) {
     image.remove_asset(cx);
 }
 

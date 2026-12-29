@@ -96,7 +96,12 @@ impl L1IconCache {
 }
 
 /// 单飞清理标记的 RAII 复位守卫，确保任务完成、取消或 panic 时均释放清理锁。
-struct CleanupGuard<'a>(&'a AtomicBool);
+///
+/// 使用范围：仅限 `IconCacheService::cleanup_l2_if_needed`。
+struct CleanupGuard<'a>(
+    /// 指向所属 `IconCacheService::l2_cleanup_in_flight` 的原子单飞标记。
+    &'a AtomicBool,
+);
 
 impl Drop for CleanupGuard<'_> {
     fn drop(&mut self) {
@@ -465,10 +470,15 @@ impl IconCacheService {
 /// 参数：`cache_dir` - 缓存目录；`max_files` - 文件数量上限；`max_bytes` - 总字节上限。
 /// 返回：已从磁盘删除的文件名列表。
 fn trim_l2_directory(cache_dir: &str, max_files: usize, max_bytes: u64) -> Vec<String> {
+    /// L2 磁盘清理扫描时收集的单个 `.webp` 缓存文件元数据（仅限本函数内使用）。
     struct CachedFileEntry {
+        /// 缓存文件名（不含父目录，如 `"abc123.webp"`）。
         name: String,
+        /// 完整磁盘路径。
         path: PathBuf,
+        /// 文件字节大小。
         len: u64,
+        /// 最近修改时间（用于按从旧到新排序淘汰）。
         modified: SystemTime,
     }
 

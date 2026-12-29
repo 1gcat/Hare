@@ -318,7 +318,7 @@ impl SearchView {
                 self.clear_icon_tasks();
                 for item in &self.results {
                     if let Some(SearchItemIcon::Raster(ref image)) = item.icon {
-                        BoundedImageRegistry::register_icon(Arc::clone(image), Some(window), cx);
+                        BoundedImageRegistry::register_icon(Arc::clone(image), cx);
                     }
                 }
                 self.deferred_icons = outcome.deferred_icons.into_iter().collect();
@@ -330,12 +330,12 @@ impl SearchView {
                         fetch_icon_batches(core, pending_icons, batch_tx).await;
                     });
                     let abort_handle = handle.abort_handle();
-                    self.icon_task = Some(cx.spawn_in(window, async move |this, cx| {
+                    self.icon_task = Some(cx.spawn(async move |this, cx| {
                         let _abort_guard = AbortOnDrop(Some(abort_handle));
                         while let Some(batch) = batch_rx.recv().await {
                             if this
-                                .update_in(cx, |this, window, cx| {
-                                    this.apply_query_icon_batch(seq, batch, window, cx);
+                                .update(cx, |this, cx| {
+                                    this.apply_query_icon_batch(seq, batch, cx);
                                 })
                                 .is_err()
                             {
@@ -961,8 +961,8 @@ impl SearchView {
             let _abort_guard = AbortOnDrop(Some(abort_handle));
             while let Some(batch) = batch_rx.recv().await {
                 if this
-                    .update_in(cx, |this, window, cx| {
-                        this.apply_query_icon_batch(seq, batch, window, cx);
+                    .update_in(cx, |this, _window, cx| {
+                        this.apply_query_icon_batch(seq, batch, cx);
                     })
                     .is_err()
                 {
