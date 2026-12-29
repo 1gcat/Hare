@@ -128,7 +128,7 @@
       "daemonSyncingTitle": "NTFS index is syncing ({entries} entries so far; results may be incomplete)",
       "daemonSyncingSubtitle": "Type a filename, extension, or filter; background indexing continues",
       "daemonReadyTitle": "NTFS index ready · {volumes} volumes · {entries} entries",
-      "daemonReadySubtitle": "Type keywords or Everything-style filters to search your volumes",
+      "daemonReadySubtitle": "Type keywords or Everything filters to search your volumes",
       "daemonConnectedTitle": "Connected to NTFS daemon ({server})",
       "daemonConnectedSubtitle": "Enter filename or path keywords to search",
       "protocolMismatchTitle": "NTFS daemon protocol mismatch; degraded safely",
@@ -139,7 +139,7 @@
       "fallbackReadySubtitle": "Type keywords or Everything filters for configured directories (install NTFS service for full-disk speed)",
       "offlineTitle": "NTFS full-disk indexing service is not running",
       "offlineSubtitle": "Install/start the service in Settings -> Plugins -> File Search, or start typing for local directory fallback",
-      "syntaxTitle": "Search syntax quick guide"
+      "syntaxTitle": "Search syntax"
     },
     "unavailable": {
       "protocolMismatchTitle": "NTFS daemon protocol mismatch; please update or reinstall the service",

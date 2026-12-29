@@ -23,7 +23,7 @@ use super::drag::should_arm_input_slot_drag;
 use super::input::format_shortcut_for_display;
 use super::model::{
     ActionInfo, FileSearchIcon, PanelInputMatch, ParamState, SYNTAX_FILTER_SVG, SearchItem,
-    SearchItemIcon,
+    SearchItemIcon, actionable_result_count,
 };
 use super::translator::render_translator_panel;
 use super::view::{SearchView, tr};
@@ -190,11 +190,12 @@ impl SearchView {
             })
             .flatten();
         let active_capsule = inline_capsule.or(locked_capsule);
+        let actionable_count = actionable_result_count(&self.results);
         let count_text = (self.mode == Mode::Search
             && self.exclude.is_none()
-            && !self.results.is_empty()
+            && actionable_count > 0
             && self.status.is_none())
-        .then(|| self.results.len().to_string());
+        .then(|| actionable_count.to_string());
 
         let search_input = gpui_kit::Styled::h(
             Input::new(&self.input)
@@ -487,10 +488,28 @@ impl SearchView {
                 range
                     .filter_map(|index| {
                         this.results.get(index).map(|item| {
+                            let show_top_divider = !item.is_actionable()
+                                && index > 0
+                                && this
+                                    .results
+                                    .get(index - 1)
+                                    .is_some_and(SearchItem::is_actionable);
                             v_flex()
+                                .relative()
                                 .w_full()
                                 .h(row_stride)
                                 .py(px(1.0))
+                                .when(show_top_divider, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(px(10.0))
+                                            .right(px(10.0))
+                                            .h(px(1.0))
+                                            .bg(this.palette.border),
+                                    )
+                                })
                                 .child(this.render_item(index, item, row_radius, cx))
                         })
                     })
@@ -505,7 +524,8 @@ impl SearchView {
         .into_any_element()
     }
 
-    /// 单条候选：真实图标、标题/副标题、中性选中底与右侧等宽 `Enter` 提示。
+    /// 单条候选：可执行行渲染图标、主对比标题、中性选中底与右侧等宽 `Enter` 提示；
+    /// 无动作只读信息行（`!item.is_actionable()`）退居柔和明度、无选中/悬停/点击交互且隐藏 `Enter`。
     fn render_item(
         &self,
         index: usize,
@@ -514,10 +534,16 @@ impl SearchView {
         cx: &mut gpui_kit::Context<Self>,
     ) -> AnyElement {
         let palette = self.palette;
-        let selected = index == self.selected;
+        let actionable = item.is_actionable();
+        let selected = actionable && self.selected == Some(index);
         let icon_size = px(self.metrics.icon_size);
         let item_font = self.metrics.result_item_font_family.clone();
+        let mono_font = cx.theme().mono_font_family.clone();
         let show_subtitle = self.metrics.show_subtitle && !item.subtitle.is_empty();
+        let is_syntax_row = matches!(
+            item.icon,
+            Some(SearchItemIcon::FileSearch(FileSearchIcon::Syntax))
+        );
         let icon_radius = cx.theme().radius;
         let badge_radius = cx.theme().radius_tokens().sm;
 
@@ -557,7 +583,8 @@ impl SearchView {
             .as_ref()
             .filter(|badge| !badge.is_empty())
             .cloned();
-        let selected_action_label = (selected && item.plugin_trigger.is_some())
+        let has_enter_action = selected && item.selected_action(self.selected_action).is_some();
+        let selected_action_label = (has_enter_action && item.plugin_trigger.is_some())
             .then(|| {
                 item.selected_action(self.selected_action)
                     .map(|action| action.label.as_str())
@@ -578,30 +605,32 @@ impl SearchView {
             .when(selected, |this| {
                 this.bg(palette.hover_bg).text_color(palette.text_primary)
             })
-            .when(!selected, |this| {
+            .when(actionable && !selected, |this| {
                 this.text_color(palette.text_primary)
                     .hover(move |style| style.bg(palette.row_hover))
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.confirm_selected_row(index, window, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, window, cx| {
-                    if this.list_plugin_id.is_none()
-                        && this
-                            .results
-                            .get(index)
-                            .is_some_and(|item| item.plugin_trigger.is_none())
-                    {
-                        this.selected = index;
-                        this.open_exclude(window, cx);
-                    }
-                }),
-            )
+            .when(!actionable, |this| this.text_color(palette.text_readonly))
+            .when(actionable, |this| {
+                this.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.confirm_selected_row(index, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, window, cx| {
+                        if this.list_plugin_id.is_none()
+                            && this.results.get(index).is_some_and(|item| {
+                                item.is_actionable() && item.plugin_trigger.is_none()
+                            })
+                        {
+                            this.selected = Some(index);
+                            this.open_exclude(window, cx);
+                        }
+                    }),
+                )
+            })
             .child(icon)
             .child(
                 v_flex()
@@ -642,16 +671,22 @@ impl SearchView {
                             }),
                     )
                     .when(show_subtitle, |this| {
+                        let subtitle_size = if is_syntax_row {
+                            (self.metrics.subtitle_size - 0.5).max(10.5)
+                        } else {
+                            self.metrics.subtitle_size
+                        };
                         this.child(
                             div()
                                 .truncate()
-                                .text_size(px(self.metrics.subtitle_size))
+                                .when(is_syntax_row, |this| this.font_family(mono_font.clone()))
+                                .text_size(px(subtitle_size))
                                 .text_color(palette.text_secondary)
                                 .child(item.subtitle.clone()),
                         )
                     }),
             )
-            .when(selected, |this| {
+            .when(has_enter_action, |this| {
                 this.child(
                     h_flex()
                         .flex_shrink_0()
@@ -661,9 +696,9 @@ impl SearchView {
                         .text_color(palette.text_secondary)
                         .when_some(selected_action_label, |this, label| {
                             this.child(div().child(label))
-                                .child(div().font_family("Consolas").child("·"))
+                                .child(div().font_family(mono_font.clone()).child("·"))
                         })
-                        .child(div().font_family("Consolas").child("Enter")),
+                        .child(div().font_family(mono_font).child("Enter")),
                 )
             })
             .into_any_element()
@@ -1175,8 +1210,7 @@ impl SearchView {
         let hit_test_drag = drag_enabled && platform::supports_hit_test_drag(window);
         let non_hit_test_drag = drag_enabled && !hit_test_drag;
         let actions: Vec<ActionInfo> = self
-            .results
-            .get(self.selected)
+            .selected_item()
             .map(|item| item.actions.clone())
             .unwrap_or_default();
 

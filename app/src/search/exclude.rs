@@ -40,7 +40,7 @@ impl SearchView {
         if self.list_plugin_id.is_some() {
             return;
         }
-        let Some(item) = self.results.get(self.selected) else {
+        let Some(item) = self.selected_item() else {
             return;
         };
         if item.plugin_trigger.is_some() {

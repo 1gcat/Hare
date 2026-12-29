@@ -46,14 +46,25 @@ pub(crate) fn load_appearance_settings(config: &ConfigManager) -> AppearanceSett
 /// 唤醒搜索窗的独立色板。
 #[derive(Debug, Clone, Copy)]
 pub struct SearchPalette {
+    /// 主表面背景色。
     pub bg_primary: Hsla,
+    /// 次级表面背景色（底栏、胶囊、次级徽章底座）。
     pub bg_secondary: Hsla,
+    /// 主文本前景色（可执行候选标题、搜索框输入）。
     pub text_primary: Hsla,
+    /// 次级文本前景色（副标题、快捷键提示、占位文案）。
     pub text_secondary: Hsla,
+    /// 只读信息行标题前景色（主/次文本实色混色，比可执行候选轻半阶，兼容自定义背景图）。
+    pub text_readonly: Hsla,
+    /// 边框与轻分隔线颜色。
     pub border: Hsla,
+    /// 主题强调色（默认朱砂红）。
     pub accent: Hsla,
+    /// 选中行背景色。
     pub hover_bg: Hsla,
+    /// 未选中行悬停背景色。
     pub row_hover: Hsla,
+    /// 告警与错误语义色。
     pub danger: Hsla,
 }
 
@@ -103,6 +114,7 @@ impl SearchPalette {
         let bg_secondary = pick(raw_sub, def_sub);
         let text_primary = pick(raw_fg, def_fg);
         let text_secondary = pick(raw_muted, def_muted);
+        let text_readonly = derive_readonly_text(text_primary, text_secondary);
         let border = pick(raw_border, def_border);
         let accent = pick(raw_accent, def_accent);
         let hover_bg = pick(raw_hover, def_hover);
@@ -113,12 +125,33 @@ impl SearchPalette {
             bg_secondary,
             text_primary,
             text_secondary,
+            text_readonly,
             border,
             accent,
             hover_bg,
             row_hover,
             danger,
         }
+    }
+}
+
+/// 由主/次前景色按 65%/35% 实色混色派生只读信息行标题色，避免半透明文字在背景图上透底发脏。
+///
+/// 参数：`primary` - 主文本色；`secondary` - 次级文本色。
+/// 返回：对比度介于主次前景色之间的实色 `Hsla`；任一通道异常时回落 `primary`。
+fn derive_readonly_text(primary: Hsla, secondary: Hsla) -> Hsla {
+    let p: Rgba = primary.into();
+    let s: Rgba = secondary.into();
+    let mixed = Rgba {
+        r: p.r * 0.65 + s.r * 0.35,
+        g: p.g * 0.65 + s.g * 0.35,
+        b: p.b * 0.65 + s.b * 0.35,
+        a: p.a,
+    };
+    if mixed.r.is_finite() && mixed.g.is_finite() && mixed.b.is_finite() && mixed.a.is_finite() {
+        mixed.into()
+    } else {
+        primary
     }
 }
 
@@ -835,6 +868,20 @@ mod tests {
         assert_eq!(format_css_color(dark.border), DEFAULT_DARK_BORDER_COLOR);
         assert_eq!(format_css_color(dark.accent), DEFAULT_DARK_ACCENT_COLOR);
         assert_eq!(format_css_color(dark.hover_bg), DEFAULT_DARK_HOVER_COLOR);
+
+        // 只读信息行标题色为不透明实色，且亮度严格介于主/次文本色之间。
+        let luminance = |c: Hsla| {
+            let rgba: Rgba = c.into();
+            0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b
+        };
+        let light_ro: Rgba = light.text_readonly.into();
+        let dark_ro: Rgba = dark.text_readonly.into();
+        assert!((light_ro.a - 1.0).abs() < 1e-4);
+        assert!((dark_ro.a - 1.0).abs() < 1e-4);
+        assert!(luminance(light.text_primary) < luminance(light.text_readonly));
+        assert!(luminance(light.text_readonly) < luminance(light.text_secondary));
+        assert!(luminance(dark.text_primary) > luminance(dark.text_readonly));
+        assert!(luminance(dark.text_readonly) > luminance(dark.text_secondary));
 
         // 2. HostApi::system_theme 与 resolve_current_is_dark(&ConfigManager, &HostApi) 覆盖明/暗/跟随系统三种模式
         let host_light = build_host_api(ApiTheme::Light);

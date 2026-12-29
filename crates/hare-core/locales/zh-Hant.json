@@ -125,21 +125,21 @@
       "rescanDeclined": "守護程式暫未接受重掃請求（可能正處於 60 秒冷卻期）"
     },
     "guidance": {
-      "daemonSyncingTitle": "NTFS 極速索引正在同步（已索引 {entries} 項，結果可能不完整）",
+      "daemonSyncingTitle": "NTFS 索引正在同步（已索引 {entries} 項，結果可能不完整）",
       "daemonSyncingSubtitle": "請直接輸入檔案名稱、副檔名或篩選條件，索引將在背景持續補全",
-      "daemonReadyTitle": "NTFS 極速索引已就緒 · {volumes} 個磁碟區 · 共 {entries} 項",
-      "daemonReadySubtitle": "輸入關鍵字開始全碟極速搜尋（支援拼音與 Everything 篩選語法）",
+      "daemonReadyTitle": "NTFS 索引已就緒 · {volumes} 個磁碟區 · {entries} 項",
+      "daemonReadySubtitle": "輸入關鍵字開始全碟搜尋，支援拼音與 Everything 語法",
       "daemonConnectedTitle": "已連線 NTFS 索引服務（{server}）",
       "daemonConnectedSubtitle": "輸入檔案名稱或路徑關鍵字開始搜尋",
       "protocolMismatchTitle": "NTFS 索引服務通訊協定不相容，已安全降級",
       "untrustedPipeTitle": "命名管道安全驗證未通過，已拒絕連線",
       "fallbackSyncingTitle": "本機回退索引正在同步 · {dirs} 個目錄 · 已索引 {entries} 項",
       "fallbackSyncingSubtitle": "目前處於無特權目錄回退模式；可在「設定 → 外掛程式 → 檔案搜尋」安裝 NTFS 全碟服務",
-      "fallbackReadyTitle": "本機回退索引已就緒 · {dirs} 個目錄 · 共 {entries} 項",
-      "fallbackReadySubtitle": "輸入關鍵字或 Everything 語法檢索設定目錄（安裝 NTFS 服務可升級為全碟極速搜尋）",
+      "fallbackReadyTitle": "本機回退索引已就緒 · {dirs} 個目錄 · {entries} 項",
+      "fallbackReadySubtitle": "輸入關鍵字或 Everything 語法檢索設定目錄（安裝 NTFS 服務可升級為全碟搜尋）",
       "offlineTitle": "未連線到 NTFS 全碟索引服務",
       "offlineSubtitle": "可在「設定 → 外掛程式 → 檔案搜尋」一鍵安裝並啟動服務，或直接輸入關鍵字啟用本機回退索引",
-      "syntaxTitle": "常用搜尋語法提示"
+      "syntaxTitle": "常用搜尋語法"
     },
     "unavailable": {
       "protocolMismatchTitle": "NTFS 索引服務通訊協定版本不相容，請更新或重裝服務",

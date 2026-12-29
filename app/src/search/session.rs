@@ -22,8 +22,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::model::{
     ActionInfo, InlineState, Mode, PanelInputMatch, PanelState, ParamField, ParamState,
-    QueryOutcome, SearchItem, SearchItemIcon, decode_image_bytes, parse_inline_args,
-    resolve_builtin_plugin_icon, resolve_file_search_icon,
+    QueryOutcome, SearchItem, SearchItemIcon, decode_image_bytes, first_actionable_index,
+    parse_inline_args, resolve_builtin_plugin_icon, resolve_file_search_icon,
 };
 use super::view::{SearchView, tr};
 use crate::image_cache::BoundedImageRegistry;
@@ -213,7 +213,7 @@ impl SearchView {
             && !matches!(self.panel_input_match, Some(PanelInputMatch::Locked { .. }))
         {
             self.results.clear();
-            self.selected = 0;
+            self.selected = None;
             self.selected_action = 0;
             self.reset_results_scroll();
         }
@@ -304,7 +304,7 @@ impl SearchView {
                     self.params.is_some() || self.exclude.is_some() || self.plugin_view.is_some();
                 self.params = None;
                 self.exclude = None;
-                self.selected = 0;
+                self.selected = first_actionable_index(&self.results);
                 self.selected_action = 0;
                 self.reset_results_scroll();
                 self.sync_plugin_view(window, cx);
@@ -377,8 +377,7 @@ impl SearchView {
                         user_arg_count,
                     } => {
                         let title = self
-                            .results
-                            .get(self.selected)
+                            .selected_item()
                             .map(|item| item.title.clone())
                             .unwrap_or_default();
                         let mut fields = Vec::with_capacity(user_arg_count);
@@ -456,7 +455,7 @@ impl SearchView {
                             self.panel_debounce_task = None;
                             self.clear_icon_tasks();
                             self.results.clear();
-                            self.selected = 0;
+                            self.selected = None;
                             self.selected_action = 0;
                             self.reset_results_scroll();
                             self.params = None;
@@ -491,7 +490,7 @@ impl SearchView {
         }
     }
 
-    /// 鼠标显式左键点击候选行时直接执行该行，跳过键盘 Enter 的脏查询刷新拦截。
+    /// 鼠标显式左键点击可执行候选行时直接执行该行，跳过键盘 Enter 的脏查询刷新拦截；只读信息行点击直接忽略。
     /// 参数：index - 被点击候选的下标；window/cx - GPUI 上下文。
     /// 返回：无。
     pub(super) fn confirm_selected_row(
@@ -500,10 +499,15 @@ impl SearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.confirm_in_flight {
+        if self.confirm_in_flight
+            || !self
+                .results
+                .get(index)
+                .is_some_and(SearchItem::is_actionable)
+        {
             return;
         }
-        self.selected = index;
+        self.selected = Some(index);
         self.selected_action = 0;
         self.confirm_search(true, window, cx);
     }
@@ -528,7 +532,7 @@ impl SearchView {
             self.submit_query(self.query.clone(), true, false, window, cx);
             return;
         }
-        let Some(item) = self.results.get(self.selected) else {
+        let Some(item) = self.selected_item() else {
             return;
         };
         let Some(action) = item.selected_action(self.selected_action) else {
@@ -847,7 +851,7 @@ impl SearchView {
         if self.confirm_in_flight {
             return;
         }
-        let Some(item) = self.results.get(self.selected) else {
+        let Some(item) = self.selected_item() else {
             return;
         };
         let action = item.actions.iter().find(|action| action.id == action_id);
@@ -991,7 +995,7 @@ impl SearchView {
         self.wake_task = None;
         self.query.clear();
         self.results.clear();
-        self.selected = 0;
+        self.selected = None;
         self.selected_action = 0;
         self.reset_results_scroll();
         self.release_panel_script_view();
@@ -1075,7 +1079,7 @@ impl SearchView {
                     self.results.clear();
                     self.query.clear();
                     self.set_input_text("", window, cx);
-                    self.selected = 0;
+                    self.selected = None;
                     self.selected_action = 0;
                     self.reset_results_scroll();
                     self.sync_plugin_view(window, cx);

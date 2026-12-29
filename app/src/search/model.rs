@@ -192,6 +192,14 @@ impl SearchItem {
         }
     }
 
+    /// 判断当前条目是否具备可执行动作（唯一权威判据：`!actions.is_empty()`）。
+    ///
+    /// 参数：无。
+    /// 返回：至少存在一个动作时返回 `true`；空动作的只读提示/状态/告警行返回 `false`。
+    pub fn is_actionable(&self) -> bool {
+        !self.actions.is_empty()
+    }
+
     /// 获取当前动作索引对应的动作信息（越界时钳位，缺失时回落默认动作）。
     /// 参数：action_index - 当前选中的动作下标。
     /// 返回：对应的动作信息；无动作时返回 None。
@@ -199,6 +207,59 @@ impl SearchItem {
         self.actions
             .get(action_index.min(self.actions.len().saturating_sub(1)))
             .or_else(|| self.actions.iter().find(|action| action.is_default))
+    }
+}
+
+/// 返回列表中首条可执行候选项的下标；列表为空或全为只读提示行时返回 `None`。
+///
+/// 参数：`items` - 当前搜索结果列表。
+/// 返回：首个 `is_actionable()` 条目的下标，或 `None`。
+pub(super) fn first_actionable_index(items: &[SearchItem]) -> Option<usize> {
+    items.iter().position(SearchItem::is_actionable)
+}
+
+/// 统计列表中可执行候选项的数量（供搜索栏右上角计数显示，排除只读提示/告警行）。
+///
+/// 参数：`items` - 当前搜索结果列表。
+/// 返回：可执行候选项条数。
+pub(super) fn actionable_result_count(items: &[SearchItem]) -> usize {
+    items.iter().filter(|item| item.is_actionable()).count()
+}
+
+/// 在列表中按方向循环步进选中下一个可执行候选项，自动跳过所有无动作只读行。
+///
+/// 参数：`items` - 当前搜索结果列表；`current` - 当前选中下标；`forward` - `true` 向下，`false` 向上。
+/// 返回：目标可执行项下标；列表为空或不存在任何可执行项时返回 `None`。
+pub(super) fn step_actionable_selection(
+    items: &[SearchItem],
+    current: Option<usize>,
+    forward: bool,
+) -> Option<usize> {
+    let len = items.len();
+    if len == 0 {
+        return None;
+    }
+    match current.filter(|&idx| idx < len) {
+        Some(cur) => {
+            for offset in 1..=len {
+                let candidate = if forward {
+                    (cur + offset) % len
+                } else {
+                    (cur + len - offset % len) % len
+                };
+                if items[candidate].is_actionable() {
+                    return Some(candidate);
+                }
+            }
+            None
+        }
+        None => {
+            if forward {
+                first_actionable_index(items)
+            } else {
+                items.iter().rposition(SearchItem::is_actionable)
+            }
+        }
     }
 }
 
@@ -444,8 +505,9 @@ pub fn decode_image_bytes(bytes: Vec<u8>) -> Option<Arc<Image>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FileSearchIcon, PanelInputMatch, SYNTAX_FILTER_SVG, SearchItemIcon, decode_image_bytes,
-        resolve_builtin_plugin_icon, resolve_file_search_icon,
+        ActionInfo, FileSearchIcon, PanelInputMatch, SYNTAX_FILTER_SVG, SearchItem, SearchItemIcon,
+        actionable_result_count, decode_image_bytes, first_actionable_index,
+        resolve_builtin_plugin_icon, resolve_file_search_icon, step_actionable_selection,
     };
     use crate::builtin_icons::{BuiltinPluginIcon, FILE_SEARCH_SVG};
     use gpui_kit::ImageFormat;
@@ -595,5 +657,93 @@ mod tests {
         );
         assert!(locked.matches(""));
         assert!(locked.matches("hello"));
+    }
+
+    #[test]
+    fn actionable_selection_helpers_skip_readonly_rows_and_count_only_executable() {
+        let make_item = |id: u64, actionable: bool| SearchItem {
+            id,
+            title: format!("item-{id}"),
+            subtitle: String::new(),
+            icon: None,
+            actions: if actionable {
+                vec![ActionInfo {
+                    id: "open".to_string(),
+                    label: "打开".to_string(),
+                    is_default: true,
+                    shortcut_key: "Enter".to_string(),
+                    enters_session: false,
+                    keep_window_open: false,
+                }]
+            } else {
+                Vec::new()
+            },
+            target_type: "File".to_string(),
+            user_arg_count: 0,
+            source_badge: None,
+            plugin_trigger: None,
+        };
+
+        // 1. 全只读列表：无默认选中、可执行计数为 0、上下步进恒为 None。
+        let readonly_only = vec![make_item(1, false), make_item(2, false)];
+        assert_eq!(first_actionable_index(&readonly_only), None);
+        assert_eq!(actionable_result_count(&readonly_only), 0);
+        assert_eq!(step_actionable_selection(&readonly_only, None, true), None);
+        assert_eq!(step_actionable_selection(&readonly_only, None, false), None);
+
+        // 2. 真实结果 + 末尾只读告警行：跳过末尾告警并准确统计可执行条数。
+        let trailing_warning = vec![make_item(1, true), make_item(2, true), make_item(3, false)];
+        assert_eq!(first_actionable_index(&trailing_warning), Some(0));
+        assert_eq!(actionable_result_count(&trailing_warning), 2);
+        assert_eq!(
+            step_actionable_selection(&trailing_warning, Some(0), true),
+            Some(1)
+        );
+        assert_eq!(
+            step_actionable_selection(&trailing_warning, Some(1), true),
+            Some(0)
+        );
+        assert_eq!(
+            step_actionable_selection(&trailing_warning, Some(0), false),
+            Some(1)
+        );
+
+        // 3. 首中尾穿插只读行：首选中定位首条可执行项，循环双向跳过所有只读行。
+        let interspersed = vec![
+            make_item(1, false),
+            make_item(2, true),
+            make_item(3, false),
+            make_item(4, true),
+            make_item(5, false),
+        ];
+        assert_eq!(first_actionable_index(&interspersed), Some(1));
+        assert_eq!(actionable_result_count(&interspersed), 2);
+        assert_eq!(
+            step_actionable_selection(&interspersed, Some(1), true),
+            Some(3)
+        );
+        assert_eq!(
+            step_actionable_selection(&interspersed, Some(3), true),
+            Some(1)
+        );
+        assert_eq!(
+            step_actionable_selection(&interspersed, Some(1), false),
+            Some(3)
+        );
+        assert_eq!(
+            step_actionable_selection(&interspersed, None, false),
+            Some(3)
+        );
+
+        // 4. 仅单条可执行项夹在只读行之间：双向步进稳定停留在唯一可执行项。
+        let single_actionable = vec![make_item(1, false), make_item(2, true), make_item(3, false)];
+        assert_eq!(
+            step_actionable_selection(&single_actionable, Some(1), true),
+            Some(1)
+        );
+        assert_eq!(
+            step_actionable_selection(&single_actionable, Some(1), false),
+            Some(1)
+        );
     }
 }

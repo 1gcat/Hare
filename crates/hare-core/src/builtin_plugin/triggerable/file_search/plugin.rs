@@ -590,7 +590,7 @@ impl FileSearchPlugin {
                     .any(|v| !matches!(v.status, VolumeStatus::InSync));
                 let upgrade_hint =
                     self.daemon_upgrade_hint(lang, daemon_version.as_deref(), *version_mismatch);
-                let entries_str = resp.total_entries.to_string();
+                let entries_str = format_grouped_count(resp.total_entries);
                 if any_incomplete {
                     (
                         FILE_SEARCH_TARGET_STATUS,
@@ -677,7 +677,7 @@ impl FileSearchPlugin {
                 if fallback_status.active =>
             {
                 let dirs_str = fallback_status.watched_dirs.to_string();
-                let entries_str = fallback_status.total_entries.to_string();
+                let entries_str = format_grouped_count(fallback_status.total_entries);
                 if fallback_status.incomplete {
                     (
                         FILE_SEARCH_TARGET_STATUS,
@@ -717,7 +717,7 @@ impl FileSearchPlugin {
 
         let syntax_title = self.i18n.t(lang, "file-search.guidance.syntaxTitle");
         let syntax_sub =
-            "foo bar | *.rs | ext:pdf | size:>10mb | dm:today | path:src | file: / folder:"
+            "*.rs  ·  ext:pdf  ·  size:>10mb  ·  dm:today  ·  path:src  ·  file:  ·  folder:"
                 .to_string();
 
         vec![
@@ -756,7 +756,7 @@ impl FileSearchPlugin {
     /// 当守护进程响应 `incomplete = true` 时构造醒目但不夺焦点的警告行。
     fn build_incomplete_warning_row(&self, lang: &str, total_matched: u64) -> ListItem {
         let title = self.i18n.t(lang, "file-search.incomplete.title");
-        let matched_str = total_matched.to_string();
+        let matched_str = format_grouped_count(total_matched);
         let subtitle = self.i18n.t_args(
             lang,
             "file-search.incomplete.subtitle",
@@ -825,7 +825,7 @@ impl FileSearchPlugin {
                     .volumes
                     .iter()
                     .any(|v| !matches!(v.status, VolumeStatus::InSync));
-                let entries_str = resp.total_entries.to_string();
+                let entries_str = format_grouped_count(resp.total_entries);
                 let msg = if version_mismatch {
                     let ver = daemon_version.as_deref().unwrap_or("unknown");
                     self.i18n.t_args(
@@ -1471,6 +1471,26 @@ impl Plugin for FileSearchPlugin {
             ))),
         }
     }
+}
+
+/// 将非负整数格式化为千分位逗号分组字符串（如 `797212` → `"797,212"`），提升大数扫读清晰度。
+///
+/// 参数：`value` - 待格式化的条数或命中计数。
+/// 返回：千分位分隔后的十进制字符串。
+fn format_grouped_count(value: u64) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// 获取当前系统 Unix 时间戳（秒），用于 Frecency 记录与时间衰减计算。
@@ -3581,8 +3601,62 @@ mod tests {
         assert_eq!(unavailable.target_type, FILE_SEARCH_TARGET_WARNING);
         assert_eq!(unavailable.icon, IconRequest::Path(String::new()));
 
-        let incomplete = plugin.build_incomplete_warning_row("en", 42);
+        let incomplete = plugin.build_incomplete_warning_row("en", 12_345);
         assert_eq!(incomplete.target_type, FILE_SEARCH_TARGET_WARNING);
         assert_eq!(incomplete.icon, IconRequest::Path(String::new()));
+        assert!(incomplete.subtitle.contains("12,345"));
+    }
+
+    #[test]
+    fn grouped_count_and_guidance_syntax_formatting_are_clean() {
+        assert_eq!(format_grouped_count(0), "0");
+        assert_eq!(format_grouped_count(42), "42");
+        assert_eq!(format_grouped_count(999), "999");
+        assert_eq!(format_grouped_count(1_000), "1,000");
+        assert_eq!(format_grouped_count(797_212), "797,212");
+        assert_eq!(format_grouped_count(1_234_567), "1,234,567");
+
+        let plugin = FileSearchPlugin::new();
+        let fallback_inactive = FallbackStatusSummary::default();
+        let daemon_track = BackendTrack::Daemon {
+            server_name: "hare-fs-daemon".to_string(),
+            daemon_version: Some(CLIENT_VERSION.to_string()),
+            version_mismatch: false,
+        };
+        let status = StatusResp {
+            protocol_version: PROTOCOL_VERSION,
+            volumes: vec![
+                filesearch_core::proto::VolumeStatusSummary {
+                    mount_prefix: "C:\\".to_string(),
+                    status: VolumeStatus::InSync,
+                    entry_count: 500_000,
+                    generation: 1,
+                    ..Default::default()
+                },
+                filesearch_core::proto::VolumeStatusSummary {
+                    mount_prefix: "D:\\".to_string(),
+                    status: VolumeStatus::InSync,
+                    entry_count: 297_212,
+                    generation: 1,
+                    ..Default::default()
+                },
+            ],
+            total_entries: 797_212,
+        };
+        let rows = plugin.build_empty_guidance(
+            "zh-Hans",
+            &daemon_track,
+            Some(&status),
+            &fallback_inactive,
+        );
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].title.contains("797,212"));
+        assert!(!rows[0].title.contains("极速"));
+        assert!(!rows[0].subtitle.contains("极速"));
+        assert_eq!(rows[1].title, "常用搜索语法");
+        assert_eq!(
+            rows[1].subtitle,
+            "*.rs  ·  ext:pdf  ·  size:>10mb  ·  dm:today  ·  path:src  ·  file:  ·  folder:"
+        );
     }
 }

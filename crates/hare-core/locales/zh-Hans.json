@@ -125,21 +125,21 @@
       "rescanDeclined": "守护进程暂未接受重扫请求（可能正处于 60 秒冷却期）"
     },
     "guidance": {
-      "daemonSyncingTitle": "NTFS 极速索引正在同步（已索引 {entries} 项，结果可能不完整）",
+      "daemonSyncingTitle": "NTFS 索引正在同步（已索引 {entries} 项，结果可能不完整）",
       "daemonSyncingSubtitle": "请直接输入文件名、扩展名或过滤条件，索引将在后台持续补全",
-      "daemonReadyTitle": "NTFS 极速索引已就绪 · {volumes} 个卷 · 共 {entries} 项",
-      "daemonReadySubtitle": "输入关键词开始全盘极速搜索（支持拼音与 Everything 过滤语法）",
+      "daemonReadyTitle": "NTFS 索引已就绪 · {volumes} 个卷 · {entries} 项",
+      "daemonReadySubtitle": "输入关键词开始全盘搜索，支持拼音与 Everything 语法",
       "daemonConnectedTitle": "已连接 NTFS 索引服务（{server}）",
       "daemonConnectedSubtitle": "输入文件名或路径关键字开始搜索",
       "protocolMismatchTitle": "NTFS 索引服务协议不兼容，已安全降级",
       "untrustedPipeTitle": "命名管道安全校验未通过，已拒绝连接",
       "fallbackSyncingTitle": "本地回退索引正在同步 · {dirs} 个目录 · 已索引 {entries} 项",
       "fallbackSyncingSubtitle": "当前处于无特权目录回退模式；可在「设置 → 插件 → 文件搜索」安装 NTFS 全盘服务",
-      "fallbackReadyTitle": "本地回退索引已就绪 · {dirs} 个目录 · 共 {entries} 项",
-      "fallbackReadySubtitle": "输入关键词或 Everything 语法检索配置目录（安装 NTFS 服务可升级为全盘极速搜索）",
+      "fallbackReadyTitle": "本地回退索引已就绪 · {dirs} 个目录 · {entries} 项",
+      "fallbackReadySubtitle": "输入关键词或 Everything 语法检索配置目录（安装 NTFS 服务可升级为全盘搜索）",
       "offlineTitle": "未连接到 NTFS 全盘索引服务",
       "offlineSubtitle": "可在「设置 → 插件 → 文件搜索」一键安装并启动服务，或直接输入关键词启用本地回退索引",
-      "syntaxTitle": "常用搜索语法提示"
+      "syntaxTitle": "常用搜索语法"
     },
     "unavailable": {
       "protocolMismatchTitle": "NTFS 索引服务协议版本不兼容，请更新或重装服务",

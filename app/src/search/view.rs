@@ -59,8 +59,8 @@ pub struct SearchView {
     pub(super) query: String,
     /// 当前候选列表。
     pub(super) results: Vec<SearchItem>,
-    /// 选中候选下标。
-    pub(super) selected: usize,
+    /// 当前选中的可执行候选下标；列表为空或全为只读提示行时为 `None`。
+    pub(super) selected: Option<usize>,
     /// 选中动作下标。
     pub(super) selected_action: usize,
     /// 当前会话形态。
@@ -266,7 +266,7 @@ impl SearchView {
             focus_handle,
             query: String::new(),
             results: Vec::new(),
-            selected: 0,
+            selected: None,
             selected_action: 0,
             mode: Mode::Search,
             inline: None,
@@ -905,6 +905,16 @@ impl SearchView {
             });
         })
         .detach();
+    }
+
+    /// 返回当前选中的可执行候选项；无选中项、下标越界或对应条目无动作时返回 `None`。
+    ///
+    /// 参数：无。
+    /// 返回：当前可执行选中项引用，或 `None`。
+    pub(super) fn selected_item(&self) -> Option<&SearchItem> {
+        self.selected
+            .and_then(|index| self.results.get(index))
+            .filter(|item| item.is_actionable())
     }
 
     /// 当前是否处于无内容折叠态（空查询、未开主页且无结果/排除面板）。

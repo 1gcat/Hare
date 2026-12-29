@@ -8,7 +8,7 @@ use hare_plugin_api::{PanelInteraction, PanelKeyAction};
 
 use crate::hotkey::{keystroke_to_canonical_hotkey, normalize_key};
 
-use super::model::{Mode, PanelInputMatch, SearchItem};
+use super::model::{Mode, PanelInputMatch, SearchItem, step_actionable_selection};
 use super::session::{run_on_backend, should_flush_dirty_inline_list_on_enter};
 use super::view::SearchView;
 
@@ -89,11 +89,7 @@ impl SearchView {
         }
         if key == "space"
             && !mods.modified()
-            && should_space_trigger_enter(
-                self.space_is_enter,
-                self.mode,
-                self.results.get(self.selected),
-            )
+            && should_space_trigger_enter(self.space_is_enter, self.mode, self.selected_item())
         {
             self.confirm(window, cx);
             cx.stop_propagation();
@@ -329,23 +325,25 @@ impl SearchView {
         }
     }
 
-    /// 上下选择候选并滚动到可见区域。
+    /// 向下选择下一条可执行候选（自动跳过只读信息行）并滚动到可见区域。
     pub(super) fn select_next(&mut self, cx: &mut Context<Self>) {
-        if self.results.is_empty() {
+        let next = step_actionable_selection(&self.results, self.selected, true);
+        if next == self.selected {
             return;
         }
-        self.selected = (self.selected + 1) % self.results.len();
+        self.selected = next;
         self.selected_action = 0;
         self.scroll_selected_into_view();
         cx.notify();
     }
 
-    /// 向上选择候选。
+    /// 向上选择上一条可执行候选（自动跳过只读信息行）并滚动到可见区域。
     pub(super) fn select_prev(&mut self, cx: &mut Context<Self>) {
-        if self.results.is_empty() {
+        let prev = step_actionable_selection(&self.results, self.selected, false);
+        if prev == self.selected {
             return;
         }
-        self.selected = (self.selected + self.results.len() - 1) % self.results.len();
+        self.selected = prev;
         self.selected_action = 0;
         self.scroll_selected_into_view();
         cx.notify();
@@ -353,22 +351,23 @@ impl SearchView {
 
     /// 将当前选中候选滚动至可见区域；首项与末项对齐容器真顶/真底以完整保留 6px 上下内边距。
     fn scroll_selected_into_view(&mut self) {
-        if self.selected == 0 {
+        let Some(selected) = self.selected else {
+            return;
+        };
+        if selected == 0 {
             self.reset_results_scroll();
-        } else if self.selected + 1 == self.results.len() {
-            self.scroll
-                .scroll_to_item(self.selected, ScrollStrategy::Bottom);
+        } else if selected + 1 == self.results.len() {
+            self.scroll.scroll_to_item(selected, ScrollStrategy::Bottom);
         } else {
             self.scroll
-                .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+                .scroll_to_item(selected, ScrollStrategy::Nearest);
         }
     }
 
     /// 循环切换选中项的动作。
     pub(super) fn cycle_action(&mut self, delta: i32, cx: &mut Context<Self>) {
         let actions = self
-            .results
-            .get(self.selected)
+            .selected_item()
             .map(|item| item.actions.len())
             .unwrap_or_else(|| {
                 self.panel
@@ -414,7 +413,7 @@ impl SearchView {
 
     /// 读取选中项的快捷动作。
     fn action_shortcut(&self, event: &KeyDownEvent) -> Option<String> {
-        self.results.get(self.selected).and_then(|item| {
+        self.selected_item().and_then(|item| {
             item.actions
                 .iter()
                 .find(|action| {
@@ -496,7 +495,7 @@ impl SearchView {
     /// 返回：命中合法槽位且选中项存在对应下标动作时返回该动作 ID。
     fn quick_action(&self, key: &str, mods: Modifiers) -> Option<String> {
         let index = quick_action_index(key, mods)?;
-        let item = self.results.get(self.selected)?;
+        let item = self.selected_item()?;
         item.actions.get(index).map(|action| action.id.clone())
     }
 
@@ -620,8 +619,8 @@ fn is_plain_enter(key: &str, mods: Modifiers) -> bool {
 
 /// 判断在当前搜索态下按下 Space 是否应视作 Enter 确认选中项。
 ///
-/// 当选中项为动态第一候选项（`plugin_trigger.is_some()`）时恒返回 `false`，
-/// 避免用户输入算式、英文短句或准备键入触发词空格时误触插件动作。
+/// 当选中项为动态第一候选项（`plugin_trigger.is_some()`）或无动作只读信息行（`!is_actionable()`）时恒返回 `false`，
+/// 避免用户输入算式、英文短句、触发词后空格或停留在提示行时误吞空格字符。
 /// 参数：space_is_enter - 是否开启空格确认；mode - 当前搜索视图模式；
 ///       selected - 当前选中的候选项。
 /// 返回：应触发确认执行时返回 true；应放行输入空格字符时返回 false。
@@ -632,7 +631,7 @@ fn should_space_trigger_enter(
 ) -> bool {
     space_is_enter
         && mode == Mode::Search
-        && selected.is_some_and(|item| item.plugin_trigger.is_none())
+        && selected.is_some_and(|item| item.plugin_trigger.is_none() && item.is_actionable())
 }
 
 /// 判断在胶囊锁入态下按下 Backspace 是否应退出插件会话回到默认搜索。
@@ -974,12 +973,22 @@ mod tests {
 
     #[test]
     fn space_is_enter_skips_dynamic_plugin_trigger_item() {
+        let default_action = || {
+            vec![super::super::model::ActionInfo {
+                id: "open".to_string(),
+                label: "打开".to_string(),
+                is_default: true,
+                shortcut_key: "Enter".to_string(),
+                enters_session: false,
+                keep_window_open: false,
+            }]
+        };
         let dynamic_item = SearchItem {
             id: 0,
             title: "= 7".to_string(),
             subtitle: "1+2*3".to_string(),
             icon: None,
-            actions: Vec::new(),
+            actions: default_action(),
             target_type: "Plugin".to_string(),
             user_arg_count: 0,
             source_badge: Some("计算器".to_string()),
@@ -993,8 +1002,19 @@ mod tests {
             title: "Notepad".to_string(),
             subtitle: "C:\\Windows\\notepad.exe".to_string(),
             icon: None,
-            actions: Vec::new(),
+            actions: default_action(),
             target_type: "Application".to_string(),
+            user_arg_count: 0,
+            source_badge: None,
+            plugin_trigger: None,
+        };
+        let readonly_hint_item = SearchItem {
+            id: 99,
+            title: "NTFS 索引已就绪".to_string(),
+            subtitle: "输入关键词开始全盘搜索".to_string(),
+            icon: None,
+            actions: Vec::new(),
+            target_type: "FileSearchStatus".to_string(),
             user_arg_count: 0,
             source_badge: None,
             plugin_trigger: None,
@@ -1004,6 +1024,11 @@ mod tests {
             true,
             Mode::Search,
             Some(&dynamic_item)
+        ));
+        assert!(!should_space_trigger_enter(
+            true,
+            Mode::Search,
+            Some(&readonly_hint_item)
         ));
         assert!(should_space_trigger_enter(
             true,
@@ -1525,13 +1550,23 @@ mod tests {
                 let stale_seq = search.query_seq;
                 assert!(search.query_task.is_some());
 
+                let default_action = || {
+                    vec![super::super::model::ActionInfo {
+                        id: "execute".into(),
+                        label: "执行".into(),
+                        is_default: true,
+                        shortcut_key: "Enter".into(),
+                        enters_session: false,
+                        keep_window_open: false,
+                    }]
+                };
                 search.results = vec![
                     SearchItem {
                         id: 1,
                         title: "Item 1".into(),
                         subtitle: String::new(),
                         icon: None,
-                        actions: Vec::new(),
+                        actions: default_action(),
                         target_type: "Command".into(),
                         user_arg_count: 2,
                         source_badge: None,
@@ -1542,14 +1577,14 @@ mod tests {
                         title: "Item 2".into(),
                         subtitle: String::new(),
                         icon: None,
-                        actions: Vec::new(),
+                        actions: default_action(),
                         target_type: "Command".into(),
                         user_arg_count: 0,
                         source_badge: None,
                         plugin_trigger: None,
                     },
                 ];
-                search.selected = 0;
+                search.selected = Some(0);
                 search.move_down_key = "Ctrl+J".into();
                 search.move_up_key = "Ctrl+K".into();
 
@@ -1622,7 +1657,7 @@ mod tests {
                 };
                 search.handle_key(&ctrl_j, window, cx);
                 assert_eq!(search.params.as_ref().unwrap().focused, 1);
-                assert_eq!(search.selected, 0);
+                assert_eq!(search.selected, Some(0));
 
                 // Ctrl+K 应将参数焦点从 1 移回 0
                 let ctrl_k = KeyDownEvent {
@@ -1639,7 +1674,7 @@ mod tests {
                 };
                 search.handle_key(&ctrl_k, window, cx);
                 assert_eq!(search.params.as_ref().unwrap().focused, 0);
-                assert_eq!(search.selected, 0);
+                assert_eq!(search.selected, Some(0));
             });
             window.render_frame(cx);
             // 模拟真实用户在聚焦的第 0 个参数输入框中键入字符 -> 触发 InputEvent::Change 自动清除 invalid
@@ -1698,7 +1733,14 @@ mod tests {
                     title: format!("{prefix}-{i}"),
                     subtitle: format!("subtitle-{i}"),
                     icon: None,
-                    actions: Vec::new(),
+                    actions: vec![super::super::model::ActionInfo {
+                        id: "open".into(),
+                        label: "打开".into(),
+                        is_default: true,
+                        shortcut_key: "Enter".into(),
+                        enters_session: false,
+                        keep_window_open: false,
+                    }],
                     target_type: "Command".into(),
                     user_arg_count: 0,
                     source_badge: None,
@@ -1843,7 +1885,7 @@ mod tests {
             });
             window.render_frame(cx);
             view.read_with(cx, |search, _| {
-                assert_eq!(search.selected, 0);
+                assert_eq!(search.selected, Some(0));
                 assert_eq!(
                     search.scroll.0.borrow().base_handle.offset().y,
                     px(0.),
@@ -1888,7 +1930,7 @@ mod tests {
             // 3. 键盘选到末项（滚动到底部）后按 Down 循环回到首项 0：必须回到真顶 y == 0（无 -6px 偏差）。
             view.update(cx, |search, cx| {
                 search.select_prev(cx);
-                assert_eq!(search.selected, 19);
+                assert_eq!(search.selected, Some(19));
             });
             window.render_frame(cx);
             view.read_with(cx, |search, _| {
@@ -1901,7 +1943,7 @@ mod tests {
             });
             view.update(cx, |search, cx| {
                 search.select_next(cx);
-                assert_eq!(search.selected, 0);
+                assert_eq!(search.selected, Some(0));
             });
             window.render_frame(cx);
             view.read_with(cx, |search, _| {
@@ -2075,8 +2117,8 @@ mod tests {
                     },
                     SearchItem {
                         id: 2,
-                        title: "搜索语法提示".into(),
-                        subtitle: "foo bar | *.rs | ext:pdf".into(),
+                        title: "常用搜索语法".into(),
+                        subtitle: "*.rs  ·  ext:pdf  ·  size:>10mb".into(),
                         icon: Some(SearchItemIcon::FileSearch(FileSearchIcon::Syntax)),
                         actions: Vec::new(),
                         target_type: FILE_SEARCH_TARGET_SYNTAX.into(),
@@ -2597,6 +2639,273 @@ mod tests {
             });
         })
         .expect("verify H-19 session/confirm isolation");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn readonly_info_rows_are_non_selectable_skipped_and_render_cleanly(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::triggerable::file_search::{
+            FILE_SEARCH_PLUGIN_ID, FILE_SEARCH_TARGET_STATUS, FILE_SEARCH_TARGET_SYNTAX,
+            FILE_SEARCH_TARGET_WARNING,
+        };
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::config::appearance_settings::AppearanceSettings;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::storage::storage_service::StorageService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::host::GpuiHost;
+        use crate::search::model::{
+            ActionInfo, FileSearchIcon, Mode, QueryOutcome, SearchItem, SearchItemIcon,
+        };
+        use crate::search::view::SearchView;
+        use crate::theme::{SearchPalette, apply_global_theme};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-search-readonly-row-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService) as Arc<dyn StorageService>)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build HostApi"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+
+        cx.executor().allow_parking();
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_for_init = state.clone();
+        let host_for_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            apply_global_theme(&state_for_init, &host_for_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(640.), px(420.)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| SearchView::new(state, host, None, window, cx)),
+            )
+        });
+        let (window, view) = open_task.await.expect("open search window");
+        let appearance = AppearanceSettings::default();
+
+        let make_outcome = |results: Vec<SearchItem>| QueryOutcome {
+            generation: 1,
+            candidate_generation: 1,
+            mode: Mode::Search,
+            results,
+            inline: None,
+            panel: None,
+            pending_icons: Vec::new(),
+            deferred_icons: Vec::new(),
+            owner_plugin_id: Some(FILE_SEARCH_PLUGIN_ID.to_string()),
+            list_interaction: None,
+            list_input_match: None,
+            refresh_on_hotkey_change: false,
+        };
+
+        cx.update_window(window, |_, window, cx| {
+            // 1. 全只读引导列表（如输入 `f `）：无默认选中、上下键与点击均不落焦，明暗主题均可稳定渲染。
+            view.update(cx, |search, cx| {
+                let seq = search.query_seq;
+                search.apply_query_result(
+                    seq,
+                    Ok(make_outcome(vec![
+                        SearchItem {
+                            id: 1,
+                            title: "NTFS 索引已就绪 · 3 个卷 · 797,212 项".into(),
+                            subtitle: "输入关键词开始全盘搜索，支持拼音与 Everything 语法".into(),
+                            icon: Some(SearchItemIcon::FileSearch(FileSearchIcon::Status)),
+                            actions: Vec::new(),
+                            target_type: FILE_SEARCH_TARGET_STATUS.into(),
+                            user_arg_count: 0,
+                            source_badge: None,
+                            plugin_trigger: None,
+                        },
+                        SearchItem {
+                            id: 2,
+                            title: "常用搜索语法".into(),
+                            subtitle: "*.rs  ·  ext:pdf  ·  size:>10mb  ·  dm:today  ·  path:src  ·  file:  ·  folder:".into(),
+                            icon: Some(SearchItemIcon::FileSearch(FileSearchIcon::Syntax)),
+                            actions: Vec::new(),
+                            target_type: FILE_SEARCH_TARGET_SYNTAX.into(),
+                            user_arg_count: 0,
+                            source_badge: None,
+                            plugin_trigger: None,
+                        },
+                    ])),
+                    window,
+                    cx,
+                );
+                assert_eq!(search.selected, None);
+                assert!(search.selected_item().is_none());
+
+                search.select_next(cx);
+                assert_eq!(search.selected, None);
+                search.select_prev(cx);
+                assert_eq!(search.selected, None);
+
+                search.confirm_selected_row(0, window, cx);
+                search.confirm_selected_row(1, window, cx);
+                assert_eq!(search.selected, None);
+            });
+            window.render_frame(cx);
+
+            // 2. 混合列表（2 条真实文件 + 末尾 1 条只读告警行）：上下键跳过告警行、点击告警行不抢焦，含浅/深双模分隔线渲染。
+            view.update(cx, |search, cx| {
+                let open_action = || {
+                    vec![ActionInfo {
+                        id: "open".into(),
+                        label: "打开".into(),
+                        is_default: true,
+                        shortcut_key: "Enter".into(),
+                        enters_session: false,
+                        keep_window_open: false,
+                    }]
+                };
+                let seq = search.query_seq;
+                search.apply_query_result(
+                    seq,
+                    Ok(make_outcome(vec![
+                        SearchItem {
+                            id: 10,
+                            title: "README.md".into(),
+                            subtitle: "C:\\Work\\README.md".into(),
+                            icon: None,
+                            actions: open_action(),
+                            target_type: "File".into(),
+                            user_arg_count: 0,
+                            source_badge: None,
+                            plugin_trigger: None,
+                        },
+                        SearchItem {
+                            id: 11,
+                            title: "Cargo.toml".into(),
+                            subtitle: "C:\\Work\\Cargo.toml".into(),
+                            icon: None,
+                            actions: open_action(),
+                            target_type: "File".into(),
+                            user_arg_count: 0,
+                            source_badge: None,
+                            plugin_trigger: None,
+                        },
+                        SearchItem {
+                            id: 12,
+                            title: "索引仍在构建或重扫中（结果可能不完整）".into(),
+                            subtitle: "后台扫描完成后将恢复完整命中（当前已匹配 2 项）".into(),
+                            icon: Some(SearchItemIcon::FileSearch(FileSearchIcon::Warning)),
+                            actions: Vec::new(),
+                            target_type: FILE_SEARCH_TARGET_WARNING.into(),
+                            user_arg_count: 0,
+                            source_badge: None,
+                            plugin_trigger: None,
+                        },
+                    ])),
+                    window,
+                    cx,
+                );
+                assert_eq!(search.selected, Some(0));
+
+                search.select_next(cx);
+                assert_eq!(search.selected, Some(1));
+                search.select_next(cx);
+                assert_eq!(
+                    search.selected,
+                    Some(0),
+                    "向下导航必须跳过末尾只读告警行并回绕到首项"
+                );
+                search.select_prev(cx);
+                assert_eq!(
+                    search.selected,
+                    Some(1),
+                    "向上导航必须跳过末尾只读告警行并定位到最后一条可执行结果"
+                );
+
+                // 点击末尾只读告警行不得改变当前选中项。
+                search.confirm_selected_row(2, window, cx);
+                assert_eq!(search.selected, Some(1));
+
+                search.is_dark = false;
+                search.palette = SearchPalette::from_settings(&appearance, false);
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            view.update(cx, |search, cx| {
+                search.is_dark = true;
+                search.palette = SearchPalette::from_settings(&appearance, true);
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .expect("verify readonly info row selection, navigation, and rendering");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
