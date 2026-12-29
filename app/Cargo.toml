@@ -13,8 +13,8 @@ name = "hare-gpui"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = "1.0.0"
-gpui-shell = { version = "1.0.0", default-features = false, features = ["gpui-pre", "quickjs"] }
+gpui-kit = "1.2.0"
+gpui-shell = { version = "1.2.0", default-features = false, features = ["gpui-pre", "quickjs"] }
 hare-core = { path = "../crates/hare-core" }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
@@ -23,7 +23,7 @@ base64 = { workspace = true }
 futures = { workspace = true }
 notify-rust = { workspace = true }
 rfd = "0.18.0"
-tray-icon = "0.28.0"
+tray-icon = "0.29.0"
 url = { workspace = true }
 raw-window-handle = "0.6.2"
 image = { workspace = true }
@@ -33,7 +33,7 @@ hare-plugin-api = { workspace = true, features = ["host-utils"] }
 hare-plugin-protocol = { workspace = true }
 
 [dev-dependencies]
-gpui-kit = { version = "1.0.0", features = ["test-support"] }
+gpui-kit = { version = "1.2.0", features = ["test-support"] }
 # mock 特性提供平台服务桩，供主题与视图单元测试构造 mock HostApi。
 hare-plugin-api = { workspace = true, features = ["mock"] }
 

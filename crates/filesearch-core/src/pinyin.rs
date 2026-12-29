@@ -328,7 +328,7 @@ fn push_cjk_wtf8_into(bytes: &[u8], full: &mut Vec<u8>, init: &mut Vec<u8>) -> b
         return false;
     }
     let mut has_cjk = false;
-    let mut ascii_prefix: SmallVec<[u8; 64]> = SmallVec::new();
+    let mut ascii_prefix: SmallVec<u8, 64> = SmallVec::new();
     let mut push_char = |ch: char| {
         if let Some(py) = char_pinyin(ch) {
             if !has_cjk {

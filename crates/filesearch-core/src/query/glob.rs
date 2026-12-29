@@ -43,7 +43,7 @@ pub const MAX_NFA_NON_ASCII: usize = 512;
 /// wildcard scan doesn't heap-allocate per candidate. NTFS names are <= 255
 /// code points, so a name fits inline; a full path may spill it once, and
 /// `clear` keeps that capacity for the rest of the scan.
-pub type CodePointBuf = SmallVec<[u32; 256]>;
+pub type CodePointBuf = SmallVec<u32, 256>;
 
 /// Decodes `text` (WTF-8) into `buf`, cleared first, for
 /// [`Wildcard::matches_decoded`]: once per candidate, however many
@@ -643,8 +643,9 @@ impl Nfa {
         if text.len() * w >= GLOB_COSTLY_STEPS && budget.check() {
             return false;
         }
-        let mut cur: SmallVec<[u64; 4]> = SmallVec::from_slice(&self.start);
-        let mut next: SmallVec<[u64; 4]> = SmallVec::from_elem(0, w);
+        let mut cur: SmallVec<u64, 4> = SmallVec::from(self.start.as_slice());
+        let mut next: SmallVec<u64, 4> = SmallVec::with_capacity(w);
+        next.resize(w, 0);
         for (at, &c) in text.iter().enumerate() {
             if at & self.check_mask == self.check_mask && budget.check() {
                 return false;

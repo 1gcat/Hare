@@ -97,7 +97,7 @@ enum Marks {
 
 /// The non-ASCII path, deliberately OUT of line.
 ///
-/// It needs a `SmallVec<[char; 256]>` scratch, which is a 1 KiB stack frame, and
+/// It needs a `SmallVec<char, 256>` scratch, which is a 1 KiB stack frame, and
 /// Rust reserves a function's whole frame on entry. Inlined into `fold_into`
 /// that 1 KiB was paid by the ASCII fast path too, on every call, including the
 /// per-candidate extension folding on the query hot path. Splitting it out keeps
@@ -116,7 +116,7 @@ fn fold_non_ascii(bytes: &[u8], out: &mut Vec<u8>, marks: Marks) {
     // two separate ones), so this buffers a run rather than working per input
     // scalar. The run is stack-sized for any NTFS name; only the non-ASCII path
     // pays for it at all.
-    let mut run: SmallVec<[char; 256]> = SmallVec::new();
+    let mut run: SmallVec<char, 256> = SmallVec::new();
     // Whether a character a mark could sit on came since the start or the
     // last separator (see `base_letters`).
     let mut based = false;
@@ -149,14 +149,14 @@ fn fold_non_ascii(bytes: &[u8], out: &mut Vec<u8>, marks: Marks) {
 /// allows) does not fold to nothing, which a full path built from folded
 /// names could not hold, and a full path folded whole folds as its names
 /// do one by one (`based` says whether such a character came).
-fn base_letters(c: char, run: &mut SmallVec<[char; 256]>, based: &mut bool) {
+fn base_letters(c: char, run: &mut SmallVec<char, 256>, based: &mut bool) {
     let lower = lower_char(c);
     if let Some(letters) = letter_table(lower) {
         run.extend(letters.chars());
         *based = true;
         return;
     }
-    let mut parts: SmallVec<[char; 4]> = SmallVec::new();
+    let mut parts: SmallVec<char, 4> = SmallVec::new();
     decompose_compatible(lower, |d| parts.push(d));
     if !c.is_ascii() && parts.iter().any(|&d| changes_meaning(d)) {
         // Its own form: see the module's documentation.
@@ -225,7 +225,7 @@ fn is_diacritic_mark(c: char) -> bool {
 }
 
 /// Canonically composes `run` into `out` as WTF-8 and clears it.
-fn compose_into(run: &mut SmallVec<[char; 256]>, out: &mut Vec<u8>) {
+fn compose_into(run: &mut SmallVec<char, 256>, out: &mut Vec<u8>) {
     if run.is_empty() {
         return;
     }

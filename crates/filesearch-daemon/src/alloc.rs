@@ -89,8 +89,7 @@ unsafe impl GlobalAlloc for DaemonAlloc {
 
 /// 强制回收 `mimalloc` 线程缓存与空闲段归还操作系统（在全量扫描/工作集修剪前调用）。
 pub(crate) fn collect_allocator() {
-    // SAFETY: `mi_collect` 不接收任何指针参数，官方契约允许在任意线程安全调用。
-    unsafe { libmimalloc_sys::mi_collect(true) };
+    mimalloc::collect(true);
 }
 
 #[cfg(test)]

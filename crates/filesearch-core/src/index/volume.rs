@@ -1173,7 +1173,7 @@ impl VolumeIndex {
         self.epoch += 1;
         let mut outcome = ApplyOutcome::default();
         for rec in records {
-            let ops: SmallVec<[UsnOp; 3]> = ops_for(rec);
+            let ops: SmallVec<UsnOp, 3> = ops_for(rec);
             for op in ops {
                 match op {
                     UsnOp::Upsert {
@@ -1327,7 +1327,7 @@ impl VolumeIndex {
         if self.entries.is_tombstone(idx) {
             return PathStatus::Removed;
         }
-        let mut chain: SmallVec<[EntryIdx; 32]> = SmallVec::new();
+        let mut chain: SmallVec<EntryIdx, 32> = SmallVec::new();
         let mut cur = idx;
         for _ in 0..MAX_PATH_HOPS {
             chain.push(cur);
@@ -2126,7 +2126,7 @@ impl VolumeIndex {
         }
         // Collect the current chain if it is really this FRN's; a chain of the
         // record's previous tenant is reclaimed before the map is overwritten.
-        let mut current: SmallVec<[EntryIdx; 4]> = SmallVec::new();
+        let mut current: SmallVec<EntryIdx, 4> = SmallVec::new();
         if let Some(head) = self.by_frn.get(record) {
             if self.entries.frn(head) == frn {
                 let mut cur = head;
@@ -2141,7 +2141,7 @@ impl VolumeIndex {
         // A link under the tenant just reclaimed, which only a missed record
         // names, goes under lost+found. Read before any allocation below, which
         // can give the freed slot to another entry.
-        let parents: SmallVec<[EntryIdx; 4]> = desired
+        let parents: SmallVec<EntryIdx, 4> = desired
             .iter()
             .map(|t| {
                 if self.entries.is_tombstone(t.parent) {
@@ -2175,8 +2175,9 @@ impl VolumeIndex {
         });
 
         // Match each desired link to an existing entry, else allocate.
-        let mut kept: SmallVec<[EntryIdx; 4]> = SmallVec::new();
-        let mut used: SmallVec<[bool; 4]> = SmallVec::from_elem(false, current.len());
+        let mut kept: SmallVec<EntryIdx, 4> = SmallVec::new();
+        let mut used: SmallVec<bool, 4> = SmallVec::with_capacity(current.len());
+        used.resize(current.len(), false);
         for (target, &parent) in desired.iter().zip(&parents) {
             let existing = current.iter().enumerate().position(|(i, &e)| {
                 !used[i]

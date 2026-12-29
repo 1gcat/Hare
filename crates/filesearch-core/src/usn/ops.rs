@@ -82,7 +82,7 @@ const NAME_CHANGES: u32 = USN_REASON_FILE_CREATE
 ///
 /// A move is two records, the OLD one naming the old folder and the NEW one
 /// the new folder, so both folders are re-read.
-pub fn ops_for(rec: &ParsedUsnRecord) -> SmallVec<[UsnOp; 3]> {
+pub fn ops_for(rec: &ParsedUsnRecord) -> SmallVec<UsnOp, 3> {
     let mut ops = SmallVec::new();
     let reason = rec.reason;
 

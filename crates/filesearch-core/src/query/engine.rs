@@ -1001,7 +1001,7 @@ fn entry_depth_memo(index: &VolumeIndex, idx: EntryIdx, memo: &mut FxHashMap<Ent
     if let Some(&cached) = memo.get(&parent) {
         return cached;
     }
-    let mut chain: SmallVec<[EntryIdx; 32]> = SmallVec::new();
+    let mut chain: SmallVec<EntryIdx, 32> = SmallVec::new();
     let mut cur = parent;
     let base = loop {
         if cur == NIL || cur == root {
@@ -4184,7 +4184,7 @@ impl FolderPaths {
         }
         // Climb to the nearest known folder, then build each folder on the
         // way back down from its parent's path.
-        let mut chain: SmallVec<[EntryIdx; 32]> = SmallVec::new();
+        let mut chain: SmallVec<EntryIdx, 32> = SmallVec::new();
         let mut cur = dir;
         let base = loop {
             if let Some(&known) = self.known.get(&cur) {
@@ -4364,7 +4364,7 @@ fn in_scope(
     }
     // Mirrors `VolumeIndex::path_of`: directory depths under 32 stay on the
     // stack, so the per-candidate ancestry walk doesn't heap-allocate.
-    let mut chain: SmallVec<[EntryIdx; 32]> = SmallVec::new();
+    let mut chain: SmallVec<EntryIdx, 32> = SmallVec::new();
     let mut cur = node;
     let verdict = loop {
         if cur == root {

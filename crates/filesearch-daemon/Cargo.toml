@@ -31,4 +31,3 @@ rustc-hash.workspace = true
 windows-service.workspace = true
 winreg.workspace = true
 mimalloc.workspace = true
-libmimalloc-sys.workspace = true
