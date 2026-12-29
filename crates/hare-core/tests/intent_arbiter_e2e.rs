@@ -7,19 +7,22 @@ use hare_core::builtin_plugin::keyword_optimizer::{
     FirstLetterExtractor, PinyinConverter, SpaceNormalizer, SpaceRemover, SymbolRemover,
     UpperCaseLetterExtractor, VersionNumberRemover,
 };
+use hare_core::builtin_plugin::score_booster::history_booster::HistoryBooster;
+use hare_core::builtin_plugin::score_booster::query_affinity::QueryAffinityBooster;
 use hare_core::builtin_plugin::search_engine::launchy_search_model::LaunchySearchModel;
 use hare_core::builtin_plugin::search_engine::skim_search_model::SkimSearchModel;
 use hare_core::builtin_plugin::search_engine::standard_search_model::StandardSearchModel;
 use hare_core::plugin_framework::{
-    ArbitratedEntry, CandidatePipeline, ResolvedTriggerCandidate, SearchConfidence, SearchPipeline,
-    TriggerFeedbackStore, arbitrate_results,
+    ArbitratedEntry, CandidatePipeline, PluginRegistry, ResolvedTriggerCandidate, SearchConfidence,
+    SearchPipeline, SessionDispatcher, TriggerFeedbackStore, arbitrate_results,
 };
 use hare_core::utils::collapse_repeated_spaces;
 use hare_plugin_api::config::{ComponentCore, Configurable, SettingDefinition};
 use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::{
-    CachedCandidateData, DataSource, ExecutionTarget, KeywordOptimizer, MatchTier, PluginMode,
-    SearchCandidate, SearchEngine, TriggerAction, TriggerActionBehavior,
+    CachedCandidateData, CandidateArbiterSignals, DataSource, ExecutionTarget, KeywordOptimizer,
+    MatchTier, PluginMode, Query, QueryRevisionGate, ScoreBooster, SearchCandidate, SearchEngine,
+    TriggerAction, TriggerActionBehavior,
 };
 
 /// 构造静态搜索候选，供端到端语料测试使用。
@@ -632,4 +635,207 @@ async fn three_engines_place_fallback_after_leading_relevant_hits() {
             "[{engine_name}] Strong 长粘贴不抢首位，translator 排第 2 位: {vsc_labels:?}"
         );
     }
+}
+
+/// 三大真实内置搜索引擎 × 真实 `HistoryBooster` + `QueryAffinityBooster` 快路径等价性与协作取消验证：
+/// 1. 精确命中、弱子串、高偏置无匹配、正向亲和命中与空查询下，`calculate_scores_fast` + `boost_fast`
+///    产出零 `detailed_score` 分配、与 `calculate_scores` + `boost` 数值分数一致，且信号语义对齐；
+/// 2. 通过 `SessionDispatcher::route_query_ui` 端到端验证 `search_confidence` 与全量 `arbitrate_results` 完全一致；
+/// 3. 超过 256 条候选时，过期 `QueryRevisionGate` 在引擎与增强器快路径立即返回 `None` / `false`。
+#[tokio::test]
+async fn real_builtin_engines_and_boosters_fast_path_matches_full_path_and_cancels() {
+    let mut cache = CachedCandidateData::new();
+    cache.add_candidate(make_static_candidate(
+        "Visual Studio Code",
+        ExecutionTarget::Path("C:\\vscode.exe".into()),
+        &["visual studio code", "vsc"],
+        0.0,
+    ));
+    cache.add_candidate(make_static_candidate(
+        "Google Chrome",
+        ExecutionTarget::Path("C:\\chrome.exe".into()),
+        &["google chrome", "chrome"],
+        0.0,
+    ));
+    cache.add_candidate(make_static_candidate(
+        "High Bias Unrelated",
+        ExecutionTarget::Path("C:\\bias-only.exe".into()),
+        &["abc"],
+        500.0,
+    ));
+    let index = cache.to_index();
+
+    let history = Arc::new(HistoryBooster::new());
+    let affinity = Arc::new(QueryAffinityBooster::new());
+    // 给 vscode 记录历史启动与对 "studio code" 及 "zzzzzz" 的查询亲和，覆盖有效匹配 + 亲和与无匹配 + 亲和两态
+    history.record(1, &index, "studio code").await;
+    history.record(3, &index, "zzzzzz").await;
+    affinity.record(1, &index, "studio code").await;
+    affinity.record(3, &index, "zzzzzz").await;
+
+    let engines: Vec<(&str, Arc<dyn SearchEngine>)> = vec![
+        ("standard", Arc::new(StandardSearchModel::new())),
+        ("launchy", Arc::new(LaunchySearchModel::new())),
+        ("skim", Arc::new(SkimSearchModel::new())),
+    ];
+    let queries = ["vsc", "studio code", "zzzzzz", ""];
+
+    for (engine_name, engine) in &engines {
+        for raw_query in queries {
+            let norm = collapse_repeated_spaces(&raw_query.to_lowercase());
+
+            // 完整路径（带 ScoreDetail）
+            let mut full_scored = engine.calculate_scores(&index, &norm).await;
+            history.boost(&mut full_scored, &index, &norm).await;
+            affinity.boost(&mut full_scored, &index, &norm).await;
+
+            // 快路径（零 ScoreDetail + CandidateArbiterSignals）
+            let (mut fast_scored, mut fast_signals) = engine
+                .calculate_scores_fast(&index, &norm, None)
+                .await
+                .expect("未取消时快路径应返回 Some");
+            assert!(
+                history
+                    .boost_fast(&mut fast_scored, &mut fast_signals, &index, &norm, None)
+                    .await
+            );
+            assert!(
+                affinity
+                    .boost_fast(&mut fast_scored, &mut fast_signals, &index, &norm, None)
+                    .await
+            );
+
+            assert_eq!(fast_scored.len(), full_scored.len());
+            assert_eq!(fast_signals.len(), full_scored.len());
+            for ((fast_c, fast_sig), full_c) in fast_scored
+                .iter()
+                .zip(fast_signals.iter())
+                .zip(full_scored.iter())
+            {
+                assert_eq!(fast_c.candidate_id, full_c.candidate_id);
+                assert!(
+                    fast_c.detailed_score.is_empty(),
+                    "[{engine_name}] query={raw_query:?} 快路径不得分配 detailed_score"
+                );
+                assert!(
+                    (fast_c.score - full_c.score).abs() < 1e-9,
+                    "[{engine_name}] query={raw_query:?} id={} 快路径分数 {} != 全量分数 {}",
+                    fast_c.candidate_id,
+                    fast_c.score,
+                    full_c.score
+                );
+                let full_has_affinity = full_c
+                    .detailed_score
+                    .iter()
+                    .any(|d| d.description == "查询亲和分数" && d.score > 0.0);
+                assert_eq!(
+                    fast_sig.has_positive_query_affinity, full_has_affinity,
+                    "[{engine_name}] query={raw_query:?} id={} 亲和信号不一致",
+                    fast_c.candidate_id
+                );
+                let full_no_match = full_c
+                    .detailed_score
+                    .iter()
+                    .any(|d| d.description == "固定偏移(无匹配)");
+                if full_no_match {
+                    assert!(
+                        !fast_sig.has_valid_engine_match,
+                        "[{engine_name}] query={raw_query:?} id={} 固定偏移(无匹配)必须映射 has_valid_engine_match=false",
+                        fast_c.candidate_id
+                    );
+                }
+            }
+
+            // 通过 SessionDispatcher::route_query_ui 验证热路径 search_confidence 与全量 arbitrate_results 完全一致
+            if !raw_query.is_empty() {
+                let boosters: Vec<Arc<dyn ScoreBooster>> = vec![history.clone(), affinity.clone()];
+                let pipeline = SearchPipeline::new(Arc::clone(engine), boosters, 10);
+                let all_sorted = pipeline.search(&index, &norm).await;
+                let expected_conf = arbitrate_results(
+                    raw_query,
+                    false,
+                    all_sorted,
+                    &cache,
+                    Vec::new(),
+                    &TriggerFeedbackStore::new(),
+                    10,
+                )
+                .confidence;
+
+                let dispatcher = SessionDispatcher::new(Arc::new(PluginRegistry::new()));
+                dispatcher.set_search_pipeline(pipeline);
+                dispatcher.set_cached_candidates(cache.clone());
+                let routed = dispatcher
+                    .route_query_ui(
+                        "trace-parity",
+                        &Query {
+                            id: "trace-parity".into(),
+                            raw_query: raw_query.to_string(),
+                            search_term: norm.clone(),
+                            confirm: false,
+                            is_paste: false,
+                        },
+                    )
+                    .await
+                    .expect("route_query_ui 应成功");
+                let expected_str = match expected_conf {
+                    SearchConfidence::Strong => "strong",
+                    SearchConfidence::Weak => "weak",
+                    SearchConfidence::Miss => "miss",
+                };
+                assert_eq!(
+                    routed.search_confidence,
+                    Some(expected_str),
+                    "[{engine_name}] query={raw_query:?} UI 快路径置信度与全量路径不一致"
+                );
+            }
+        }
+    }
+
+    // 过期门控在 >256 条候选场景下立即中止引擎与增强器
+    let mut large_cache = CachedCandidateData::new();
+    for i in 0..300usize {
+        large_cache.add_candidate(make_static_candidate(
+            &format!("Bulk App {i}"),
+            ExecutionTarget::Path(format!("C:\\bulk-{i}.exe")),
+            &[&format!("bulk app {i}")],
+            0.0,
+        ));
+    }
+    let large_index = large_cache.to_index();
+    let latest = Arc::new(std::sync::atomic::AtomicU64::new(10));
+    let stale_gate = QueryRevisionGate::new(9, latest);
+    for (engine_name, engine) in &engines {
+        assert!(
+            engine
+                .calculate_scores_fast(&large_index, "bulk", Some(&stale_gate))
+                .await
+                .is_none(),
+            "[{engine_name}] 过期 gate 必须返回 None"
+        );
+    }
+    let mut dummy_scored = Vec::new();
+    let mut dummy_signals: Vec<CandidateArbiterSignals> = Vec::new();
+    assert!(
+        !history
+            .boost_fast(
+                &mut dummy_scored,
+                &mut dummy_signals,
+                &large_index,
+                "bulk",
+                Some(&stale_gate)
+            )
+            .await
+    );
+    assert!(
+        !affinity
+            .boost_fast(
+                &mut dummy_scored,
+                &mut dummy_signals,
+                &large_index,
+                "bulk",
+                Some(&stale_gate)
+            )
+            .await
+    );
 }

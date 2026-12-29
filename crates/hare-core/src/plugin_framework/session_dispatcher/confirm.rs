@@ -416,8 +416,11 @@ impl SessionDispatcher {
                 match plugin_mode {
                     PluginMode::Inline => {
                         let host_api = self.host_api.read().clone();
+                        let include_selection = self.plugin_needs_selection(&plugin_id);
                         let snapshot = match host_api {
-                            Some(api) => api.capture_parameter_snapshot().await,
+                            Some(api) => {
+                                api.capture_parameter_snapshot_with(include_selection).await
+                            }
                             None => ParameterSnapshot::empty(),
                         };
                         if self.current_generation() != session_generation {

@@ -5,10 +5,12 @@ use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
 };
 use hare_plugin_api::{
-    CandidateId, CandidateIndex, ScoreBooster, ScoreDetail, ScoreDetailKind, ScoredCandidate,
+    CandidateArbiterSignals, CandidateId, CandidateIndex, QueryRevisionGate, ScoreBooster,
+    ScoreDetail, ScoreDetailKind, ScoredCandidate,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use tracing::{error, warn};
 
@@ -590,11 +592,93 @@ impl ScoreBooster for QueryAffinityBooster {
                 candidate.detailed_score.push(ScoreDetail {
                     score: affinity_score,
                     weight,
-                    description: "查询亲和分数".to_string(),
+                    description: Cow::Borrowed("查询亲和分数"),
                     kind: ScoreDetailKind::Add,
                 });
             }
         }
+    }
+
+    /// 热路径快速查询亲和增强：当上游提供完整 `signals` 时零明细分配并置位 `has_positive_query_affinity`；
+    /// 当上游为第三方引擎（`signals` 为空）时写入零堆 `Cow::Borrowed("查询亲和分数")` 以保证 `IntentArbiter` 回落等价；
+    /// 按 256 条分块释放读锁并检查 `QueryRevisionGate` 协作取消。
+    async fn boost_fast(
+        &self,
+        candidates: &mut Vec<ScoredCandidate>,
+        signals: &mut Vec<CandidateArbiterSignals>,
+        index: &CandidateIndex,
+        query: &str,
+        gate: Option<&QueryRevisionGate>,
+    ) -> bool {
+        if gate.is_some_and(|g| !g.is_current()) {
+            return false;
+        }
+        if query.trim().is_empty() {
+            return true;
+        }
+        let normalized = collapse_repeated_spaces(&query.to_lowercase());
+        if normalized.is_empty() {
+            return true;
+        }
+
+        let (weight, time_decay) = {
+            let settings = self.settings.read();
+            (
+                settings.query_affinity_weight,
+                if settings.query_affinity_time_decay.is_finite() {
+                    (settings.query_affinity_time_decay as i64).max(1)
+                } else {
+                    default_query_affinity_time_decay() as i64
+                },
+            )
+        };
+        let current_time = get_current_time();
+        let use_signals = !signals.is_empty() && signals.len() == candidates.len();
+
+        let mut start = 0usize;
+        while start < candidates.len() {
+            let end = (start + 256).min(candidates.len());
+            {
+                let inner = self.inner.read();
+                for i in start..end {
+                    let candidate = &mut candidates[i];
+                    let method_text = match index.get(candidate.candidate_id) {
+                        Some(entry) => entry.target.payload(),
+                        None => continue,
+                    };
+                    let affinity_score = inner.calculate_query_affinity_score_at(
+                        &normalized,
+                        method_text,
+                        current_time,
+                        time_decay,
+                    );
+                    if affinity_score > 0.0 {
+                        candidate.score += weight * affinity_score;
+                        if use_signals {
+                            signals[i].has_positive_query_affinity = true;
+                        } else {
+                            candidate.detailed_score.push(ScoreDetail {
+                                score: affinity_score,
+                                weight,
+                                description: Cow::Borrowed("查询亲和分数"),
+                                kind: ScoreDetailKind::Add,
+                            });
+                        }
+                    }
+                }
+            }
+            start = end;
+            if start < candidates.len() {
+                if gate.is_some_and(|g| !g.is_current()) {
+                    return false;
+                }
+                tokio::task::consume_budget().await;
+                if gate.is_some_and(|g| !g.is_current()) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 

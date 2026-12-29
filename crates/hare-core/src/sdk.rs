@@ -482,28 +482,75 @@ impl HostApi {
         self.set_window_position_callback.read()(position.x, position.y);
     }
 
-    /// 捕获当前系统参数快照
+    /// 按需捕获当前系统参数快照。
     ///
-    /// 调用时机：唤醒搜索栏时，由宿主调用（非插件调用）。
-    /// 通过各 Provider 获取当前时刻的系统参数值，封装为不透明句柄。
+    /// 调用时机：唤醒搜索栏或进入插件会话时，由宿主调用（非插件调用）。
+    /// - `include_selection == false`：并发读取剪贴板与前台窗口句柄，完全跳过 `selection_provider`；
+    /// - `include_selection == true`：若 `selection_provider.shares_clipboard_source()` 为 `true`
+    ///   （如 Linux 剪贴板回退），单次并发读取剪贴板与窗口句柄并将剪贴板值复用到 `"selection"`，
+    ///   避免连续两次连接 X11/Wayland 剪贴板；否则并发 `tokio::join!` 读取全部三个提供者。
     ///
-    /// 返回：ParameterSnapshot 不透明句柄
-    pub async fn capture_parameter_snapshot(&self) -> ParameterSnapshot {
+    /// 参数：`include_selection` - 是否需要采集 `{selection}` 选中文本参数。
+    /// 返回：`ParameterSnapshot` 不透明句柄。
+    pub async fn capture_parameter_snapshot_with(
+        &self,
+        include_selection: bool,
+    ) -> ParameterSnapshot {
         let mut snapshot = ParameterSnapshot::empty();
 
-        if let Ok(value) = self.platform.clipboard_provider.get_value().await {
+        if !include_selection {
+            let (clip_res, hwnd_res) = tokio::join!(
+                self.platform.clipboard_provider.get_value(),
+                self.platform.window_handle_provider.get_value(),
+            );
+            if let Ok(value) = clip_res {
+                snapshot.insert("clipboard".to_string(), value);
+            }
+            if let Ok(value) = hwnd_res {
+                snapshot.insert("hwnd".to_string(), value);
+            }
+            return snapshot;
+        }
+
+        if self.platform.selection_provider.shares_clipboard_source() {
+            let (clip_res, hwnd_res) = tokio::join!(
+                self.platform.clipboard_provider.get_value(),
+                self.platform.window_handle_provider.get_value(),
+            );
+            if let Ok(value) = clip_res {
+                snapshot.insert("selection".to_string(), value.clone());
+                snapshot.insert("clipboard".to_string(), value);
+            }
+            if let Ok(value) = hwnd_res {
+                snapshot.insert("hwnd".to_string(), value);
+            }
+            return snapshot;
+        }
+
+        let (clip_res, hwnd_res, sel_res) = tokio::join!(
+            self.platform.clipboard_provider.get_value(),
+            self.platform.window_handle_provider.get_value(),
+            self.platform.selection_provider.get_value(),
+        );
+        if let Ok(value) = clip_res {
             snapshot.insert("clipboard".to_string(), value);
         }
-
-        if let Ok(value) = self.platform.window_handle_provider.get_value().await {
+        if let Ok(value) = hwnd_res {
             snapshot.insert("hwnd".to_string(), value);
         }
-
-        if let Ok(value) = self.platform.selection_provider.get_value().await {
+        if let Ok(value) = sel_res {
             snapshot.insert("selection".to_string(), value);
         }
 
         snapshot
+    }
+
+    /// 捕获当前系统参数快照（默认采集全部系统参数，含 `{selection}`）。
+    ///
+    /// 调用时机：兼容无消费者门控的测试与全量采集入口，内部委托 [`Self::capture_parameter_snapshot_with`]。
+    /// 返回：`ParameterSnapshot` 不透明句柄。
+    pub async fn capture_parameter_snapshot(&self) -> ParameterSnapshot {
+        self.capture_parameter_snapshot_with(true).await
     }
 
     // ===== 自启动服务 =====

@@ -19,6 +19,7 @@ use hare_plugin_api::{
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -280,7 +281,7 @@ fn filter_finite_scores(component_id: &str, raw: Vec<WireScoredCandidate>) -> Ve
                 Some(ScoreDetail {
                     score: d_score,
                     weight: d_weight,
-                    description: detail.description,
+                    description: Cow::Owned(detail.description),
                     kind: detail.kind,
                 })
             })

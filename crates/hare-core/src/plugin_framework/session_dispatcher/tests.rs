@@ -5908,3 +5908,416 @@ async fn disable_or_unregister_plugin_invalidates_query_revision_and_blocks_gate
     assert!(!gate_before_unreg.is_current());
     assert!(dispatcher.current_session().owner.is_ended());
 }
+
+/// Review Focus #5：`{selection}` 消费者门控必须在无静态 `{selection}` 候选且无启用态
+/// `PluginPermission::Clipboard` 第三方插件时跳过 `selection_provider`（调用次数为 0），
+/// 并在存在任一消费者时准确放行（调用次数为 1）。
+#[tokio::test]
+async fn capture_parameter_snapshot_skips_selection_provider_when_no_consumer_and_enables_for_clipboard_plugin()
+ {
+    use crate::core::config::event::PluginBundle;
+    use hare_plugin_api::services::parameter::provider::{ProviderError, SystemParameterProvider};
+    use hare_plugin_protocol::PluginPermission;
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicUsize;
+
+    /// 计数型参数提供器：统计 `get_value` 被宿主实际调用的次数并返回固定值。
+    struct CountingProvider {
+        /// 累计调用次数。
+        calls: Arc<AtomicUsize>,
+        /// 返回的固定字符串值。
+        value: String,
+    }
+
+    #[async_trait]
+    impl SystemParameterProvider for CountingProvider {
+        async fn get_value(&self) -> Result<String, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.value.clone())
+        }
+    }
+
+    let sel_calls = Arc::new(AtomicUsize::new(0));
+    let clip_calls = Arc::new(AtomicUsize::new(0));
+    let mut platform = mock_platform_services();
+    platform.theme_provider = Arc::new(StubThemeProvider);
+    platform.selection_provider = Arc::new(CountingProvider {
+        calls: Arc::clone(&sel_calls),
+        value: "selected-text".to_string(),
+    });
+    platform.clipboard_provider = Arc::new(CountingProvider {
+        calls: Arc::clone(&clip_calls),
+        value: "clipboard-text".to_string(),
+    });
+
+    let storage: Arc<dyn StorageService> = Arc::new(StubStorageService);
+    let host_api = Arc::new(
+        HostApi::builder("mock_icons".to_string())
+            .platform(platform)
+            .parameter_resolver(Arc::new(StubParameterResolver))
+            .timer_manager(Arc::new(TokioTimerManager::new()))
+            .storage_service(storage)
+            .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+            .model_service(Arc::new(StubModelService))
+            .notify_callback(|_, _| {})
+            .hide_window_callback(|| {})
+            .show_window_callback(|| {})
+            .is_window_visible_callback(|| false)
+            .set_window_position_callback(|_, _| {})
+            .build()
+            .expect("构建测试 HostApi 失败"),
+    );
+
+    let dispatcher = Arc::new(SessionDispatcher::new(Arc::new(PluginRegistry::new())));
+    dispatcher.set_host_api(Arc::clone(&host_api));
+
+    // 1. 既无含 `{selection}` 的静态候选，也无带 Clipboard 权限的第三方插件 → 跳过 selection_provider
+    let mut plain_cache = CachedCandidateData::new();
+    plain_cache.add_candidate(SearchCandidate {
+        id: 0,
+        name: "Notepad".into(),
+        icon: IconRequest::Data(String::new()),
+        target: ExecutionTarget::Command("notepad.exe {clip}".into()),
+        keywords: vec!["notepad".into()],
+        bias: 0.0,
+        trigger_keywords: vec![],
+    });
+    dispatcher.set_cached_candidates(plain_cache);
+    dispatcher
+        .on_search_bar_wake()
+        .await
+        .expect("on_search_bar_wake 应成功");
+    assert_eq!(
+        sel_calls.load(Ordering::SeqCst),
+        0,
+        "无 selection 消费者时必须跳过 selection_provider"
+    );
+    assert_eq!(clip_calls.load(Ordering::SeqCst), 1);
+
+    // 2. 引入静态 `{selection}` 候选后 → 放行 selection_provider（调用次数 +1）
+    let mut sel_cache = CachedCandidateData::new();
+    sel_cache.add_candidate(SearchCandidate {
+        id: 0,
+        name: "Translate Selection".into(),
+        icon: IconRequest::Data(String::new()),
+        target: ExecutionTarget::Command("translate {selection}".into()),
+        keywords: vec!["translate".into()],
+        bias: 0.0,
+        trigger_keywords: vec![],
+    });
+    dispatcher.set_cached_candidates(sel_cache);
+    dispatcher
+        .on_search_bar_wake()
+        .await
+        .expect("on_search_bar_wake 应成功");
+    assert_eq!(
+        sel_calls.load(Ordering::SeqCst),
+        1,
+        "存在含 {{selection}} 的静态候选时必须采集 selection"
+    );
+
+    // 移除静态 `{selection}` 候选后再次跳过
+    dispatcher.set_cached_candidates(CachedCandidateData::new());
+    dispatcher
+        .on_search_bar_wake()
+        .await
+        .expect("on_search_bar_wake 应成功");
+    assert_eq!(sel_calls.load(Ordering::SeqCst), 1);
+
+    // 3. 注册具备 `PluginPermission::Clipboard` 权限的第三方插件 → 放行 selection_provider
+    let mut clip_plugin = PanelStubPlugin::new();
+    clip_plugin.metadata.id = "com.example.clip-panel".into();
+    clip_plugin.metadata.kind = PluginKind::ThirdParty;
+    clip_plugin.core = ComponentCore::new(
+        "com.example.clip-panel".into(),
+        "Clip Panel".into(),
+        String::new(),
+        ComponentType::Plugin,
+        0,
+    );
+    let clip_plugin = Arc::new(clip_plugin);
+    let bundle = PluginBundle {
+        plugin_id: "com.example.clip-panel".into(),
+        metadata: clip_plugin.metadata_arc(),
+        configurables: vec![clip_plugin.clone()],
+        data_sources: vec![],
+        action_executors: vec![],
+        search_engines: vec![],
+        score_boosters: vec![],
+        keyword_optimizers: vec![],
+        keyword_injectors: vec![],
+        plugins: vec![clip_plugin.clone()],
+        permissions: HashSet::from([PluginPermission::Clipboard]),
+    };
+    dispatcher
+        .handle_config_event(&ConfigEvent::PluginRegistered {
+            bundle: bundle.clone(),
+            ack: None,
+        })
+        .await;
+
+    dispatcher
+        .on_search_bar_wake()
+        .await
+        .expect("存在带 Clipboard 权限的第三方插件时唤醒应采集 selection");
+    assert_eq!(sel_calls.load(Ordering::SeqCst), 2);
+
+    // 热键唤醒带 Clipboard 权限的第三方插件应采集 selection（+1 → 3）
+    dispatcher
+        .wake_plugin("com.example.clip-panel")
+        .await
+        .expect("唤醒带 Clipboard 权限的第三方插件应成功");
+    assert_eq!(sel_calls.load(Ordering::SeqCst), 3);
+
+    // 禁用该插件后，on_search_bar_wake 必须恢复跳过 selection_provider（保持 3）
+    dispatcher.set_plugin_enabled("com.example.clip-panel", false);
+    dispatcher
+        .on_search_bar_wake()
+        .await
+        .expect("禁用插件后唤醒应成功");
+    assert_eq!(
+        sel_calls.load(Ordering::SeqCst),
+        3,
+        "禁用带 Clipboard 权限的第三方插件后必须重新关闭 selection 采集"
+    );
+
+    // 卸载该插件并注册不带 Clipboard 权限的第三方插件：始终跳过 selection_provider（保持 3）
+    dispatcher
+        .handle_config_event(&ConfigEvent::PluginUnregistered(bundle))
+        .await;
+    let mut no_clip_plugin = PanelStubPlugin::new();
+    no_clip_plugin.metadata.id = "com.example.noclip-panel".into();
+    no_clip_plugin.metadata.kind = PluginKind::ThirdParty;
+    no_clip_plugin.core = ComponentCore::new(
+        "com.example.noclip-panel".into(),
+        "NoClip Panel".into(),
+        String::new(),
+        ComponentType::Plugin,
+        0,
+    );
+    let no_clip_plugin = Arc::new(no_clip_plugin);
+    let no_clip_bundle = PluginBundle {
+        plugin_id: "com.example.noclip-panel".into(),
+        metadata: no_clip_plugin.metadata_arc(),
+        configurables: vec![no_clip_plugin.clone()],
+        data_sources: vec![],
+        action_executors: vec![],
+        search_engines: vec![],
+        score_boosters: vec![],
+        keyword_optimizers: vec![],
+        keyword_injectors: vec![],
+        plugins: vec![no_clip_plugin],
+        permissions: HashSet::new(),
+    };
+    dispatcher
+        .handle_config_event(&ConfigEvent::PluginRegistered {
+            bundle: no_clip_bundle,
+            ack: None,
+        })
+        .await;
+    dispatcher
+        .on_search_bar_wake()
+        .await
+        .expect("无 Clipboard 权限第三方插件唤醒应跳过 selection");
+    assert_eq!(sel_calls.load(Ordering::SeqCst), 3);
+    dispatcher
+        .wake_plugin("com.example.noclip-panel")
+        .await
+        .expect("唤醒无 Clipboard 权限的第三方插件应跳过 selection");
+    assert_eq!(sel_calls.load(Ordering::SeqCst), 3);
+
+    // 4. Inline 动态触发确认（EnterSession）：仅当目标插件是持 Clipboard 权限的第三方插件时才采集 selection
+    dispatcher.set_search_pipeline(SearchPipeline::without_engine(Vec::new(), 10));
+    let mut inline_noclip = SmartTriggerStubPlugin::new(
+        "com.example.inline-noclip",
+        "无权限行内",
+        PluginMode::Inline,
+    );
+    inline_noclip.metadata.kind = PluginKind::ThirdParty;
+    inline_noclip.metadata.match_rules = vec![MatchRule::Regex {
+        id: "r1".into(),
+        label: "无权限 {input}".into(),
+        description: None,
+        pattern: r"^noclip$".into(),
+        ambiguous: false,
+        min_length: 1,
+        max_length: 64,
+        refine: RefineMode::None,
+    }];
+    let inline_noclip = Arc::new(inline_noclip);
+    let inline_noclip_bundle = PluginBundle {
+        plugin_id: "com.example.inline-noclip".into(),
+        metadata: inline_noclip.metadata_arc(),
+        configurables: vec![inline_noclip.clone()],
+        data_sources: vec![],
+        action_executors: vec![],
+        search_engines: vec![],
+        score_boosters: vec![],
+        keyword_optimizers: vec![],
+        keyword_injectors: vec![],
+        plugins: vec![inline_noclip],
+        permissions: HashSet::new(),
+    };
+    dispatcher
+        .handle_config_event(&ConfigEvent::PluginRegistered {
+            bundle: inline_noclip_bundle,
+            ack: None,
+        })
+        .await;
+    let routed_noclip = dispatcher
+        .route_query_ui(
+            "t-noclip",
+            &Query {
+                id: "t-noclip".into(),
+                raw_query: "noclip".into(),
+                search_term: "noclip".into(),
+                confirm: false,
+                is_paste: false,
+            },
+        )
+        .await
+        .expect("路由应命中无权限行内插件");
+    dispatcher
+        .route_confirm(
+            "c-noclip",
+            ConfirmRequest::PluginTrigger {
+                plugin_id: "com.example.inline-noclip".into(),
+                rule_id: "r1".into(),
+                action_id: "enter_session".into(),
+                raw_query: "noclip".into(),
+                generation: routed_noclip.generation,
+            },
+        )
+        .await
+        .expect("确认进入无权限行内插件会话应成功");
+    assert_eq!(
+        sel_calls.load(Ordering::SeqCst),
+        3,
+        "无 Clipboard 权限第三方插件锁入会话必须跳过 selection_provider"
+    );
+    dispatcher.reset_session(true);
+
+    let mut inline_clip =
+        SmartTriggerStubPlugin::new("com.example.inline-clip", "有权限行内", PluginMode::Inline);
+    inline_clip.metadata.kind = PluginKind::ThirdParty;
+    inline_clip.metadata.match_rules = vec![MatchRule::Regex {
+        id: "r1".into(),
+        label: "有权限 {input}".into(),
+        description: None,
+        pattern: r"^withclip$".into(),
+        ambiguous: false,
+        min_length: 1,
+        max_length: 64,
+        refine: RefineMode::None,
+    }];
+    let inline_clip = Arc::new(inline_clip);
+    let inline_clip_bundle = PluginBundle {
+        plugin_id: "com.example.inline-clip".into(),
+        metadata: inline_clip.metadata_arc(),
+        configurables: vec![inline_clip.clone()],
+        data_sources: vec![],
+        action_executors: vec![],
+        search_engines: vec![],
+        score_boosters: vec![],
+        keyword_optimizers: vec![],
+        keyword_injectors: vec![],
+        plugins: vec![inline_clip],
+        permissions: HashSet::from([PluginPermission::Clipboard]),
+    };
+    dispatcher
+        .handle_config_event(&ConfigEvent::PluginRegistered {
+            bundle: inline_clip_bundle.clone(),
+            ack: None,
+        })
+        .await;
+    let routed_clip = dispatcher
+        .route_query_ui(
+            "t-withclip",
+            &Query {
+                id: "t-withclip".into(),
+                raw_query: "withclip".into(),
+                search_term: "withclip".into(),
+                confirm: false,
+                is_paste: false,
+            },
+        )
+        .await
+        .expect("路由应命中有权限行内插件");
+    dispatcher
+        .route_confirm(
+            "c-withclip",
+            ConfirmRequest::PluginTrigger {
+                plugin_id: "com.example.inline-clip".into(),
+                rule_id: "r1".into(),
+                action_id: "enter_session".into(),
+                raw_query: "withclip".into(),
+                generation: routed_clip.generation,
+            },
+        )
+        .await
+        .expect("确认进入带 Clipboard 权限行内插件会话应成功");
+    assert_eq!(
+        sel_calls.load(Ordering::SeqCst),
+        4,
+        "带 Clipboard 权限的第三方行内插件锁入会话必须采集 selection"
+    );
+    dispatcher.reset_session(true);
+    dispatcher
+        .handle_config_event(&ConfigEvent::PluginUnregistered(inline_clip_bundle))
+        .await;
+
+    // 5. 当 selection_provider 声明 shares_clipboard_source() == true（模拟 Linux 剪贴板回退）时，
+    //    HostApi::capture_parameter_snapshot_with(true) 仅调用一次 clipboard_provider，0 次 selection_provider，
+    //    并同时填充 "clipboard" 与 "selection" 字段。
+    /// 模拟 Linux 剪贴板复用型 `{selection}` 提供器（仅限本测试函数内使用）。
+    struct SharedClipboardSelectionStub {
+        /// 累计 `get_value` 调用次数（应保持 0）。
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl SystemParameterProvider for SharedClipboardSelectionStub {
+        async fn get_value(&self) -> Result<String, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok("should-not-be-called".to_string())
+        }
+        fn shares_clipboard_source(&self) -> bool {
+            true
+        }
+    }
+
+    let linux_clip_calls = Arc::new(AtomicUsize::new(0));
+    let linux_sel_calls = Arc::new(AtomicUsize::new(0));
+    let mut linux_platform = mock_platform_services();
+    linux_platform.theme_provider = Arc::new(StubThemeProvider);
+    linux_platform.clipboard_provider = Arc::new(CountingProvider {
+        calls: Arc::clone(&linux_clip_calls),
+        value: "shared-clip-value".to_string(),
+    });
+    linux_platform.selection_provider = Arc::new(SharedClipboardSelectionStub {
+        calls: Arc::clone(&linux_sel_calls),
+    });
+    let linux_host_api = HostApi::builder("mock_icons".to_string())
+        .platform(linux_platform)
+        .parameter_resolver(Arc::new(StubParameterResolver))
+        .timer_manager(Arc::new(TokioTimerManager::new()))
+        .storage_service(Arc::new(StubStorageService))
+        .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+        .model_service(Arc::new(StubModelService))
+        .notify_callback(|_, _| {})
+        .hide_window_callback(|| {})
+        .show_window_callback(|| {})
+        .is_window_visible_callback(|| false)
+        .set_window_position_callback(|_, _| {})
+        .build()
+        .expect("构建 Linux 模拟 HostApi 失败");
+
+    let snap = linux_host_api.capture_parameter_snapshot_with(true).await;
+    assert_eq!(linux_clip_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        linux_sel_calls.load(Ordering::SeqCst),
+        0,
+        "shares_clipboard_source == true 时不得二次读取剪贴板"
+    );
+    assert_eq!(snap.get("clipboard"), "shared-clip-value");
+    assert_eq!(snap.get("selection"), "shared-clip-value");
+}

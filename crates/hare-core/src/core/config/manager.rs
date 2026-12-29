@@ -1616,6 +1616,7 @@ mod tests {
             keyword_optimizers: Vec::new(),
             keyword_injectors: Vec::new(),
             plugins: Vec::new(),
+            permissions: std::collections::HashSet::new(),
         };
 
         let (ack, ack_rx) = crate::core::config::event::PluginLoadAck::pair();
@@ -1695,6 +1696,7 @@ mod tests {
             keyword_optimizers: Vec::new(),
             keyword_injectors: Vec::new(),
             plugins: Vec::new(),
+            permissions: std::collections::HashSet::new(),
         };
 
         let (load_ack, load_ack_rx) = crate::core::config::event::PluginLoadAck::pair();
@@ -1787,6 +1789,7 @@ mod tests {
             keyword_optimizers: Vec::new(),
             keyword_injectors: Vec::new(),
             plugins: Vec::new(),
+            permissions: std::collections::HashSet::new(),
         };
 
         let (ack, _ack_rx) = crate::core::config::event::PluginLoadAck::pair();
@@ -2394,6 +2397,7 @@ mod tests {
             keyword_optimizers: Vec::new(),
             keyword_injectors: Vec::new(),
             plugins: Vec::new(),
+            permissions: std::collections::HashSet::new(),
         };
 
         let (ack, _ack_rx) = crate::core::config::event::PluginLoadAck::pair();

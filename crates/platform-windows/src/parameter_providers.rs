@@ -1,6 +1,8 @@
 //! Windows 平台系统参数提供者实现
 
-use hare_plugin_api::services::parameter::provider::{ProviderError, SystemParameterProvider};
+use hare_plugin_api::services::parameter::provider::{
+    MAX_CLIPBOARD_PARAM_BYTES, ProviderError, SystemParameterProvider, truncate_clipboard_text,
+};
 use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -74,13 +76,14 @@ struct UiaRequest {
 /// 从系统剪贴板获取当前的文本内容
 pub struct WindowsClipboardProvider;
 
-/// 将剪贴板文本读取结果收敛为参数值；剪贴板为空或非文本格式时静默降级，真实异常记录告警。
+/// 将剪贴板文本读取结果收敛为有界参数值（64 KiB UTF-8 字符边界上限）；
+/// 剪贴板为空或非文本格式时静默降级，真实异常记录告警。
 ///
 /// 参数：`result` - `arboard::Clipboard::get_text` 的返回结果。
-/// 返回：剪贴板文本内容，无法读取时返回空字符串。
+/// 返回：截断后的剪贴板文本内容，无法读取时返回空字符串。
 fn resolve_clipboard_text(result: Result<String, arboard::Error>) -> String {
     match result {
-        Ok(text) => text,
+        Ok(text) => truncate_clipboard_text(text, MAX_CLIPBOARD_PARAM_BYTES),
         Err(arboard::Error::ContentNotAvailable) => {
             debug!("剪贴板为空或不包含文本内容，使用空字符串");
             String::new()
@@ -414,5 +417,32 @@ mod tests {
             .get_value()
             .await
             .expect("选中文本提供者应返回 Ok");
+    }
+
+    /// 超长剪贴板文本（含跨 64 KiB 字节边界的多字节中文 UTF-8 字符）必须在安全字符边界截断。
+    #[test]
+    fn clipboard_provider_truncates_text_at_64kib_utf8_boundary() {
+        const LIMIT: usize = 64 * 1024;
+        // 2 字节 ASCII 前缀 + 25_000 个 3 字节中文字符（总长 75_002 字节），64 KiB = 65_536 落在一个中文字符内部（65_534..65_537）
+        let mut huge = String::with_capacity(2 + 25_000 * 3);
+        huge.push_str("AB");
+        for _ in 0..25_000 {
+            huge.push('野');
+        }
+        assert!(huge.len() > LIMIT);
+        assert!(
+            !huge.is_char_boundary(LIMIT),
+            "测试夹具应让 64 KiB 准确落在多字节 UTF-8 字符内部"
+        );
+
+        let truncated = resolve_clipboard_text(Ok(huge));
+        assert_eq!(
+            truncated.len(),
+            65_534,
+            "应在最接近 64 KiB 的前一个 UTF-8 字符边界（65_534）截断，实际: {}",
+            truncated.len()
+        );
+        assert!(truncated.starts_with("AB野"));
+        assert!(truncated.ends_with('野'));
     }
 }

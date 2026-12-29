@@ -5,10 +5,12 @@ use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
 };
 use hare_plugin_api::{
-    CandidateId, CandidateIndex, ScoreBooster, ScoreDetail, ScoreDetailKind, ScoredCandidate,
+    CandidateArbiterSignals, CandidateId, CandidateIndex, QueryRevisionGate, ScoreBooster,
+    ScoreDetail, ScoreDetailKind, ScoredCandidate,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use tracing::{error, warn};
 
@@ -422,6 +424,86 @@ impl ScoreBooster for HistoryBooster {
         index: &CandidateIndex,
         query: &str,
     ) {
+        self.apply_boost(candidates, index, query, true);
+    }
+
+    /// 热路径快速历史增强：当上游产出完整 `signals` 时跳过 `detailed_score` 分配，
+    /// 当上游为第三方引擎（`signals` 为空）时写入零堆 `Cow::Borrowed` 明细以保证 `IntentArbiter` 回落等价；
+    /// 按 256 条分块释放读锁并检查 `QueryRevisionGate` 协作取消。
+    async fn boost_fast(
+        &self,
+        candidates: &mut Vec<ScoredCandidate>,
+        signals: &mut Vec<CandidateArbiterSignals>,
+        index: &CandidateIndex,
+        query: &str,
+        gate: Option<&QueryRevisionGate>,
+    ) -> bool {
+        if gate.is_some_and(|g| !g.is_current()) {
+            return false;
+        }
+        let settings = self.settings.read().clone();
+        let temporal_decay = if settings.temporal_decay.is_finite() {
+            (settings.temporal_decay as i64).max(1)
+        } else {
+            default_temporal_decay() as i64
+        };
+        let current_time = get_current_time();
+        let write_details = signals.len() != candidates.len();
+
+        let ctx = HistoryBoostContext {
+            index,
+            query,
+            settings: &settings,
+            temporal_decay,
+            current_time,
+            write_details,
+        };
+
+        let mut chunks = candidates.chunks_mut(256).peekable();
+        while let Some(chunk) = chunks.next() {
+            {
+                let inner = self.inner.read();
+                Self::apply_boost_chunk(chunk, &inner, &ctx);
+            }
+            if chunks.peek().is_some() {
+                if gate.is_some_and(|g| !g.is_current()) {
+                    return false;
+                }
+                tokio::task::consume_budget().await;
+                if gate.is_some_and(|g| !g.is_current()) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// 历史分数增强单轮只读参数上下文（仅限本文件内 `HistoryBooster::apply_boost_chunk` 使用）。
+struct HistoryBoostContext<'a> {
+    /// 轻量化候选索引。
+    index: &'a CandidateIndex,
+    /// 当前查询词。
+    query: &'a str,
+    /// 本轮采样的权重配置快照。
+    settings: &'a HistoryBoosterSettings,
+    /// 合法钳位后的时间衰减常数（秒）。
+    temporal_decay: i64,
+    /// 本轮统一采样的 unix 秒时间戳。
+    current_time: i64,
+    /// 是否向 `detailed_score` 写入明细（快路径为 `false`）。
+    write_details: bool,
+}
+
+impl HistoryBooster {
+    /// 对完整候选列表执行历史增强（供 `boost` 调试路径使用）。
+    fn apply_boost(
+        &self,
+        candidates: &mut [ScoredCandidate],
+        index: &CandidateIndex,
+        query: &str,
+        write_details: bool,
+    ) {
         let settings = self.settings.read().clone();
         let temporal_decay = if settings.temporal_decay.is_finite() {
             (settings.temporal_decay as i64).max(1)
@@ -430,9 +512,25 @@ impl ScoreBooster for HistoryBooster {
         };
         let current_time = get_current_time();
         let inner = self.inner.read();
+        let ctx = HistoryBoostContext {
+            index,
+            query,
+            settings: &settings,
+            temporal_decay,
+            current_time,
+            write_details,
+        };
+        Self::apply_boost_chunk(candidates, &inner, &ctx);
+    }
 
+    /// 对单个切片执行历史分数计算；`ctx.write_details == false` 时实现零 `ScoreDetail` 分配。
+    fn apply_boost_chunk(
+        candidates: &mut [ScoredCandidate],
+        inner: &HistoryBoosterInner,
+        ctx: &HistoryBoostContext<'_>,
+    ) {
         for candidate in candidates.iter_mut() {
-            let method_text = match index.get(candidate.candidate_id) {
+            let method_text = match ctx.index.get(candidate.candidate_id) {
                 Some(entry) => entry.target.payload(),
                 None => continue,
             };
@@ -440,18 +538,18 @@ impl ScoreBooster for HistoryBooster {
             let history_score = inner.calculate_history_score(method_text);
             let recent_habit_score = inner.calculate_recent_habit_score(method_text);
             let temporal_score =
-                inner.calculate_temporal_score(method_text, current_time, temporal_decay);
+                inner.calculate_temporal_score(method_text, ctx.current_time, ctx.temporal_decay);
 
             // 动态权重总和
-            let dynamic_score = settings.history_weight * history_score
-                + settings.recent_habit_weight * recent_habit_score
-                + settings.temporal_weight * temporal_score;
+            let dynamic_score = ctx.settings.history_weight * history_score
+                + ctx.settings.recent_habit_weight * recent_habit_score
+                + ctx.settings.temporal_weight * temporal_score;
 
             // 基础分抑制因子：基础匹配分过低时抑制动态权重加成
             // 避免高频使用的无关程序挤占低频使用的精准匹配程序
             // 当用户没有输入时，不启用抑制因子
             let base_score = candidate.score;
-            let suppression_factor = if query.is_empty() {
+            let suppression_factor = if ctx.query.is_empty() {
                 1.0
             } else {
                 (base_score / 15.0).clamp(0.0, 1.0)
@@ -460,30 +558,32 @@ impl ScoreBooster for HistoryBooster {
             let boost_value = dynamic_score * suppression_factor;
             candidate.score += boost_value;
 
-            candidate.detailed_score.push(ScoreDetail {
-                score: history_score,
-                weight: settings.history_weight,
-                description: "历史启动分数".to_string(),
-                kind: ScoreDetailKind::Add,
-            });
-            candidate.detailed_score.push(ScoreDetail {
-                score: recent_habit_score,
-                weight: settings.recent_habit_weight,
-                description: "近期习惯分数".to_string(),
-                kind: ScoreDetailKind::Add,
-            });
-            candidate.detailed_score.push(ScoreDetail {
-                score: temporal_score,
-                weight: settings.temporal_weight,
-                description: "短期热度分数".to_string(),
-                kind: ScoreDetailKind::Add,
-            });
-            candidate.detailed_score.push(ScoreDetail {
-                score: suppression_factor,
-                weight: 1.0,
-                description: "基础分抑制因子".to_string(),
-                kind: ScoreDetailKind::Multiply,
-            });
+            if ctx.write_details {
+                candidate.detailed_score.push(ScoreDetail {
+                    score: history_score,
+                    weight: ctx.settings.history_weight,
+                    description: Cow::Borrowed("历史启动分数"),
+                    kind: ScoreDetailKind::Add,
+                });
+                candidate.detailed_score.push(ScoreDetail {
+                    score: recent_habit_score,
+                    weight: ctx.settings.recent_habit_weight,
+                    description: Cow::Borrowed("近期习惯分数"),
+                    kind: ScoreDetailKind::Add,
+                });
+                candidate.detailed_score.push(ScoreDetail {
+                    score: temporal_score,
+                    weight: ctx.settings.temporal_weight,
+                    description: Cow::Borrowed("短期热度分数"),
+                    kind: ScoreDetailKind::Add,
+                });
+                candidate.detailed_score.push(ScoreDetail {
+                    score: suppression_factor,
+                    weight: 1.0,
+                    description: Cow::Borrowed("基础分抑制因子"),
+                    kind: ScoreDetailKind::Multiply,
+                });
+            }
         }
     }
 }

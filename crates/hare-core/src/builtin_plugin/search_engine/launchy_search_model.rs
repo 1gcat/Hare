@@ -1,10 +1,14 @@
 use async_trait::async_trait;
 use hare_plugin_api::config::{ComponentCore, ComponentType, Configurable, SettingDefinition};
 use hare_plugin_api::{
-    CandidateIndex, CandidateIndexEntry, ScoreDetail, ScoreDetailKind, ScoredCandidate,
-    SearchEngine,
+    CandidateArbiterSignals, CandidateIndex, CandidateIndexEntry, QueryRevisionGate, ScoreDetail,
+    ScoreDetailKind, ScoredCandidate, SearchEngine,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+/// 判定有效引擎基础分严格大于零的浮点容差（与 `intent_arbiter` 保持一致）。
+const ENGINE_BASE_EPSILON: f64 = 1e-9;
 
 /// 这个文件是以LaunchyQT的搜索模型为基础进行的改造
 /// 项目地址如下：https://github.com/samsonwang/LaunchyQt
@@ -77,6 +81,36 @@ impl SearchEngine for LaunchySearchModel {
             .map(|candidate| calculate_launchy_score(candidate, &mut ctx))
             .collect()
     }
+
+    /// 热路径快速打分：零 `detailed_score` 分配、产出 `CandidateArbiterSignals` 并每 256 条检查 `gate`。
+    async fn calculate_scores_fast(
+        &self,
+        index: &CandidateIndex,
+        query: &str,
+        gate: Option<&QueryRevisionGate>,
+    ) -> Option<(Vec<ScoredCandidate>, Vec<CandidateArbiterSignals>)> {
+        if gate.is_some_and(|g| !g.is_current()) {
+            return None;
+        }
+        let mut ctx = LaunchyQueryContext::new(query);
+        let mut scored = Vec::with_capacity(index.entries.len());
+        let mut signals = Vec::with_capacity(index.entries.len());
+        for (idx, candidate) in index.entries.iter().enumerate() {
+            let (item, signal) = calculate_launchy_score_fast(candidate, &mut ctx);
+            scored.push(item);
+            signals.push(signal);
+            if (idx + 1) & 255 == 0 {
+                if gate.is_some_and(|g| !g.is_current()) {
+                    return None;
+                }
+                tokio::task::consume_budget().await;
+                if gate.is_some_and(|g| !g.is_current()) {
+                    return None;
+                }
+            }
+        }
+        Some((scored, signals))
+    }
 }
 
 /// Launchy 单次查询的预计算上下文与复用缓冲（仅限本文件内使用）。
@@ -130,32 +164,15 @@ enum LaunchyBestMatch {
     },
 }
 
-/// 计算单个候选项的 Launchy 匹配分数
-///
-/// # Arguments
-/// * `candidate` - 轻量化候选索引条目
-/// * `ctx` - 预计算的单次查询上下文与复用缓冲
-fn calculate_launchy_score(
+const EXACT_MATCH_BASE_SCORE: f64 = 100_000.0;
+const CONTIGUOUS_MATCH_BASE_SCORE: f64 = 10_000.0;
+const SUBSET_MATCH_BASE_SCORE: f64 = 1_000.0;
+
+/// 评估候选在 Launchy 算法下的最优匹配分（不含 `bias`）与命中档位。
+fn evaluate_launchy_best_match(
     candidate: &CandidateIndexEntry,
     ctx: &mut LaunchyQueryContext,
-) -> ScoredCandidate {
-    const EXACT_MATCH_BASE_SCORE: f64 = 100_000.0;
-    const CONTIGUOUS_MATCH_BASE_SCORE: f64 = 10_000.0;
-    const SUBSET_MATCH_BASE_SCORE: f64 = 1_000.0;
-
-    if ctx.user_chars.is_empty() {
-        return ScoredCandidate {
-            candidate_id: candidate.id,
-            score: 0.0,
-            detailed_score: vec![ScoreDetail {
-                score: 0.0,
-                weight: 1.0,
-                description: "空输入".to_string(),
-                kind: ScoreDetailKind::Add,
-            }],
-        };
-    }
-
+) -> Option<(f64, LaunchyBestMatch)> {
     let user_char_count = ctx.user_chars.len();
     let mut best_score: f64 = -1.0;
     let mut best_match: Option<LaunchyBestMatch> = None;
@@ -214,77 +231,151 @@ fn calculate_launchy_score(
         }
     }
 
+    best_match.map(|matched_kind| (best_score, matched_kind))
+}
+
+/// 热路径计算单个候选项的 Launchy 匹配分数与裁决信号（零 `detailed_score` 堆分配）。
+///
+/// 参数：`candidate` - 轻量化候选索引条目；`ctx` - 预计算的单次查询上下文与复用缓冲。
+/// 返回：`(ScoredCandidate, CandidateArbiterSignals)`，分数与 `calculate_launchy_score` 等价。
+fn calculate_launchy_score_fast(
+    candidate: &CandidateIndexEntry,
+    ctx: &mut LaunchyQueryContext,
+) -> (ScoredCandidate, CandidateArbiterSignals) {
+    if ctx.user_chars.is_empty() {
+        return (
+            ScoredCandidate {
+                candidate_id: candidate.id,
+                score: 0.0,
+                detailed_score: Vec::new(),
+            },
+            CandidateArbiterSignals::default(),
+        );
+    }
+
+    let Some((raw_score, _)) = evaluate_launchy_best_match(candidate, ctx) else {
+        return (
+            ScoredCandidate {
+                candidate_id: candidate.id,
+                score: candidate.bias,
+                detailed_score: Vec::new(),
+            },
+            CandidateArbiterSignals::default(),
+        );
+    };
+
+    let mut final_score = raw_score;
+    if candidate.bias.abs() > f64::EPSILON {
+        final_score += candidate.bias;
+    }
+
+    (
+        ScoredCandidate {
+            candidate_id: candidate.id,
+            score: final_score,
+            detailed_score: Vec::new(),
+        },
+        CandidateArbiterSignals {
+            has_valid_engine_match: final_score.is_finite() && raw_score > ENGINE_BASE_EPSILON,
+            has_positive_query_affinity: false,
+        },
+    )
+}
+
+/// 计算单个候选项的 Launchy 匹配分数
+///
+/// # Arguments
+/// * `candidate` - 轻量化候选索引条目
+/// * `ctx` - 预计算的单次查询上下文与复用缓冲
+fn calculate_launchy_score(
+    candidate: &CandidateIndexEntry,
+    ctx: &mut LaunchyQueryContext,
+) -> ScoredCandidate {
+    if ctx.user_chars.is_empty() {
+        return ScoredCandidate {
+            candidate_id: candidate.id,
+            score: 0.0,
+            detailed_score: vec![ScoreDetail {
+                score: 0.0,
+                weight: 1.0,
+                description: Cow::Borrowed("空输入"),
+                kind: ScoreDetailKind::Add,
+            }],
+        };
+    }
+
+    let Some((mut best_score, best_match)) = evaluate_launchy_best_match(candidate, ctx) else {
+        return ScoredCandidate {
+            candidate_id: candidate.id,
+            score: candidate.bias,
+            detailed_score: vec![ScoreDetail {
+                score: candidate.bias,
+                weight: 1.0,
+                description: Cow::Borrowed("固定偏移(无匹配)"),
+                kind: ScoreDetailKind::Add,
+            }],
+        };
+    };
+
     let mut best_details = match best_match {
-        Some(LaunchyBestMatch::Exact { length_bonus }) => vec![
+        LaunchyBestMatch::Exact { length_bonus } => vec![
             ScoreDetail {
                 score: EXACT_MATCH_BASE_SCORE,
                 weight: 1.0,
-                description: "精确匹配".to_string(),
+                description: Cow::Borrowed("精确匹配"),
                 kind: ScoreDetailKind::Add,
             },
             ScoreDetail {
                 score: length_bonus,
                 weight: 1.0,
-                description: "名称长度加成".to_string(),
+                description: Cow::Borrowed("名称长度加成"),
                 kind: ScoreDetailKind::Add,
             },
         ],
-        Some(LaunchyBestMatch::Contiguous {
+        LaunchyBestMatch::Contiguous {
             position_penalty,
             length_bonus,
-        }) => vec![
+        } => vec![
             ScoreDetail {
                 score: CONTIGUOUS_MATCH_BASE_SCORE,
                 weight: 1.0,
-                description: "连续子串匹配".to_string(),
+                description: Cow::Borrowed("连续子串匹配"),
                 kind: ScoreDetailKind::Add,
             },
             ScoreDetail {
                 score: -position_penalty,
                 weight: 1.0,
-                description: "位置惩罚".to_string(),
+                description: Cow::Borrowed("位置惩罚"),
                 kind: ScoreDetailKind::Add,
             },
             ScoreDetail {
                 score: length_bonus,
                 weight: 1.0,
-                description: "名称长度加成".to_string(),
+                description: Cow::Borrowed("名称长度加成"),
                 kind: ScoreDetailKind::Add,
             },
         ],
-        Some(LaunchyBestMatch::Subset { length_bonus }) => vec![
+        LaunchyBestMatch::Subset { length_bonus } => vec![
             ScoreDetail {
                 score: SUBSET_MATCH_BASE_SCORE,
                 weight: 1.0,
-                description: "子集匹配".to_string(),
+                description: Cow::Borrowed("子集匹配"),
                 kind: ScoreDetailKind::Add,
             },
             ScoreDetail {
                 score: length_bonus,
                 weight: 1.0,
-                description: "名称长度加成".to_string(),
+                description: Cow::Borrowed("名称长度加成"),
                 kind: ScoreDetailKind::Add,
             },
         ],
-        None => {
-            return ScoredCandidate {
-                candidate_id: candidate.id,
-                score: candidate.bias,
-                detailed_score: vec![ScoreDetail {
-                    score: candidate.bias,
-                    weight: 1.0,
-                    description: "固定偏移(无匹配)".to_string(),
-                    kind: ScoreDetailKind::Add,
-                }],
-            };
-        }
     };
 
     if candidate.bias.abs() > f64::EPSILON {
         best_details.push(ScoreDetail {
             score: candidate.bias,
             weight: 1.0,
-            description: "固定偏移".to_string(),
+            description: Cow::Borrowed("固定偏移"),
             kind: ScoreDetailKind::Add,
         });
         best_score += candidate.bias;

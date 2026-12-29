@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
 use super::super::inspector::RoutedQueryRecord;
-use super::super::intent_arbiter::{ArbitratedEntry, SearchConfidence, arbitrate_results};
+use super::super::intent_arbiter::{
+    ArbitratedEntry, SearchConfidence, arbitrate_results_with_signals,
+};
 use super::super::trigger_matcher::{
     ResolvedTriggerCandidate, TRIGGER_REFINE_DEADLINE, TriggerMatchInput,
     resolve_trigger_candidates,
@@ -438,14 +440,20 @@ impl SessionDispatcher {
             _ => search_candidate.target.payload().to_string(),
         };
         let template_str = search_candidate.target.payload();
-        let placeholders = TemplateParser::parse(template_str);
-        let user_arg_count = placeholders
-            .iter()
-            .filter(|p| matches!(p, Placeholder::UserArg))
-            .count();
-        let has_system_params = placeholders
-            .iter()
-            .any(|p| matches!(p, Placeholder::System(_)));
+        let (user_arg_count, has_system_params) = if !template_str.contains('{') {
+            (0, false)
+        } else {
+            let placeholders = TemplateParser::parse(template_str);
+            (
+                placeholders
+                    .iter()
+                    .filter(|p| matches!(p, Placeholder::UserArg))
+                    .count(),
+                placeholders
+                    .iter()
+                    .any(|p| matches!(p, Placeholder::System(_))),
+            )
+        };
         Some(ListItem {
             id: search_candidate.id,
             title: search_candidate.name.clone(),
@@ -685,12 +693,15 @@ impl SessionDispatcher {
             };
             let index = cached.shared_index();
             let normalized = collapse_repeated_spaces(&query.search_term);
-            let (scored_candidates, dynamic_triggers) = if query.raw_query.trim().is_empty() {
-                (pipeline.search(&index, &normalized).await, Vec::new())
+            let (fast_output, dynamic_triggers) = if query.raw_query.trim().is_empty() {
+                (
+                    pipeline.search_fast(&index, &normalized, gate).await,
+                    Vec::new(),
+                )
             } else {
                 let trigger_entries = self.collect_trigger_inputs();
                 tokio::join!(
-                    pipeline.search(&index, &normalized),
+                    pipeline.search_fast(&index, &normalized, gate),
                     resolve_trigger_candidates(
                         trigger_entries,
                         &ctx,
@@ -702,9 +713,20 @@ impl SessionDispatcher {
                 )
             };
 
-            // 提交门控（与插件分支一致）：搜索计算期间若有更新的同域请求进入后端，
+            // 提交门控（含 search_fast 内部协作取消返回 None）：搜索计算期间若有更新的同域请求进入后端，
             // 本查询已过期，丢弃结果——过期返回空结果优于返回过期数据（并发/排队
             // 场景），同时避免过期结果被入口写入投影。
+            let Some(fast_output) = fast_output else {
+                return Ok(EvaluatedQuery {
+                    response: QueryResponse::Empty,
+                    owner: None,
+                    current: false,
+                    match_model: None,
+                    search_confidence: None,
+                    matched_triggers: Vec::new(),
+                    dynamic_triggers: None,
+                });
+            };
             if self.is_query_stale(gate) {
                 return Ok(EvaluatedQuery {
                     response: QueryResponse::Empty,
@@ -716,12 +738,14 @@ impl SessionDispatcher {
                     dynamic_triggers: None,
                 });
             }
+            let scored_candidates = fast_output.candidates;
+            let arbiter_signals = fast_output.signals;
 
             // 行内参数入口检测：查询以空格结尾 + 去掉空格后精确匹配某候选项的触发关键词。
             // 在 ListItem 映射之前检查，避免匹配时废弃已映射的结果。
             if query.raw_query.ends_with(' ') {
                 let trimmed = query.search_term.trim();
-                for candidate in &scored_candidates {
+                for candidate in scored_candidates.iter().take(pipeline.top_k()) {
                     let Some(sc) = cached.get_candidate(candidate.candidate_id) else {
                         warn!(
                             "Inline param check: candidate {} not found in cache, skipping",
@@ -758,10 +782,12 @@ impl SessionDispatcher {
                 .map(|cand| format!("{}:{}", cand.plugin_id, cand.rule_id))
                 .collect();
             let feedback_store = self.feedback_store();
-            let arbitrated = arbitrate_results(
+            let signals_opt = (!arbiter_signals.is_empty()).then_some(arbiter_signals.as_slice());
+            let arbitrated = arbitrate_results_with_signals(
                 &query.raw_query,
                 query.is_paste,
                 scored_candidates,
+                signals_opt,
                 &cached,
                 dynamic_triggers,
                 feedback_store.as_ref(),

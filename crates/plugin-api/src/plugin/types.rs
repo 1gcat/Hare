@@ -4,6 +4,8 @@ use crate::services::icon_request::IconRequest;
 use crate::services::parameter::types::ParameterSnapshot;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -206,21 +208,36 @@ pub enum ScoreDetailKind {
     Multiply,
 }
 
-// 这个是一个搜索候选项的详细分数
+/// 搜索候选项的单条详细评分明细（跨 IPC 序列化）。
+///
+/// 内置搜索引擎与增强器使用 `Cow::Borrowed` 静态文案零堆分配构造，
+/// 远端组件反序列化得到 `Cow::Owned`，JSON 线格式与 `String` 完全一致。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoreDetail {
-    // 基础分
+    /// 基础分
     #[serde(rename = "score")]
     pub score: f64,
-    // 当前权重分
+    /// 当前权重分
     #[serde(rename = "weight")]
     pub weight: f64,
-    // 这个是什么分，以及这个分的来源
+    /// 分数来源描述（JSON 序列化为普通字符串，内置路径使用静态借用零堆分配）
     #[serde(rename = "description")]
-    pub description: String,
-    // 该项的计入方式：add = 加权加分，multiply = 乘法系数
+    pub description: Cow<'static, str>,
+    /// 该项的计入方式：add = 加权加分，multiply = 乘法系数
     #[serde(rename = "kind", default)]
     pub kind: ScoreDetailKind,
+}
+
+/// 意图裁决器所需的单条候选轻量信号 —— 供内置热路径跳过 `Vec<ScoreDetail>` 与字符串解析。
+///
+/// 使用范围：`SearchEngine::calculate_scores_fast` 与 `ScoreBooster::boost_fast` 产出，
+/// `SearchPipeline::search_fast` 聚合，由 `IntentArbiter` 消费（仅宿主进程内流转，不跨 RPC）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CandidateArbiterSignals {
+    /// 是否获得真实有效的搜索引擎匹配（等价于无 `"固定偏移(无匹配)"` 哨兵且引擎基础分 `> 1e-9`）。
+    pub has_valid_engine_match: bool,
+    /// 是否由 `QueryAffinityBooster` 产出严格大于零的查询亲和分（`> 0.0`）。
+    pub has_positive_query_affinity: bool,
 }
 
 // 这个是一个搜索候选项的分数
@@ -333,6 +350,29 @@ pub trait SearchEngine: Configurable {
 
     /// 计算候选项与查询词的匹配分数。
     async fn calculate_scores(&self, index: &CandidateIndex, query: &str) -> Vec<ScoredCandidate>;
+
+    /// 热路径快速打分：内置引擎可跳过 `detailed_score` 明细分配、直接产出 `CandidateArbiterSignals`，
+    /// 并在评分循环中检查 `gate` 实现协作取消。
+    ///
+    /// 默认实现在门控有效时回落调用 `calculate_scores` 并返回空 `signals`（调用方据此回落解析 `detailed_score`）；
+    /// 第三方远端引擎无需覆写。
+    /// 参数：`index` - 轻量化候选索引；`query` - 已预处理的查询词；`gate` - 可选查询版本门控。
+    /// 返回：完整执行返回 `Some((candidates, signals))`；版本门控过期中止返回 `None`。
+    async fn calculate_scores_fast(
+        &self,
+        index: &CandidateIndex,
+        query: &str,
+        gate: Option<&QueryRevisionGate>,
+    ) -> Option<(Vec<ScoredCandidate>, Vec<CandidateArbiterSignals>)> {
+        if gate.is_some_and(|g| !g.is_current()) {
+            return None;
+        }
+        let scored = self.calculate_scores(index, query).await;
+        if gate.is_some_and(|g| !g.is_current()) {
+            return None;
+        }
+        Some((scored, Vec::new()))
+    }
 }
 
 // 表示一个分数优化器，用于对搜索候选项的分数进行优化
@@ -352,6 +392,60 @@ pub trait ScoreBooster: Configurable {
         index: &CandidateIndex,
         query: &str,
     );
+
+    /// 热路径快速增强：支持跳过 `detailed_score` 分配、同步维护 `CandidateArbiterSignals` 与协作取消。
+    ///
+    /// 当 `signals` 非空且与 `candidates` 等长时，内置增强器可免去明细分配并更新信号；
+    /// 当 `signals` 为空（上游为第三方引擎）时，内置增强器按常规写入 `ScoreDetail` 以保持回落裁决等价。
+    /// 默认实现在门控有效时委托给 `boost`，并按 `candidate_id` 对齐已有 `signals`（防止远端增强器重排/过滤后错位）。
+    /// 参数：`candidates` - 候选分数列表；`signals` - 与候选对齐的裁决信号（空表示回落模式）；
+    ///       `index` - 轻量化候选索引；`query` - 查询词；`gate` - 可选查询版本门控。
+    /// 返回：完整执行返回 `true`，被版本门控取消返回 `false`。
+    async fn boost_fast(
+        &self,
+        candidates: &mut Vec<ScoredCandidate>,
+        signals: &mut Vec<CandidateArbiterSignals>,
+        index: &CandidateIndex,
+        query: &str,
+        gate: Option<&QueryRevisionGate>,
+    ) -> bool {
+        if gate.is_some_and(|g| !g.is_current()) {
+            return false;
+        }
+        let saved_signals: Option<Vec<(CandidateId, CandidateArbiterSignals)>> =
+            if !signals.is_empty() && signals.len() == candidates.len() {
+                Some(
+                    candidates
+                        .iter()
+                        .zip(signals.iter().copied())
+                        .map(|(c, sig)| (c.candidate_id, sig))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        self.boost(candidates, index, query).await;
+        if gate.is_some_and(|g| !g.is_current()) {
+            return false;
+        }
+        if let Some(prev) = saved_signals {
+            let same_order = candidates.len() == prev.len()
+                && candidates
+                    .iter()
+                    .zip(prev.iter())
+                    .all(|(c, (id, _))| c.candidate_id == *id);
+            if !same_order {
+                let by_id: HashMap<CandidateId, CandidateArbiterSignals> =
+                    prev.into_iter().collect();
+                signals.clear();
+                signals.reserve(candidates.len());
+                for c in candidates.iter() {
+                    signals.push(by_id.get(&c.candidate_id).copied().unwrap_or_default());
+                }
+            }
+        }
+        true
+    }
 }
 
 /// 动作执行器 trait
@@ -1487,5 +1581,32 @@ mod tests {
             ctx.t_key("settings.title"),
             "plugin.com.example.demo.settings.title"
         );
+    }
+
+    #[test]
+    fn score_detail_cow_description_preserves_plain_json_string_wire_format() {
+        use super::{ScoreDetail, ScoreDetailKind};
+        use std::borrow::Cow;
+
+        let detail = ScoreDetail {
+            score: 12.5,
+            weight: 1.0,
+            description: Cow::Borrowed("固定偏移"),
+            kind: ScoreDetailKind::Add,
+        };
+        let encoded = serde_json::to_value(&detail).expect("ScoreDetail 应可序列化");
+        assert_eq!(
+            encoded,
+            json!({
+                "score": 12.5,
+                "weight": 1.0,
+                "description": "固定偏移",
+                "kind": "add"
+            })
+        );
+        let decoded: ScoreDetail =
+            serde_json::from_value(encoded).expect("ScoreDetail 应可反序列化");
+        assert_eq!(decoded.description, "固定偏移");
+        assert_eq!(decoded.kind, ScoreDetailKind::Add);
     }
 }

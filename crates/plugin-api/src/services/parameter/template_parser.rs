@@ -31,6 +31,13 @@ impl TemplateParser {
     /// - `{hwnd}` - 窗口句柄
     /// - `{selection}` - 选中文本
     pub fn parse(template: &str) -> Vec<Placeholder> {
+        if template.is_empty() {
+            return Vec::new();
+        }
+        if !template.contains('{') {
+            return vec![Placeholder::Text(template.to_string())];
+        }
+
         let mut placeholders = Vec::new();
         let chars: Vec<char> = template.chars().collect();
         let mut i = 0;
@@ -83,6 +90,9 @@ impl TemplateParser {
 
     /// 统计模板中需要用户输入的参数数量（只统计位置参数）
     pub fn count_user_args(template: &str) -> usize {
+        if !template.contains('{') {
+            return 0;
+        }
         Self::parse(template)
             .iter()
             .filter(|p| matches!(p, Placeholder::UserArg))
@@ -91,9 +101,25 @@ impl TemplateParser {
 
     /// 检查模板是否包含系统参数
     pub fn has_system_params(template: &str) -> bool {
+        if !template.contains('{') {
+            return false;
+        }
         Self::parse(template)
             .iter()
             .any(|p| matches!(p, Placeholder::System(_)))
+    }
+
+    /// 检查模板是否包含 `{selection}` 系统参数占位符。
+    ///
+    /// 参数：`template` - 候选目标模板字符串。
+    /// 返回：解析结果中包含 `{selection}` 时返回 `true`，否则返回 `false`（不含字面量 `{selection}` 时零分配短路）。
+    pub fn has_selection_param(template: &str) -> bool {
+        if !template.contains("{selection}") {
+            return false;
+        }
+        Self::parse(template)
+            .iter()
+            .any(|p| matches!(p, Placeholder::System(SystemParameter::Selection)))
     }
 }
 
@@ -227,5 +253,31 @@ mod tests {
                 Placeholder::Text(" {unclosed".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn template_parser_has_selection_param_and_fast_path_without_braces() {
+        assert!(TemplateParser::has_selection_param("translate {selection}"));
+        assert!(TemplateParser::has_selection_param(
+            "tool {} {clip} {selection}"
+        ));
+        assert!(!TemplateParser::has_selection_param("tool {clip} {hwnd}"));
+        assert!(!TemplateParser::has_selection_param(
+            "C:\\Windows\\notepad.exe"
+        ));
+        assert!(!TemplateParser::has_selection_param(""));
+        assert!(!TemplateParser::has_selection_param("echo {selection"));
+        assert!(!TemplateParser::has_selection_param("echo {foo{selection}"));
+
+        // 无大括号快速路径与空串语义保持一致
+        assert!(TemplateParser::parse("").is_empty());
+        assert_eq!(
+            TemplateParser::parse("C:\\Program Files\\Hare\\hare.exe"),
+            vec![Placeholder::Text(
+                "C:\\Program Files\\Hare\\hare.exe".to_string()
+            )]
+        );
+        assert_eq!(TemplateParser::count_user_args("plain.exe"), 0);
+        assert!(!TemplateParser::has_system_params("plain.exe"));
     }
 }

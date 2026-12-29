@@ -5,6 +5,7 @@ use hare_plugin_api::services::icon_request::IconRequest;
 use hare_plugin_api::{
     CachedCandidateData, CandidateId, ExecutionTarget, PluginContext, PluginMode, SearchCandidate,
 };
+use hare_plugin_protocol::PluginPermission;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -215,8 +216,9 @@ impl SessionDispatcher {
         // 被拒绝，防止刷新后 id 漂移导致确认到错误候选。
         candidates.bump_generation();
         let arc_candidates = Arc::new(candidates);
-        // 在锁外惰性构建不可变轻量化索引，随后原子更新缓存。
+        // 在锁外惰性构建不可变轻量化索引，并同步更新 `{selection}` 静态消费者标志，随后原子更新缓存。
         let index = arc_candidates.shared_index();
+        self.update_static_selection_flag(&arc_candidates);
         *self.cached_candidates.write() = arc_candidates;
         *self.last_refresh.lock() = Some(Instant::now());
 
@@ -491,6 +493,13 @@ impl SessionDispatcher {
                 .insert(comp_id.to_string(), bundle.plugin_id.clone());
             self.register_plugin(plugin.clone(), bundle.metadata.clone(), enabled);
         }
+        let has_clipboard = bundle.permissions.contains(&PluginPermission::Clipboard);
+        let comp_ids: Vec<String> = bundle
+            .configurables
+            .iter()
+            .map(|comp| comp.component_id().to_string())
+            .collect();
+        self.record_third_party_clipboard_permission(&bundle.plugin_id, comp_ids, has_clipboard);
         // 同步替换候选管道快照并经 CoalescingRefresh 异步刷新（不阻塞事件循环）
         self.rebuild_candidate_pipeline_async();
         // 重建搜索管道以包含新引擎/增强器
@@ -620,6 +629,7 @@ impl SessionDispatcher {
                 {
                     comp.on_enabled_changed(*enabled).await;
                 }
+                self.recompute_has_selection_consumer();
             }
             ConfigEvent::Registered { component_id, .. } => {
                 if component_id == WINDOW_BEHAVIOR_CONFIG_ID {
@@ -645,6 +655,7 @@ impl SessionDispatcher {
                 for comp in &bundle.configurables {
                     self.plugin_component_to_id.remove(comp.component_id());
                 }
+                self.record_third_party_clipboard_permission(&bundle.plugin_id, Vec::new(), false);
                 for ds in &bundle.data_sources {
                     self.components.unregister_data_source(ds.component_id());
                 }

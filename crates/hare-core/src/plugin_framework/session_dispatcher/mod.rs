@@ -26,6 +26,7 @@ pub use query::RoutedQuery;
 
 use dashmap::{DashMap, DashSet};
 use hare_plugin_api::services::ParameterSnapshot;
+use hare_plugin_api::services::parameter::template_parser::TemplateParser;
 use hare_plugin_api::{
     CachedCandidateData, CandidateId, PanelInteraction, Plugin, PluginContext, PluginKind,
     PluginMetadata, PluginMode, Query, QueryResponse, QueryRevisionGate,
@@ -225,6 +226,13 @@ pub struct SessionDispatcher {
     inspector: RwLock<Option<Arc<Inspector>>>,
     /// 可选宿主端口引用（用于 UI 查询录制后发射 `emit_inspector_state_updated()` 通知）。
     host: RwLock<Option<Arc<dyn Host>>>,
+    /// 静态候选缓存中是否存在含 `{selection}` 占位符的条目（在候选刷新与写入缓存时同步更新）。
+    has_static_selection_candidate: AtomicBool,
+    /// 已加载且在清单中获授 `PluginPermission::Clipboard` 的第三方插件表（`plugin_id` → 组件 ID 列表）。
+    clipboard_third_party_plugins: DashMap<String, Vec<String>>,
+    /// 是否存在任意 `{selection}` 消费者（静态候选含 `{selection}` 或存在已启用且持 `Clipboard` 权限的第三方插件）。
+    /// 失效点：候选缓存更新、第三方插件注册/注销、插件/组件启停与配置只读端口注入时统一经 `recompute_has_selection_consumer` 刷新。
+    has_selection_consumer: AtomicBool,
 }
 
 impl SessionDispatcher {
@@ -266,6 +274,9 @@ impl SessionDispatcher {
             panel_policies: DashMap::new(),
             inspector: RwLock::new(None),
             host: RwLock::new(None),
+            has_static_selection_candidate: AtomicBool::new(false),
+            clipboard_third_party_plugins: DashMap::new(),
+            has_selection_consumer: AtomicBool::new(false),
         }
     }
 
@@ -312,6 +323,7 @@ impl SessionDispatcher {
         );
         self.plugin_registry.register(plugin, metadata.clone());
         self.set_plugin_enabled_state(&metadata.id, enabled);
+        self.recompute_has_selection_consumer();
     }
 
     /// 注册内置插件及其自声明的 `BuiltinPanelPolicy`（统一入口）。
@@ -357,6 +369,8 @@ impl SessionDispatcher {
         self.plugin_registry.unregister(plugin_id);
         self.panel_policies.remove(plugin_id);
         self.enabled_plugins.remove(plugin_id);
+        self.clipboard_third_party_plugins.remove(plugin_id);
+        self.recompute_has_selection_consumer();
         self.trigger_circuit_breaker.reset(plugin_id);
         self.query_revision.fetch_add(1, Ordering::AcqRel);
 
@@ -383,6 +397,7 @@ impl SessionDispatcher {
     /// 返回：无。
     pub fn set_plugin_enabled(&self, plugin_id: &str, enabled: bool) {
         self.set_plugin_enabled_state(plugin_id, enabled);
+        self.recompute_has_selection_consumer();
         if !enabled {
             self.query_revision.fetch_add(1, Ordering::AcqRel);
             self.drop_owned_session(plugin_id);
@@ -434,18 +449,93 @@ impl SessionDispatcher {
         *self.search_pipeline.write() = Some(pipeline);
     }
 
-    /// 设置缓存的候选项。
+    /// 设置缓存的候选项，并同步更新 `{selection}` 静态消费者门控标志。
     pub fn set_cached_candidates(&self, candidates: CachedCandidateData) {
-        *self.cached_candidates.write() = Arc::new(candidates);
+        let arc_candidates = Arc::new(candidates);
+        self.update_static_selection_flag(&arc_candidates);
+        *self.cached_candidates.write() = arc_candidates;
     }
 
-    /// 设置配置只读端口并立即同步缓存的热路径配置（窗口行为与动作快捷键）。
+    /// 设置配置只读端口并立即同步缓存的热路径配置（窗口行为、动作快捷键与 `{selection}` 消费者门控）。
     ///
     /// 参数：`config_reader` - 实现 [`ConfigReader`] 的配置只读端口。
     /// 返回：无。
     pub fn set_config_reader(&self, config_reader: Arc<dyn ConfigReader>) {
         *self.config_reader.write() = Some(config_reader);
         self.sync_cached_settings();
+        self.recompute_has_selection_consumer();
+    }
+
+    /// 当前是否存在任意 `{selection}` 系统参数消费者（静态候选含 `{selection}` 或已启用带 `Clipboard` 权限的第三方插件）。
+    pub fn has_selection_consumer(&self) -> bool {
+        self.has_selection_consumer.load(Ordering::Acquire)
+    }
+
+    /// 判断目标插件在被单独唤醒或触发锁入时是否需要采集 `{selection}`（仅拥有 `Clipboard` 权限的第三方插件为 `true`）。
+    ///
+    /// 参数：`plugin_id` - 目标插件 ID。
+    /// 返回：目标为第三方插件且获授 `PluginPermission::Clipboard` 时返回 `true`，否则返回 `false`。
+    pub(super) fn plugin_needs_selection(&self, plugin_id: &str) -> bool {
+        self.plugin_registry
+            .get_metadata(plugin_id)
+            .is_some_and(|meta| meta.kind == PluginKind::ThirdParty)
+            && self.clipboard_third_party_plugins.contains_key(plugin_id)
+    }
+
+    /// 扫描静态候选缓存更新 `has_static_selection_candidate` 并刷新聚合门控标志。
+    ///
+    /// 参数：`candidates` - 最新候选缓存快照。
+    pub(super) fn update_static_selection_flag(&self, candidates: &CachedCandidateData) {
+        let has_static = candidates
+            .get_candidates()
+            .iter()
+            .any(|candidate| TemplateParser::has_selection_param(candidate.target.payload()));
+        self.has_static_selection_candidate
+            .store(has_static, Ordering::Release);
+        self.recompute_has_selection_consumer();
+    }
+
+    /// 记录或移除第三方插件的 `PluginPermission::Clipboard` 权限并刷新 `{selection}` 消费者门控标志。
+    ///
+    /// 参数：`plugin_id` - 第三方插件 ID；`component_ids` - 该插件暴露的组件 ID 列表；`has_clipboard` - 是否拥有 `Clipboard` 权限。
+    pub(super) fn record_third_party_clipboard_permission(
+        &self,
+        plugin_id: &str,
+        component_ids: Vec<String>,
+        has_clipboard: bool,
+    ) {
+        if has_clipboard {
+            self.clipboard_third_party_plugins
+                .insert(plugin_id.to_string(), component_ids);
+        } else {
+            self.clipboard_third_party_plugins.remove(plugin_id);
+        }
+        self.recompute_has_selection_consumer();
+    }
+
+    /// 根据静态候选标志与已启用且持 `Clipboard` 权限的第三方插件表，重算并发布 `has_selection_consumer`。
+    pub(super) fn recompute_has_selection_consumer(&self) {
+        if self.has_static_selection_candidate.load(Ordering::Acquire) {
+            self.has_selection_consumer.store(true, Ordering::Release);
+            return;
+        }
+        let reader = self.config_reader();
+        let has_enabled_clipboard_plugin = self.clipboard_third_party_plugins.iter().any(|entry| {
+            let plugin_id = entry.key();
+            let comp_ids = entry.value();
+            if comp_ids.is_empty() {
+                return self.is_plugin_enabled(plugin_id);
+            }
+            comp_ids.iter().any(|cid| {
+                if let Some(mapped_pid) = self.plugin_component_to_id.get(cid) {
+                    self.is_plugin_enabled(mapped_pid.value())
+                } else {
+                    reader.as_ref().is_none_or(|r| r.is_enabled(cid))
+                }
+            })
+        });
+        self.has_selection_consumer
+            .store(has_enabled_clipboard_plugin, Ordering::Release);
     }
 
     /// 注入运行态快照落盘回调（供记录反馈或确认后异步触发 `runtime_state.json` 持久化）。
@@ -876,9 +966,12 @@ impl SessionDispatcher {
             )
         })?;
         self.query_revision.fetch_add(1, Ordering::AcqRel);
-        let snapshot = host_api.capture_parameter_snapshot().await;
+        let include_selection = self.has_selection_consumer();
+        let snapshot = host_api
+            .capture_parameter_snapshot_with(include_selection)
+            .await;
         *self.parameter_snapshot.lock() = snapshot;
-        debug!("📸 搜索栏唤醒，系统参数快照已捕获");
+        debug!(include_selection, "📸 搜索栏唤醒，系统参数快照已捕获");
         Ok(())
     }
 
@@ -933,7 +1026,10 @@ impl SessionDispatcher {
                 "HostApi not initialized in SessionDispatcher".to_string(),
             )
         })?;
-        let snapshot = host_api.capture_parameter_snapshot().await;
+        let include_selection = self.plugin_needs_selection(plugin_id);
+        let snapshot = host_api
+            .capture_parameter_snapshot_with(include_selection)
+            .await;
 
         let plugin = self.plugin_registry.get(plugin_id).ok_or_else(|| {
             SessionDispatcherError::InvalidState(format!("热键唤醒的插件不存在: {}", plugin_id))

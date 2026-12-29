@@ -10,7 +10,8 @@ use crate::plugin_framework::trigger_feedback::{QueryOverrideKind, TriggerFeedba
 use crate::plugin_framework::trigger_matcher::ResolvedTriggerCandidate;
 use crate::utils::collapse_repeated_spaces;
 use hare_plugin_api::{
-    CachedCandidateData, ExecutionTarget, MatchTier, ScoredCandidate, SearchCandidate,
+    CachedCandidateData, CandidateArbiterSignals, ExecutionTarget, MatchTier, ScoredCandidate,
+    SearchCandidate,
 };
 use std::collections::HashSet;
 
@@ -194,7 +195,7 @@ fn engine_base_score(scored: &ScoredCandidate) -> f64 {
             bias_sum += weighted;
         } else if detail.description == QUERY_AFFINITY_DETAIL_DESC {
             affinity_sum += weighted;
-        } else if HISTORY_ADD_DETAIL_DESCS.contains(&detail.description.as_str()) {
+        } else if HISTORY_ADD_DETAIL_DESCS.contains(&detail.description.as_ref()) {
             history_raw += weighted;
         } else if detail.description == HISTORY_SUPPRESSION_DETAIL_DESC {
             history_suppression = detail.score;
@@ -215,6 +216,28 @@ fn has_positive_query_affinity(scored: &ScoredCandidate) -> bool {
         .detailed_score
         .iter()
         .any(|detail| detail.description == QUERY_AFFINITY_DETAIL_DESC && detail.score > 0.0)
+}
+
+/// 结合可选热路径信号判断候选是否具备有效搜索引擎匹配：有信号时直读零遍历，缺省回落 `detailed_score` 解析。
+fn candidate_has_valid_engine_match(
+    scored: &ScoredCandidate,
+    signal: Option<CandidateArbiterSignals>,
+) -> bool {
+    match signal {
+        Some(sig) => sig.has_valid_engine_match,
+        None => has_valid_engine_match(scored),
+    }
+}
+
+/// 结合可选热路径信号判断候选是否具备正向查询亲和分：有信号时直读零遍历，缺省回落 `detailed_score` 解析。
+fn candidate_has_positive_query_affinity(
+    scored: &ScoredCandidate,
+    signal: Option<CandidateArbiterSignals>,
+) -> bool {
+    match signal {
+        Some(sig) => sig.has_positive_query_affinity,
+        None => has_positive_query_affinity(scored),
+    }
 }
 
 /// 判断静态候选是否属于本轮已命中动态规则的 `Panel` 插件（防止同一插件自己挡自己）。
@@ -241,11 +264,13 @@ fn strip_whitespace(input: &str) -> String {
 
 /// 判定单条静态候选相对于本次查询的引擎无关客观相关性等级（`Strong` / `Weak` / `Miss`）。
 ///
-/// 参数：`query` - 预计算的归一化查询上下文；`scored` - 搜索引擎与增强器打分结果；`candidate` - 候选元数据。
+/// 参数：`query` - 预计算的归一化查询上下文；`scored` - 搜索引擎与增强器打分结果；
+///       `signal` - 内置热路径产出的轻量裁决信号（`None` 时回落解析 `scored.detailed_score`）；`candidate` - 候选元数据。
 /// 返回：单条候选的客观匹配质量等级，同时作为 `classify_search_confidence` 与锚点扫描的单一权威。
 fn classify_candidate_relevance(
     query: &NormalizedQueryInfo,
     scored: &ScoredCandidate,
+    signal: Option<CandidateArbiterSignals>,
     candidate: &SearchCandidate,
 ) -> SearchConfidence {
     if query.is_empty() {
@@ -275,12 +300,14 @@ fn classify_candidate_relevance(
         return SearchConfidence::Strong;
     }
 
-    if has_positive_query_affinity(scored) && has_valid_engine_match(scored) {
+    if candidate_has_positive_query_affinity(scored, signal)
+        && candidate_has_valid_engine_match(scored, signal)
+    {
         return SearchConfidence::Strong;
     }
 
     // 2. Weak：引擎实际产出了匹配，且满足子串包含或 >= 50% 词元字符覆盖率
-    if !has_valid_engine_match(scored) {
+    if !candidate_has_valid_engine_match(scored, signal) {
         return SearchConfidence::Miss;
     }
 
@@ -328,7 +355,7 @@ pub(crate) fn classify_search_confidence(
         return SearchConfidence::Miss;
     };
 
-    classify_candidate_relevance(&query, top1_scored, top1_candidate)
+    classify_candidate_relevance(&query, top1_scored, None, top1_candidate)
 }
 
 /// 计算 `Strong` / `Weak` 场景下应排在 `AfterRelevant` 之前的前导相关静态候选数量（动态锚点）。
@@ -338,12 +365,12 @@ pub(crate) fn classify_search_confidence(
 ///   （既不被尾部偶然 `Weak` 子串拖远，也能兼容 `StandardSearchModel` 短子串分数略高于长前缀项时的交错排位）；
 /// - `Weak`：在头部前 `MAX_WEAK_BEFORE_FALLBACK`（2）条候选中，锚定到连续非 `Miss` 之后。
 ///
-/// 参数：`query` - 归一化查询上下文；`confidence` - 整轮搜索置信等级；`static_candidates` - 去重后的有序静态候选；`cached` - 候选缓存。
+/// 参数：`query` - 归一化查询上下文；`confidence` - 整轮搜索置信等级；`static_candidates` - 去重后的有序静态候选及可选热路径信号；`cached` - 候选缓存。
 /// 返回：应置于 `AfterRelevant` 之前的静态候选条数（非空时至少为 1）。
 fn compute_relevant_anchor(
     query: &NormalizedQueryInfo,
     confidence: SearchConfidence,
-    static_candidates: &[ScoredCandidate],
+    static_candidates: &[(ScoredCandidate, Option<CandidateArbiterSignals>)],
     cached: &CachedCandidateData,
 ) -> usize {
     if static_candidates.is_empty() {
@@ -355,7 +382,7 @@ fn compute_relevant_anchor(
         SearchConfidence::Miss => return 0,
     };
     let mut anchor = 1usize;
-    for (idx, scored) in static_candidates
+    for (idx, (scored, signal)) in static_candidates
         .iter()
         .take(max_before_fallback)
         .enumerate()
@@ -363,7 +390,7 @@ fn compute_relevant_anchor(
         let Some(candidate) = cached.get_candidate(scored.candidate_id) else {
             break;
         };
-        let relevance = classify_candidate_relevance(query, scored, candidate);
+        let relevance = classify_candidate_relevance(query, scored, *signal, candidate);
         if relevance == SearchConfidence::Miss {
             break;
         }
@@ -432,15 +459,44 @@ fn compare_ranked_trigger(a: &RankedTrigger, b: &RankedTrigger) -> std::cmp::Ord
 
 /// 对普通搜索候选与动态第一候选项执行去重、置信判定、槽位分配、反馈修正与最终装配。
 ///
-/// 约束：
-/// - 仅剔除命中动态规则的 `Panel` 插件静态项（`ExecutionTarget::Plugin`）；
-/// - `Strong` / `Weak` 按 6 段组装且受 `top_k` 约束：`Top`（<=2）→ 首位普通候选 → `AfterStrong` →
-///   其余头部连续相关静态候选（`Strong` 最多前置 4 条、`Weak` 最多前置 2 条）→ `AfterRelevant`（<=2）→ 其余静态候选；
-/// - `Miss` 且至少命中 1 条动态触发项时，`Top` 最多保留 4 条并过滤引擎零分无匹配静态候选；无动态命中则保持原有列表不变。
+/// 无热路径信号时委托 [`arbitrate_results_with_signals`] 回落解析 `detailed_score`（供公开入口、调试与单测使用）。
 pub fn arbitrate_results(
     raw_query: &str,
     is_paste: bool,
     scored: Vec<ScoredCandidate>,
+    cached: &CachedCandidateData,
+    dynamic_triggers: Vec<ResolvedTriggerCandidate>,
+    feedback: &TriggerFeedbackStore,
+    top_k: usize,
+) -> ArbitratedList {
+    arbitrate_results_with_signals(
+        raw_query,
+        is_paste,
+        scored,
+        None,
+        cached,
+        dynamic_triggers,
+        feedback,
+        top_k,
+    )
+}
+
+/// 带可选热路径裁决信号的意图裁决统一入口。
+///
+/// 约束：
+/// - 优先读取与 `scored` 下标对齐的 `signals`（内置热路径零字符串比较）；`signals` 为 `None` 或长度不匹配时
+///   无缝回落至 `detailed_score` 明细解析（第三方 `SearchEngine` / 调试与单测）；
+/// - 仅剔除命中动态规则的 `Panel` 插件静态项（`ExecutionTarget::Plugin`）；
+/// - `Strong` / `Weak` 按 6 段组装且受 `top_k` 约束：`Top`（<=2）→ 首位普通候选 → `AfterStrong` →
+///   其余头部连续相关静态候选（`Strong` 最多前置 4 条、`Weak` 最多前置 2 条）→ `AfterRelevant`（<=2）→ 其余静态候选；
+/// - `Miss` 且至少命中 1 条动态触发项时，`Top` 最多保留 4 条并过滤引擎零分无匹配静态候选；无动态命中则保持原有列表不变。
+// 裁决入口须一次性接收查询、分数与可选热路径信号、缓存、触发项、反馈与上限，保持与 `arbitrate_results` 对称，避免为单次内部调用额外引入一次性参数结构体。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn arbitrate_results_with_signals(
+    raw_query: &str,
+    is_paste: bool,
+    scored: Vec<ScoredCandidate>,
+    signals: Option<&[CandidateArbiterSignals]>,
     cached: &CachedCandidateData,
     dynamic_triggers: Vec<ResolvedTriggerCandidate>,
     feedback: &TriggerFeedbackStore,
@@ -451,22 +507,35 @@ pub fn arbitrate_results(
         .map(|trigger| trigger.plugin_id.as_str())
         .collect();
 
-    let mut static_candidates: Vec<ScoredCandidate> = scored
-        .into_iter()
-        .filter(|s| {
-            cached
-                .get_candidate(s.candidate_id)
-                .is_some_and(|cand| !is_excluded_panel_static(cand, &matched_dynamic_plugin_ids))
-        })
-        .collect();
+    let mut static_candidates: Vec<(ScoredCandidate, Option<CandidateArbiterSignals>)> =
+        match signals {
+            Some(sigs) if sigs.len() == scored.len() => scored
+                .into_iter()
+                .zip(sigs.iter().copied().map(Some))
+                .filter(|(s, _)| {
+                    cached.get_candidate(s.candidate_id).is_some_and(|cand| {
+                        !is_excluded_panel_static(cand, &matched_dynamic_plugin_ids)
+                    })
+                })
+                .collect(),
+            _ => scored
+                .into_iter()
+                .filter(|s| {
+                    cached.get_candidate(s.candidate_id).is_some_and(|cand| {
+                        !is_excluded_panel_static(cand, &matched_dynamic_plugin_ids)
+                    })
+                })
+                .map(|s| (s, None))
+                .collect(),
+        };
 
     let query_info = NormalizedQueryInfo::new(raw_query);
     let confidence = static_candidates
         .first()
-        .and_then(|top1| {
+        .and_then(|(top1, signal)| {
             cached
                 .get_candidate(top1.candidate_id)
-                .map(|cand| classify_candidate_relevance(&query_info, top1, cand))
+                .map(|cand| classify_candidate_relevance(&query_info, top1, *signal, cand))
         })
         .unwrap_or(SearchConfidence::Miss);
 
@@ -476,7 +545,7 @@ pub fn arbitrate_results(
             confidence,
             entries: static_candidates
                 .into_iter()
-                .map(ArbitratedEntry::Static)
+                .map(|(item, _)| ArbitratedEntry::Static(item))
                 .collect(),
             top_dynamic_plugin_id: None,
         };
@@ -518,13 +587,13 @@ pub fn arbitrate_results(
         if confidence == SearchConfidence::Miss {
             top.truncate(MISS_TOP_CAP.min(top_k));
             if !top.is_empty() {
-                static_candidates.retain(has_valid_engine_match);
+                static_candidates.retain(|(s, sig)| candidate_has_valid_engine_match(s, *sig));
             }
             for item in top {
                 entries.push(ArbitratedEntry::Dynamic(item.candidate));
             }
             let remaining = top_k.saturating_sub(entries.len());
-            for item in static_candidates.into_iter().take(remaining) {
+            for (item, _) in static_candidates.into_iter().take(remaining) {
                 entries.push(ArbitratedEntry::Static(item));
             }
         } else {
@@ -560,7 +629,7 @@ pub fn arbitrate_results(
                 .saturating_sub(first_static_take + mid_static_take)
                 .min(remaining);
 
-            let mut static_iter = static_candidates.into_iter();
+            let mut static_iter = static_candidates.into_iter().map(|(item, _)| item);
             for item in top.into_iter().take(top_take) {
                 entries.push(ArbitratedEntry::Dynamic(item.candidate));
             }
@@ -606,6 +675,7 @@ mod tests {
         CachedCandidateData, ExecutionTarget, MatchTier, PluginMode, ScoreDetail, ScoreDetailKind,
         ScoredCandidate, SearchCandidate, TriggerAction, TriggerActionBehavior,
     };
+    use std::borrow::Cow;
     use std::collections::HashSet;
 
     /// 构造静态搜索候选，供单元与回归测试使用。
@@ -634,7 +704,7 @@ mod tests {
             detailed_score: vec![ScoreDetail {
                 score: engine_score,
                 weight: 1.0,
-                description: "测试引擎分".to_string(),
+                description: Cow::Borrowed("测试引擎分"),
                 kind: ScoreDetailKind::Add,
             }],
         }
@@ -648,7 +718,7 @@ mod tests {
             detailed_score: vec![ScoreDetail {
                 score: bias,
                 weight: 1.0,
-                description: "固定偏移(无匹配)".to_string(),
+                description: Cow::Borrowed("固定偏移(无匹配)"),
                 kind: ScoreDetailKind::Add,
             }],
         }
@@ -819,13 +889,13 @@ mod tests {
                 ScoreDetail {
                     score: 5.0,
                     weight: 1.0,
-                    description: "测试引擎分".to_string(),
+                    description: Cow::Borrowed("测试引擎分"),
                     kind: ScoreDetailKind::Add,
                 },
                 ScoreDetail {
                     score: 6.9,
                     weight: 3.0,
-                    description: "查询亲和分数".to_string(),
+                    description: Cow::Borrowed("查询亲和分数"),
                     kind: ScoreDetailKind::Add,
                 },
             ],
@@ -843,13 +913,13 @@ mod tests {
                 ScoreDetail {
                     score: 0.0,
                     weight: 1.0,
-                    description: "固定偏移(无匹配)".to_string(),
+                    description: Cow::Borrowed("固定偏移(无匹配)"),
                     kind: ScoreDetailKind::Add,
                 },
                 ScoreDetail {
                     score: 6.9,
                     weight: 3.0,
-                    description: "查询亲和分数".to_string(),
+                    description: Cow::Borrowed("查询亲和分数"),
                     kind: ScoreDetailKind::Add,
                 },
             ],

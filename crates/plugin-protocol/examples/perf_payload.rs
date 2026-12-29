@@ -16,6 +16,7 @@ use hare_plugin_protocol::messages::{
     BoosterBoostParams, CalculateScoresParams, SyncCandidatesParams,
 };
 use serde::Serialize;
+use std::borrow::Cow;
 use std::time::Instant;
 
 /// 2.0 协议基线载荷镜像（仅用于本基准对比旧版每次按键全量传输体积与耗时）。
@@ -51,13 +52,13 @@ fn make_scored(i: u64) -> ScoredCandidate {
             ScoreDetail {
                 score: 2.0,
                 weight: 1.0,
-                description: "名称相似度".into(),
+                description: Cow::Borrowed("名称相似度"),
                 kind: ScoreDetailKind::Add,
             },
             ScoreDetail {
                 score: 1.5,
                 weight: 1.0,
-                description: "关键词命中".into(),
+                description: Cow::Borrowed("关键词命中"),
                 kind: ScoreDetailKind::Add,
             },
         ],

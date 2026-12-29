@@ -1897,6 +1897,7 @@ pub fn plugin_registration_to_bundle(reg: &PluginRegistration) -> PluginBundle {
         keyword_optimizers,
         keyword_injectors,
         plugins,
+        permissions: reg.manifest.permissions.allow.iter().copied().collect(),
     }
 }
 

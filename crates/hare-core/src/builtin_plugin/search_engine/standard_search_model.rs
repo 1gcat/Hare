@@ -3,16 +3,20 @@ use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigError, Configurable, SettingDefinition,
 };
 use hare_plugin_api::{
-    CandidateIndex, CandidateIndexEntry, ScoreDetail, ScoreDetailKind, ScoredCandidate,
-    SearchEngine,
+    CandidateArbiterSignals, CandidateIndex, CandidateIndexEntry, QueryRevisionGate, ScoreDetail,
+    ScoreDetailKind, ScoredCandidate, SearchEngine,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{Level, debug, enabled};
 
 use crate::core::config::setting_builders::SchemaBuilder;
+
+/// 判定有效引擎基础分严格大于零的浮点容差（与 `intent_arbiter` 保持一致）。
+const ENGINE_BASE_EPSILON: f64 = 1e-9;
 
 /// 标准搜索引擎
 ///
@@ -195,6 +199,43 @@ impl SearchEngine for StandardSearchModel {
             }
         }
         scored
+    }
+
+    /// 热路径快速打分：零 `detailed_score` 分配、直接产出 `CandidateArbiterSignals`，
+    /// 并每 256 个候选检查 `QueryRevisionGate` 协作取消。
+    async fn calculate_scores_fast(
+        &self,
+        index: &CandidateIndex,
+        query: &str,
+        gate: Option<&QueryRevisionGate>,
+    ) -> Option<(Vec<ScoredCandidate>, Vec<CandidateArbiterSignals>)> {
+        if gate.is_some_and(|g| !g.is_current()) {
+            return None;
+        }
+        let (k1, b) = {
+            let settings = self.settings.read();
+            (settings.bm25_k1, settings.bm25_b)
+        };
+        let stats = self.corpus_stats(index);
+        let mut scorer = QueryScorer::new(query, &stats, k1, b);
+        log_corpus_stats(query, &scorer, &stats);
+        let mut scored = Vec::with_capacity(index.entries.len());
+        let mut signals = Vec::with_capacity(index.entries.len());
+        for (idx, candidate) in index.entries.iter().enumerate() {
+            let (item, signal) = scorer.score_fast(candidate);
+            scored.push(item);
+            signals.push(signal);
+            if (idx + 1) & 255 == 0 {
+                if gate.is_some_and(|g| !g.is_current()) {
+                    return None;
+                }
+                tokio::task::consume_budget().await;
+                if gate.is_some_and(|g| !g.is_current()) {
+                    return None;
+                }
+            }
+        }
+        Some((scored, signals))
     }
 }
 
@@ -411,15 +452,13 @@ impl<'a> QueryScorer<'a> {
         ret
     }
 
-    /// 计算单个候选项的匹配分数，生成带明细的 ScoredCandidate
-    ///
-    /// # Arguments
-    /// * `candidate` - 轻量化候选索引条目
-    ///
-    /// # Returns
-    /// * 候选项取其全部 keyword 的最高分；所有 keyword 都被容错门过滤时只保留固定偏移
-    fn score(&mut self, candidate: &CandidateIndexEntry) -> ScoredCandidate {
+    /// 评估候选全部关键词的最优得分与分解：返回 `(含 bias 最终分, 剔除 bias 的引擎基础分, 可选分解)`。
+    fn evaluate_best_match(
+        &mut self,
+        candidate: &CandidateIndexEntry,
+    ) -> (f64, f64, Option<BestMatchComponents>) {
         let mut best_score: f64 = -10000.0;
+        let mut best_raw_score: f64 = 0.0;
         let mut best_components: Option<BestMatchComponents> = None;
 
         for keyword in &candidate.keywords {
@@ -468,11 +507,14 @@ impl<'a> QueryScorer<'a> {
             let kmp_score = self.kmp_from_compare(keyword);
             score += kmp_score;
 
+            let raw_score = score;
+
             // 6. 固定偏移
             score += candidate.bias;
 
             if score > best_score {
                 best_score = score;
+                best_raw_score = raw_score;
                 best_components = Some(BestMatchComponents {
                     edit_distance_score,
                     length_ratio_adjustment,
@@ -483,54 +525,95 @@ impl<'a> QueryScorer<'a> {
             }
         }
 
+        if best_components.is_some() {
+            (best_score, best_raw_score, best_components)
+        } else {
+            (candidate.bias, 0.0, None)
+        }
+    }
+
+    /// 热路径计算单个候选项的匹配分数与裁决信号（零 `detailed_score` 堆分配）。
+    ///
+    /// 参数：`candidate` - 轻量化候选索引条目。
+    /// 返回：`(ScoredCandidate, CandidateArbiterSignals)`，分数与 `score()` 字节级等价。
+    fn score_fast(
+        &mut self,
+        candidate: &CandidateIndexEntry,
+    ) -> (ScoredCandidate, CandidateArbiterSignals) {
+        let (best_score, best_raw_score, best_components) = self.evaluate_best_match(candidate);
+        let has_valid_engine_match = best_components.is_some()
+            && best_score.is_finite()
+            && best_raw_score > ENGINE_BASE_EPSILON;
+        (
+            ScoredCandidate {
+                candidate_id: candidate.id,
+                score: best_score,
+                detailed_score: Vec::new(),
+            },
+            CandidateArbiterSignals {
+                has_valid_engine_match,
+                has_positive_query_affinity: false,
+            },
+        )
+    }
+
+    /// 计算单个候选项的匹配分数，生成带明细的 ScoredCandidate
+    ///
+    /// # Arguments
+    /// * `candidate` - 轻量化候选索引条目
+    ///
+    /// # Returns
+    /// * 候选项取其全部 keyword 的最高分；所有 keyword 都被容错门过滤时只保留固定偏移
+    fn score(&mut self, candidate: &CandidateIndexEntry) -> ScoredCandidate {
+        let (best_score, _best_raw_score, best_components) = self.evaluate_best_match(candidate);
+
         // 仅在胜出关键词确定后一次性构造评分明细；若无任何 keyword 匹配，仅保留 bias
         let best_details = if let Some(best) = best_components {
             let mut details = Vec::with_capacity(6);
             details.push(ScoreDetail {
                 score: best.edit_distance_score,
                 weight: 1.0,
-                description: "编辑距离基础分".to_string(),
+                description: Cow::Borrowed("编辑距离基础分"),
                 kind: ScoreDetailKind::Add,
             });
             details.push(ScoreDetail {
                 score: best.length_ratio_adjustment,
                 weight: 1.0,
-                description: "长度比率调整".to_string(),
+                description: Cow::Borrowed("长度比率调整"),
                 kind: ScoreDetailKind::Multiply,
             });
             details.push(ScoreDetail {
                 score: best.overflow_penalty,
                 weight: 1.0,
-                description: "溢出惩罚".to_string(),
+                description: Cow::Borrowed("溢出惩罚"),
                 kind: ScoreDetailKind::Multiply,
             });
             details.push(ScoreDetail {
                 score: best.bm25_subset_score,
                 weight: 1.0,
-                description: "BM25子集分".to_string(),
+                description: Cow::Borrowed("BM25子集分"),
                 kind: ScoreDetailKind::Add,
             });
             details.push(ScoreDetail {
                 score: best.kmp_score,
                 weight: 1.0,
-                description: "KMP匹配分".to_string(),
+                description: Cow::Borrowed("KMP匹配分"),
                 kind: ScoreDetailKind::Add,
             });
             if candidate.bias.abs() > f64::EPSILON {
                 details.push(ScoreDetail {
                     score: candidate.bias,
                     weight: 1.0,
-                    description: "固定偏移".to_string(),
+                    description: Cow::Borrowed("固定偏移"),
                     kind: ScoreDetailKind::Add,
                 });
             }
             details
         } else {
-            best_score = candidate.bias;
             vec![ScoreDetail {
                 score: candidate.bias,
                 weight: 1.0,
-                description: "固定偏移(无匹配)".to_string(),
+                description: Cow::Borrowed("固定偏移(无匹配)"),
                 kind: ScoreDetailKind::Add,
             }]
         };

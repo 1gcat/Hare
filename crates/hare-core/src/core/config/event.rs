@@ -3,7 +3,9 @@ use hare_plugin_api::{
     ActionExecutor, DataSource, KeywordInjector, KeywordOptimizer, Plugin, PluginMetadata,
     ScoreBooster, SearchEngine,
 };
+use hare_plugin_protocol::PluginPermission;
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// 第三方插件运行期组件包 —— 在 `PluginManager → ConfigManager → SessionDispatcher` 间流转的纯 trait 对象集合。
@@ -31,6 +33,8 @@ pub struct PluginBundle {
     pub keyword_injectors: Vec<Arc<dyn KeywordInjector>>,
     /// 交互式插件组件集合。
     pub plugins: Vec<Arc<dyn Plugin>>,
+    /// 加载期从 `manifest.toml` `[permissions].allow` 冻结的高危权限集合。
+    pub permissions: HashSet<PluginPermission>,
 }
 
 impl std::fmt::Debug for PluginBundle {
@@ -45,6 +49,7 @@ impl std::fmt::Debug for PluginBundle {
             .field("keyword_optimizers", &self.keyword_optimizers.len())
             .field("keyword_injectors", &self.keyword_injectors.len())
             .field("plugins", &self.plugins.len())
+            .field("permissions", &self.permissions)
             .finish()
     }
 }
