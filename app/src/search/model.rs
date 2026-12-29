@@ -1,11 +1,13 @@
 //! 搜索视图的数据模型与纯函数。
 
+use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use gpui_kit::component::input::InputState;
-use gpui_kit::{Entity, Image, ImageFormat, Subscription};
+use gpui_kit::{Entity, Image, ImageFormat, SharedString, Subscription};
 use hare_core::builtin_plugin::triggerable::cmd_run_plugin::CMD_RUN_PLUGIN_ID;
 use hare_core::builtin_plugin::triggerable::file_search::{
     FILE_SEARCH_TARGET_STATUS, FILE_SEARCH_TARGET_SYNTAX, FILE_SEARCH_TARGET_WARNING,
@@ -13,10 +15,12 @@ use hare_core::builtin_plugin::triggerable::file_search::{
 use hare_core::core::config::exclusion_settings::ExclusionKind;
 use hare_core::core::session_state::{InputMatch, ResultActionDto};
 use hare_core::plugin_framework::CandidateExcludeOptions;
-use hare_plugin_api::PanelInteraction;
-use hare_plugin_api::keyword_trigger_match;
 use hare_plugin_api::plugin::{ListItem, PluginTriggerRef, ResultAction};
 use hare_plugin_api::services::IconRequest;
+use hare_plugin_api::{HighlightSpan, PanelInteraction, keyword_trigger_match};
+use hare_plugin_protocol::display_sanitize::{
+    sanitize_display_text, sanitize_display_text_with_spans,
+};
 use serde_json::Value;
 
 use crate::builtin_icons::BuiltinPluginIcon;
@@ -156,10 +160,14 @@ pub(crate) fn resolve_builtin_plugin_icon(
 pub struct SearchItem {
     /// 候选 id。
     pub id: u64,
-    /// 标题。
-    pub title: String,
-    /// 副标题（路径/URL/描述）。
-    pub subtitle: String,
+    /// 已净化的标题（跨帧渲染零拷贝共享）。
+    pub title: SharedString,
+    /// 已净化的副标题（路径/URL/描述，跨帧渲染零拷贝共享）。
+    pub subtitle: SharedString,
+    /// 标题中已净化、归一化且保证位于合法 UTF-8 字符边界的高亮字节区间。
+    pub title_highlights: Vec<Range<usize>>,
+    /// 副标题中已净化、归一化且保证位于合法 UTF-8 字符边界的高亮字节区间。
+    pub subtitle_highlights: Vec<Range<usize>>,
     /// 已解析图标（位图或主题自适应语义矢量图标）。
     pub icon: Option<SearchItemIcon>,
     /// 可执行动作。
@@ -168,26 +176,148 @@ pub struct SearchItem {
     pub target_type: String,
     /// 用户参数数量。
     pub user_arg_count: usize,
-    /// 动态第一候选项的来源徽章文案（已本地化）；None 表示普通候选项。
+    /// 动态第一候选项的来源徽章文案（已本地化并净化）；None 表示普通候选项。
     pub source_badge: Option<String>,
     /// 动态第一候选项关联的插件与规则引用；None 表示普通候选项。
     pub plugin_trigger: Option<PluginTriggerRef>,
 }
 
+/// 净化单段显示文本并将其 `HighlightSpan` 重映射为合法的 `Range<usize>`。
+///
+/// 参数：`text` - 待净化的原始字符串；`spans` - 来自后端或插件的高亮区间切片。
+/// 返回：`(净化后的 SharedString, 保证合法且不重叠的高亮字节区间)`。
+fn sanitize_text_with_highlights(
+    text: String,
+    spans: &[HighlightSpan],
+) -> (SharedString, Vec<Range<usize>>) {
+    let raw_ranges: Vec<Range<usize>> = if spans.is_empty() {
+        Vec::new()
+    } else {
+        spans
+            .iter()
+            .map(|span| span.start as usize..span.end as usize)
+            .collect()
+    };
+    let (sanitized, highlights) = sanitize_display_text_with_spans(&text, &raw_ranges);
+    let shared = match sanitized {
+        Cow::Borrowed(_) => SharedString::from(text),
+        Cow::Owned(clean) => SharedString::from(clean),
+    };
+    (shared, highlights)
+}
+
+/// 对高亮区间做边界过滤、升序排序与相邻/重叠合并，确保满足 `StyledText` 不变量。
+///
+/// 参数：`text` - 区间所索引的字符串；`spans` - 原始字节区间切片。
+/// 返回：互不重叠且位于合法 UTF-8 字符边界的升序区间列表。
+fn normalize_highlight_ranges(text: &str, spans: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut valid: Vec<Range<usize>> = spans
+        .iter()
+        .filter(|r| {
+            r.start < r.end
+                && r.end <= text.len()
+                && text.is_char_boundary(r.start)
+                && text.is_char_boundary(r.end)
+        })
+        .cloned()
+        .collect();
+    if valid.len() <= 1 {
+        return valid;
+    }
+    valid.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(valid.len());
+    for range in valid {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
+/// 从左侧按 Unicode 字符数截断长文本（前置 `…`），并同步平移、裁剪高亮字节区间。
+///
+/// 参数：`text` - 已净化的原始文本；`max_chars` - 允许保留的最大字符数（含前置 `…`）；
+///       `spans` - 针对 `text` 的字节高亮区间切片。
+/// 返回：`(截断后的文本, 平移并裁剪到合法 UTF-8 边界的高亮区间)`；
+///       未超限时原样保留文本与合法区间，`max_chars == 0` 时返回空串与空区间。
+pub(crate) fn truncate_left_with_highlights(
+    text: &str,
+    max_chars: usize,
+    spans: &[Range<usize>],
+) -> (String, Vec<Range<usize>>) {
+    let normalized = normalize_highlight_ranges(text, spans);
+    if max_chars == 0 {
+        return (String::new(), Vec::new());
+    }
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        return (text.to_string(), normalized);
+    }
+    const ELLIPSIS: char = '…';
+    if max_chars == 1 {
+        return (ELLIPSIS.to_string(), Vec::new());
+    }
+
+    let drop_chars = char_count - (max_chars - 1);
+    let cut_byte = text
+        .char_indices()
+        .nth(drop_chars)
+        .map_or(text.len(), |(idx, _)| idx);
+
+    let mut out = String::with_capacity(ELLIPSIS.len_utf8() + (text.len() - cut_byte));
+    out.push(ELLIPSIS);
+    let prefix_len = out.len();
+    out.push_str(&text[cut_byte..]);
+
+    let shifted = normalized
+        .into_iter()
+        .filter(|r| r.end > cut_byte)
+        .map(|r| {
+            let start = r.start.max(cut_byte) - cut_byte + prefix_len;
+            let end = r.end - cut_byte + prefix_len;
+            debug_assert!(
+                start < end
+                    && end <= out.len()
+                    && out.is_char_boundary(start)
+                    && out.is_char_boundary(end)
+            );
+            start..end
+        })
+        .collect();
+    (out, shifted)
+}
+
 impl SearchItem {
-    /// 从内核候选项构造展示数据。
-    /// 参数：item - 内核候选项；icon - 已解析图标（位图或语义矢量）。
-    /// 返回：视图使用的候选项。
+    /// 从内核候选项构造展示数据，并在投影边界统一完成 Bidi/控制符净化与高亮区间安全重映射。
+    ///
+    /// 参数：`item` - 内核候选项（调用前应已完成 i18n 文案翻译）；`icon` - 已解析图标（位图或语义矢量）。
+    /// 返回：可安全交给 GPUI `StyledText` 渲染的视图候选项。
     pub fn from_list_item(item: ListItem, icon: Option<SearchItemIcon>) -> Self {
+        let (title, title_highlights) =
+            sanitize_text_with_highlights(item.title, &item.title_highlights);
+        let (subtitle, subtitle_highlights) =
+            sanitize_text_with_highlights(item.subtitle, &item.subtitle_highlights);
+        let source_badge = item
+            .source_badge
+            .map(|badge| match sanitize_display_text(&badge) {
+                Cow::Borrowed(_) => badge,
+                Cow::Owned(clean) => clean,
+            });
         Self {
             id: item.id,
-            title: item.title,
-            subtitle: item.subtitle,
+            title,
+            subtitle,
+            title_highlights,
+            subtitle_highlights,
             icon,
             actions: item.actions.into_iter().map(ActionInfo::from).collect(),
             target_type: item.target_type,
             user_arg_count: item.user_arg_count,
-            source_badge: item.source_badge,
+            source_badge,
             plugin_trigger: item.plugin_trigger,
         }
     }
@@ -508,9 +638,10 @@ mod tests {
         ActionInfo, FileSearchIcon, PanelInputMatch, SYNTAX_FILTER_SVG, SearchItem, SearchItemIcon,
         actionable_result_count, decode_image_bytes, first_actionable_index,
         resolve_builtin_plugin_icon, resolve_file_search_icon, step_actionable_selection,
+        truncate_left_with_highlights,
     };
     use crate::builtin_icons::{BuiltinPluginIcon, FILE_SEARCH_SVG};
-    use gpui_kit::ImageFormat;
+    use gpui_kit::{ImageFormat, SharedString};
     use hare_core::builtin_plugin::detector::path_detect::PATH_DETECT_PLUGIN_ID;
     use hare_core::builtin_plugin::detector::url_detect::URL_DETECT_PLUGIN_ID;
     use hare_core::builtin_plugin::triggerable::calculator_plugin::CALCULATOR_PLUGIN_ID;
@@ -520,7 +651,8 @@ mod tests {
     };
     use hare_core::builtin_plugin::triggerable::translator::TRANSLATOR_PLUGIN_ID;
     use hare_core::core::session_state::InputMatch;
-    use hare_plugin_api::plugin::PluginTriggerRef;
+    use hare_plugin_api::HighlightSpan;
+    use hare_plugin_api::plugin::{ListItem, PluginTriggerRef};
     use hare_plugin_api::services::IconRequest;
 
     #[test]
@@ -663,8 +795,10 @@ mod tests {
     fn actionable_selection_helpers_skip_readonly_rows_and_count_only_executable() {
         let make_item = |id: u64, actionable: bool| SearchItem {
             id,
-            title: format!("item-{id}"),
-            subtitle: String::new(),
+            title: format!("item-{id}").into(),
+            subtitle: SharedString::default(),
+            title_highlights: Vec::new(),
+            subtitle_highlights: Vec::new(),
             icon: None,
             actions: if actionable {
                 vec![ActionInfo {
@@ -745,5 +879,120 @@ mod tests {
             step_actionable_selection(&single_actionable, Some(1), false),
             Some(1)
         );
+    }
+
+    #[test]
+    fn search_item_sanitizes_bidi_and_clamps_untrusted_highlights() {
+        let raw_title = "report\u{202E}fdp.exe";
+        let exe_start = raw_title.find("exe").expect("find exe") as u32;
+        let raw_subtitle = "C:\\Temp\\evil\u{202E}path\\报告.pdf";
+        let report_start = raw_subtitle.find("报告").expect("find 报告") as u32;
+        let report_end = report_start + "报告".len() as u32;
+
+        let list_item = ListItem {
+            id: 42,
+            title: raw_title.to_string(),
+            subtitle: raw_subtitle.to_string(),
+            icon: IconRequest::Data(String::new()),
+            score: 1.0,
+            actions: Vec::new(),
+            target_type: "File".to_string(),
+            user_arg_count: 0,
+            has_system_params: false,
+            trigger_keywords: Vec::new(),
+            source_badge: Some("插件\u{202E}来源".to_string()),
+            plugin_trigger: None,
+            title_highlights: vec![
+                HighlightSpan { start: 0, end: 6 },
+                HighlightSpan {
+                    start: exe_start,
+                    end: raw_title.len() as u32,
+                },
+                HighlightSpan {
+                    start: 999,
+                    end: 1010,
+                },
+                HighlightSpan { start: 7, end: 8 },
+            ],
+            subtitle_highlights: vec![
+                HighlightSpan {
+                    start: report_start,
+                    end: report_end,
+                },
+                HighlightSpan {
+                    start: 999,
+                    end: 1020,
+                },
+            ],
+        };
+
+        let projected = SearchItem::from_list_item(list_item, None);
+        assert_eq!(projected.title.as_ref(), "report\\u{202E}fdp.exe");
+        assert!(!projected.title.contains('\u{202E}'));
+        assert_eq!(projected.title_highlights.len(), 2);
+        assert_eq!(
+            &projected.title.as_ref()[projected.title_highlights[0].clone()],
+            "report"
+        );
+        assert_eq!(
+            &projected.title.as_ref()[projected.title_highlights[1].clone()],
+            "exe"
+        );
+        for range in &projected.title_highlights {
+            assert!(projected.title.is_char_boundary(range.start));
+            assert!(projected.title.is_char_boundary(range.end));
+        }
+
+        assert!(!projected.subtitle.contains('\u{202E}'));
+        assert_eq!(projected.subtitle_highlights.len(), 1);
+        assert_eq!(
+            &projected.subtitle.as_ref()[projected.subtitle_highlights[0].clone()],
+            "报告"
+        );
+        assert_eq!(projected.source_badge.as_deref(), Some("插件\\u{202E}来源"));
+    }
+
+    #[test]
+    fn truncate_left_with_highlights_shifts_and_clips_spans_accurately() {
+        let raw = "C:\\Users\\alice\\projects\\hare\\src\\main.rs";
+        let src_start = raw.find("src").expect("find src");
+        let main_start = raw.find("main").expect("find main");
+        let users_start = raw.find("Users").expect("find Users");
+        let projects_start = raw.find("projects").expect("find projects");
+
+        let (truncated, spans) = truncate_left_with_highlights(
+            raw,
+            27,
+            &[
+                users_start..users_start + "Users".len(),
+                src_start..src_start + "src".len(),
+                main_start..main_start + "main".len(),
+            ],
+        );
+        assert_eq!(truncated, "…\\projects\\hare\\src\\main.rs");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(&truncated[spans[0].clone()], "src");
+        assert_eq!(&truncated[spans[1].clone()], "main");
+        for range in &spans {
+            assert!(truncated.is_char_boundary(range.start));
+            assert!(truncated.is_char_boundary(range.end));
+        }
+
+        // 部分被截断的区间应被裁剪到保留前缀边界，且仍落在合法 UTF-8 字符边界。
+        let (clipped, clipped_spans) = truncate_left_with_highlights(
+            raw,
+            22,
+            std::slice::from_ref(&(projects_start..projects_start + "projects".len())),
+        );
+        assert_eq!(clipped, "…ects\\hare\\src\\main.rs");
+        assert_eq!(clipped_spans.len(), 1);
+        assert_eq!(&clipped[clipped_spans[0].clone()], "ects");
+
+        // 未超限时原样保留文本与合法区间。
+        let (unchanged, unchanged_spans) =
+            truncate_left_with_highlights("报告/main.rs", 20, std::slice::from_ref(&(0..6)));
+        assert_eq!(unchanged, "报告/main.rs");
+        assert_eq!(unchanged_spans, vec![0..6]);
+        assert_eq!(&unchanged[unchanged_spans[0].clone()], "报告");
     }
 }

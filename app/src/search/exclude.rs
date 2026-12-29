@@ -64,7 +64,7 @@ impl SearchView {
         });
         self.exclude = Some(ExcludeState {
             candidate_id: item.id,
-            title: item.title.clone(),
+            title: item.title.to_string(),
             options,
             kind: ExclusionKind::Exact,
             keyword,

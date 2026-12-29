@@ -1,14 +1,17 @@
 //! 搜索主窗口的 GPUI 渲染（纯墨灰阶 × 朱砂红，统一 G1 圆角外廓与同心 Token 标尺，支持 `appearance-config` 独立配色与背景图）。
 
+use std::ops::Range;
+
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, DispatchPhase, ElementId, FontWeight, Hsla, ImageSource, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, Window, WindowControlArea, canvas, div, img, px, uniform_list,
+    AnyElement, DispatchPhase, ElementId, FontWeight, HighlightStyle, Hsla, ImageSource,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _,
+    Styled, StyledImage as _, StyledText, Window, WindowControlArea, canvas, div, img, px,
+    uniform_list,
 };
 
 use hare_core::core::config::exclusion_settings::ExclusionKind;
@@ -23,7 +26,7 @@ use super::drag::should_arm_input_slot_drag;
 use super::input::format_shortcut_for_display;
 use super::model::{
     ActionInfo, FileSearchIcon, PanelInputMatch, ParamState, SYNTAX_FILTER_SVG, SearchItem,
-    SearchItemIcon, actionable_result_count,
+    SearchItemIcon, actionable_result_count, truncate_left_with_highlights,
 };
 use super::translator::render_translator_panel;
 use super::view::{SearchView, tr};
@@ -655,7 +658,23 @@ impl SearchView {
                                     } else {
                                         FontWeight::NORMAL
                                     })
-                                    .child(item.title.clone()),
+                                    .map(|el| {
+                                        if item.title_highlights.is_empty() {
+                                            el.child(item.title.clone())
+                                        } else {
+                                            let weight = if selected {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::SEMIBOLD
+                                            };
+                                            el.child(render_highlighted_text(
+                                                item.title.clone(),
+                                                &item.title_highlights,
+                                                palette.match_highlight,
+                                                weight,
+                                            ))
+                                        }
+                                    }),
                             )
                             .when_some(source_badge, |this, badge| {
                                 this.child(
@@ -681,11 +700,52 @@ impl SearchView {
                         };
                         this.child(
                             div()
+                                .min_w_0()
                                 .truncate()
                                 .when(is_syntax_row, |this| this.font_family(mono_font.clone()))
                                 .text_size(px(subtitle_size))
                                 .text_color(palette.text_secondary)
-                                .child(item.subtitle.clone()),
+                                .map(|el| {
+                                    if item.subtitle_highlights.is_empty() {
+                                        el.child(item.subtitle.clone())
+                                    } else {
+                                        let reserved = 36.0
+                                            + self.metrics.icon_size
+                                            + 12.0
+                                            + if has_enter_action { 64.0 } else { 0.0 };
+                                        let available_width =
+                                            (self.metrics.width - reserved).max(120.0);
+                                        let max_chars = ((available_width / (subtitle_size * 0.58))
+                                            .floor()
+                                            as usize)
+                                            .max(24);
+                                        let subtitle_node =
+                                            if matches!(item.target_type.as_str(), "File" | "Path")
+                                                && item.subtitle.chars().count() > max_chars
+                                            {
+                                                let (truncated, shifted) =
+                                                    truncate_left_with_highlights(
+                                                        &item.subtitle,
+                                                        max_chars,
+                                                        &item.subtitle_highlights,
+                                                    );
+                                                render_highlighted_text(
+                                                    SharedString::from(truncated),
+                                                    &shifted,
+                                                    palette.text_primary,
+                                                    FontWeight::MEDIUM,
+                                                )
+                                            } else {
+                                                render_highlighted_text(
+                                                    item.subtitle.clone(),
+                                                    &item.subtitle_highlights,
+                                                    palette.text_primary,
+                                                    FontWeight::MEDIUM,
+                                                )
+                                            };
+                                        el.child(subtitle_node)
+                                    }
+                                }),
                         )
                     }),
             )
@@ -1318,6 +1378,31 @@ impl SearchView {
     }
 }
 
+/// 构造双通道高亮文本元素（颜色 + 字重抬升），要求区间已过 `SearchItem::from_list_item` 净化。
+///
+/// 参数：`text` - 已净化显示文本；`highlights` - 升序不重叠且落在 UTF-8 字符边界的字节区间；
+///       `color` - 匹配前景色；`font_weight` - 匹配字重。
+/// 返回：可直接挂载到截断容器内的 `StyledText` 元素。
+fn render_highlighted_text(
+    text: SharedString,
+    highlights: &[Range<usize>],
+    color: Hsla,
+    font_weight: FontWeight,
+) -> AnyElement {
+    StyledText::new(text)
+        .with_highlights(highlights.iter().cloned().map(move |range| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(color),
+                    font_weight: Some(font_weight),
+                    ..Default::default()
+                },
+            )
+        }))
+        .into_any_element()
+}
+
 /// 为静态拖动热区附加抓手光标与平台拖窗绑定（Windows 用 `WindowControlArea::Drag`，Linux 用左键拖动）。
 /// 参数：element - 目标元素；drag_enabled - 是否启用拖窗；hit_test_drag - 是否走 OS hit-test 拖动；
 ///       non_hit_test_drag - 是否走指针按下拖动；stop_propagation - 非 hit-test 平台下是否阻止冒泡到父容器。
@@ -1447,8 +1532,10 @@ mod tests {
     fn make_item(id: u64) -> SearchItem {
         SearchItem {
             id,
-            title: format!("Item {id}"),
-            subtitle: String::new(),
+            title: format!("Item {id}").into(),
+            subtitle: SharedString::default(),
+            title_highlights: Vec::new(),
+            subtitle_highlights: Vec::new(),
             icon: None,
             actions: Vec::new(),
             target_type: String::new(),
@@ -1543,5 +1630,235 @@ mod tests {
             ]
         );
         assert_eq!(ids.iter().cloned().collect::<HashSet<_>>().len(), 3);
+    }
+
+    #[gpui_kit::test]
+    async fn highlighted_result_row_renders_without_panic_and_reuses_layout_nodes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::HighlightSpan;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::plugin::{ListItem, ResultAction};
+        use hare_plugin_api::services::IconRequest;
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::storage::storage_service::StorageService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::host::GpuiHost;
+        use crate::search::view::SearchView;
+        use crate::theme::apply_global_theme;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-highlight-render-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService) as Arc<dyn StorageService>)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build HostApi"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+
+        cx.executor().allow_parking();
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(680.), px(420.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| SearchView::new(state.clone(), host.clone(), None, window, cx))
+                },
+            )
+        });
+        let (window, view) = open_task.await.expect("open search window");
+
+        let make_list_item = |id: u64,
+                              title: &str,
+                              subtitle: &str,
+                              title_hl: Vec<HighlightSpan>,
+                              subtitle_hl: Vec<HighlightSpan>| {
+            SearchItem::from_list_item(
+                ListItem {
+                    id,
+                    title: title.to_string(),
+                    subtitle: subtitle.to_string(),
+                    icon: IconRequest::Data(String::new()),
+                    score: 1.0,
+                    actions: vec![ResultAction {
+                        id: "open".to_string(),
+                        label: "打开".to_string(),
+                        icon: IconRequest::Data(String::new()),
+                        is_default: true,
+                        shortcut_key: String::new(),
+                        enters_session: false,
+                        keep_window_open: false,
+                    }],
+                    target_type: "File".to_string(),
+                    user_arg_count: 0,
+                    has_system_params: false,
+                    trigger_keywords: Vec::new(),
+                    source_badge: None,
+                    plugin_trigger: None,
+                    title_highlights: title_hl,
+                    subtitle_highlights: subtitle_hl,
+                },
+                None,
+            )
+        };
+
+        let bidi_title = "report\u{202E}fdp.exe";
+        let bidi_exe_start = bidi_title.find("exe").expect("exe start") as u32;
+        let long_path = "C:\\Users\\alice\\very\\deep\\nested\\development\\workspace\\repositories\\opensource\\hare\\src\\main.rs";
+        let long_src_start = long_path.find("src").expect("src start") as u32;
+        let long_main_start = long_path.find("main").expect("main start") as u32;
+        let cjk_title = "项目搜索报告.md";
+        let cjk_hl_start = cjk_title.find("搜索").expect("cjk start") as u32;
+        let cjk_hl_end = cjk_hl_start + "搜索".len() as u32;
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |search, cx| {
+                search.query = "main".into();
+                search.results = vec![
+                    make_list_item(
+                        1,
+                        "main.rs",
+                        long_path,
+                        vec![HighlightSpan { start: 0, end: 4 }],
+                        vec![
+                            HighlightSpan {
+                                start: long_src_start,
+                                end: long_src_start + 3,
+                            },
+                            HighlightSpan {
+                                start: long_main_start,
+                                end: long_main_start + 4,
+                            },
+                        ],
+                    ),
+                    make_list_item(
+                        2,
+                        cjk_title,
+                        "C:\\Docs\\项目搜索报告.md",
+                        vec![HighlightSpan {
+                            start: cjk_hl_start,
+                            end: cjk_hl_end,
+                        }],
+                        Vec::new(),
+                    ),
+                    make_list_item(
+                        3,
+                        bidi_title,
+                        "C:\\Downloads\\report\u{202E}fdp.exe",
+                        vec![
+                            HighlightSpan { start: 0, end: 6 },
+                            HighlightSpan {
+                                start: bidi_exe_start,
+                                end: bidi_title.len() as u32,
+                            },
+                            HighlightSpan {
+                                start: 999,
+                                end: 1010,
+                            },
+                            HighlightSpan { start: 7, end: 8 },
+                        ],
+                        Vec::new(),
+                    ),
+                    make_list_item(4, "plain.txt", "C:\\plain.txt", Vec::new(), Vec::new()),
+                ];
+                search.selected = Some(0);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.reset_layout_stats();
+
+            // 第二帧切换选中项触发重绘，确认高亮行与普通行均无 panic 且复用布局节点。
+            view.update(cx, |search, cx| {
+                search.selected = Some(1);
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            let stats = window.layout_stats();
+            assert!(
+                stats.frames >= 1,
+                "高亮结果列表重绘应至少完成 1 帧布局，实际 stats = {stats:?}"
+            );
+            assert!(
+                stats.nodes_reused > 0,
+                "高亮结果行跨帧渲染应复用布局节点，实际 stats = {stats:?}"
+            );
+        })
+        .expect("render highlighted result rows without panic");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -60,6 +60,8 @@ pub struct SearchPalette {
     pub border: Hsla,
     /// 主题强调色（默认朱砂红）。
     pub accent: Hsla,
+    /// 匹配片段高亮色（派生自 `accent`，搭配字重抬升实现双通道辨识）。
+    pub match_highlight: Hsla,
     /// 选中行背景色。
     pub hover_bg: Hsla,
     /// 未选中行悬停背景色。
@@ -117,6 +119,7 @@ impl SearchPalette {
         let text_readonly = derive_readonly_text(text_primary, text_secondary);
         let border = pick(raw_border, def_border);
         let accent = pick(raw_accent, def_accent);
+        let match_highlight = derive_match_highlight(accent, is_dark);
         let hover_bg = pick(raw_hover, def_hover);
         let row_hover = derive_subtle_hover(bg_primary, hover_bg, hover_bg);
 
@@ -128,10 +131,35 @@ impl SearchPalette {
             text_readonly,
             border,
             accent,
+            match_highlight,
             hover_bg,
             row_hover,
             danger,
         }
+    }
+}
+
+/// 由主题强调色派生匹配片段高亮色：保持色相与饱和度，按明暗模式微调明度并锁定不透明，
+/// 配合字重抬升在选中底与常规底上维持清晰对比度。
+///
+/// 参数：`accent` - 主题强调色；`is_dark` - 是否处于深色模式。
+/// 返回：不透明的匹配高亮色；任一通道非有限值时回落 `accent`。
+fn derive_match_highlight(accent: Hsla, is_dark: bool) -> Hsla {
+    if !(accent.h.is_finite()
+        && accent.s.is_finite()
+        && accent.l.is_finite()
+        && accent.a.is_finite())
+    {
+        return accent;
+    }
+    Hsla {
+        l: if is_dark {
+            accent.l.max(0.62)
+        } else {
+            accent.l.min(0.45)
+        },
+        a: 1.0,
+        ..accent
     }
 }
 
@@ -882,6 +910,14 @@ mod tests {
         assert!(luminance(light.text_readonly) < luminance(light.text_secondary));
         assert!(luminance(dark.text_primary) > luminance(dark.text_readonly));
         assert!(luminance(dark.text_readonly) > luminance(dark.text_secondary));
+
+        // 匹配高亮色派生自强调色且完全不透明，浅色更深、深色更亮以保障对比度。
+        assert!((light.match_highlight.a - 1.0).abs() < 1e-4);
+        assert!((dark.match_highlight.a - 1.0).abs() < 1e-4);
+        assert!((light.match_highlight.h - light.accent.h).abs() < 1e-4);
+        assert!((dark.match_highlight.h - dark.accent.h).abs() < 1e-4);
+        assert!(light.match_highlight.l <= 0.45 + 1e-4);
+        assert!(dark.match_highlight.l >= 0.62 - 1e-4);
 
         // 2. HostApi::system_theme 与 resolve_current_is_dark(&ConfigManager, &HostApi) 覆盖明/暗/跟随系统三种模式
         let host_light = build_host_api(ApiTheme::Light);

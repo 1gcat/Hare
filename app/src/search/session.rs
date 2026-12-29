@@ -16,6 +16,7 @@ use hare_core::runtime;
 use hare_core::state::app_state::AppState;
 use hare_core::utils::trace_id::generate_trace_id;
 use hare_plugin_api::host::{CacheLevel, PluginHandle};
+use hare_plugin_api::plugin::ListItem;
 use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::{PanelInteraction, PanelQueryTrigger, PluginHost as _, Query, QueryResponse};
 use tokio::sync::{mpsc, oneshot};
@@ -378,7 +379,7 @@ impl SearchView {
                     } => {
                         let title = self
                             .selected_item()
-                            .map(|item| item.title.clone())
+                            .map(|item| item.title.to_string())
                             .unwrap_or_default();
                         let mut fields = Vec::with_capacity(user_arg_count);
                         let mut subscriptions = Vec::with_capacity(user_arg_count);
@@ -1240,7 +1241,7 @@ async fn query_backend(
             let mut items = Vec::with_capacity(results.len());
             let mut pending = Vec::new();
             let mut deferred = Vec::new();
-            for (index, item) in results.into_iter().enumerate() {
+            for (index, mut item) in results.into_iter().enumerate() {
                 let view_id = resolve_view_item_id(item.id, item.plugin_trigger.is_some(), index);
                 let icon = if let Some(kind) = resolve_file_search_icon(&item.target_type) {
                     Some(SearchItemIcon::FileSearch(kind))
@@ -1262,9 +1263,10 @@ async fn query_backend(
                     deferred.push((view_id, item.icon.clone()));
                     None
                 };
+                // 先在原始 i18n 键上完成翻译并清理失效高亮，再由 from_list_item 统一净化译文与区间。
+                localize_list_item(&state, &mut item);
                 let mut mapped = SearchItem::from_list_item(item, icon);
                 mapped.id = view_id;
-                localize_search_item(&state, &mut mapped);
                 items.push(mapped);
             }
             Ok(QueryOutcome {
@@ -1356,24 +1358,33 @@ async fn query_backend(
     }
 }
 
-/// 翻译列表结果行的标题、副标题、来源徽章与动作标签。
+/// 在 `SearchItem::from_list_item` 净化前翻译列表项的标题、副标题、来源徽章与动作标签。
 ///
 /// 规则：
 /// - `source_badge` 与所有 `actions[*].label` 始终走 i18n 翻译；
 /// - `plugin_trigger.is_some()`（第一候选项智能触发）的 `title`/`subtitle` 走全量翻译；
 /// - 其余条目若 `title`/`subtitle` 为 `plugin.` 命名空间键（如关键词进入第三方插件列表会话时
-///   由 `ctx.t_key(...)` 生成的键），同样翻译为当前语言文案，同时避免误译普通文件名或应用名。
+///   由 `ctx.t_key(...)` 生成的键），同样翻译为当前语言文案，同时避免误译普通文件名或应用名；
+/// - 若翻译实际替换了 `title` 或 `subtitle`，同步清空针对原键生成的失效高亮区间。
 ///
-/// 参数：`state` - 应用状态；`item` - 待就地翻译的搜索条目。
+/// 参数：`state` - 应用状态；`item` - 待就地翻译的后端 `ListItem`。
 /// 返回：无。
-fn localize_search_item(state: &AppState, item: &mut SearchItem) {
+fn localize_list_item(state: &AppState, item: &mut ListItem) {
     item.source_badge = item.source_badge.take().map(|badge| tr(state, &badge));
     let translate_any = item.plugin_trigger.is_some();
     if translate_any || item.title.starts_with("plugin.") {
-        item.title = tr(state, &item.title);
+        let translated = tr(state, &item.title);
+        if translated != item.title {
+            item.title = translated;
+            item.title_highlights.clear();
+        }
     }
     if !item.subtitle.is_empty() && (translate_any || item.subtitle.starts_with("plugin.")) {
-        item.subtitle = tr(state, &item.subtitle);
+        let translated = tr(state, &item.subtitle);
+        if translated != item.subtitle {
+            item.subtitle = translated;
+            item.subtitle_highlights.clear();
+        }
     }
     for action in &mut item.actions {
         action.label = tr(state, &action.label);
@@ -2164,7 +2175,9 @@ mod tests {
     }
 
     #[test]
-    fn localize_search_item_translates_plugin_list_keys_without_touching_plain_items() {
+    fn localize_list_item_translates_plugin_keys_clears_stale_spans_and_sanitizes() {
+        use hare_plugin_api::HighlightSpan;
+        use hare_plugin_api::plugin::ResultAction;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let nanos = SystemTime::now()
@@ -2180,7 +2193,7 @@ mod tests {
         std::fs::write(
             i18n_dir.join("en.json"),
             serde_json::json!({
-                "greeting": "Hello from E2e Demo",
+                "greeting": "Hello\u{202E}from E2e Demo",
                 "subtitle": "Press Enter to run",
                 "action": { "ping": "Ping" }
             })
@@ -2196,15 +2209,18 @@ mod tests {
         i18n.set_language("en");
         i18n.register_plugin_catalog("com.example.e2e-demo", &plugin_dir);
 
-        // 关键词进入插件会话时 plugin_trigger 为 None，但 title/subtitle 带 plugin.<id>. 前缀必须翻译。
-        let mut plugin_item = SearchItem {
+        // 关键词进入插件会话时 plugin_trigger 为 None，但 title/subtitle 带 plugin.<id>. 前缀必须翻译，
+        // 失效的原键高亮应清空，且译文里的 Bidi 字符需在随后 from_list_item 投影时被转义。
+        let mut plugin_item = ListItem {
             id: 0,
             title: "plugin.com.example.e2e-demo.greeting".to_string(),
             subtitle: "plugin.com.example.e2e-demo.subtitle".to_string(),
-            icon: None,
-            actions: vec![ActionInfo {
+            icon: IconRequest::Data(String::new()),
+            score: 1.0,
+            actions: vec![ResultAction {
                 id: "ping".to_string(),
                 label: "plugin.com.example.e2e-demo.action.ping".to_string(),
+                icon: IconRequest::Data(String::new()),
                 is_default: true,
                 shortcut_key: String::new(),
                 enters_session: false,
@@ -2212,29 +2228,45 @@ mod tests {
             }],
             target_type: "Plugin".to_string(),
             user_arg_count: 0,
+            has_system_params: false,
+            trigger_keywords: Vec::new(),
             source_badge: None,
             plugin_trigger: None,
+            title_highlights: vec![HighlightSpan { start: 0, end: 6 }],
+            subtitle_highlights: vec![HighlightSpan { start: 0, end: 6 }],
         };
-        localize_search_item(&state, &mut plugin_item);
-        assert_eq!(plugin_item.title, "Hello from E2e Demo");
-        assert_eq!(plugin_item.subtitle, "Press Enter to run");
-        assert_eq!(plugin_item.actions[0].label, "Ping");
+        localize_list_item(&state, &mut plugin_item);
+        assert!(plugin_item.title_highlights.is_empty());
+        assert!(plugin_item.subtitle_highlights.is_empty());
+        let projected = SearchItem::from_list_item(plugin_item, None);
+        assert_eq!(projected.title.as_ref(), "Hello\\u{202E}from E2e Demo");
+        assert_eq!(projected.subtitle.as_ref(), "Press Enter to run");
+        assert_eq!(projected.actions[0].label, "Ping");
 
-        // 普通候选条目（例如文件名恰好等于内置 i18n key）不得被误译。
-        let mut plain_item = SearchItem {
+        // 普通候选条目（例如文件名恰好等于内置 i18n key）不得被误译，且高亮保留。
+        let mut plain_item = ListItem {
             id: 1,
             title: "settings.title".to_string(),
             subtitle: "footer.settings".to_string(),
-            icon: None,
+            icon: IconRequest::Data(String::new()),
+            score: 1.0,
             actions: Vec::new(),
             target_type: "File".to_string(),
             user_arg_count: 0,
+            has_system_params: false,
+            trigger_keywords: Vec::new(),
             source_badge: None,
             plugin_trigger: None,
+            title_highlights: vec![HighlightSpan { start: 0, end: 8 }],
+            subtitle_highlights: Vec::new(),
         };
-        localize_search_item(&state, &mut plain_item);
+        localize_list_item(&state, &mut plain_item);
         assert_eq!(plain_item.title, "settings.title");
         assert_eq!(plain_item.subtitle, "footer.settings");
+        assert_eq!(
+            plain_item.title_highlights,
+            vec![HighlightSpan { start: 0, end: 8 }]
+        );
 
         let _ = std::fs::remove_dir_all(&plugin_dir);
     }
