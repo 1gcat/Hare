@@ -202,7 +202,7 @@ impl BoundedImageRegistry {
 
 /// 从 GPUI `App::loading_assets` 资产缓存中移除指定图像。
 ///
-/// 不预先调用 `Image::get_render_image` / `window.drop_image`：在 `gpui 0.3.0` 中 `get_render_image`
+/// 不预先调用 `Image::get_render_image` / `window.drop_image`：在 `gpui-fast` 中 `get_render_image`
 /// 经 `App::fetch_asset` 会为尚未绘制过的图像启动新的 `ImageDecoder::load` 后台解码任务。
 /// 仅调用 `remove_asset(cx)` 即可直接释放 `App::loading_assets` 持有的 `Arc<RenderImage>`，
 /// 随后 GPUI 的 `ImageAtlasCache::finish_frame` 会在下一帧自动淘汰不再被引用的图集瓦片，

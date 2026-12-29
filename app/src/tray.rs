@@ -401,7 +401,7 @@ fn drain_commands(
 /// 注册托盘菜单与双击图标事件回调，把交互转发至 `app_command`。
 /// 返回：无。
 fn install_tray_event_handlers() {
-    MenuEvent::set_event_handler(Some(std::sync::Arc::new(|event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(|event: MenuEvent| {
         let command = match event.id().0.as_str() {
             "show_settings" => AppCommand::ShowSettings,
             "check_update" => AppCommand::CheckForUpdates,
@@ -412,7 +412,7 @@ fn install_tray_event_handlers() {
             _ => return,
         };
         app_command::send(command);
-    })));
+    }));
     TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
         if matches!(event, TrayIconEvent::DoubleClick { .. }) {
             app_command::send(AppCommand::ToggleSearchBar);

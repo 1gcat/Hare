@@ -49,13 +49,13 @@ SOFTWARE.
 
 | Crate | License | Repository | Attribution / Notes |
 |---|---|---|---|
-| `gpui` (`0.3`) | `Apache-2.0` | https://github.com/zed-industries/gpui | Zed Industries — GPU-accelerated native desktop UI framework |
+| `gpui-fast` (`0.1`) | `Apache-2.0` | https://github.com/longbridge/gpui-fast | Longbridge — High-performance fork of Zed Industries' GPUI with retained subtrees, incremental layout, and GPU scroll layers |
 | `gpui-kit` (`1.2`) / `gpui-shell` (`1.2`) | `Apache-2.0` | https://github.com/longbridge/gpui-kit | Longbridge — GPUI component library and sandboxed plugin UI script runtime |
 | `quickjs-jit` (`0.15`) | `MIT` | https://github.com/longbridge/rquickjs | QuickJS JavaScript engine bindings used by `gpui-shell` |
 | `tokio` (`1`) / `axum` (`0.8`) | `MIT` | https://github.com/tokio-rs/tokio | Async runtime and local HTTP CLI server (`axum`) |
 | `reqwest` (`0.13`) / `rustls` (`0.23`) | `MIT OR Apache-2.0` / `Apache-2.0 OR ISC OR MIT` | https://github.com/seanmonstar/reqwest | Pure-Rust HTTP client and TLS stack (`rustls`) |
 | `async-openai` (`0.43`) / `ollama-rs` (`0.3`) | `MIT` | https://github.com/64bit/async-openai | OpenAI-compatible and Ollama (`https://github.com/pepperoni21/ollama-rs`) AI provider clients |
-| `tray-icon` (`0.29`) / `muda` (`0.22`) / `global-hotkey` (`0.11`) | `MIT OR Apache-2.0` | https://github.com/tauri-apps/tray-icon | System tray icon, native menu (`muda`), and global hotkey registration |
+| `tray-icon` (`0.26`) / `muda` (`0.21`) / `global-hotkey` (`0.11`) | `MIT OR Apache-2.0` | https://github.com/tauri-apps/tray-icon | System tray icon, native menu (`muda`), and global hotkey registration |
 | `rfd` (`0.18`) | `MIT` | https://github.com/PolyMeilex/rfd | Native file & folder dialogs |
 | `resvg` (`0.49`) / `tiny-skia` (`0.12`) | `Apache-2.0 OR MIT` / `BSD-3-Clause` | https://github.com/linebender/resvg | SVG icon rasterization and 2D rendering |
 | `arboard` (`3.7`) | `MIT OR Apache-2.0` | https://github.com/1Password/arboard | Cross-platform clipboard integration |

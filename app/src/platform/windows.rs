@@ -163,7 +163,7 @@ pub fn configure_launcher(hwnd: isize) {
         let style = style | WS_EX_TOPMOST.0 as isize | WS_EX_TOOLWINDOW.0 as isize;
         SetWindowLongPtrW(window, GWL_EXSTYLE, style);
 
-        // 撤销 gpui-pre-windows 为 Transparent 设置的 ACCENT_ENABLE_TRANSPARENTGRADIENT，
+        // 撤销 gpui-fast-windows 为 Transparent 设置的 ACCENT_ENABLE_TRANSPARENTGRADIENT，
         // 避免 Windows 11 在 DirectComposition 透明窗外围叠画矩形透明玻璃框。
         disable_window_composition_accent(window);
 
