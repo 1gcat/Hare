@@ -126,6 +126,11 @@ pub struct SearchView {
     pub(super) move_down_key: String,
     /// 当前尺寸参数。
     pub(super) metrics: Metrics,
+    /// 上一次已下发给 `window.resize` 的 `(outer_w, outer_h, scale_factor)` 热路径缓存。
+    ///
+    /// 失效点与触发者：`SearchView::new` 初始化为 `None`；每次 `SearchView::resize` 计算出的
+    /// 外框尺寸或 `window.scale_factor()` 变化时更新并重发。窗口重建会创建新 `SearchView` 实例。
+    last_outer_size: Option<(f32, f32, f32)>,
     /// 搜索窗独立色板（消费 `appearance-config` 14 项自定义配色）。
     pub(super) palette: SearchPalette,
     /// 当前生效的深浅模式。
@@ -283,6 +288,7 @@ impl SearchView {
             move_up_key: String::new(),
             move_down_key: String::new(),
             metrics,
+            last_outer_size: None,
             palette,
             is_dark,
             supports_alpha_compositing,
@@ -887,7 +893,7 @@ impl SearchView {
         self.scroll = UniformListScrollHandle::new();
     }
 
-    /// 按内容计算窗口高度并下发尺寸。
+    /// 按内容计算窗口高度并下发尺寸（与上次外框尺寸及缩放因子完全一致时跳过系统调用）。
     /// Linux Client CSD 阴影边需外扩，否则矮窗内容区会被压扁。
     pub(super) fn resize(&mut self, window: &mut Window) {
         let param_fields = self
@@ -905,8 +911,22 @@ impl SearchView {
             param_fields,
         );
         let (outer_w, outer_h) = platform::csd_outer_size(window, self.metrics.width, height);
+        let next = (outer_w, outer_h, window.scale_factor());
+        if !should_resize_window(self.last_outer_size, next) {
+            return;
+        }
+        self.last_outer_size = Some(next);
         window.resize(size(px(outer_w), px(outer_h)));
     }
+}
+
+/// 判断搜索窗是否需要向窗口系统下发新的 `window.resize` 调用。
+///
+/// 参数：`last` - 上一次已下发的 `(outer_w, outer_h, scale_factor)` 缓存；
+/// `next` - 本次计算得到的 `(outer_w, outer_h, scale_factor)`。
+/// 返回：首次下发、外框宽高变更或缩放因子变更时返回 `true`，完全一致时返回 `false`。
+pub(super) fn should_resize_window(last: Option<(f32, f32, f32)>, next: (f32, f32, f32)) -> bool {
+    last != Some(next)
 }
 
 impl Drop for SearchView {
@@ -1227,6 +1247,27 @@ mod tests {
             true,
             false,
             false
+        ));
+    }
+
+    #[test]
+    fn should_resize_window_skips_identical_size_and_scale_and_triggers_on_dpi_change() {
+        assert!(should_resize_window(None, (680., 400., 1.5)));
+        assert!(!should_resize_window(
+            Some((680., 400., 1.5)),
+            (680., 400., 1.5)
+        ));
+        assert!(should_resize_window(
+            Some((680., 400., 1.5)),
+            (680., 400., 2.0)
+        ));
+        assert!(should_resize_window(
+            Some((680., 400., 1.5)),
+            (680., 460., 1.5)
+        ));
+        assert!(should_resize_window(
+            Some((680., 400., 1.5)),
+            (720., 400., 1.5)
         ));
     }
 

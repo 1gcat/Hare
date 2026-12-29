@@ -5,7 +5,7 @@
 //! 历史持久化、取消落盘策略与阻塞写盘完全由 `hare_core::core::agent::AgentService` 负责。
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::channel::oneshot;
 use gpui_kit::base::{Disableable as _, StyledExt as _};
@@ -55,6 +55,9 @@ use super::shell::{
 
 /// 滚底自动跟随判定容差（物理像素）；超过该距离说明用户主动上滚查看历史。
 pub(super) const BOTTOM_FOLLOW_TOLERANCE_PX: f32 = 24.0;
+
+/// 流式 `TextDelta` 节流合批窗口：前缘增量立即推送，窗口内后续增量合并后到期刷新。
+pub(super) const TEXT_DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(25);
 
 /// 单次提问构造模型多轮上下文时保留的最大历史有效消息条数。
 pub(super) const MAX_CONTEXT_MESSAGES: usize = 20;
@@ -2954,6 +2957,157 @@ pub(super) fn is_near_bottom(offset_y: f32, max_offset_y: f32, tolerance: f32) -
     distance <= tolerance
 }
 
+/// 流式 `TextDelta` 节流合批状态机。
+///
+/// 首条增量或距上次刷新已满 `interval` 时立即放行（leading edge），窗口内后续增量缓冲至
+/// `pending` 等待到期合并刷新；任意控制事件到达或通道关闭前必须先调用 `flush` 保证严格保序。
+struct TextDeltaCoalescer {
+    /// 窗口内暂存但尚未推送到 UI 的增量文本。
+    pending: String,
+    /// 上一次向 UI 刷新 `TextDelta` 的时刻；`None` 表示尚未刷新过。
+    last_flush: Option<Instant>,
+    /// 合并刷新最小时间间隔。
+    interval: Duration,
+}
+
+impl TextDeltaCoalescer {
+    /// 构造指定刷新间隔的合批状态机。
+    ///
+    /// 参数：`interval` - 合并刷新窗口时长。
+    /// 返回：缓冲为空、未触发过刷新的 `TextDeltaCoalescer`。
+    fn new(interval: Duration) -> Self {
+        Self {
+            pending: String::new(),
+            last_flush: None,
+            interval,
+        }
+    }
+
+    /// 吸收一条 `TextDelta` 增量文本。
+    ///
+    /// 参数：`delta` - 本次到达的增量文本；`now` - 当前时间戳。
+    /// 返回：处于前缘（无历史刷新或距上次刷新已达 `interval`）时立即返回合并后的待推送文本，
+    /// 否则追加到内部缓冲并返回 `None`。
+    fn push_delta(&mut self, delta: &str, now: Instant) -> Option<String> {
+        let can_flush_now = self
+            .last_flush
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.interval);
+        if can_flush_now {
+            self.last_flush = Some(now);
+            if self.pending.is_empty() {
+                return Some(delta.to_string());
+            }
+            let mut merged = std::mem::take(&mut self.pending);
+            merged.push_str(delta);
+            return Some(merged);
+        }
+        self.pending.push_str(delta);
+        None
+    }
+
+    /// 立即冲刷内部缓冲中的全部待推送增量文本。
+    ///
+    /// 参数：`now` - 当前时间戳。
+    /// 返回：缓冲非空时返回清空后的合并文本并更新 `last_flush`；缓冲为空时返回 `None`。
+    fn flush(&mut self, now: Instant) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        self.last_flush = Some(now);
+        Some(std::mem::take(&mut self.pending))
+    }
+
+    /// 计算当前待冲刷缓冲距下一次允许刷新的剩余等待时长。
+    ///
+    /// 参数：`now` - 当前时间戳。
+    /// 返回：缓冲非空时返回距窗口到期的剩余时长；缓冲为空时返回 `None`。
+    fn next_flush_delay(&self, now: Instant) -> Option<Duration> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let elapsed = self
+            .last_flush
+            .map(|last| now.saturating_duration_since(last))
+            .unwrap_or(self.interval);
+        Some(self.interval.saturating_sub(elapsed))
+    }
+}
+
+/// 驱动单路流式事件接收端并按 `interval` 对 `TextDelta` 做前缘立即 + 窗口合批泵送。
+///
+/// 使用调用方提供的异步定时器（生产路径为 GPUI `BackgroundExecutor::timer`，避免依赖 Tokio 定时器），
+/// 在定时器到期、任意非 `TextDelta` 事件到达或通道关闭前先冲刷缓冲，保持事件严格保序。
+///
+/// 参数：`turn_rx` - 后端流式事件接收端；`interval` - 合批刷新间隔；
+/// `make_timer` - 创建一次性延迟 future 的回调；`on_event` - 向下游投递事件的回调。
+async fn pump_turn_events<F, Fut>(
+    mut turn_rx: tokio::sync::mpsc::Receiver<AgentTurnEvent>,
+    interval: Duration,
+    mut make_timer: F,
+    mut on_event: impl FnMut(AgentTurnEvent),
+) where
+    F: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    use futures::FutureExt as _;
+
+    let wrap_delta = |text: String| AgentTurnEvent {
+        event: AgentStreamEvent::TextDelta(text),
+        persist_outcome: TerminalPersistOutcome::Skipped,
+    };
+    let mut coalescer = TextDeltaCoalescer::new(interval);
+    let mut flush_timer: Option<std::pin::Pin<Box<Fut>>> = None;
+
+    loop {
+        let next = match flush_timer.as_mut() {
+            Some(timer) => {
+                let recv = turn_rx.recv().fuse();
+                futures::pin_mut!(recv);
+                futures::select_biased! {
+                    msg = recv => Some(msg),
+                    _ = timer.as_mut().fuse() => None,
+                }
+            }
+            None => Some(turn_rx.recv().await),
+        };
+
+        match next {
+            Some(Some(message)) => match message.event {
+                AgentStreamEvent::TextDelta(delta) => {
+                    let now = Instant::now();
+                    if let Some(merged) = coalescer.push_delta(&delta, now) {
+                        flush_timer = None;
+                        on_event(wrap_delta(merged));
+                    } else if flush_timer.is_none()
+                        && let Some(delay) = coalescer.next_flush_delay(now)
+                    {
+                        flush_timer = Some(Box::pin(make_timer(delay)));
+                    }
+                }
+                _ => {
+                    flush_timer = None;
+                    if let Some(merged) = coalescer.flush(Instant::now()) {
+                        on_event(wrap_delta(merged));
+                    }
+                    on_event(message);
+                }
+            },
+            Some(None) => {
+                if let Some(merged) = coalescer.flush(Instant::now()) {
+                    on_event(wrap_delta(merged));
+                }
+                break;
+            }
+            None => {
+                flush_timer = None;
+                if let Some(merged) = coalescer.flush(Instant::now()) {
+                    on_event(wrap_delta(merged));
+                }
+            }
+        }
+    }
+}
+
 /// 委托后端 `AgentService::start_stream_turn` 启动流式回答，并挂载 GPUI 前台事件泵刷新 `SettingsShell`。
 ///
 /// 参数：`service` - 问 AI 后端服务；`request` - 提问上下文与目标会话 id；`window`/`cx` - GPUI 窗口与视图上下文。
@@ -2965,14 +3119,21 @@ pub(super) fn spawn_assistant_stream(
     cx: &mut Context<SettingsShell>,
 ) -> ActiveAssistantStream {
     let pump_conv_id = request.conv_id.clone();
-    let (cancel_tx, mut turn_rx) = service.start_stream_turn(request).split();
+    let (cancel_tx, turn_rx) = service.start_stream_turn(request).split();
 
     let ui_task = cx.spawn_in(window, async move |this, cx| {
-        while let Some(message) = turn_rx.recv().await {
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.on_assistant_stream_event(&pump_conv_id, &message, window, cx);
-            });
-        }
+        let executor = cx.background_executor().clone();
+        pump_turn_events(
+            turn_rx,
+            TEXT_DELTA_FLUSH_INTERVAL,
+            move |delay| executor.timer(delay),
+            |message| {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.on_assistant_stream_event(&pump_conv_id, &message, window, cx);
+                });
+            },
+        )
+        .await;
         // 若后端任务在发出终态事件前意外退出或 panic 导致通道关闭，兜底清理残留流状态。
         let _ = this.update_in(cx, |this, window, cx| {
             this.on_assistant_stream_disconnected(&pump_conv_id, window, cx);
@@ -4169,5 +4330,169 @@ mod tests {
         .expect("verify hidden core, smart-trigger routing, and empty-form reset footer");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_delta_coalescer_batches_burst_and_flushes_before_control_event() {
+        use std::time::Instant;
+
+        assert_eq!(TEXT_DELTA_FLUSH_INTERVAL, Duration::from_millis(25));
+        let base = Instant::now();
+        let mut coalescer = TextDeltaCoalescer::new(TEXT_DELTA_FLUSH_INTERVAL);
+        let mut events: Vec<String> = Vec::new();
+        let mut expected = String::new();
+
+        // 场景 A：5ms 内连续 20 个 TextDelta，随后到达 ToolRunning 控制事件。
+        for i in 0..20 {
+            let chunk = format!("[{i}]");
+            expected.push_str(&chunk);
+            let now = base + Duration::from_micros(i * 250);
+            if let Some(flushed) = coalescer.push_delta(&chunk, now) {
+                events.push(format!("delta:{flushed}"));
+            }
+        }
+        assert!(
+            events.len() <= 1,
+            "控制事件到达前只应产生首字前缘那一次刷新，实际: {events:?}"
+        );
+        assert!(
+            coalescer
+                .next_flush_delay(base + Duration::from_millis(5))
+                .is_some()
+        );
+        if let Some(flushed) = coalescer.flush(base + Duration::from_millis(5)) {
+            events.push(format!("delta:{flushed}"));
+        }
+        events.push("tool:get_settings".to_string());
+
+        let delta_flushes_a: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e.strip_prefix("delta:"))
+            .collect();
+        assert!(
+            delta_flushes_a.len() <= 2,
+            "20 个快速 TextDelta 应合并为不超过 2 次刷新，实际: {}",
+            delta_flushes_a.len()
+        );
+        assert_eq!(delta_flushes_a.concat(), expected);
+        assert_eq!(events.last().map(String::as_str), Some("tool:get_settings"));
+
+        // 场景 B：冷却满 25ms 后再发 20 个 TextDelta，待定时器到期后到达 Completed。
+        let start_b = base + Duration::from_millis(35);
+        let mut events_b: Vec<String> = Vec::new();
+        let mut expected_b = String::new();
+        for i in 0..20 {
+            let chunk = format!("<{i}>");
+            expected_b.push_str(&chunk);
+            let now = start_b + Duration::from_micros(i * 250);
+            if let Some(flushed) = coalescer.push_delta(&chunk, now) {
+                events_b.push(format!("delta:{flushed}"));
+            }
+        }
+        let delay = coalescer
+            .next_flush_delay(start_b + Duration::from_millis(5))
+            .expect("缓冲非空时应返回剩余等待时长");
+        assert_eq!(delay, Duration::from_millis(20));
+        if let Some(flushed) = coalescer.flush(start_b + TEXT_DELTA_FLUSH_INTERVAL) {
+            events_b.push(format!("delta:{flushed}"));
+        }
+        events_b.push("completed".to_string());
+
+        let delta_flushes_b: Vec<&str> = events_b
+            .iter()
+            .filter_map(|e| e.strip_prefix("delta:"))
+            .collect();
+        assert_eq!(delta_flushes_b.len(), 2);
+        assert_eq!(delta_flushes_b[0], "<0>");
+        assert_eq!(delta_flushes_b.concat(), expected_b);
+        assert_eq!(events_b.last().map(String::as_str), Some("completed"));
+        assert!(
+            coalescer
+                .flush(start_b + Duration::from_millis(30))
+                .is_none()
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn pump_turn_events_coalesces_deltas_and_flushes_on_timer_and_control(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<AgentTurnEvent>(32);
+        let delivered = Rc::new(RefCell::new(Vec::<String>::new()));
+        let delivered_out = delivered.clone();
+        let executor = cx.background_executor.clone();
+        let task = cx.foreground_executor().spawn(pump_turn_events(
+            rx,
+            TEXT_DELTA_FLUSH_INTERVAL,
+            move |delay| executor.timer(delay),
+            move |msg| {
+                let label = match msg.event {
+                    AgentStreamEvent::TextDelta(t) => format!("delta:{t}"),
+                    AgentStreamEvent::ToolRunning { name } => format!("tool:{name}"),
+                    AgentStreamEvent::Completed(_) => "completed".to_string(),
+                    other => format!("other:{other:?}"),
+                };
+                delivered_out.borrow_mut().push(label);
+            },
+        ));
+
+        for i in 0..20 {
+            tx.try_send(AgentTurnEvent {
+                event: AgentStreamEvent::TextDelta(format!("[{i}]")),
+                persist_outcome: TerminalPersistOutcome::Skipped,
+            })
+            .expect("send delta");
+        }
+        cx.run_until_parked();
+        assert_eq!(*delivered.borrow(), vec!["delta:[0]"]);
+
+        // 定时器推进 25ms 后，缓冲中的 1..20 应合并为一次 delta 刷新。
+        cx.executor().advance_clock(TEXT_DELTA_FLUSH_INTERVAL);
+        cx.run_until_parked();
+        let expected_rest: String = (1..20).map(|i| format!("[{i}]")).collect();
+        assert_eq!(
+            *delivered.borrow(),
+            vec!["delta:[0]".to_string(), format!("delta:{expected_rest}")]
+        );
+
+        // 再紧接一条 delta 与控制事件 ToolRunning：控制事件前先冲刷缓冲。
+        tx.try_send(AgentTurnEvent {
+            event: AgentStreamEvent::TextDelta("tail".to_string()),
+            persist_outcome: TerminalPersistOutcome::Skipped,
+        })
+        .expect("send tail delta");
+        tx.try_send(AgentTurnEvent {
+            event: AgentStreamEvent::ToolRunning {
+                name: "read_wiki".to_string(),
+            },
+            persist_outcome: TerminalPersistOutcome::Skipped,
+        })
+        .expect("send tool running");
+        cx.run_until_parked();
+        assert_eq!(
+            *delivered.borrow(),
+            vec![
+                "delta:[0]".to_string(),
+                format!("delta:{expected_rest}"),
+                "delta:tail".to_string(),
+                "tool:read_wiki".to_string(),
+            ]
+        );
+
+        // 再发一条 delta 后直接关闭通道：退出前须先冲刷残留 delta。
+        tx.try_send(AgentTurnEvent {
+            event: AgentStreamEvent::TextDelta("eof".to_string()),
+            persist_outcome: TerminalPersistOutcome::Skipped,
+        })
+        .expect("send eof delta");
+        drop(tx);
+        cx.foreground_executor().block_test(task);
+        assert_eq!(
+            delivered.borrow().last().map(String::as_str),
+            Some("delta:eof")
+        );
     }
 }
