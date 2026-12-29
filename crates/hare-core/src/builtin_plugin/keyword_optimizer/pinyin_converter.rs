@@ -6,52 +6,22 @@ use hare_plugin_api::config::{
 use hare_plugin_api::{KeywordInputSource, KeywordOptimizer};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::OnceLock;
 
 use super::input_source::{
     SOURCE_NORMALIZED_BASE, SOURCE_OPTIMIZER_OUTPUT, SOURCE_ORIGINAL_NAME, SOURCE_REFINED,
     resolve_input_source,
 };
 
-#[derive(Serialize, Deserialize, Debug)]
-struct PinyinItem {
-    pinyin: String,
-    word: String,
-}
-
-/// 进程级只读汉字到拼音映射表（惰性加载一次并永久共享，避免配置读写时克隆 2 万条映射）。
-static PINYIN_TABLE: OnceLock<HashMap<char, String>> = OnceLock::new();
-
-/// 获取全局只读汉字→拼音映射表引用（首次调用解析内嵌 `pinyin.json` 并缓存）。
-///
-/// 返回：进程生命周期内稳定的汉字拼音表引用。
-fn pinyin_table() -> &'static HashMap<char, String> {
-    PINYIN_TABLE.get_or_init(|| {
-        const PINYIN_DATA: &str = include_str!("./pinyin.json");
-        let items: Vec<PinyinItem> =
-            serde_json::from_str(PINYIN_DATA).expect("Failed to parse pinyin data");
-        let mut char_to_pinyin = HashMap::with_capacity(items.len());
-        for item in items {
-            if let Some(ch) = item.word.chars().next() {
-                char_to_pinyin.insert(ch, item.pinyin);
-            }
-        }
-        char_to_pinyin
-    })
-}
-
-/// 将输入字符串中的汉字转换为拼音；连续汉字以空格分隔，非汉字原样保留。
+/// 将输入字符串中的汉字转换为拼音（查询 `filesearch_core` 静态拼音表）；连续汉字以空格分隔，非汉字原样保留。
 ///
 /// 参数：`input` - 待转换关键词文本。
 /// 返回：转换后的拼音字符串（已去除尾部多余空格）。
 fn convert_to_pinyin(input: &str) -> String {
-    let table = pinyin_table();
     let mut result = String::new();
     let mut prev_is_han = false;
 
     for c in input.chars() {
-        if let Some(pinyin) = table.get(&c) {
+        if let Some(pinyin) = filesearch_core::pinyin::char_pinyin(c) {
             if !prev_is_han && !result.is_empty() {
                 result.push(' ');
             }
@@ -259,6 +229,14 @@ mod tests {
         assert_eq!(got["priority"], 40);
         assert_eq!(got["input_source"], SOURCE_REFINED);
         assert_eq!(converter.optimize("微信").await, vec!["wei xin"]);
+    }
+
+    #[test]
+    fn static_table_fixes_corrupted_readings_and_covers_extended_cjk() {
+        assert_eq!(convert_to_pinyin("丢"), "diu");
+        assert_eq!(convert_to_pinyin("銀"), "yin");
+        assert_eq!(convert_to_pinyin("報"), "bao");
+        assert_eq!(convert_to_pinyin("微信WeChat"), "wei xin WeChat");
     }
 }
 
