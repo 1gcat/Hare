@@ -29,10 +29,11 @@ use gpui_kit::{
     WeakEntity, Window, div, point, px, rems,
 };
 use hare_core::core::agent::{
-    AgentActionProposal, AgentAppAction, AgentService, AgentStreamEvent, AgentTurnEvent,
-    AgentTurnRequest, AgentUiAction, AssistantConversation, AssistantConversationSummary,
-    AssistantHistoryMessage, AssistantHistorySnapshot, AssistantMessageRole, ComponentNavigation,
-    HELP_AGENT_CONFIG_ID, ManualHit, TerminalPersistOutcome, unsaved_message_from_terminal_event,
+    AgentActionProposal, AgentAppAction, AgentReference, AgentService, AgentStreamEvent,
+    AgentTurnEvent, AgentTurnRequest, AgentUiAction, AssistantConversation,
+    AssistantConversationSummary, AssistantHistoryMessage, AssistantHistorySnapshot,
+    AssistantMessageRole, ComponentNavigation, HELP_AGENT_CONFIG_ID, ManualHit,
+    TerminalPersistOutcome, unsaved_message_from_terminal_event,
 };
 use hare_core::core::config::SMART_TRIGGER_CONFIG_ID;
 use hare_core::runtime;
@@ -2485,10 +2486,9 @@ impl SettingsShell {
         let muted = cx.theme().muted_foreground;
 
         let mut samples = v_flex().items_start().gap_2().pt_2();
-        for (index, key) in SAMPLES.iter().enumerate() {
-            let sample_key = *key;
+        for &sample_key in &SAMPLES {
             samples = samples.child(
-                Button::new(format!("assistant-sample-{index}"))
+                Button::new(assistant_sample_element_id(sample_key))
                     .label(self.tr(sample_key))
                     .outline()
                     .small()
@@ -2642,18 +2642,16 @@ impl SettingsShell {
                 } else {
                     format!("{} · {}", reference.component_name, reference.field_label)
                 };
+                let ref_id = assistant_reference_element_id(&msg_id, &message.references, index);
                 let reference = reference.clone();
                 refs = refs.child(
-                    Button::new(format!(
-                        "assistant-ref-{msg_id}-{index}-{}",
-                        reference.component_id
-                    ))
-                    .label(label)
-                    .outline()
-                    .xsmall()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.jump_to_reference(&reference, window, cx)
-                    })),
+                    Button::new(ref_id)
+                        .label(label)
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.jump_to_reference(&reference, window, cx)
+                        })),
                 );
             }
             bubble = bubble.child(refs);
@@ -3221,6 +3219,46 @@ fn format_navigation_path(
 /// 否则返回 `false`（直接展开「问 AI 设置」抽屉就地选模）。
 fn should_open_models_category_from_assistant(chat_pool_empty: bool) -> bool {
     chat_pool_empty
+}
+
+/// 为「问 AI」空状态示例提问按钮派生基于稳定 i18n 键的元素标识。
+/// 参数：`sample_key` - 示例问题对应的本地化键名。
+/// 返回：唯一稳定的 `SharedString` 元素标识。
+fn assistant_sample_element_id(sample_key: &str) -> SharedString {
+    format!("assistant-sample:{sample_key}").into()
+}
+
+/// 为「问 AI」消息卡片中的配置引用芯片派生稳定元素标识。
+///
+/// 按 `(component_id, field_key)` 区分组件级与字段级引用；同一条消息内若出现
+/// 相同目标的重复引用，在固定前缀附加 `#{dup}`（`assistant-ref#{dup}:`）消歧。
+/// 参数：`msg_id` - 所属消息唯一标识；`references` - 该消息的引用切片；`index` - 目标引用下标（须小于 `references.len()`）。
+/// 返回：唯一稳定的 `SharedString` 元素标识。
+fn assistant_reference_element_id(
+    msg_id: &str,
+    references: &[AgentReference],
+    index: usize,
+) -> SharedString {
+    let reference = &references[index];
+    let dup = references[..index]
+        .iter()
+        .filter(|other| {
+            other.component_id == reference.component_id && other.field_key == reference.field_key
+        })
+        .count();
+    if dup == 0 {
+        format!(
+            "assistant-ref:{msg_id}:{}:{}",
+            reference.component_id, reference.field_key
+        )
+        .into()
+    } else {
+        format!(
+            "assistant-ref#{dup}:{msg_id}:{}:{}",
+            reference.component_id, reference.field_key
+        )
+        .into()
+    }
 }
 
 #[cfg(test)]
@@ -4493,6 +4531,62 @@ mod tests {
         assert_eq!(
             delivered.borrow().last().map(String::as_str),
             Some("delta:eof")
+        );
+    }
+
+    #[test]
+    fn assistant_sample_and_reference_ids_use_domain_keys_and_disambiguate_duplicates() {
+        use std::collections::HashSet;
+
+        use gpui_kit::SharedString;
+        use hare_core::core::agent::AgentReference;
+
+        use super::{assistant_reference_element_id, assistant_sample_element_id};
+
+        assert_eq!(
+            assistant_sample_element_id("settings.assistant.sample1"),
+            SharedString::from("assistant-sample:settings.assistant.sample1")
+        );
+
+        let make_ref = |component_id: &str, field_key: &str| AgentReference {
+            component_id: component_id.to_string(),
+            component_name: component_id.to_string(),
+            field_key: field_key.to_string(),
+            field_label: field_key.to_string(),
+        };
+
+        let refs = vec![
+            make_ref("appearance-config", ""),
+            make_ref("appearance-config", "theme"),
+            make_ref("appearance-config", "theme"),
+            make_ref("appearance-config", "theme#1"),
+        ];
+        let ids: Vec<SharedString> = (0..refs.len())
+            .map(|idx| assistant_reference_element_id("msg-42", &refs, idx))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                SharedString::from("assistant-ref:msg-42:appearance-config:"),
+                SharedString::from("assistant-ref:msg-42:appearance-config:theme"),
+                SharedString::from("assistant-ref#1:msg-42:appearance-config:theme"),
+                SharedString::from("assistant-ref:msg-42:appearance-config:theme#1"),
+            ]
+        );
+        assert_eq!(ids.iter().cloned().collect::<HashSet<_>>().len(), 4);
+
+        // 重排后唯一引用的 ID 保持稳定不变。
+        let reordered = vec![
+            make_ref("appearance-config", "theme"),
+            make_ref("appearance-config", ""),
+        ];
+        assert_eq!(
+            assistant_reference_element_id("msg-42", &reordered, 0),
+            ids[1]
+        );
+        assert_eq!(
+            assistant_reference_element_id("msg-42", &reordered, 1),
+            ids[0]
         );
     }
 }

@@ -3005,8 +3005,9 @@ impl SettingsShell {
             .map(|(index, hit)| {
                 let selected = index == selected_ix;
                 let hit_for_click = hit.clone();
+                let hit_id = global_search_hit_element_id(&self.global_search_hits, index);
                 h_flex()
-                    .id(("global-search-hit", index))
+                    .id(hit_id)
                     .flex_shrink_0()
                     .w_full()
                     .max_w(rems(50.))
@@ -3658,6 +3659,34 @@ pub(super) fn build_global_search_hits(
     });
     results.truncate(GLOBAL_SEARCH_LIMIT);
     results
+}
+
+/// 为设置窗全局跨页搜索结果行派生基于 `GlobalSearchTarget` 的稳定元素标识。
+///
+/// 四类跳转目标各带固定语义前缀避免跨变体冲突；同一结果集中出现重复目标时，
+/// 在固定前缀后附加 `#{dup}`（如 `global-search-hit#1:...`）以防与含 `#1` 的键碰撞。
+/// 参数：`hits` - 当前全局搜索命中切片；`index` - 目标命中下标（须小于 `hits.len()`）。
+/// 返回：唯一稳定的 `SharedString` 元素标识。
+fn global_search_hit_element_id(hits: &[GlobalSearchHit], index: usize) -> SharedString {
+    let target = &hits[index].target;
+    let dup = hits[..index]
+        .iter()
+        .filter(|other| other.target == *target)
+        .count();
+    let prefix = if dup == 0 {
+        "global-search-hit".to_string()
+    } else {
+        format!("global-search-hit#{dup}")
+    };
+    match target {
+        GlobalSearchTarget::Field {
+            component_id,
+            field_key,
+        } => format!("{prefix}:field:{component_id}:{field_key}").into(),
+        GlobalSearchTarget::Component(id) => format!("{prefix}:component:{id}").into(),
+        GlobalSearchTarget::Category(category) => format!("{prefix}:category:{category:?}").into(),
+        GlobalSearchTarget::Plugin(id) => format!("{prefix}:plugin:{id}").into(),
+    }
 }
 
 #[cfg(test)]
@@ -6276,5 +6305,75 @@ mod tests {
         .expect("verify sync_language_placeholders refreshes plugins filter input");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_search_hit_element_id_uses_target_domain_and_disambiguates_duplicates() {
+        use std::collections::HashSet;
+
+        use gpui_kit::SharedString;
+
+        use super::{GlobalSearchHit, GlobalSearchTarget, global_search_hit_element_id};
+
+        let make_hit = |target: GlobalSearchTarget| GlobalSearchHit {
+            title: "Hit".to_string(),
+            description: String::new(),
+            breadcrumb: String::new(),
+            target,
+            score: 100,
+        };
+
+        // 覆盖 4 类变体并验证同名字符串在不同变体下前缀严格隔离。
+        let hits = vec![
+            make_hit(GlobalSearchTarget::Field {
+                component_id: "foo".to_string(),
+                field_key: String::new(),
+            }),
+            make_hit(GlobalSearchTarget::Field {
+                component_id: "appearance-config".to_string(),
+                field_key: "theme".to_string(),
+            }),
+            make_hit(GlobalSearchTarget::Component("foo".to_string())),
+            make_hit(GlobalSearchTarget::Category(Category::Appearance)),
+            make_hit(GlobalSearchTarget::Plugin("foo".to_string())),
+        ];
+        let ids: Vec<SharedString> = (0..hits.len())
+            .map(|idx| global_search_hit_element_id(&hits, idx))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                SharedString::from("global-search-hit:field:foo:"),
+                SharedString::from("global-search-hit:field:appearance-config:theme"),
+                SharedString::from("global-search-hit:component:foo"),
+                SharedString::from("global-search-hit:category:Appearance"),
+                SharedString::from("global-search-hit:plugin:foo"),
+            ]
+        );
+        assert_eq!(ids.iter().cloned().collect::<HashSet<_>>().len(), 5);
+
+        // 头插新命中后既有条目的 ID 保持稳定不变。
+        let mut prepended = vec![make_hit(GlobalSearchTarget::Category(Category::About))];
+        prepended.extend(hits.clone());
+        assert_eq!(global_search_hit_element_id(&prepended, 2), ids[1]);
+
+        // 重复目标通过前缀序号消歧，且不与含 `#1` 的合法键冲突。
+        let dup_hits = vec![
+            make_hit(GlobalSearchTarget::Plugin("bar".to_string())),
+            make_hit(GlobalSearchTarget::Plugin("bar".to_string())),
+            make_hit(GlobalSearchTarget::Plugin("bar#1".to_string())),
+        ];
+        let dup_ids: Vec<SharedString> = (0..dup_hits.len())
+            .map(|idx| global_search_hit_element_id(&dup_hits, idx))
+            .collect();
+        assert_eq!(
+            dup_ids,
+            vec![
+                SharedString::from("global-search-hit:plugin:bar"),
+                SharedString::from("global-search-hit#1:plugin:bar"),
+                SharedString::from("global-search-hit:plugin:bar#1"),
+            ]
+        );
+        assert_eq!(dup_ids.iter().cloned().collect::<HashSet<_>>().len(), 3);
     }
 }

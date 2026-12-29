@@ -5,6 +5,8 @@
 //! - 零卡片套娃与彩色糖果胶囊，用 1px 细线与清晰字阶建立层次；
 //! - 应用内动作使用 `Button`，选中态纯中性灰。
 
+use std::collections::HashMap;
+
 use gpui_kit::base::{Disableable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -26,8 +28,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, Context, Hsla, ImageSource, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement, StatefulInteractiveElement as _, Styled, TestSupportExt as _,
-    Window, div, img, rems, rgb,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement as _, Styled,
+    TestSupportExt as _, Window, div, img, rems, rgb,
 };
 use hare_core::core::config::APPEARANCE_CONFIG_ID;
 use hare_plugin_api::config::{
@@ -2535,13 +2537,20 @@ impl SettingsShell {
         let can_add = !read_only && max_items.is_none_or(|max| values.len() < max);
         let remove_label = self.tr("settings.delete");
         let mut chips = h_flex().flex_wrap().gap_1p5();
+        let mut seen: HashMap<String, usize> = HashMap::new();
         for (index, item) in values.iter().enumerate() {
             let text = item.as_str().unwrap_or_default().to_string();
+            let dup = *seen
+                .entry(text.clone())
+                .and_modify(|c| *c += 1)
+                .or_insert(0);
+            let chip_id = scoped_domain_element_id("tag", &key, &text, dup);
+            let remove_id = scoped_domain_element_id("tag-remove", &key, &text, dup);
             let path_for_remove = path.to_vec();
             let key_for_remove = key.clone();
             chips = chips.child(
                 h_flex()
-                    .id(format!("tag-{key}-{index}"))
+                    .id(chip_id)
                     .gap_1()
                     .items_center()
                     .pl_2()
@@ -2554,7 +2563,7 @@ impl SettingsShell {
                     .text_xs()
                     .child(text)
                     .child(
-                        Button::new(format!("tag-remove-{key}-{index}"))
+                        Button::new(remove_id)
                             .icon(IconName::Close)
                             .ghost()
                             .xsmall()
@@ -3157,6 +3166,7 @@ impl SettingsShell {
                 let edit_label = self.tr("settings.detailEditOverride");
                 let excluded_label = self.tr("settings.detailExcluded");
                 let mut rows = v_flex();
+                let mut seen: HashMap<String, usize> = HashMap::new();
                 let total_filtered = filtered.len();
                 let display_count = total_filtered.min(DETAIL_PREVIEW_DISPLAY_LIMIT);
 
@@ -3166,6 +3176,14 @@ impl SettingsShell {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
+                    let dup = *seen
+                        .entry(item_key.clone())
+                        .and_modify(|c| *c += 1)
+                        .or_insert(0);
+                    let row_id = scoped_domain_element_id("md-detail-row", &key, &item_key, dup);
+                    let exclude_id =
+                        scoped_domain_element_id("md-detail-exclude", &key, &item_key, dup);
+                    let edit_id = scoped_domain_element_id("md-detail-edit", &key, &item_key, dup);
                     let original_title = item
                         .get(&def.preview_item_label)
                         .and_then(Value::as_str)
@@ -3222,7 +3240,7 @@ impl SettingsShell {
 
                     rows = rows.child(
                         h_flex()
-                            .id(format!("md-detail-row-{key}-{index}-{item_key}"))
+                            .id(row_id)
                             .items_center()
                             .gap_2p5()
                             .px_2p5()
@@ -3231,23 +3249,21 @@ impl SettingsShell {
                                 this.border_t_1().border_color(cx.theme().border)
                             })
                             .child(
-                                Checkbox::new(format!(
-                                    "md-detail-exclude-{key}-{index}-{item_key}"
-                                ))
-                                .checked(excluded)
-                                .label(excluded_label.clone())
-                                .disabled(read_only)
-                                .on_click(cx.listener(
-                                    move |this, next_checked: &bool, window, cx| {
-                                        this.apply_detail_override(
-                                            &toggle_target,
-                                            *next_checked,
-                                            &toggle_custom_title,
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                )),
+                                Checkbox::new(exclude_id)
+                                    .checked(excluded)
+                                    .label(excluded_label.clone())
+                                    .disabled(read_only)
+                                    .on_click(cx.listener(
+                                        move |this, next_checked: &bool, window, cx| {
+                                            this.apply_detail_override(
+                                                &toggle_target,
+                                                *next_checked,
+                                                &toggle_custom_title,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
                             )
                             .child(
                                 v_flex()
@@ -3265,7 +3281,7 @@ impl SettingsShell {
                                     ),
                             )
                             .child(
-                                Button::new(format!("md-detail-edit-{key}-{index}"))
+                                Button::new(edit_id)
                                     .label(edit_label.clone())
                                     .ghost()
                                     .xsmall()
@@ -3372,7 +3388,9 @@ impl SettingsShell {
                 );
             }
             let mono = cx.theme().mono_font_family.clone();
-            for (index, row) in results.iter().enumerate() {
+            let scope_key = path_id(&path);
+            let mut seen: HashMap<String, usize> = HashMap::new();
+            for row in results.iter() {
                 let label = row
                     .get(&binding.label_field)
                     .and_then(Value::as_str)
@@ -3385,6 +3403,12 @@ impl SettingsShell {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                let dup = *seen
+                    .entry(value.clone())
+                    .and_modify(|c| *c += 1)
+                    .or_insert(0);
+                let add_id =
+                    scoped_domain_element_id("settings-search-add", &scope_key, &value, dup);
                 let exists = self
                     .value(&path)
                     .and_then(Value::as_array)
@@ -3421,7 +3445,7 @@ impl SettingsShell {
                                 .child(value.clone()),
                         )
                         .child(
-                            Button::new(format!("settings-search-add-{}-{index}", path_id(&path)))
+                            Button::new(add_id)
                                 .label(self.tr("settings.add"))
                                 .outline()
                                 .small()
@@ -3440,6 +3464,69 @@ impl SettingsShell {
             }
         }
         section.into_any_element()
+    }
+}
+
+/// 为设置表单中具备领域键的动态列表控件派生稳定元素标识。
+///
+/// 重复域键时将出现序号附着在固定前缀（`{prefix}#{dup}:{scope}:{domain_key}`），
+/// 即使其它条目的 `domain_key` 本身包含 `#1` 也不会产生冲突。
+/// 参数：`prefix` - 控件语义前缀；`scope` - 所属表单字段路径键；
+///       `domain_key` - 条目稳定领域键；`dup` - 本次渲染中同键前置出现次数（首次为 0）。
+/// 返回：唯一稳定的 `SharedString` 元素标识。
+fn scoped_domain_element_id(
+    prefix: &str,
+    scope: &str,
+    domain_key: &str,
+    dup: usize,
+) -> SharedString {
+    if dup == 0 {
+        format!("{prefix}:{scope}:{domain_key}").into()
+    } else {
+        format!("{prefix}#{dup}:{scope}:{domain_key}").into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use gpui_kit::SharedString;
+
+    use super::scoped_domain_element_id;
+
+    #[test]
+    fn scoped_domain_element_id_stays_stable_and_disambiguates_duplicates_and_empty_keys() {
+        // 首次出现使用基础前缀，重复项在固定前缀附带 `#dup`，与字面量含 `#1` 的键严格不碰撞。
+        let first = scoped_domain_element_id("tag", "dirs", "foo", 0);
+        let second = scoped_domain_element_id("tag", "dirs", "foo", 1);
+        let literal_hash = scoped_domain_element_id("tag", "dirs", "foo#1", 0);
+        assert_eq!(first, SharedString::from("tag:dirs:foo"));
+        assert_eq!(second, SharedString::from("tag#1:dirs:foo"));
+        assert_eq!(literal_hash, SharedString::from("tag:dirs:foo#1"));
+        assert_eq!(HashSet::from([first, second, literal_hash]).len(), 3);
+
+        // 空域键重复时仍产出互异标识且不 panic。
+        let empty_0 = scoped_domain_element_id("md-detail-row", "apps", "", 0);
+        let empty_1 = scoped_domain_element_id("md-detail-row", "apps", "", 1);
+        assert_eq!(empty_0, SharedString::from("md-detail-row:apps:"));
+        assert_eq!(empty_1, SharedString::from("md-detail-row#1:apps:"));
+        assert_ne!(empty_0, empty_1);
+
+        // 模拟单次渲染按出现计数映射分配 ID：筛选删除前置项后，存活行的 ID 保持不变。
+        let assign_ids = |keys: &[&str]| -> Vec<SharedString> {
+            let mut seen: HashMap<&str, usize> = HashMap::new();
+            keys.iter()
+                .map(|&k| {
+                    let dup = *seen.entry(k).and_modify(|c| *c += 1).or_insert(0);
+                    scoped_domain_element_id("md-detail-row", "apps", k, dup)
+                })
+                .collect()
+        };
+        let full = assign_ids(&["alpha", "beta", "gamma"]);
+        let filtered = assign_ids(&["gamma", "beta"]);
+        assert_eq!(filtered[0], full[2]);
+        assert_eq!(filtered[1], full[1]);
     }
 }
 
