@@ -285,8 +285,6 @@ struct HitHighlightContext<'a> {
     name: &'a str,
     /// 原始父目录路径（不包含 `" · size · date"` 元信息后缀）。
     parent_dir: &'a str,
-    /// 是否允许回落到拼音高亮。
-    enable_pinyin: bool,
     /// 缓存的折叠文件名及其源映射。
     folded_name: Option<FoldedWithMap>,
     /// 缓存的折叠父目录（已将 `/` 统一映射为 `\`）及其源映射。
@@ -298,11 +296,10 @@ struct HitHighlightContext<'a> {
 }
 
 impl<'a> HitHighlightContext<'a> {
-    fn new(name: &'a str, parent_dir: &'a str, enable_pinyin: bool) -> Self {
+    fn new(name: &'a str, parent_dir: &'a str) -> Self {
         Self {
             name,
             parent_dir,
-            enable_pinyin,
             folded_name: None,
             folded_parent: None,
             title_spans: Vec::new(),
@@ -342,7 +339,6 @@ impl<'a> HitHighlightContext<'a> {
             self.title_spans.extend(lit);
         } else if allow_pinyin
             && !case_sensitive
-            && self.enable_pinyin
             && is_pinyin_eligible_term(needle)
             && let Ok(needle_str) = core::str::from_utf8(needle)
         {
@@ -403,11 +399,15 @@ impl<'a> HitHighlightContext<'a> {
         let (full_path, name_offset) = if parent_len == 0 {
             (self.name.to_string(), 0usize)
         } else {
-            let mut joined = String::with_capacity(parent_len + 1 + self.name.len());
+            let needs_sep = !self.parent_dir.ends_with(['\\', '/']);
+            let mut joined =
+                String::with_capacity(parent_len + usize::from(needs_sep) + self.name.len());
             joined.push_str(self.parent_dir);
-            joined.push('\\');
+            if needs_sep {
+                joined.push('\\');
+            }
             joined.push_str(self.name);
-            (joined, parent_len + 1)
+            (joined, parent_len + usize::from(needs_sep))
         };
         let full_hits = if case_sensitive {
             find_exact_spans(&full_path.replace('/', "\\"), &normalized_needle)
@@ -440,12 +440,12 @@ impl<'a> HitHighlightContext<'a> {
         }
     }
 
-    fn visit_expr(&mut self, expr: &Expr, matched_via_pinyin: bool) {
+    fn visit_expr(&mut self, expr: &Expr, allow_pinyin: bool) {
         match expr {
             Expr::True | Expr::False | Expr::Not(_) => {}
             Expr::And(items) | Expr::Or(items) => {
                 for item in items {
-                    self.visit_expr(item, matched_via_pinyin);
+                    self.visit_expr(item, allow_pinyin);
                 }
             }
             Expr::Leaf(Leaf::Text {
@@ -455,9 +455,7 @@ impl<'a> HitHighlightContext<'a> {
                 diacritics: false,
                 ..
             }) => match target {
-                Target::Name => {
-                    self.add_name_term(needle, *case, self.enable_pinyin || matched_via_pinyin)
-                }
+                Target::Name => self.add_name_term(needle, *case, allow_pinyin),
                 Target::Stem => self.add_name_term(needle, *case, false),
                 Target::Location => self.add_parent_term(needle, *case, false),
                 Target::ParentName => self.add_parent_term(needle, *case, true),
@@ -489,19 +487,16 @@ pub fn compute_file_hit_highlights(
     parent_dir: &str,
     matched_via_pinyin: bool,
 ) -> (Vec<ByteSpan>, Vec<ByteSpan>) {
-    let mut ctx = HitHighlightContext::new(name, parent_dir, enable_pinyin);
+    let allow_pinyin = enable_pinyin || matched_via_pinyin;
+    let mut ctx = HitHighlightContext::new(name, parent_dir);
     for needle in &parsed.name_terms {
-        ctx.add_name_term(
-            needle,
-            parsed.match_case,
-            enable_pinyin || matched_via_pinyin,
-        );
+        ctx.add_name_term(needle, parsed.match_case, allow_pinyin);
     }
     for needle in &parsed.path_terms {
         ctx.add_path_term(needle, parsed.match_case);
     }
     if let Some(expr) = &parsed.expr {
-        ctx.visit_expr(expr, matched_via_pinyin);
+        ctx.visit_expr(expr, allow_pinyin);
     }
 
     let mut title_spans = merge_and_normalize_spans(ctx.title_spans);
@@ -609,5 +604,34 @@ mod tests {
             compute_file_hit_highlights(&parsed_meta, true, name, parent_dir, false);
         assert!(title_meta.is_empty());
         assert!(sub_meta.is_empty());
+    }
+
+    #[test]
+    fn matched_via_pinyin_highlights_even_when_enable_pinyin_is_false() {
+        let parsed = parse_query_at("wx", false, &UtcClock).unwrap();
+        let (title_spans, sub_spans) =
+            compute_file_hit_highlights(&parsed, false, "微信", "", true);
+        assert_eq!(title_spans.len(), 1);
+        assert_eq!(slice_span("微信", title_spans[0]), "微信");
+        assert!(sub_spans.is_empty());
+    }
+
+    #[test]
+    fn root_level_path_term_highlights_without_duplicate_separator() {
+        let parsed_win = parse_query_at(r"path:C:\main", false, &UtcClock).unwrap();
+        let (win_title, win_sub) =
+            compute_file_hit_highlights(&parsed_win, false, "main.rs", r"C:\", false);
+        assert_eq!(win_title.len(), 1);
+        assert_eq!(slice_span("main.rs", win_title[0]), "main");
+        assert_eq!(win_sub.len(), 1);
+        assert_eq!(slice_span(r"C:\", win_sub[0]), r"C:\");
+
+        let parsed_unix = parse_query_at("path:/main", false, &UtcClock).unwrap();
+        let (unix_title, unix_sub) =
+            compute_file_hit_highlights(&parsed_unix, false, "main.rs", "/", false);
+        assert_eq!(unix_title.len(), 1);
+        assert_eq!(slice_span("main.rs", unix_title[0]), "main");
+        assert_eq!(unix_sub.len(), 1);
+        assert_eq!(slice_span("/", unix_sub[0]), "/");
     }
 }
