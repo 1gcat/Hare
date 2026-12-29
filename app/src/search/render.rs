@@ -5,10 +5,10 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, DispatchPhase, FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
-    Render, StatefulInteractiveElement as _, Styled, StyledImage as _, Window, WindowControlArea,
-    canvas, div, img, px, uniform_list,
+    AnyElement, DispatchPhase, ElementId, FontWeight, Hsla, ImageSource, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    StyledImage as _, Window, WindowControlArea, canvas, div, img, px, uniform_list,
 };
 
 use hare_core::core::config::exclusion_settings::ExclusionKind;
@@ -494,7 +494,9 @@ impl SearchView {
                                     .results
                                     .get(index - 1)
                                     .is_some_and(SearchItem::is_actionable);
+                            let (row_id, item_id) = search_result_element_ids(&this.results, index);
                             v_flex()
+                                .id(row_id)
                                 .relative()
                                 .w_full()
                                 .h(row_stride)
@@ -510,7 +512,7 @@ impl SearchView {
                                             .bg(this.palette.border),
                                     )
                                 })
-                                .child(this.render_item(index, item, row_radius, cx))
+                                .child(this.render_item(index, item, item_id, row_radius, cx))
                         })
                     })
                     .collect::<Vec<_>>()
@@ -530,6 +532,7 @@ impl SearchView {
         &self,
         index: usize,
         item: &SearchItem,
+        item_id: ElementId,
         row_radius: Pixels,
         cx: &mut gpui_kit::Context<Self>,
     ) -> AnyElement {
@@ -594,7 +597,7 @@ impl SearchView {
             .flatten();
 
         h_flex()
-            .id(("result", index))
+            .id(item_id)
             .w_full()
             .h(px(self.metrics.item_height))
             .px(px(10.0))
@@ -1248,8 +1251,9 @@ impl SearchView {
                     .children(actions.iter().enumerate().map(|(index, action)| {
                         let selected = index == self.selected_action;
                         let action_id = action.id.clone();
+                        let element_id = footer_action_element_id(&actions, index);
                         h_flex()
-                            .id(("footer-action", index))
+                            .id(element_id)
                             .gap(px(5.0))
                             .items_center()
                             .map(|this| {
@@ -1379,11 +1383,165 @@ fn exclude_kind_label(kind: ExclusionKind, state: &AppState) -> String {
     tr(state, key)
 }
 
+/// 为搜索结果行派生稳定的外层列表行与内层交互容器 `ElementId`。
+///
+/// 唯一 `item.id` 走零分配 `NamedInteger` 变体，使 `gpui-fast` 的 `uniform_list`
+/// 增量布局在头插/重排时直接复用既有布局节点；若第三方插件或只读行出现重复 `item.id`，
+/// 第 2 次及以后出现项降级为 `Name` 变体并附加序号消歧，确保与唯一项零碰撞。
+/// 参数：`items` - 当前搜索结果切片；`index` - 目标条目下标（须小于 `items.len()`）。
+/// 返回：`(row_id, item_id)` 元组，分别用于外层行容器与内层交互容器。
+fn search_result_element_ids(items: &[SearchItem], index: usize) -> (ElementId, ElementId) {
+    let id = items[index].id;
+    let dup = items[..index].iter().filter(|other| other.id == id).count();
+    if dup == 0 {
+        (
+            ElementId::from(("result-row", id)),
+            ElementId::from(("result", id)),
+        )
+    } else {
+        (
+            ElementId::from(SharedString::from(format!("result-row-{id}-{dup}"))),
+            ElementId::from(SharedString::from(format!("result-{id}-{dup}"))),
+        )
+    }
+}
+
+/// 为底栏候选动作按钮派生基于 `action.id` 的稳定元素标识。
+///
+/// 重复 `action.id` 时将序号附加在固定前缀上（`footer-action#{dup}:`），
+/// 避免与本身包含 `#1` 的合法 `action.id` 发生碰撞。
+/// 参数：`actions` - 底栏动作切片；`index` - 目标动作下标（须小于 `actions.len()`）。
+/// 返回：唯一稳定的 `SharedString` 元素标识。
+fn footer_action_element_id(actions: &[ActionInfo], index: usize) -> SharedString {
+    let action_id = actions[index].id.as_str();
+    let dup = actions[..index]
+        .iter()
+        .filter(|other| other.id == action_id)
+        .count();
+    if dup == 0 {
+        format!("footer-action:{action_id}").into()
+    } else {
+        format!("footer-action#{dup}:{action_id}").into()
+    }
+}
+
 /// 隐藏方式用于稳定元素 ID 的键。
 fn exclusion_key(kind: &ExclusionKind) -> &'static str {
     match kind {
         ExclusionKind::Exact => "exact",
         ExclusionKind::PathPrefix => "path-prefix",
         ExclusionKind::Contains => "contains",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use gpui_kit::{ElementId, SharedString};
+
+    use super::{footer_action_element_id, search_result_element_ids};
+    use crate::search::model::{ActionInfo, SearchItem};
+
+    /// 构造仅携带指定领域 `id` 的最小 `SearchItem` 测试夹具。
+    fn make_item(id: u64) -> SearchItem {
+        SearchItem {
+            id,
+            title: format!("Item {id}"),
+            subtitle: String::new(),
+            icon: None,
+            actions: Vec::new(),
+            target_type: String::new(),
+            user_arg_count: 0,
+            source_badge: None,
+            plugin_trigger: None,
+        }
+    }
+
+    /// 构造仅携带指定动作 `id` 的最小 `ActionInfo` 测试夹具。
+    fn make_action(id: &str) -> ActionInfo {
+        ActionInfo {
+            id: id.to_string(),
+            label: id.to_string(),
+            is_default: false,
+            shortcut_key: String::new(),
+            enters_session: false,
+            keep_window_open: false,
+        }
+    }
+
+    #[test]
+    fn search_result_element_ids_stay_stable_across_prepend_and_reorder() {
+        let before = vec![make_item(101), make_item(202)];
+        let (row_202_before, item_202_before) = search_result_element_ids(&before, 1);
+
+        let reordered = vec![make_item(303), make_item(202), make_item(101)];
+        let (row_202_after, item_202_after) = search_result_element_ids(&reordered, 1);
+
+        assert_eq!(row_202_after, row_202_before);
+        assert_eq!(item_202_after, item_202_before);
+        assert_eq!(row_202_after, ElementId::from(("result-row", 202_u64)));
+        assert_eq!(item_202_after, ElementId::from(("result", 202_u64)));
+    }
+
+    #[test]
+    fn search_result_element_ids_disambiguate_duplicate_ids_without_collision() {
+        let items = vec![make_item(0), make_item(0), make_item(0), make_item(1)];
+        let pairs: Vec<_> = (0..items.len())
+            .map(|idx| search_result_element_ids(&items, idx))
+            .collect();
+
+        let row_ids: HashSet<_> = pairs.iter().map(|(row, _)| row.clone()).collect();
+        let item_ids: HashSet<_> = pairs.iter().map(|(_, item)| item.clone()).collect();
+        assert_eq!(row_ids.len(), 4);
+        assert_eq!(item_ids.len(), 4);
+
+        assert_eq!(pairs[0].0, ElementId::from(("result-row", 0_u64)));
+        assert_eq!(pairs[0].1, ElementId::from(("result", 0_u64)));
+        assert_eq!(
+            pairs[1].0,
+            ElementId::from(SharedString::from("result-row-0-1"))
+        );
+        assert_eq!(
+            pairs[1].1,
+            ElementId::from(SharedString::from("result-0-1"))
+        );
+        assert_eq!(
+            pairs[2].0,
+            ElementId::from(SharedString::from("result-row-0-2"))
+        );
+        assert_eq!(
+            pairs[2].1,
+            ElementId::from(SharedString::from("result-0-2"))
+        );
+    }
+
+    #[test]
+    fn footer_action_element_id_tracks_action_id_and_disambiguates_duplicates() {
+        let before = vec![make_action("open"), make_action("reveal")];
+        let reveal_before = footer_action_element_id(&before, 1);
+        assert_eq!(reveal_before, SharedString::from("footer-action:reveal"));
+
+        let prepended = vec![
+            make_action("copy"),
+            make_action("open"),
+            make_action("reveal"),
+        ];
+        assert_eq!(footer_action_element_id(&prepended, 2), reveal_before);
+
+        let dup_and_adversarial =
+            vec![make_action("run"), make_action("run"), make_action("run#1")];
+        let ids: Vec<_> = (0..dup_and_adversarial.len())
+            .map(|idx| footer_action_element_id(&dup_and_adversarial, idx))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                SharedString::from("footer-action:run"),
+                SharedString::from("footer-action#1:run"),
+                SharedString::from("footer-action:run#1"),
+            ]
+        );
+        assert_eq!(ids.iter().cloned().collect::<HashSet<_>>().len(), 3);
     }
 }

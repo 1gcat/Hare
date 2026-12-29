@@ -2909,4 +2909,184 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[gpui_kit::test]
+    async fn search_results_uniform_list_reuses_layout_nodes_on_reorder_and_handles_duplicate_ids(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::storage::storage_service::StorageService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::host::GpuiHost;
+        use crate::search::model::{ActionInfo, SearchItem};
+        use crate::search::view::SearchView;
+        use crate::theme::apply_global_theme;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-search-layout-stats-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService) as Arc<dyn StorageService>)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build HostApi"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+
+        cx.executor().allow_parking();
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(680.), px(420.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| SearchView::new(state.clone(), host.clone(), None, window, cx))
+                },
+            )
+        });
+        let (window, view) = open_task.await.expect("open search window");
+
+        let make_row = |id: u64, actionable: bool| SearchItem {
+            id,
+            title: format!("App {id}"),
+            subtitle: format!("C:\\Apps\\app-{id}.exe"),
+            icon: None,
+            actions: if actionable {
+                vec![ActionInfo {
+                    id: "open".into(),
+                    label: "打开".into(),
+                    is_default: true,
+                    shortcut_key: String::new(),
+                    enters_session: false,
+                    keep_window_open: false,
+                }]
+            } else {
+                Vec::new()
+            },
+            target_type: "Application".into(),
+            user_arg_count: 0,
+            source_badge: None,
+            plugin_trigger: None,
+        };
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |search, cx| {
+                search.query = "app".into();
+                search.results = (101_u64..=106).map(|id| make_row(id, true)).collect();
+                search.selected = Some(0);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.reset_layout_stats();
+
+            view.update(cx, |search, cx| {
+                search.results = [200_u64, 103, 101, 102, 104, 105, 106]
+                    .into_iter()
+                    .map(|id| make_row(id, true))
+                    .collect();
+                search.selected = Some(0);
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            let stats = window.layout_stats();
+            assert!(
+                stats.frames >= 1,
+                "重排重绘后应至少完成 1 帧布局，实际 frames = {}",
+                stats.frames
+            );
+            assert!(
+                stats.nodes_reused > 0 && stats.nodes_reused > stats.nodes_created,
+                "gpui-fast 增量布局在头插重排稳定域 ID 行时应主要复用既有行节点而非重建，实际 stats = {stats:?}"
+            );
+
+            // 模拟第三方插件或只读行返回重复 id == 0，确认消歧后稳定渲染不 panic。
+            view.update(cx, |search, cx| {
+                search.results = vec![
+                    make_row(101, true),
+                    make_row(0, false),
+                    make_row(0, false),
+                ];
+                search.selected = Some(0);
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .expect("verify gpui-fast layout reuse and duplicate id safety");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
