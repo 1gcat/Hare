@@ -2367,7 +2367,7 @@
         },
         "fallback_exclude_dirs": {
           "label": "排除目錄名稱",
-          "desc": "在本機目錄回退掃描與監聽時自動略過的資料夾名稱"
+          "desc": "在本機目錄回退掃描與監聽時自動略過的資料夾名稱或 glob 萬用字元模式（如 build/cache、**/dist、*.tmp）"
         }
       },
       "actions": {

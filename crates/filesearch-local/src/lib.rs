@@ -1,4 +1,4 @@
-//! 跨平台、无特权本地目录检索回退引擎（`jwalk` + `notify`）。
+//! 跨平台、无特权本地目录检索回退引擎（`crossbeam-deque` + `notify`）。
 //!
 //! 仅依赖 `filesearch-core` 与平台无关标准/社区库，不调用任何操作系统特定原生 API：
 //! - 通过 [`LocalIndexEngine`] 管理多根目录索引、冷启 `ZLFS` 磁盘快照验证恢复、后台增量对账、
@@ -18,6 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, TimeZone, Timelike};
 use filesearch_core::filetime::{filetime_to_unix_ms, unix_ms_to_filetime};
+#[cfg(windows)]
+use filesearch_core::index::Column;
 use filesearch_core::proto::{QueryResp, SortMode, VolumeStatusSummary};
 use filesearch_core::query::{DateOrder, LocalClock, UtcClock};
 use filesearch_core::snapshot::{
@@ -417,6 +419,8 @@ fn try_load_all_snapshots(
         }
 
         vol_index.set_mount_prefix(&spec.mount_prefix);
+        #[cfg(windows)]
+        vol_index.set_column(Column::Attributes, true);
         vol_index.set_status(VolumeStatus::RecoveringSnapshot);
         let tracker = VolumeTracker::from_volume_index(&vol_index);
         loaded.push((vol_index, tracker));
@@ -437,7 +441,7 @@ pub(crate) fn bump_mutation_gen(mutation_gen: &AtomicU64) {
     mutation_gen.fetch_add(1, Ordering::Release);
 }
 
-/// 基于 `jwalk` 全量/对账遍历与 `notify` 实时监听的无特权本地目录索引引擎。
+/// 基于 `crossbeam-deque` LIFO 并行遍历与 `notify` 实时监听的无特权本地目录索引引擎。
 pub struct LocalIndexEngine {
     /// 多卷共享索引容器（查询持短读锁，增量/批写入持短写锁）。
     store: Arc<RwLock<IndexStore>>,
@@ -515,6 +519,8 @@ impl LocalIndexEngine {
                 let mut vol = VolumeIndex::with_root(ROOT_ENTRY_ID);
                 vol.set_mount_prefix(&spec.mount_prefix);
                 vol.set_folder_sizes(true);
+                #[cfg(windows)]
+                vol.set_column(Column::Attributes, true);
                 vol.set_status(VolumeStatus::Bootstrapping);
                 store.insert_volume(spec.volume_key, vol);
                 volume_snapshots.push((spec.volume_key, snap_path.clone()));
@@ -1096,7 +1102,7 @@ fn coordinator_loop(
     }
 }
 
-/// 首次无快照启动：使用 `jwalk` 分批全量构建每个活动根目录索引并进入 `InSync`（跳过 `seen_ids` 且仅临时缓存目录）。
+/// 首次无快照启动：使用并行 LIFO 目录遍历器分批全量构建每个活动根目录索引并进入 `InSync`（跳过 `seen_ids` 且仅临时缓存目录）。
 fn bootstrap_volumes(
     volumes: &[ActiveVolume],
     excludes: &ExcludeMatcher,
@@ -1145,6 +1151,8 @@ fn bootstrap_volumes(
             let mut guard = store.write();
             if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
                 idx.finish_bootstrap(Some(cursor));
+                #[cfg(windows)]
+                idx.settle_column(Column::Attributes);
                 bump_mutation_gen(mutation_gen);
             }
         }
@@ -1198,6 +1206,8 @@ fn reconcile_volumes(
                 if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
                     idx.set_cursor(Some(current_local_cursor(roots_hash)));
                     idx.set_status(VolumeStatus::InSync);
+                    #[cfg(windows)]
+                    idx.settle_column(Column::Attributes);
                     bump_mutation_gen(mutation_gen);
                 }
             }
@@ -1282,6 +1292,13 @@ fn reconcile_volumes(
         {
             let mut guard = store.write();
             if let Some(idx) = guard.get_mut(&vol.spec.volume_key) {
+                #[cfg(windows)]
+                if idx.columns().contains(Column::Attributes)
+                    && !idx.settled_columns().contains(Column::Attributes)
+                {
+                    idx.settle_column(Column::Attributes);
+                    any_changed = true;
+                }
                 idx.set_cursor(Some(cursor));
                 idx.set_status(VolumeStatus::InSync);
                 if any_changed {
@@ -1333,6 +1350,16 @@ fn record_differs_from_index(index: &VolumeIndex, rec: &EntryRecord) -> bool {
         return true;
     }
     if view.mtime() != rec.modified_ft {
+        return true;
+    }
+    #[cfg(windows)]
+    if index.columns().contains(Column::Attributes)
+        && let Some(raw_attr) = rec.attributes
+        && view.attrib()
+            != Some(filesearch_core::index::columns::as_kept(
+                raw_attr, rec.is_dir,
+            ))
+    {
         return true;
     }
     let parent_idx = view.parent();

@@ -2367,7 +2367,7 @@
         },
         "fallback_exclude_dirs": {
           "label": "排除目录名",
-          "desc": "在本地目录回退扫描与监听时自动跳过的文件夹名称"
+          "desc": "在本地目录回退扫描与监听时自动跳过的文件夹名或 glob 通配模式（如 build/cache、**/dist、*.tmp）"
         }
       },
       "actions": {

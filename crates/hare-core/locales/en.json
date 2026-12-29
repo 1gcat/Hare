@@ -2367,7 +2367,7 @@
         },
         "fallback_exclude_dirs": {
           "label": "Excluded folder names",
-          "desc": "Directory names skipped automatically during local fallback scanning and watching"
+          "desc": "Directory names or glob patterns skipped automatically during local fallback scanning and watching (e.g. build/cache, **/dist, *.tmp)"
         }
       },
       "actions": {

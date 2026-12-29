@@ -30,7 +30,7 @@ use crate::id_map::{
     PATH_CASE_SENSITIVE, VolumeTracker, fold_key_component, os_str_to_compact_name,
 };
 use crate::walker::{
-    ExcludeMatcher, ParentChildLookupCache, strip_relative_components, system_time_to_filetime,
+    ExcludeMatcher, ParentChildLookupCache, extract_entry_meta, strip_relative_components,
     walk_created_subtree,
 };
 use crate::{CoordinatorMsg, WRITE_BATCH_CHUNK, bump_mutation_gen};
@@ -533,7 +533,7 @@ impl EventTranslator {
                     // 若目标路径命中排除规则（例如重命名为 node_modules 或移入 .git），从索引移除原子树。
                     if self
                         .excludes
-                        .has_excluded_rel_component(&new_comps, target_is_dir)
+                        .is_excluded_rel_components(&new_comps, target_is_dir)
                     {
                         return RenameNext::RemoveSource;
                     }
@@ -674,11 +674,11 @@ impl EventTranslator {
             // 文件可能已被迅速删除或重命名，忽略以避免写入幻影条目。
             return false;
         };
-        let is_symlink = meta.file_type().is_symlink();
-        let is_dir = meta.file_type().is_dir() && !is_symlink;
+        let extracted = extract_entry_meta(&meta, meta.file_type());
+        let is_dir = extracted.is_dir;
         if self
             .excludes
-            .has_excluded_rel_component(&components, is_dir)
+            .is_excluded_rel_components(&components, is_dir)
         {
             return false;
         }
@@ -692,8 +692,9 @@ impl EventTranslator {
         {
             return false;
         }
-        let size = (!is_dir && !is_symlink).then_some(meta.len());
-        let modified_ft = meta.modified().ok().map(system_time_to_filetime);
+        let size = extracted.size;
+        let modified_ft = extracted.modified_ft;
+        let attributes = extracted.attributes;
 
         let walk_seed = {
             let mut guard = store.write();
@@ -754,7 +755,7 @@ impl EventTranslator {
                 is_dir,
                 size,
                 modified_ft,
-                attributes: None,
+                attributes,
             }));
             bump_mutation_gen(&self.mutation_gen);
 
@@ -787,14 +788,14 @@ impl EventTranslator {
                     };
                     let mut tracker = root_ctx.tracker.lock();
                     for item in chunk {
-                        if item.components.is_empty() {
+                        if item.rel_components.is_empty() {
                             continue;
                         }
-                        let last_idx = item.components.len() - 1;
+                        let last_idx = item.rel_components.len() - 1;
                         let mut parent_id = vol.root_entry_id();
                         let mut valid_chain = true;
 
-                        for comp in &item.components[..last_idx] {
+                        for comp in &item.rel_components[..last_idx] {
                             if comp.as_bytes().is_empty() {
                                 valid_chain = false;
                                 break;
@@ -842,7 +843,7 @@ impl EventTranslator {
                             continue;
                         }
 
-                        let leaf = &item.components[last_idx];
+                        let leaf = &item.rel_components[last_idx];
                         let entry_id = if item.is_dir {
                             let key = (parent_id, fold_key_component(leaf.as_bytes()));
                             if let Some(&cached_id) = dir_ids.get(&key) {
@@ -873,7 +874,7 @@ impl EventTranslator {
                             is_dir: item.is_dir,
                             size: item.size,
                             modified_ft: item.modified_ft,
-                            attributes: None,
+                            attributes: item.attributes,
                         }));
                     }
                     bump_mutation_gen(&self.mutation_gen);
@@ -894,7 +895,7 @@ impl EventTranslator {
             return false;
         }
         // 只检查父祖先目录名是否被排除，避免被移除文件自身同名时误跳。
-        if self.excludes.has_excluded_rel_component(&components, false) {
+        if self.excludes.is_excluded_rel_components(&components, false) {
             return false;
         }
 
