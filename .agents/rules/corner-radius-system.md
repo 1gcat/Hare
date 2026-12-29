@@ -1,6 +1,6 @@
 ---
 name: corner-radius-system
-description: 全仓统一 G1 圆角标尺、同心派生、矩形裁切单角闭环与跨平台窗口外廓规范，禁止裸像素/原生 rounded_full 与自研 Squircle
+description: 全仓统一 G1 圆角标尺、同心派生、内壁圆角闭环（适配 gpui-fast 圆角裁切边界）与跨平台窗口外廓规范，禁止裸像素/原生 rounded_full 与自研 Squircle
 condition:
   - '\.rounded(_[a-z]+)?\('
   - 'window_radius|window_corner_radii|window_corner_radius'
@@ -32,10 +32,12 @@ scope:
 - **原因**：`gpui` 原生 `.rounded_full()` 绕过主题，在方角主题（`theme.radius == px(0.)`）下会留下孤立圆形/胶囊破坏整体一致性。
 - **正确做法**：引入 `gpui_kit::component::ThemeStyled as _`，调用 `.rounded_full_style(cx)` 或 `.rounded(cx.theme().radius_full())`，且仅用于真圆形指示点、开关、滑块、头像与胶囊页签。
 
-## 3. 嵌套同心与 GPUI 矩形裁切闭环
+## 3. 嵌套同心与圆角裁切闭环（`gpui-fast` 边界）
 
 - **同心公式**：嵌套表面必须经 `crate::corner::concentric_radius(outer, inset)` 或 `border_inner_radius(outer)` 派生，满足 `inner = max(0, outer - inset)`。搜索窗列表行须经 `launcher_row_radius(frame.effective_radius, inset, cx.theme().radius)` 随窗口外圆角联动收敛。
-- **矩形裁切闭环（强制）**：GPUI `ContentMask` 仅支持矩形，`.overflow_hidden()` **不能**裁切圆角。凡 `.border_1().rounded(r)` 容器中紧贴顶部或底部且自带背景色/悬停态的子元素（表头、底栏、沉浸顶栏、折叠头、背景图），MUST 显式施加对应的 `.rounded_tl/.rounded_tr/.rounded_bl/.rounded_br(border_inner_radius(r))`；折叠容器展开时底两角必须归零。
+- **圆角裁切能力与显式内壁圆角（强制）**：
+  - `gpui-fast`（`fast/rounded_clip.rs`，D3D11 / wgpu 均已实现）仅在容器**同时裁切双轴**（`.overflow_hidden()` + `.rounded(r)`）时按内壁曲线裁切子元素；**不带 `.overflow_hidden()` 的容器**（如 `render_setting_group`、需保留外扩焦点环的卡片）及**单轴滚动容器**（`.overflow_y_scroll()` / `.overflow_y_scrollbar()`）仍不会圆角裁切子元素。
+  - 按 `gpui-kit` Design Guides（不要假定父圆角替子表面裁切），凡 `.border_1().rounded(r)` 容器中紧贴顶部或底部且自带背景色/悬停态的子元素（表头、底栏、沉浸顶栏、折叠头、背景图），MUST 显式施加对应的 `.rounded_tl/.rounded_tr/.rounded_bl/.rounded_br(border_inner_radius(r))`；折叠容器展开时底两角必须归零。
 
 ## 4. 跨平台窗口外廓单一权威
 
@@ -47,8 +49,8 @@ scope:
 ## 示例
 
 ```rust
-// 错误：裸像素 + 依赖无效的 overflow_hidden 裁切表头直角 + 原生 rounded_full
-v_flex().border_1().rounded(px(8.0)).overflow_hidden()
+// 错误：裸像素 + 未设显式内壁圆角（无双轴 overflow_hidden 时表头直角外溢）+ 原生 rounded_full
+v_flex().border_1().rounded(px(8.0))
     .child(h_flex().bg(secondary))
     .child(div().size_2().rounded_full().bg(dot_color))
 

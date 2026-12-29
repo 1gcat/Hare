@@ -389,23 +389,22 @@ mod tests {
 
     #[gpui_kit::test]
     fn test_element_layout(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let mut window = cx.open_window(Default::default(), |_, _| ()).unwrap();
+        let window = cx.add_window(|_, cx| cx.new(|_| EmptyView));
+        let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
 
-            window.update(cx, |window, cx| {
-                let mut element = MyElement::new();
-                let (layout_id, layout_state) = element.request_layout(
-                    None,
-                    None,
-                    window,
-                    cx
-                );
+        cx.update(|window, cx| {
+            let mut element = MyElement::new();
+            let (layout_id, _layout_state) = element.request_layout(
+                None,
+                None,
+                window,
+                cx,
+            );
 
-                // Assert layout properties
-                let bounds = window.layout_bounds(layout_id);
-                assert_eq!(bounds.size.width, px(200.));
-                assert_eq!(bounds.size.height, px(100.));
-            });
+            // Assert layout properties
+            let bounds = window.layout_bounds(layout_id);
+            assert_eq!(bounds.size.width, px(200.));
+            assert_eq!(bounds.size.height, px(100.));
         });
     }
 }
@@ -418,26 +417,15 @@ Test that interactions work correctly:
 ```rust
 #[gpui_kit::test]
 fn test_element_click(cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        let mut window = cx.open_window(Default::default(), |_, cx| {
-            cx.new(|_| MyElement::new())
-        }).unwrap();
+    let window = cx.add_window(|_, _| MyElement::new());
+    let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut cx).unwrap();
 
-        window.update(cx, |window, cx| {
-            let view = window.root_view().unwrap();
+    // Simulate click
+    cx.simulate_click(point(px(10.), px(10.)), Modifiers::default());
 
-            // Simulate click
-            let position = point(px(10.), px(10.));
-            window.dispatch_event(MouseDownEvent {
-                position,
-                button: MouseButton::Left,
-                modifiers: Modifiers::default(),
-            });
-
-            // Assert element responded
-            view.read(cx).assert_clicked();
-        });
-    });
+    // Assert element responded
+    view.read_with(&cx, |view, _| view.assert_clicked());
 }
 ```
 

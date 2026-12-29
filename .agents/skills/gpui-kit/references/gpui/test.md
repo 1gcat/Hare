@@ -125,9 +125,10 @@ impl Render for Profile {
 }
 
 #[gpui_kit::test]
-fn saves_a_profile_through_the_ui(cx: &mut TestAppContext) {
+async fn saves_a_profile_through_the_ui(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let (handle, profile) = cx.update(|cx| {
+    let (handle, profile) = cx
+        .update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -145,8 +146,9 @@ fn saves_a_profile_through_the_ui(cx: &mut TestAppContext) {
                 view
             },
         )
-        .expect("open test window")
-    });
+        })
+        .await
+        .expect("open test window");
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -346,8 +348,10 @@ appropriate to that production animation before asserting final geometry.
   packaged-app behavior and full OS IME composition need other coverage. Kit's
   explicit macOS (Metal) and Linux (WGPU) rendering target is
   `cargo test -p gpui-kit --features test-support --test rendering --locked`.
-  Linux requires a working WGPU adapter and can use Mesa lavapipe. Windows
-  explicitly skips this target because GPUI 0.3.8 has no Windows headless renderer.
+  Linux requires a working WGPU adapter and can use Mesa lavapipe. Upstream
+  GPUI (`gpui-pre` / 0.3.x) skips this target on Windows because it lacks a
+  Windows headless renderer; with the `gpui-fast` backend, `gpui-fast-windows`
+  + `gpui-fast-d3d11` wire `headless-renderer` under `test-support`.
   Missing renderer support on macOS or Linux fails instead of producing fake images.
 
 ## Additional resources

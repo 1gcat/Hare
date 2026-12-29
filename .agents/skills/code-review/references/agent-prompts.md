@@ -300,6 +300,7 @@ B. **规则需要更新** — 代码的偏离是有意的设计演进，规则�
 - 并发与运行时：`no-sync-lock-across-await.md`（分离式加锁 TOCTOU + 守卫跨 await）、`no-tokio-spawn-in-core.md`（统一 `runtime::spawn`）
 - 插件与平台：`plugin-system.md`、`third-party-plugin.md`（3.0 协议/权限配额/Manifest/gpui-shell/crate 依赖约束）、`plugin-handle-usage.md`、`add-platform-capability.md`（含 mock 同步）、`builtin-plugin-boot-order.md`、`action-id-constants.md`、`executor-registry.md`
 - 配置与契约：`config-data-flow.md`（三层分离 + 禁单字段 `get_component_setting`）、`core-config-component.md`、`schema-driven-ui.md`、`projection-single-source.md`、`serde-defaults.md`、`serde-rename.md`、`sdk-wire-compat.md`
+- GPUI 视图与后端：`gpui-fast-conventions.md`（单 `gpui-fast` 后端、保留子树依赖追踪、稳定域 `ElementId`、滚动容器/滚动层约束）、`corner-radius-system.md`（G1 圆角标尺、同心派生与内壁圆角闭环）
 - 基础代码红线：`no-appstate-global.md`、`no-as-i64.md`、`no-box-leak.md`、`no-println.md`、`no-callsite-crate-path.md`、`no-skip-serializing-if.md`、`struct-doc-comment.md`、`trace-id.md`、`i18n.md`
 
 输出规则：
