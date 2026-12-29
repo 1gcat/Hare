@@ -491,7 +491,8 @@ struct HistoryBoostContext<'a> {
     temporal_decay: i64,
     /// 本轮统一采样的 unix 秒时间戳。
     current_time: i64,
-    /// 是否向 `detailed_score` 写入明细（快路径为 `false`）。
+    /// 是否向 `detailed_score` 写入明细：内置快路径（`signals` 与候选等长）时为 `false`，
+    /// `boost` 完整路径或远端引擎快路径回落（`signals.len() != candidates.len()`）时为 `true`。
     write_details: bool,
 }
 

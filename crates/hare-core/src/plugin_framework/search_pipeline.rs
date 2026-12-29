@@ -1087,4 +1087,427 @@ mod tests {
             "含并列分数与非有限分数时，select_nth_unstable_by 部分排序必须与 search_all 稳定排序前缀严格一致"
         );
     }
+
+    /// 组合 4（远端搜索引擎 + 远端分数增强器）：两者均仅实现基础 trait 方法（继承默认 `*_fast`），
+    /// 验证 `search_fast` 返回空 `signals` 且经 `IntentArbiter` 回落解析后，在 Strong/Weak/Miss（含偏置无匹配）
+    /// 下与 `search_all` 产出完全一致的分数与置信判定。
+    #[tokio::test]
+    async fn search_fast_remote_engine_and_remote_booster_matches_search_all_arbiter_verdicts() {
+        use crate::plugin_framework::intent_arbiter::{
+            SearchConfidence, arbitrate_results, arbitrate_results_with_signals,
+        };
+        use crate::plugin_framework::trigger_feedback::TriggerFeedbackStore;
+
+        /// 模拟远端搜索引擎（仅实现 `calculate_scores`，继承默认 `calculate_scores_fast` 返回空 signals）。
+        /// 仅限本测试函数内使用。
+        struct RemoteMockEngine(ComponentCore);
+
+        impl Configurable for RemoteMockEngine {
+            fn core(&self) -> &ComponentCore {
+                &self.0
+            }
+            fn setting_schema(&self) -> Vec<SettingDefinition> {
+                vec![]
+            }
+        }
+
+        #[async_trait]
+        impl SearchEngine for RemoteMockEngine {
+            async fn calculate_scores(
+                &self,
+                index: &CandidateIndex,
+                query: &str,
+            ) -> Vec<ScoredCandidate> {
+                index
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        let matched =
+                            !query.is_empty() && e.keywords.iter().any(|kw| kw.contains(query));
+                        if matched {
+                            let mut details = vec![ScoreDetail {
+                                score: 25.0,
+                                weight: 1.0,
+                                description: Cow::Owned("远端引擎分".to_string()),
+                                kind: ScoreDetailKind::Add,
+                            }];
+                            if e.bias.abs() > f64::EPSILON {
+                                details.push(ScoreDetail {
+                                    score: e.bias,
+                                    weight: 1.0,
+                                    description: Cow::Owned("固定偏移".to_string()),
+                                    kind: ScoreDetailKind::Add,
+                                });
+                            }
+                            ScoredCandidate {
+                                candidate_id: e.id,
+                                score: 25.0 + e.bias,
+                                detailed_score: details,
+                            }
+                        } else {
+                            ScoredCandidate {
+                                candidate_id: e.id,
+                                score: e.bias,
+                                detailed_score: vec![ScoreDetail {
+                                    score: e.bias,
+                                    weight: 1.0,
+                                    description: Cow::Owned("固定偏移(无匹配)".to_string()),
+                                    kind: ScoreDetailKind::Add,
+                                }],
+                            }
+                        }
+                    })
+                    .collect()
+            }
+        }
+
+        /// 模拟远端分数增强器（仅实现 `boost`，继承默认 `boost_fast`）。
+        /// 仅限本测试函数内使用。
+        struct RemoteMockBooster(ComponentCore);
+
+        impl Configurable for RemoteMockBooster {
+            fn core(&self) -> &ComponentCore {
+                &self.0
+            }
+            fn setting_schema(&self) -> Vec<SettingDefinition> {
+                vec![]
+            }
+        }
+
+        #[async_trait]
+        impl ScoreBooster for RemoteMockBooster {
+            async fn record(&self, _id: CandidateId, _index: &CandidateIndex, _query: &str) {}
+            async fn boost(
+                &self,
+                candidates: &mut Vec<ScoredCandidate>,
+                _index: &CandidateIndex,
+                _query: &str,
+            ) {
+                for cand in candidates.iter_mut() {
+                    cand.score += 3.0;
+                    cand.detailed_score.push(ScoreDetail {
+                        score: 3.0,
+                        weight: 1.0,
+                        description: Cow::Owned("远端增强分".to_string()),
+                        kind: ScoreDetailKind::Add,
+                    });
+                }
+            }
+        }
+
+        let mut cache = CachedCandidateData::new();
+        cache.add_candidate(SearchCandidate {
+            id: 0,
+            name: "Visual Studio Code".into(),
+            icon: IconRequest::Data(String::new()),
+            target: ExecutionTarget::Path("C:\\vscode.exe".into()),
+            keywords: vec!["visual studio code".into(), "vsc".into()],
+            bias: 0.0,
+            trigger_keywords: vec![],
+        });
+        cache.add_candidate(SearchCandidate {
+            id: 0,
+            name: "Bias Only Unrelated".into(),
+            icon: IconRequest::Data(String::new()),
+            target: ExecutionTarget::Path("C:\\bias.exe".into()),
+            keywords: vec!["unrelated".into()],
+            bias: 500.0,
+            trigger_keywords: vec![],
+        });
+        let index = cache.to_index();
+        let feedback = TriggerFeedbackStore::new();
+
+        let pipeline = SearchPipeline::new(
+            Arc::new(RemoteMockEngine(ComponentCore::new(
+                "remote-engine-c4".into(),
+                "remote-engine".into(),
+                String::new(),
+                ComponentType::SearchEngine,
+                0,
+            ))),
+            vec![Arc::new(RemoteMockBooster(ComponentCore::new(
+                "remote-booster-c4".into(),
+                "remote-booster".into(),
+                String::new(),
+                ComponentType::ScoreBooster,
+                0,
+            )))],
+            5,
+        );
+
+        for (query, expected_conf) in [
+            ("zzzz", SearchConfidence::Miss),
+            ("vsc", SearchConfidence::Strong),
+            ("studio code", SearchConfidence::Weak),
+        ] {
+            // 为 Strong/Weak 场景构造不含 500 bias 遮挡项的缓存，同时保留 zzzz 场景验证 500 bias 无匹配 -> Miss
+            let (target_cache, target_index) = if query == "zzzz" {
+                (cache.clone(), index.clone())
+            } else {
+                let mut clean = CachedCandidateData::new();
+                clean.add_candidate(SearchCandidate {
+                    id: 0,
+                    name: "Visual Studio Code".into(),
+                    icon: IconRequest::Data(String::new()),
+                    target: ExecutionTarget::Path("C:\\vscode.exe".into()),
+                    keywords: vec!["visual studio code".into(), "vsc".into()],
+                    bias: 0.0,
+                    trigger_keywords: vec![],
+                });
+                let idx = clean.to_index();
+                (clean, idx)
+            };
+
+            let all = pipeline.search_all(&target_index, query).await;
+            let fast = pipeline
+                .search_fast(&target_index, query, None)
+                .await
+                .expect("未取消时应返回 Some");
+            assert!(
+                fast.signals.is_empty(),
+                "组合 4（远端引擎 + 远端增强器）应返回空 signals 以走 detailed_score 回落"
+            );
+            assert_eq!(fast.candidates.len(), all.len());
+            for (f, a) in fast.candidates.iter().zip(all.iter()) {
+                assert_eq!(f.candidate_id, a.candidate_id);
+                assert!((f.score - a.score).abs() < 1e-9);
+            }
+
+            let arb_all =
+                arbitrate_results(query, false, all, &target_cache, Vec::new(), &feedback, 5);
+            let arb_fast = arbitrate_results_with_signals(
+                query,
+                false,
+                fast.candidates,
+                None,
+                &target_cache,
+                Vec::new(),
+                &feedback,
+                5,
+            );
+            assert_eq!(arb_all.confidence, expected_conf);
+            assert_eq!(arb_fast.confidence, expected_conf);
+        }
+    }
+
+    /// 阶段间协作取消：当 `QueryRevisionGate` 在引擎打分与增强器之间（或两个增强器之间）过期时，
+    /// `search_fast` 必须立即返回 `None` 且绝不调用后续增强器。
+    #[tokio::test]
+    async fn search_fast_aborts_between_engine_and_booster_stages_without_invoking_next_stage() {
+        /// 在打分结束瞬间推进 `latest` 模拟阶段间新查询抵达的引擎桩，仅限本测试函数内使用。
+        struct GateFlippingEngine {
+            /// 组件身份核心。
+            core: ComponentCore,
+            /// 与门控共享的最新版本号计数器。
+            latest: Arc<AtomicU64>,
+            /// 是否在打分结束后翻转版本号。
+            flip_after_score: bool,
+        }
+
+        impl Configurable for GateFlippingEngine {
+            fn core(&self) -> &ComponentCore {
+                &self.core
+            }
+            fn setting_schema(&self) -> Vec<SettingDefinition> {
+                vec![]
+            }
+        }
+
+        #[async_trait]
+        impl SearchEngine for GateFlippingEngine {
+            async fn calculate_scores(
+                &self,
+                index: &CandidateIndex,
+                _query: &str,
+            ) -> Vec<ScoredCandidate> {
+                index
+                    .entries
+                    .iter()
+                    .map(|e| ScoredCandidate {
+                        candidate_id: e.id,
+                        score: 10.0,
+                        detailed_score: Vec::new(),
+                    })
+                    .collect()
+            }
+
+            async fn calculate_scores_fast(
+                &self,
+                index: &CandidateIndex,
+                _query: &str,
+                gate: Option<&QueryRevisionGate>,
+            ) -> Option<(Vec<ScoredCandidate>, Vec<CandidateArbiterSignals>)> {
+                if gate.is_some_and(|g| !g.is_current()) {
+                    return None;
+                }
+                let scored: Vec<ScoredCandidate> = index
+                    .entries
+                    .iter()
+                    .map(|e| ScoredCandidate {
+                        candidate_id: e.id,
+                        score: 10.0,
+                        detailed_score: Vec::new(),
+                    })
+                    .collect();
+                let signals = vec![
+                    CandidateArbiterSignals {
+                        has_valid_engine_match: true,
+                        has_positive_query_affinity: false,
+                    };
+                    scored.len()
+                ];
+                if self.flip_after_score {
+                    self.latest.fetch_add(1, Ordering::SeqCst);
+                }
+                Some((scored, signals))
+            }
+        }
+
+        /// 记录调用次数并可选翻转门控的增强器桩，仅限本测试函数内使用。
+        struct CountingGateBooster {
+            /// 组件身份核心。
+            core: ComponentCore,
+            /// 累计被调用次数。
+            calls: Arc<AtomicUsize>,
+            /// 可选在增强结束后翻转的版本号计数器。
+            flip_latest: Option<Arc<AtomicU64>>,
+        }
+
+        impl Configurable for CountingGateBooster {
+            fn core(&self) -> &ComponentCore {
+                &self.core
+            }
+            fn setting_schema(&self) -> Vec<SettingDefinition> {
+                vec![]
+            }
+        }
+
+        #[async_trait]
+        impl ScoreBooster for CountingGateBooster {
+            async fn record(&self, _id: CandidateId, _index: &CandidateIndex, _query: &str) {}
+            async fn boost(
+                &self,
+                _candidates: &mut Vec<ScoredCandidate>,
+                _index: &CandidateIndex,
+                _query: &str,
+            ) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+            }
+
+            async fn boost_fast(
+                &self,
+                _candidates: &mut Vec<ScoredCandidate>,
+                _signals: &mut Vec<CandidateArbiterSignals>,
+                _index: &CandidateIndex,
+                _query: &str,
+                _gate: Option<&QueryRevisionGate>,
+            ) -> bool {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(latest) = &self.flip_latest {
+                    latest.fetch_add(1, Ordering::SeqCst);
+                }
+                true
+            }
+        }
+
+        let index = CandidateIndex {
+            version: 1,
+            entries: vec![CandidateIndexEntry {
+                id: 1,
+                name: "app".into(),
+                target: ExecutionTarget::Path("app.exe".into()),
+                keywords: vec!["app".into()],
+                bias: 0.0,
+            }],
+        };
+
+        // 场景 A：引擎完成后翻转 gate → 在引擎与增强器之间立即中止，增强器调用次数为 0
+        let latest_a = Arc::new(AtomicU64::new(1));
+        let gate_a = QueryRevisionGate::new(1, Arc::clone(&latest_a));
+        let booster_calls_a = Arc::new(AtomicUsize::new(0));
+        let pipeline_a = SearchPipeline::new(
+            Arc::new(GateFlippingEngine {
+                core: ComponentCore::new(
+                    "flip-engine".into(),
+                    "flip".into(),
+                    String::new(),
+                    ComponentType::SearchEngine,
+                    0,
+                ),
+                latest: Arc::clone(&latest_a),
+                flip_after_score: true,
+            }),
+            vec![Arc::new(CountingGateBooster {
+                core: ComponentCore::new(
+                    "uncalled-booster".into(),
+                    "booster".into(),
+                    String::new(),
+                    ComponentType::ScoreBooster,
+                    0,
+                ),
+                calls: Arc::clone(&booster_calls_a),
+                flip_latest: None,
+            })],
+            10,
+        );
+        let res_a = pipeline_a.search_fast(&index, "app", Some(&gate_a)).await;
+        assert!(res_a.is_none(), "引擎与增强器之间门控过期必须返回 None");
+        assert_eq!(
+            booster_calls_a.load(Ordering::SeqCst),
+            0,
+            "门控已过期时不得继续调用后续增强器"
+        );
+
+        // 场景 B：第 1 个增强器完成后翻转 gate → 第 2 个增强器不得被调用且返回 None
+        let latest_b = Arc::new(AtomicU64::new(1));
+        let gate_b = QueryRevisionGate::new(1, Arc::clone(&latest_b));
+        let b1_calls = Arc::new(AtomicUsize::new(0));
+        let b2_calls = Arc::new(AtomicUsize::new(0));
+        let pipeline_b = SearchPipeline::new(
+            Arc::new(GateFlippingEngine {
+                core: ComponentCore::new(
+                    "pass-engine".into(),
+                    "pass".into(),
+                    String::new(),
+                    ComponentType::SearchEngine,
+                    0,
+                ),
+                latest: Arc::clone(&latest_b),
+                flip_after_score: false,
+            }),
+            vec![
+                Arc::new(CountingGateBooster {
+                    core: ComponentCore::new(
+                        "b1".into(),
+                        "b1".into(),
+                        String::new(),
+                        ComponentType::ScoreBooster,
+                        0,
+                    ),
+                    calls: Arc::clone(&b1_calls),
+                    flip_latest: Some(Arc::clone(&latest_b)),
+                }),
+                Arc::new(CountingGateBooster {
+                    core: ComponentCore::new(
+                        "b2".into(),
+                        "b2".into(),
+                        String::new(),
+                        ComponentType::ScoreBooster,
+                        1,
+                    ),
+                    calls: Arc::clone(&b2_calls),
+                    flip_latest: None,
+                }),
+            ],
+            10,
+        );
+        let res_b = pipeline_b.search_fast(&index, "app", Some(&gate_b)).await;
+        assert!(res_b.is_none(), "增强器之间门控过期必须返回 None");
+        assert_eq!(b1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            b2_calls.load(Ordering::SeqCst),
+            0,
+            "第 1 个增强器后门控已过期，不得调用第 2 个增强器"
+        );
+    }
 }

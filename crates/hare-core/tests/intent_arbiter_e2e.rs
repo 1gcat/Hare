@@ -20,10 +20,13 @@ use hare_core::utils::collapse_repeated_spaces;
 use hare_plugin_api::config::{ComponentCore, Configurable, SettingDefinition};
 use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::{
-    CachedCandidateData, CandidateArbiterSignals, DataSource, ExecutionTarget, KeywordOptimizer,
-    MatchTier, PluginMode, Query, QueryRevisionGate, ScoreBooster, SearchCandidate, SearchEngine,
-    TriggerAction, TriggerActionBehavior,
+    CachedCandidateData, CandidateArbiterSignals, CandidateIndex, DataSource, ExecutionTarget,
+    KeywordOptimizer, MatchTier, PluginMode, Query, QueryRevisionGate, ScoreBooster, ScoreDetail,
+    ScoreDetailKind, ScoredCandidate, SearchCandidate, SearchEngine, TriggerAction,
+    TriggerActionBehavior,
 };
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// 构造静态搜索候选，供端到端语料测试使用。
 fn make_static_candidate(
@@ -814,13 +817,20 @@ async fn real_builtin_engines_and_boosters_fast_path_matches_full_path_and_cance
             "[{engine_name}] 过期 gate 必须返回 None"
         );
     }
-    let mut dummy_scored = Vec::new();
-    let mut dummy_signals: Vec<CandidateArbiterSignals> = Vec::new();
+    let mut non_empty_scored = vec![ScoredCandidate {
+        candidate_id: 1,
+        score: 20.0,
+        detailed_score: Vec::new(),
+    }];
+    let mut non_empty_signals = vec![CandidateArbiterSignals {
+        has_valid_engine_match: true,
+        has_positive_query_affinity: false,
+    }];
     assert!(
         !history
             .boost_fast(
-                &mut dummy_scored,
-                &mut dummy_signals,
+                &mut non_empty_scored,
+                &mut non_empty_signals,
                 &large_index,
                 "bulk",
                 Some(&stale_gate)
@@ -830,12 +840,454 @@ async fn real_builtin_engines_and_boosters_fast_path_matches_full_path_and_cance
     assert!(
         !affinity
             .boost_fast(
-                &mut dummy_scored,
-                &mut dummy_signals,
+                &mut non_empty_scored,
+                &mut non_empty_signals,
                 &large_index,
                 "bulk",
                 Some(&stale_gate)
             )
             .await
     );
+}
+
+/// Review Focus #5（组合 3）：远端搜索引擎（仅实现 `calculate_scores`，返回空 `signals`）+
+/// 真实内置 `HistoryBooster` + 真实内置 `QueryAffinityBooster`：
+/// 验证快路径走 `write_details = true` 分支写出 `Cow::Borrowed` 明细，
+/// 在精确命中、亲和强命中、弱子串、高偏置无匹配（含历史抑制）与零基础分无哨兵历史/亲和加分下，
+/// 分数与 `IntentArbiter` / `SessionDispatcher::route_query_ui` 置信等级与 `search_all` 100% 一致。
+#[tokio::test]
+async fn remote_engine_with_real_builtin_boosters_fast_path_emits_cow_borrowed_details_and_matches_full_path()
+ {
+    use hare_plugin_api::config::ComponentType;
+
+    /// 模拟第三方远端搜索引擎（仅实现 `calculate_scores`，继承默认 `calculate_scores_fast`）。
+    /// 仅限本测试函数内使用。
+    struct RemoteOnlySearchEngine {
+        /// 组件身份核心。
+        core: ComponentCore,
+    }
+
+    impl Configurable for RemoteOnlySearchEngine {
+        fn core(&self) -> &ComponentCore {
+            &self.core
+        }
+        fn setting_schema(&self) -> Vec<SettingDefinition> {
+            Vec::new()
+        }
+    }
+
+    #[async_trait]
+    impl SearchEngine for RemoteOnlySearchEngine {
+        async fn calculate_scores(
+            &self,
+            index: &CandidateIndex,
+            query: &str,
+        ) -> Vec<ScoredCandidate> {
+            index
+                .entries
+                .iter()
+                .map(|entry| {
+                    let matched =
+                        !query.is_empty() && entry.keywords.iter().any(|kw| kw.contains(query));
+                    if matched {
+                        let base = 24.0;
+                        let mut details = vec![ScoreDetail {
+                            score: base,
+                            weight: 1.0,
+                            description: Cow::Owned("远端引擎分".to_string()),
+                            kind: ScoreDetailKind::Add,
+                        }];
+                        if entry.bias.abs() > f64::EPSILON {
+                            details.push(ScoreDetail {
+                                score: entry.bias,
+                                weight: 1.0,
+                                description: Cow::Owned("固定偏移".to_string()),
+                                kind: ScoreDetailKind::Add,
+                            });
+                        }
+                        ScoredCandidate {
+                            candidate_id: entry.id,
+                            score: base + entry.bias,
+                            detailed_score: details,
+                        }
+                    } else if entry.name == "Zero No Sentinel" {
+                        // 模拟不写 "固定偏移(无匹配)" 哨兵且基础分为 0 的第三方引擎；
+                        // 若内置增强器未在回落分支写出 ScoreDetail，IntentArbiter 会误把历史/亲和加分当成引擎基础分！
+                        ScoredCandidate {
+                            candidate_id: entry.id,
+                            score: 0.0,
+                            detailed_score: Vec::new(),
+                        }
+                    } else {
+                        ScoredCandidate {
+                            candidate_id: entry.id,
+                            score: entry.bias,
+                            detailed_score: vec![ScoreDetail {
+                                score: entry.bias,
+                                weight: 1.0,
+                                description: Cow::Owned("固定偏移(无匹配)".to_string()),
+                                kind: ScoreDetailKind::Add,
+                            }],
+                        }
+                    }
+                })
+                .collect()
+        }
+    }
+
+    let remote_engine: Arc<dyn SearchEngine> = Arc::new(RemoteOnlySearchEngine {
+        core: ComponentCore::new(
+            "com.example.remote-engine".into(),
+            "Remote Engine".into(),
+            String::new(),
+            ComponentType::SearchEngine,
+            0,
+        ),
+    });
+    let history = Arc::new(HistoryBooster::new());
+    let affinity = Arc::new(QueryAffinityBooster::new());
+
+    // 1. 构建测试语料（覆盖精确命中、弱子串、强亲和、高偏置无匹配、零分无哨兵）
+    let mut cache_all = CachedCandidateData::new();
+    cache_all.add_candidate(make_static_candidate(
+        "Visual Studio Code",
+        ExecutionTarget::Path("C:\\vscode.exe".into()),
+        &["visual studio code", "vsc"],
+        0.0,
+    ));
+    cache_all.add_candidate(make_static_candidate(
+        "Google Chrome",
+        ExecutionTarget::Path("C:\\chrome.exe".into()),
+        &["google chrome", "chrome"],
+        0.0,
+    ));
+    cache_all.add_candidate(make_static_candidate(
+        "High Bias Unrelated",
+        ExecutionTarget::Path("C:\\bias-only.exe".into()),
+        &["unrelated"],
+        500.0,
+    ));
+    cache_all.add_candidate(make_static_candidate(
+        "Zero No Sentinel",
+        ExecutionTarget::Path("C:\\zero-nosentinel.exe".into()),
+        &["zeroapp"],
+        0.0,
+    ));
+    let index_all = cache_all.to_index();
+
+    // 记录历史启动与查询亲和（包含高偏置无匹配项与零分无哨兵项，检验抑制因子与回落扣减）
+    for _ in 0..3 {
+        history.record(1, &index_all, "studio code").await;
+        history.record(3, &index_all, "zzzzzz").await;
+        history.record(4, &index_all, "nomatch-zero").await;
+    }
+    affinity.record(1, &index_all, "studio code").await;
+    affinity.record(3, &index_all, "zzzzzz").await;
+    affinity.record(4, &index_all, "nomatch-zero").await;
+
+    // 直接验证 calculate_scores_fast -> history.boost_fast -> affinity.boost_fast 在空 signals 下
+    // 写出 Cow::Borrowed 明细且分数与完整路径完全一致
+    for raw_query in ["vsc", "studio code", "gle chr", "zzzzzz", "nomatch-zero"] {
+        let norm = collapse_repeated_spaces(&raw_query.to_lowercase());
+        let mut full_scored = remote_engine.calculate_scores(&index_all, &norm).await;
+        history.boost(&mut full_scored, &index_all, &norm).await;
+        affinity.boost(&mut full_scored, &index_all, &norm).await;
+
+        let (mut fast_scored, mut fast_signals) = remote_engine
+            .calculate_scores_fast(&index_all, &norm, None)
+            .await
+            .expect("未取消时应返回 Some");
+        assert!(
+            fast_signals.is_empty(),
+            "远端引擎快路径默认实现必须返回空 signals"
+        );
+        assert!(
+            history
+                .boost_fast(&mut fast_scored, &mut fast_signals, &index_all, &norm, None)
+                .await
+        );
+        assert!(
+            affinity
+                .boost_fast(&mut fast_scored, &mut fast_signals, &index_all, &norm, None)
+                .await
+        );
+        assert!(fast_signals.is_empty());
+
+        for (fast_c, full_c) in fast_scored.iter().zip(full_scored.iter()) {
+            assert_eq!(fast_c.candidate_id, full_c.candidate_id);
+            assert!(
+                (fast_c.score - full_c.score).abs() < 1e-9,
+                "query={raw_query:?} id={} 快路径分数 {} != 全量分数 {}",
+                fast_c.candidate_id,
+                fast_c.score,
+                full_c.score
+            );
+            // 验证 HistoryBooster 的 4 条明细均以 Cow::Borrowed 零堆写入
+            let history_descs = [
+                "历史启动分数",
+                "近期习惯分数",
+                "短期热度分数",
+                "基础分抑制因子",
+            ];
+            for expected_desc in history_descs {
+                let detail = fast_c
+                    .detailed_score
+                    .iter()
+                    .find(|d| d.description == expected_desc)
+                    .unwrap_or_else(|| {
+                        panic!("远端引擎回落分支必须写入 HistoryBooster 明细 {expected_desc}")
+                    });
+                assert!(
+                    matches!(detail.description, Cow::Borrowed(_)),
+                    "HistoryBooster 回落明细 {expected_desc} 必须为 Cow::Borrowed"
+                );
+            }
+            if let Some(aff_detail) = fast_c
+                .detailed_score
+                .iter()
+                .find(|d| d.description == "查询亲和分数")
+            {
+                assert!(
+                    matches!(aff_detail.description, Cow::Borrowed(_)),
+                    "QueryAffinityBooster 回落明细必须为 Cow::Borrowed"
+                );
+            }
+        }
+    }
+
+    // 端到端验证 SessionDispatcher::route_query_ui（走 search_fast）与全量 arbitrate_results
+    // 在 Strong（精确 / 亲和）、Weak（子串）、Miss（高偏置无匹配 & 零分无哨兵+历史亲和）完全一致
+    let mut clean_cache = CachedCandidateData::new();
+    clean_cache.add_candidate(make_static_candidate(
+        "Visual Studio Code",
+        ExecutionTarget::Path("C:\\vscode.exe".into()),
+        &["visual studio code", "vsc"],
+        0.0,
+    ));
+    clean_cache.add_candidate(make_static_candidate(
+        "Google Chrome",
+        ExecutionTarget::Path("C:\\chrome.exe".into()),
+        &["google chrome", "chrome"],
+        0.0,
+    ));
+    clean_cache.add_candidate(make_static_candidate(
+        "Zero No Sentinel",
+        ExecutionTarget::Path("C:\\zero-nosentinel.exe".into()),
+        &["zeroapp"],
+        0.0,
+    ));
+
+    let scenarios: [(&str, &CachedCandidateData, SearchConfidence); 5] = [
+        ("vsc", &clean_cache, SearchConfidence::Strong),
+        ("studio code", &clean_cache, SearchConfidence::Strong),
+        ("gle chr", &clean_cache, SearchConfidence::Weak),
+        ("zzzzzz", &cache_all, SearchConfidence::Miss),
+        ("nomatch-zero", &clean_cache, SearchConfidence::Miss),
+    ];
+
+    for (raw_query, scenario_cache, expected_conf) in scenarios {
+        let norm = collapse_repeated_spaces(&raw_query.to_lowercase());
+        let boosters: Vec<Arc<dyn ScoreBooster>> = vec![history.clone(), affinity.clone()];
+        let pipeline = SearchPipeline::new(Arc::clone(&remote_engine), boosters, 10);
+        let idx = scenario_cache.to_index();
+        let all_sorted = pipeline.search(&idx, &norm).await;
+        let all_conf = arbitrate_results(
+            raw_query,
+            false,
+            all_sorted,
+            scenario_cache,
+            Vec::new(),
+            &TriggerFeedbackStore::new(),
+            10,
+        )
+        .confidence;
+        assert_eq!(
+            all_conf, expected_conf,
+            "query={raw_query:?} 全量路径基准置信度应为 {expected_conf:?}"
+        );
+
+        let dispatcher = SessionDispatcher::new(Arc::new(PluginRegistry::new()));
+        dispatcher.set_search_pipeline(pipeline);
+        dispatcher.set_cached_candidates(scenario_cache.clone());
+        let routed = dispatcher
+            .route_query_ui(
+                "trace-c3",
+                &Query {
+                    id: "trace-c3".into(),
+                    raw_query: raw_query.to_string(),
+                    search_term: norm,
+                    confirm: false,
+                    is_paste: false,
+                },
+            )
+            .await
+            .expect("route_query_ui 应成功");
+        let expected_label = match expected_conf {
+            SearchConfidence::Strong => "strong",
+            SearchConfidence::Weak => "weak",
+            SearchConfidence::Miss => "miss",
+        };
+        assert_eq!(
+            routed.search_confidence,
+            Some(expected_label),
+            "组合 3 下 query={raw_query:?} route_query_ui 置信度必须与 search_all 一致"
+        );
+    }
+}
+
+/// 精确探测当前单线程 Tokio 运行时单次 poll 周期的协作预算单位数（默认 128），
+/// 以便确定性触发跨 256 候选项分块边界的首次 `consume_budget().await` 让出。
+async fn measure_tokio_coop_budget() -> usize {
+    let yielded = Arc::new(AtomicBool::new(false));
+    tokio::task::yield_now().await;
+    let flag = Arc::clone(&yielded);
+    tokio::spawn(async move {
+        flag.store(true, Ordering::SeqCst);
+    });
+    let mut consumed = 0usize;
+    while !yielded.load(Ordering::SeqCst) && consumed < 4096 {
+        tokio::task::consume_budget().await;
+        consumed += 1;
+    }
+    consumed
+}
+
+/// 中途协作取消（跨越 256 候选项分块边界）：
+/// 在进入 `calculate_scores_fast` / `boost_fast` 时 `QueryRevisionGate` 仍为最新，
+/// 随后在第 1 个 256 块边界的 `consume_budget().await` 让出期间由并发任务推进 `latest`；
+/// 验证三大内置搜索引擎与两大内置增强器（含非空 600 条候选）均立即中止并返回 `None` / `false`，
+/// 且增强器不再处理第 2 块之后的候选。
+#[tokio::test]
+async fn real_builtin_engines_and_boosters_abort_mid_loop_across_256_chunk_boundary() {
+    let coop_budget = measure_tokio_coop_budget().await;
+    assert!(
+        coop_budget >= 2,
+        "预期 Tokio 单 poll 协作预算 >= 2，实际: {coop_budget}"
+    );
+
+    let mut large_cache = CachedCandidateData::new();
+    for i in 0..600usize {
+        large_cache.add_candidate(make_static_candidate(
+            &format!("Chunk App {i:03}"),
+            ExecutionTarget::Path(format!("C:\\chunk-{i:03}.exe")),
+            &[&format!("chunk app {i:03}")],
+            0.0,
+        ));
+    }
+    let large_index = large_cache.to_index();
+
+    // 1. 验证三大内置搜索引擎在进入时 gate 有效、跨越 256 边界让出后中止返回 None
+    let engines: Vec<(&str, Arc<dyn SearchEngine>)> = vec![
+        ("standard", Arc::new(StandardSearchModel::new())),
+        ("launchy", Arc::new(LaunchySearchModel::new())),
+        ("skim", Arc::new(SkimSearchModel::new())),
+    ];
+    for (engine_name, engine) in &engines {
+        let latest = Arc::new(AtomicU64::new(1));
+        let gate = QueryRevisionGate::new(1, Arc::clone(&latest));
+
+        tokio::task::yield_now().await;
+        let latest_flip = Arc::clone(&latest);
+        tokio::spawn(async move {
+            latest_flip.fetch_add(1, Ordering::SeqCst);
+        });
+        for _ in 0..(coop_budget - 1) {
+            tokio::task::consume_budget().await;
+        }
+        assert!(
+            gate.is_current(),
+            "[{engine_name}] 进入 calculate_scores_fast 前 gate 必须仍有效"
+        );
+
+        let result = engine
+            .calculate_scores_fast(&large_index, "chunk", Some(&gate))
+            .await;
+        assert!(
+            !gate.is_current(),
+            "[{engine_name}] 256 块边界让出期间并发任务应已推进 latest"
+        );
+        assert!(
+            result.is_none(),
+            "[{engine_name}] 跨 256 块边界检测到门控过期必须中途返回 None"
+        );
+    }
+
+    // 2. 验证真实 HistoryBooster 与 QueryAffinityBooster 对非空 600 条候选跨 256 边界中途取消返回 false，
+    //    且首块候选（index 0）已被处理而尾块候选（index 599）保持原分未被处理
+    let history = Arc::new(HistoryBooster::new());
+    let affinity = Arc::new(QueryAffinityBooster::new());
+    history.record(1, &large_index, "chunk").await;
+    history.record(600, &large_index, "chunk").await;
+    affinity.record(1, &large_index, "chunk").await;
+    affinity.record(600, &large_index, "chunk").await;
+
+    let make_non_empty_inputs = || -> (Vec<ScoredCandidate>, Vec<CandidateArbiterSignals>) {
+        let scored = large_index
+            .entries
+            .iter()
+            .map(|e| ScoredCandidate {
+                candidate_id: e.id,
+                score: 20.0,
+                detailed_score: Vec::new(),
+            })
+            .collect();
+        let signals = vec![
+            CandidateArbiterSignals {
+                has_valid_engine_match: true,
+                has_positive_query_affinity: false,
+            };
+            large_index.entries.len()
+        ];
+        (scored, signals)
+    };
+
+    for (booster_name, booster) in [
+        ("history", history as Arc<dyn ScoreBooster>),
+        ("query_affinity", affinity as Arc<dyn ScoreBooster>),
+    ] {
+        let (mut scored, mut signals) = make_non_empty_inputs();
+        let latest = Arc::new(AtomicU64::new(1));
+        let gate = QueryRevisionGate::new(1, Arc::clone(&latest));
+
+        tokio::task::yield_now().await;
+        let latest_flip = Arc::clone(&latest);
+        tokio::spawn(async move {
+            latest_flip.fetch_add(1, Ordering::SeqCst);
+        });
+        for _ in 0..(coop_budget - 1) {
+            tokio::task::consume_budget().await;
+        }
+        assert!(
+            gate.is_current(),
+            "[{booster_name}] 进入 boost_fast 前 gate 必须仍有效"
+        );
+
+        let completed = booster
+            .boost_fast(
+                &mut scored,
+                &mut signals,
+                &large_index,
+                "chunk",
+                Some(&gate),
+            )
+            .await;
+        assert!(
+            !gate.is_current(),
+            "[{booster_name}] 256 块边界让出期间并发任务应已推进 latest"
+        );
+        assert!(
+            !completed,
+            "[{booster_name}] 跨 256 块边界检测到门控过期必须中途返回 false"
+        );
+        assert!(
+            scored[0].score > 20.0,
+            "[{booster_name}] 首块（0..256）应在中止前完成增强，实际: {}",
+            scored[0].score
+        );
+        assert!(
+            (scored[599].score - 20.0).abs() < 1e-9,
+            "[{booster_name}] 尾块候选（index 599）在中途取消后不得继续增强，实际: {}",
+            scored[599].score
+        );
+    }
 }
