@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+aho-corasick.workspace = true
 bincode-next.workspace = true
 blake3.workspace = true
 hashbrown.workspace = true

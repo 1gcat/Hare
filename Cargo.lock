@@ -2931,6 +2931,7 @@ dependencies = [
 name = "filesearch-core"
 version = "0.2.0"
 dependencies = [
+ "aho-corasick",
  "bincode-next",
  "blake3",
  "hashbrown 0.17.2",

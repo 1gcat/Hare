@@ -31,12 +31,13 @@ use crate::ranking::{
 };
 use crate::types::{EntryIdx, Frn, NIL, SortDir, SortKey, SortSpec};
 use crate::wtf8::to_string_lossy;
+use aho_corasick::{AhoCorasick, MatchKind};
 use memchr::memmem;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::ops::{ControlFlow, Range};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// 高层查询请求规格（不绑定传输层 ID，供单卷与多卷统一检索接口消费）。
@@ -415,6 +416,13 @@ fn relevance_top_k(
     let parsed = ctx.parsed;
     let compiled = ctx.compiled;
     let needles = compiled.needles(parsed);
+    let multi_ac = build_multi_needle_ac(needles);
+    let needs_seen = if multi_ac.is_some() {
+        compiled.use_pinyin && needles.iter().any(|n| is_pinyin_eligible_term(n))
+    } else {
+        compiled.needs_dedup(parsed)
+    };
+    let global_cutoff = AtomicU64::new(u64::MAX);
     let want = (offset as usize).saturating_add(limit as usize);
     let names = index.name_count();
     let per = chunk_words(names);
@@ -450,7 +458,7 @@ fn relevance_top_k(
         let mut watch = Watch::new(compiled.budget);
         let mut count = 0u64;
         let ids = chunk_ids(i, per, names);
-        let mut seen = compiled.needs_dedup(parsed).then(|| Seen::for_ids(&ids));
+        let mut seen = needs_seen.then(|| Seen::for_ids(&ids));
 
         let mut hit = |id: NameId| -> ControlFlow<()> {
             if watch.tick() {
@@ -469,27 +477,31 @@ fn relevance_top_k(
             let mut cached = (want > 0).then(|| evaluate_name_for_relevance(ctx, id, &mut scratch));
             let pruned = if want == 0 {
                 true
-            } else if let Some(cut) = *cutoff {
-                let cached = cached.as_mut().expect("want > 0");
-                let can_have_dir =
-                    index.name_may_bear_folder(id) && compiled.kind != Some(Kind::File);
-                let can_have_file = compiled.kind != Some(Kind::Folder);
-                let max_name_base = match (can_have_file, can_have_dir) {
-                    (true, false) => cached.base_score(ctx, id, false, cached.via_pinyin_name),
-                    (false, true) => cached.base_score(ctx, id, true, cached.via_pinyin_name),
-                    (true, true) => cached
-                        .base_score(ctx, id, false, cached.via_pinyin_name)
-                        .max(cached.base_score(ctx, id, true, cached.via_pinyin_name)),
-                    (false, false) => return ControlFlow::Continue(()),
-                };
-                let max_score = (max_name_base + MAX_ENTRY_SCORE_BONUS)
-                    .round()
-                    .clamp(0.0, f64::from(u32::MAX)) as u32;
-                let min_key =
-                    pack_relevance_key(max_score, 0, cached.via_pinyin_name, cached.folded_len);
-                min_key > cut.key
             } else {
-                false
+                let global_cut = global_cutoff.load(Ordering::Relaxed);
+                let effective_cut = cutoff.map_or(global_cut, |cut| cut.key.min(global_cut));
+                if effective_cut == u64::MAX {
+                    false
+                } else {
+                    let cached = cached.as_mut().expect("want > 0");
+                    let can_have_dir =
+                        index.name_may_bear_folder(id) && compiled.kind != Some(Kind::File);
+                    let can_have_file = compiled.kind != Some(Kind::Folder);
+                    let max_name_base = match (can_have_file, can_have_dir) {
+                        (true, false) => cached.base_score(ctx, id, false, cached.via_pinyin_name),
+                        (false, true) => cached.base_score(ctx, id, true, cached.via_pinyin_name),
+                        (true, true) => cached
+                            .base_score(ctx, id, false, cached.via_pinyin_name)
+                            .max(cached.base_score(ctx, id, true, cached.via_pinyin_name)),
+                        (false, false) => return ControlFlow::Continue(()),
+                    };
+                    let max_score = (max_name_base + MAX_ENTRY_SCORE_BONUS)
+                        .round()
+                        .clamp(0.0, f64::from(u32::MAX)) as u32;
+                    let min_key =
+                        pack_relevance_key(max_score, 0, cached.via_pinyin_name, cached.folded_len);
+                    min_key > effective_cut
+                }
             };
             if no_entry_filters && pruned {
                 count += match compiled.kind {
@@ -543,18 +555,42 @@ fn relevance_top_k(
                 if kept.len() == 2 * want {
                     kept.select_nth_unstable_by(want - 1, cmp);
                     kept.truncate(want);
-                    *cutoff = Some(kept[want - 1]);
+                    let new_cut = kept[want - 1];
+                    *cutoff = Some(new_cut);
+                    if new_cut.key < global_cutoff.load(Ordering::Relaxed) {
+                        global_cutoff.fetch_min(new_cut.key, Ordering::Relaxed);
+                    }
                 }
-                if cutoff.is_some_and(|cut| cmp(&c, &cut).is_gt()) {
+                if cutoff.is_some_and(|cut| cmp(&c, &cut).is_gt())
+                    || c.key > global_cutoff.load(Ordering::Relaxed)
+                {
                     continue;
                 }
                 kept.push(c);
             }
             ControlFlow::Continue(())
         };
-        for needle in needles {
-            if for_each_needle_hit_in(index, compiled, needle, ids.clone(), &mut hit).is_break() {
-                break;
+        if let Some(ac) = multi_ac.as_ref() {
+            if for_each_multi_prefilter_hit_in(index, ac, ids.clone(), &mut hit).is_continue()
+                && compiled.use_pinyin
+            {
+                let _ = for_each_multi_pinyin_hit_in(index, needles, ids.clone(), &mut hit);
+            }
+        } else {
+            for needle in needles {
+                if for_each_needle_hit_in(index, compiled, needle, ids.clone(), &mut hit).is_break()
+                {
+                    break;
+                }
+            }
+        }
+        if want > 0 && cutoff.is_none() && kept.len() >= want {
+            kept.select_nth_unstable_by(want - 1, cmp);
+            kept.truncate(want);
+            let new_cut = kept[want - 1];
+            *cutoff = Some(new_cut);
+            if new_cut.key < global_cutoff.load(Ordering::Relaxed) {
+                global_cutoff.fetch_min(new_cut.key, Ordering::Relaxed);
             }
         }
         count
@@ -1380,6 +1416,20 @@ impl<'a> CompiledQuery<'a> {
         } else {
             false
         };
+        let union_decides_name = !parsed.match_case
+            && prefilter.is_none()
+            && parsed.name_terms.is_empty()
+            && parsed.wildcards.is_empty()
+            && parsed.filters.ext.is_none()
+            && name_parts.is_empty()
+            && is_exact_name_union(expr_name.as_ref(), &union);
+        let prefilter_decides_name = (from_name_term
+            && parsed.name_terms.len() == 1
+            && parsed.wildcards.is_empty()
+            && parsed.filters.ext.is_none()
+            && name_parts.is_empty()
+            && expr_name.is_none())
+            || union_decides_name;
         Self {
             name_proj,
             names_first,
@@ -1407,12 +1457,7 @@ impl<'a> CompiledQuery<'a> {
                 .collect(),
             prefilter,
             union,
-            prefilter_decides_name: from_name_term
-                && parsed.name_terms.len() == 1
-                && parsed.wildcards.is_empty()
-                && parsed.filters.ext.is_none()
-                && name_parts.is_empty()
-                && expr_name.is_none(),
+            prefilter_decides_name,
             prefix,
             volume_admits,
             path_globs,
@@ -2167,6 +2212,121 @@ fn for_each_prefilter_hit(index: &VolumeIndex, needle: &[u8], mut f: impl FnMut(
     });
 }
 
+/// 判断 `expr_name` 是否为与 `union` 预过滤针完全等价的折叠名子串或集合。
+///
+/// 仅当成立且不存在其他名称谓词时，预过滤命中本身即可决定名称匹配，避免对百万级命中重复执行多路 `memmem`。
+fn is_exact_name_union(expr_name: Option<&CNode<'_>>, union: &[Vec<u8>]) -> bool {
+    let Some(CNode::Or(items)) = expr_name else {
+        return false;
+    };
+    if items.len() < 2 || union.len() < 2 {
+        return false;
+    }
+    if union.iter().any(|u| u.is_empty() || u.contains(&0)) {
+        return false;
+    }
+    let all_covered = items.iter().all(|child| match child {
+        CNode::Name {
+            finder,
+            form: Form::Folded,
+        } => union
+            .iter()
+            .any(|u| memmem::find(finder.needle(), u).is_some()),
+        _ => false,
+    });
+    all_covered
+        && union.iter().all(|u| {
+            items.iter().any(|child| {
+                matches!(
+                    child,
+                    CNode::Name { finder, form: Form::Folded } if finder.needle() == u.as_slice()
+                )
+            })
+        })
+}
+
+/// 为两个及以上非空且不含 NUL 的字面量检索词构建单趟 `Aho-Corasick` 自动机。
+///
+/// 少于 2 个有效检索词时返回 `None`，由调用方回退到现有单针 `memmem` 扫描路径。
+fn build_multi_needle_ac(needles: &[Vec<u8>]) -> Option<AhoCorasick> {
+    if needles.len() < 2 {
+        return None;
+    }
+    let valid: SmallVec<&[u8], 8> = needles
+        .iter()
+        .map(Vec::as_slice)
+        .filter(|n| !n.is_empty() && !n.contains(&0))
+        .collect();
+    if valid.len() < 2 {
+        return None;
+    }
+    AhoCorasick::builder()
+        .match_kind(MatchKind::LeftmostFirst)
+        .build(valid)
+        .ok()
+}
+
+/// 使用 `Aho-Corasick` 自动机在 `ids` 对应的折叠名连续缓冲区上执行单趟多针预过滤扫描。
+///
+/// 该函数显式标记为 `#[inline(never)]` 并接收动态分发回调，避免将多针分支内联进单针
+/// [`for_each_prefilter_hit_in`] 热路径而引发泛型膨胀与单针扫描退化。
+///
+/// 当回调 `f` 返回 [`ControlFlow::Break`] 时立即停止扫描并返回 `Break(())`。
+#[inline(never)]
+fn for_each_multi_prefilter_hit_in(
+    index: &VolumeIndex,
+    ac: &AhoCorasick,
+    ids: Range<usize>,
+    f: &mut dyn FnMut(NameId) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    if ids.is_empty() {
+        return ControlFlow::Continue(());
+    }
+    let all = index.name_pairs();
+    let hay = index.folded_bytes();
+    let hay = &hay[..all
+        .get(ids.end)
+        .map_or(hay.len(), |p| p.folded.off as usize)];
+    let pairs = &all[..ids.end];
+    let mut cursor = ids.start;
+    let mut at = pairs[ids.start].folded.off as usize;
+    while let Some(m) = hay.get(at..).and_then(|rest| ac.find(rest)) {
+        let pos = at + m.start();
+        cursor = name_holding(pairs, cursor, pos);
+        if f(cursor as NameId).is_break() {
+            return ControlFlow::Break(());
+        }
+        // 跳转到当前命中的下一个名称起始处；自动机已过滤空串，仍保留 `pos + 1` 下界。
+        let name = pairs[cursor].folded;
+        at = (name.off as usize + name.len as usize + 1).max(pos + 1);
+    }
+    ControlFlow::Continue(())
+}
+
+/// 在启用拼音侧表时对多个合法检索词依次扫描 `ids` 范围。
+///
+/// 保持 `#[inline(never)]` 与动态分发回调，避免影响单针调用点的内联决策。
+/// 当回调 `f` 返回 [`ControlFlow::Break`] 时立即中止并返回 `Break(())`。
+#[inline(never)]
+fn for_each_multi_pinyin_hit_in(
+    index: &VolumeIndex,
+    needles: &[Vec<u8>],
+    ids: Range<usize>,
+    f: &mut dyn FnMut(NameId) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let sidecar = index.pinyin_sidecar();
+    for needle in needles {
+        if is_pinyin_eligible_term(needle)
+            && sidecar
+                .for_each_hit_in(needle, ids.clone(), &mut *f)
+                .is_break()
+        {
+            return ControlFlow::Break(());
+        }
+    }
+    ControlFlow::Continue(())
+}
+
 /// 对单个扫描词在 `ids` 范围内同时检索折叠名缓冲区与（在合法条件下）惰性中文拼音侧表。
 ///
 /// 当回调 `f` 返回 [`ControlFlow::Break`] 时立即停止扫描剩余字面量或拼音命中并返回 `Break(())`。
@@ -2454,16 +2614,25 @@ fn match_names(
     parsed: &ParsedQuery,
     compiled: &CompiledQuery,
 ) -> (NameSet, u64) {
+    let needles = compiled.needles(parsed);
+    let multi_ac = build_multi_needle_ac(needles);
+    let needs_dedup = if multi_ac.is_some() {
+        compiled.use_pinyin && needles.iter().any(|n| is_pinyin_eligible_term(n))
+    } else {
+        compiled.needs_dedup(parsed)
+    };
     // Stamped out for the query's shape, so that a query with one needle or
     // none and no name tests beyond the buckets' runs the loop it always has:
     // it tests every distinct name, and an instruction more per name showed.
     // A kind filter is applied after each chunk's loop (see
     // [`retain_kind`]), which stays the same.
-    match (compiled.needs_dedup(parsed), compiled.name_extra) {
-        (false, false) => match_names_as::<false, false>(index, parsed, compiled),
-        (false, true) => match_names_as::<false, true>(index, parsed, compiled),
-        (true, false) => match_names_as::<true, false>(index, parsed, compiled),
-        (true, true) => match_names_as::<true, true>(index, parsed, compiled),
+    match (needs_dedup, compiled.name_extra) {
+        (false, false) => {
+            match_names_as::<false, false>(index, parsed, compiled, multi_ac.as_ref())
+        }
+        (false, true) => match_names_as::<false, true>(index, parsed, compiled, multi_ac.as_ref()),
+        (true, false) => match_names_as::<true, false>(index, parsed, compiled, multi_ac.as_ref()),
+        (true, true) => match_names_as::<true, true>(index, parsed, compiled, multi_ac.as_ref()),
     }
 }
 
@@ -2475,6 +2644,7 @@ fn match_names_as<const UNION: bool, const EXTRA: bool>(
     index: &VolumeIndex,
     parsed: &ParsedQuery,
     compiled: &CompiledQuery,
+    multi_ac: Option<&AhoCorasick>,
 ) -> (NameSet, u64) {
     use rayon::prelude::*;
     let names = index.name_count();
@@ -2530,6 +2700,14 @@ fn match_names_as<const UNION: bool, const EXTRA: bool>(
                         if mark(id).is_break() {
                             break;
                         }
+                    }
+                } else if let Some(ac) = multi_ac {
+                    if for_each_multi_prefilter_hit_in(index, ac, ids.clone(), &mut mark)
+                        .is_continue()
+                        && compiled.use_pinyin
+                    {
+                        let _ =
+                            for_each_multi_pinyin_hit_in(index, needles, ids.clone(), &mut mark);
                     }
                 } else {
                     for needle in needles {
@@ -2659,6 +2837,7 @@ pub(super) fn names_passing(
     let names = index.name_count();
     let per = chunk_words(names);
     let needles = cexpr::plan(std::iter::once(node)).unwrap_or_default();
+    let multi_ac = build_multi_needle_ac(&needles);
     let mut words = vec![0u64; names.div_ceil(64)];
     let chunks = words.len().div_ceil(per);
     let len = on_name_pool(chunks, || {
@@ -2670,7 +2849,11 @@ pub(super) fn names_passing(
                 let base = ids.start;
                 let mut scratch = Scratch::default();
                 let mut watch = Watch::new(budget);
-                let mut seen = Seen::of(&needles, &ids);
+                let mut seen = if multi_ac.is_some() {
+                    None
+                } else {
+                    Seen::of(&needles, &ids)
+                };
                 let mut len = 0usize;
                 let mut mark = |id: NameId| -> ControlFlow<()> {
                     if watch.tick() {
@@ -2704,6 +2887,8 @@ pub(super) fn names_passing(
                             break;
                         }
                     }
+                } else if let Some(ac) = multi_ac.as_ref() {
+                    let _ = for_each_multi_prefilter_hit_in(index, ac, ids.clone(), &mut mark);
                 } else {
                     for needle in &needles {
                         if for_each_prefilter_hit_in(index, needle, ids.clone(), &mut mark)
@@ -11768,7 +11953,8 @@ mod tests {
             false,
         );
         assert!(compiled_match.prefilter_decides_name);
-        let (_matched, total) = match_names_as::<false, false>(&idx, &parsed, &compiled_match);
+        let (_matched, total) =
+            match_names_as::<false, false>(&idx, &parsed, &compiled_match, None);
         assert!(
             budget_match.spent(),
             "match_names_as must observe cancel flag on single-literal query"
@@ -12081,6 +12267,531 @@ mod tests {
         let cases = [(1, 2), (2, 2), (4, 4), (8, 6), (16, 6), (32, 6)];
         for (cores, expected) in cases {
             assert_eq!(name_pool_threads(cores), expected, "cores={cores}");
+        }
+    }
+
+    /// 验证多针 Aho-Corasick 预过滤与逐针单针 `for_each_needle_hit_in` 并集在命中集合与总数上完全一致。
+    #[test]
+    fn multi_needle_ac_matches_single_needle_union_identically() {
+        use crate::query::UtcClock;
+        use crate::source::{CompactName, EntryId, EntryRecord};
+
+        let root_id = EntryId(1);
+        let mut idx = VolumeIndex::with_root(root_id);
+        idx.set_mount_prefix(r"C:\");
+        let base_ft = 133_800_000_000_000_000i64;
+        let mut records = vec![EntryRecord {
+            entry_id: root_id,
+            parent_id: EntryId(0),
+            name: CompactName::from_utf8(""),
+            is_dir: true,
+            size: None,
+            modified_ft: None,
+            attributes: None,
+        }];
+
+        let mut next_id = 10u64;
+        let mut dirs = Vec::new();
+        for d in 0..8usize {
+            let id = EntryId(next_id);
+            next_id += 1;
+            dirs.push(id);
+            let name = match d {
+                0 => "module_core",
+                1 => "项目模块",
+                2 => "annual_dir",
+                _ => "sub_dir",
+            };
+            records.push(EntryRecord {
+                entry_id: id,
+                parent_id: root_id,
+                name: CompactName::from_utf8(name),
+                is_dir: true,
+                size: None,
+                modified_ft: Some(base_ft - (d as i64) * 10_000_000),
+                attributes: None,
+            });
+        }
+
+        // 覆盖 ASCII、中文（含拼音匹配词）、重叠子串、共享文件名与多种扩展名。
+        let names = [
+            "report.txt",
+            "report_annual.pdf",
+            "annualReport.rs",
+            "asset_item.log",
+            "module_helper.rs",
+            "ab.txt",
+            "abc.txt",
+            "abcd.pdf",
+            "abab_bc_cd.log",
+            "bab_de.rs",
+            "n0x_file.txt",
+            "n1x_file.rs",
+            "n2x_file.pdf",
+            "n3x_file.log",
+            "n4x_n5x_overlap.txt",
+            "n6x_shared.rs",
+            "n7x_item.doc",
+            "2026年度报告.pdf",
+            "项目资产清单.txt",
+            "季度report汇总.log",
+            "模块annual分析.rs",
+            "无关文件.bin",
+            "notes.md",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            // 将部分文件名挂载到多个目录下，验证共享 NameId 与多条目计数。
+            let copies = if i % 3 == 0 { 3 } else { 1 };
+            for c in 0..copies {
+                let dir_id = dirs[(i + c) % dirs.len()];
+                records.push(EntryRecord {
+                    entry_id: EntryId(next_id),
+                    parent_id: dir_id,
+                    name: CompactName::from_utf8(*name),
+                    is_dir: false,
+                    size: Some(((i + c + 1) * 128) as u64),
+                    modified_ft: Some(base_ft - ((i * 3 + c) as i64) * 10_000_000),
+                    attributes: None,
+                });
+                next_id += 1;
+            }
+        }
+        // 增加额外不重叠的独立 NameId 使测试跨越多个分块。
+        for i in 0..160usize {
+            records.push(EntryRecord {
+                entry_id: EntryId(next_id),
+                parent_id: dirs[i % dirs.len()],
+                name: CompactName::from_utf8(match i % 5 {
+                    0 => format!("report_extra_{i:03}.rs"),
+                    1 => format!("annual_extra_{i:03}.txt"),
+                    2 => format!("asset_extra_{i:03}.pdf"),
+                    3 => format!("module_extra_{i:03}.log"),
+                    _ => format!("plain_extra_{i:03}.bin"),
+                }),
+                is_dir: false,
+                size: Some((i as u64 + 1) * 64),
+                modified_ft: Some(base_ft - (i as i64) * 1_000_000),
+                attributes: None,
+            });
+            next_id += 1;
+        }
+        idx.apply_bootstrap(&records, None);
+
+        // 直接校验 build_multi_needle_ac 的有效针过滤及 for_each_multi_prefilter_hit_in 的单次命中与 Break 语义。
+        assert!(build_multi_needle_ac(&[]).is_none());
+        assert!(build_multi_needle_ac(&[b"report".to_vec()]).is_none());
+        assert!(
+            build_multi_needle_ac(&[b"report".to_vec(), Vec::new(), b"a\0b".to_vec()]).is_none()
+        );
+        let overlap_needles = vec![
+            b"ab".to_vec(),
+            b"abc".to_vec(),
+            b"bc".to_vec(),
+            b"ba".to_vec(),
+        ];
+        let overlap_ac = build_multi_needle_ac(&overlap_needles).expect("expected multi AC");
+        let mut ac_ids = Vec::new();
+        let flow =
+            for_each_multi_prefilter_hit_in(&idx, &overlap_ac, 0..idx.name_count(), &mut |id| {
+                ac_ids.push(id);
+                ControlFlow::Continue(())
+            });
+        assert!(flow.is_continue());
+        let mut expected_overlap_ids = Vec::new();
+        let mut overlap_seen = Seen::for_ids(&(0..idx.name_count()));
+        for needle in &overlap_needles {
+            let _ = for_each_prefilter_hit_in(&idx, needle, 0..idx.name_count(), |id| {
+                if overlap_seen.first(id) {
+                    expected_overlap_ids.push(id);
+                }
+                ControlFlow::Continue(())
+            });
+        }
+        expected_overlap_ids.sort_unstable();
+        assert_eq!(
+            ac_ids, expected_overlap_ids,
+            "overlapping AC hits must match union strictly once in ascending order"
+        );
+        let mut stopped_at = 0usize;
+        let stop_flow =
+            for_each_multi_prefilter_hit_in(&idx, &overlap_ac, 0..idx.name_count(), &mut |_| {
+                stopped_at += 1;
+                if stopped_at >= 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+        assert!(stop_flow.is_break());
+        assert_eq!(stopped_at, 2);
+
+        let cancel = AtomicBool::new(false);
+        let unlimited = Budget::unlimited();
+        let queries = [
+            "report|annual",
+            "report|annual|asset|module",
+            "n0x|n1x|n2x|n3x|n4x|n5x|n6x|n7x",
+            "aba|bab|bc|cd",
+            "ab|abc|cd",
+            "report|annual size:>0",
+            "baogao|xiangmu",
+            "ext:rs|txt|pdf|log",
+            "ext:<rs|txt|pdf|log>",
+            "regex:(report|annual|asset|module)",
+        ];
+
+        /// 通过逐针调用 `for_each_needle_hit_in` 并集收集候选，作为多针自动机扫描的串行参考基准。
+        fn seq_union_names(
+            index: &VolumeIndex,
+            parsed: &ParsedQuery,
+            compiled: &CompiledQuery<'_>,
+        ) -> Vec<NameId> {
+            let total_names = index.name_count();
+            let mut seen = Seen::for_ids(&(0..total_names));
+            let mut ids = Vec::new();
+            for needle in compiled.needles(parsed) {
+                let _ = for_each_needle_hit_in(index, compiled, needle, 0..total_names, |id| {
+                    if seen.first(id) {
+                        ids.push(id);
+                    }
+                    ControlFlow::Continue(())
+                });
+            }
+            ids.sort_unstable();
+            ids
+        }
+
+        for enable_pinyin in [false, true] {
+            for raw in queries {
+                let parsed = parse_query_at(raw, false, &UtcClock).unwrap();
+                let compiled = CompiledQuery::new_with_pinyin(
+                    &idx,
+                    &parsed,
+                    idx.mount_prefix(),
+                    &unlimited,
+                    None,
+                    enable_pinyin,
+                );
+
+                // 1. match_names 命中集合与逐针串行并集严格一致。
+                if !compiled.needles(&parsed).is_empty() {
+                    let (matched, total_from_names) = match_names(&idx, &parsed, &compiled);
+                    let mut seq_ids = Vec::new();
+                    let mut seq_total = 0u64;
+                    let mut scratch = Scratch::default();
+                    for id in seq_union_names(&idx, &parsed, &compiled) {
+                        if !compiled.prefilter_decides_name
+                            && !name_matches(&idx, &parsed, &compiled, id, &mut scratch)
+                        {
+                            continue;
+                        }
+                        if let Some(kind) = compiled.kind {
+                            let of_kind = entries_of_kind(&idx, id, kind);
+                            if of_kind == 0 {
+                                continue;
+                            }
+                            seq_total += of_kind;
+                        } else {
+                            seq_total += entries_bearing(&idx, id);
+                        }
+                        seq_ids.push(id);
+                    }
+                    let actual_ids: Vec<NameId> = matched.ids().collect();
+                    assert_eq!(
+                        actual_ids, seq_ids,
+                        "match_names ids mismatch for query={raw} pinyin={enable_pinyin}"
+                    );
+                    assert_eq!(
+                        total_from_names, seq_total,
+                        "match_names total mismatch for query={raw} pinyin={enable_pinyin}"
+                    );
+                }
+
+                // 2. names_passing（子查询路径）命中集合与逐针串行并集严格一致。
+                if let Some(expr_name) = compiled.expr_name.as_ref() {
+                    let actual_ns = names_passing(&idx, expr_name, false, &unlimited);
+                    let needles = cexpr::plan(std::iter::once(expr_name)).unwrap_or_default();
+                    let mut expected_ids = Vec::new();
+                    let mut scratch = Scratch::default();
+                    if needles.is_empty() {
+                        for id in 0..idx.name_count() {
+                            let id = id as NameId;
+                            if idx.name_refcount(id) > 0
+                                && expr_name.eval(&mut Subject::name_level(
+                                    &idx,
+                                    id,
+                                    false,
+                                    &unlimited,
+                                    &mut scratch,
+                                    None,
+                                ))
+                            {
+                                expected_ids.push(id);
+                            }
+                        }
+                    } else {
+                        let mut seen = Seen::for_ids(&(0..idx.name_count()));
+                        for needle in &needles {
+                            let _ = for_each_prefilter_hit_in(
+                                &idx,
+                                needle,
+                                0..idx.name_count(),
+                                |id| {
+                                    if seen.first(id)
+                                        && idx.name_refcount(id) > 0
+                                        && expr_name.eval(&mut Subject::name_level(
+                                            &idx,
+                                            id,
+                                            false,
+                                            &unlimited,
+                                            &mut scratch,
+                                            None,
+                                        ))
+                                    {
+                                        expected_ids.push(id);
+                                    }
+                                    ControlFlow::Continue(())
+                                },
+                            );
+                        }
+                        expected_ids.sort_unstable();
+                    }
+                    let actual_ids: Vec<NameId> = actual_ns.ids().collect();
+                    assert_eq!(
+                        actual_ids, expected_ids,
+                        "names_passing mismatch for query={raw} pinyin={enable_pinyin}"
+                    );
+                }
+
+                // 3. 相关性 Top-K 与全量扫描结果完全一致。
+                let rel_req = QuerySpec {
+                    raw_query: raw.to_string(),
+                    offset: 0,
+                    limit: Some(50),
+                    sort_mode: SortMode::LauncherRelevance,
+                    fallback_sort: SortSpec::default(),
+                    match_case: false,
+                    enable_pinyin,
+                };
+                let top =
+                    execute_volume_query(&idx, &parsed, &rel_req, 0, Some(50), &cancel, &unlimited)
+                        .unwrap();
+                let full =
+                    execute_volume_query(&idx, &parsed, &rel_req, 0, None, &cancel, &unlimited)
+                        .unwrap();
+                fn proj(hits: &[SearchHit]) -> Vec<(&str, &str, u32, bool)> {
+                    hits.iter()
+                        .map(|h| {
+                            (
+                                h.path.as_str(),
+                                h.name.as_str(),
+                                h.match_score,
+                                h.matched_via_pinyin,
+                            )
+                        })
+                        .collect()
+                }
+                assert_eq!(
+                    top.total_matched, full.total_matched,
+                    "relevance total mismatch for query={raw} pinyin={enable_pinyin}"
+                );
+                assert_eq!(
+                    proj(&top.hits),
+                    proj(&full.hits[..top.hits.len()]),
+                    "relevance hits mismatch for query={raw} pinyin={enable_pinyin}"
+                );
+            }
+        }
+    }
+
+    /// 验证 `relevance_top_k` 在跨线程共享全局 WAND 阈值剪枝时严格保留边界同分排序与精确匹配总数。
+    #[test]
+    fn relevance_top_k_global_wand_preserves_exact_ties_and_total_matched() {
+        use crate::query::UtcClock;
+        use crate::source::{CompactName, EntryId, EntryRecord};
+
+        let root_id = EntryId(1);
+        let mut idx = VolumeIndex::with_root(root_id);
+        idx.set_mount_prefix(r"C:\");
+        let base_ft = 133_800_000_000_000_000i64;
+        let mut records = vec![EntryRecord {
+            entry_id: root_id,
+            parent_id: EntryId(0),
+            name: CompactName::from_utf8(""),
+            is_dir: true,
+            size: None,
+            modified_ft: None,
+            attributes: None,
+        }];
+
+        let mut next_id = 10u64;
+        let mut shallow_dirs = Vec::new();
+        let mut deep_dirs = Vec::new();
+        for d in 0..32usize {
+            let s_id = EntryId(next_id);
+            next_id += 1;
+            shallow_dirs.push(s_id);
+            records.push(EntryRecord {
+                entry_id: s_id,
+                parent_id: root_id,
+                name: CompactName::from_utf8(format!("d{d:02}")),
+                is_dir: true,
+                size: None,
+                modified_ft: Some(base_ft),
+                attributes: None,
+            });
+            let p1 = EntryId(next_id);
+            next_id += 1;
+            let p2 = EntryId(next_id);
+            next_id += 1;
+            records.push(EntryRecord {
+                entry_id: p1,
+                parent_id: s_id,
+                name: CompactName::from_utf8("nested"),
+                is_dir: true,
+                size: None,
+                modified_ft: Some(base_ft - 864_000_000_000 * 30),
+                attributes: None,
+            });
+            records.push(EntryRecord {
+                entry_id: p2,
+                parent_id: p1,
+                name: CompactName::from_utf8("leaf"),
+                is_dir: true,
+                size: None,
+                modified_ft: Some(base_ft - 864_000_000_000 * 30),
+                attributes: None,
+            });
+            deep_dirs.push(p2);
+        }
+
+        // 构造 > 8,000 条匹配记录，分散在多个 NameId 分块中：
+        // - 30 条严格最优（精确词干 `rep.txt`）
+        // - 320 条完全同 `(score, depth, folded_len)` 的并列边界组（`rep_XXXX.txt`，跨多个分块）
+        // - 8,000 条严格更差（更深目录、更旧时间、子串匹配 `zzz_rep_XXXX.txt` 与 `zzz_alt_XXXX.txt`）
+        let mut tie_seq = 0usize;
+        let mut worse_seq = 0usize;
+        for batch in 0..40usize {
+            if batch < 30 {
+                records.push(EntryRecord {
+                    entry_id: EntryId(next_id),
+                    parent_id: shallow_dirs[batch % shallow_dirs.len()],
+                    name: CompactName::from_utf8("rep.txt"),
+                    is_dir: false,
+                    size: Some(1024),
+                    modified_ft: Some(base_ft),
+                    attributes: None,
+                });
+                next_id += 1;
+            }
+            // 每批穿插 8 条边界同分项与 200 条较差项，确保不同工作线程在不同分块发现阈值并竞争更新。
+            for _ in 0..8 {
+                records.push(EntryRecord {
+                    entry_id: EntryId(next_id),
+                    parent_id: shallow_dirs[tie_seq % shallow_dirs.len()],
+                    name: CompactName::from_utf8(format!("rep_{tie_seq:04}.txt")),
+                    is_dir: false,
+                    size: Some(if tie_seq % 2 == 0 { 512 } else { 0 }),
+                    modified_ft: Some(base_ft - 864_000_000_000),
+                    attributes: None,
+                });
+                next_id += 1;
+                tie_seq += 1;
+            }
+            for _ in 0..450 {
+                let name = if worse_seq % 4 == 0 {
+                    format!("zzz_alt_{:03}.txt", worse_seq % 256)
+                } else {
+                    format!("zzz_rep_{:03}.txt", worse_seq % 256)
+                };
+                records.push(EntryRecord {
+                    entry_id: EntryId(next_id),
+                    parent_id: deep_dirs[worse_seq % deep_dirs.len()],
+                    name: CompactName::from_utf8(name),
+                    is_dir: false,
+                    size: Some(if worse_seq % 3 == 0 { 0 } else { 256 }),
+                    modified_ft: Some(base_ft - 864_000_000_000 * 60),
+                    attributes: None,
+                });
+                next_id += 1;
+                worse_seq += 1;
+            }
+        }
+        idx.apply_bootstrap(&records, None);
+
+        let cancel = AtomicBool::new(false);
+        let unlimited = Budget::unlimited();
+        fn proj(hits: &[SearchHit]) -> Vec<(&str, &str, u32, bool)> {
+            hits.iter()
+                .map(|h| {
+                    (
+                        h.path.as_str(),
+                        h.name.as_str(),
+                        h.match_score,
+                        h.matched_via_pinyin,
+                    )
+                })
+                .collect()
+        }
+
+        for raw in ["rep", "rep size:>0", "rep|alt", "rep|alt size:>0"] {
+            let parsed = parse_query_at(raw, false, &UtcClock).unwrap();
+            let req = QuerySpec {
+                raw_query: raw.to_string(),
+                offset: 0,
+                limit: None,
+                sort_mode: SortMode::LauncherRelevance,
+                fallback_sort: SortSpec::default(),
+                match_case: false,
+                enable_pinyin: false,
+            };
+            let full =
+                execute_volume_query(&idx, &parsed, &req, 0, None, &cancel, &unlimited).unwrap();
+            assert!(
+                full.total_matched > 8_000,
+                "expected > 8000 matches for {raw}, got {}",
+                full.total_matched
+            );
+            // 确认 rank offset+limit=70 处确实处于同分并列组边界。
+            assert_eq!(
+                full.hits[69].match_score, full.hits[70].match_score,
+                "expected tie group at rank 70 for {raw}"
+            );
+            assert_eq!(
+                full.hits[69].name.len(),
+                full.hits[70].name.len(),
+                "expected identical folded_len tie at rank 70 for {raw}"
+            );
+
+            for (offset, limit) in [(0u32, 50u32), (20, 50), (60, 50), (0, 0)] {
+                let page_req = QuerySpec {
+                    offset,
+                    limit: Some(limit),
+                    ..req.clone()
+                };
+                for iter in 0..5 {
+                    let top = execute_volume_query(
+                        &idx,
+                        &parsed,
+                        &page_req,
+                        offset,
+                        Some(limit),
+                        &cancel,
+                        &unlimited,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        top.total_matched, full.total_matched,
+                        "total_matched mismatch query={raw} offset={offset} limit={limit} iter={iter}"
+                    );
+                    let (start, end) = page_bounds(full.hits.len(), offset, Some(limit));
+                    assert_eq!(
+                        proj(&top.hits),
+                        proj(&full.hits[start..end]),
+                        "hits mismatch query={raw} offset={offset} limit={limit} iter={iter}"
+                    );
+                }
+            }
         }
     }
 }

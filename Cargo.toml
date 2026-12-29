@@ -114,6 +114,7 @@ base64 = "0.23.1"
 axum = { version = "0.8.9", features = ["macros"] }
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 tracing-appender = "0.2.6"
+aho-corasick = "1.1.5"
 globset = "0.4.22"
 fuzzy-matcher = "0.3.7"
 tempfile = "3.27.0"

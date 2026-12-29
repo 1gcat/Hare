@@ -152,6 +152,13 @@ fn main() {
         false,
     );
     bench_query(
+        "relevance-multi-or",
+        &index,
+        "report|annual|asset|module",
+        SortMode::LauncherRelevance,
+        false,
+    );
+    bench_query(
         "relevance-ext",
         &index,
         "ext:pdf report",
