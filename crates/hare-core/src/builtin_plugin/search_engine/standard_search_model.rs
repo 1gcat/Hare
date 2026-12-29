@@ -367,6 +367,8 @@ struct QueryScorer<'a> {
     counts: TermCounts,
     /// 复用缓冲：当前待比较关键词的字符列表。
     compare_chars: Vec<char>,
+    /// 复用缓冲：当前待比较关键词的 `fold` 折叠字节缓冲（跨候选与关键词复用）。
+    fold_buf: Vec<u8>,
     /// 复用缓冲：最短编辑距离动态规划上一行。
     dp_prev: Vec<i32>,
     /// 复用缓冲：最短编辑距离动态规划当前行。
@@ -400,6 +402,7 @@ impl<'a> QueryScorer<'a> {
             b,
             counts: TermCounts::new(),
             compare_chars: Vec::new(),
+            fold_buf: Vec::new(),
             dp_prev: vec![0i32; input_len + 1],
             dp_curr: vec![0i32; input_len + 1],
         }
@@ -466,7 +469,7 @@ impl<'a> QueryScorer<'a> {
         let mut best_score: f64 = -10000.0;
         let mut best_raw_score: f64 = 0.0;
         let mut best_components: Option<BestMatchComponents> = None;
-        let mut fold_buf = Vec::new();
+        let mut fold_buf = std::mem::take(&mut self.fold_buf);
 
         for keyword in &candidate.keywords {
             let folded_kw = super::fold_to_str(keyword, &mut fold_buf);
@@ -532,6 +535,8 @@ impl<'a> QueryScorer<'a> {
                 });
             }
         }
+
+        self.fold_buf = fold_buf;
 
         if best_components.is_some() {
             (best_score, best_raw_score, best_components)

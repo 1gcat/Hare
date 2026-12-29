@@ -28,7 +28,10 @@ pub use hare_plugin_api::{
 
 pub use candidate_pipeline::CandidatePipeline;
 pub use executor_registry::ExecutorRegistry;
-pub use intent_arbiter::{ArbitratedEntry, ArbitratedList, SearchConfidence, arbitrate_results};
+pub use intent_arbiter::{
+    ArbitratedEntry, ArbitratedList, SearchConfidence, arbitrate_results,
+    arbitrate_results_with_signals,
+};
 pub use plugin_manager::PluginManagerError;
 pub use registry::PluginRegistry;
 pub use search_pipeline::*;

@@ -492,7 +492,7 @@ pub fn arbitrate_results(
 /// - `Miss` 且至少命中 1 条动态触发项时，`Top` 最多保留 4 条并过滤引擎零分无匹配静态候选；无动态命中则保持原有列表不变。
 // 裁决入口须一次性接收查询、分数与可选热路径信号、缓存、触发项、反馈与上限，保持与 `arbitrate_results` 对称，避免为单次内部调用额外引入一次性参数结构体。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn arbitrate_results_with_signals(
+pub fn arbitrate_results_with_signals(
     raw_query: &str,
     is_paste: bool,
     scored: Vec<ScoredCandidate>,

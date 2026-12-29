@@ -21,7 +21,8 @@ use hare_core::builtin_plugin::keyword_optimizer::{
 use hare_core::builtin_plugin::search_engine::nucleo_search_model::NucleoSearchModel;
 use hare_core::builtin_plugin::search_engine::standard_search_model::StandardSearchModel;
 use hare_core::plugin_framework::{
-    CandidatePipeline, SearchConfidence, TriggerFeedbackStore, arbitrate_results,
+    CandidatePipeline, SearchConfidence, SearchPipeline, TriggerFeedbackStore, arbitrate_results,
+    arbitrate_results_with_signals,
 };
 use hare_core::utils::collapse_repeated_spaces;
 use hare_plugin_api::config::{ComponentCore, ComponentType, Configurable, SettingDefinition};
@@ -517,10 +518,10 @@ fn build_realistic_corpus_items() -> Vec<SearchCandidate> {
         mk_item("Hacker News", &["bookmark", "hacker", "news"]),
         mk_item("AWS Management Console", &["bookmark", "aws", "console"]),
         mk_item("Visual Studio Code Docs", &["bookmark", "vscode", "docs"]),
-        mk_item("Café Menu", &["bookmark", "cafe", "coffee"]),
-        mk_item("Über Eats", &["bookmark", "uber", "food"]),
-        mk_item("Naïve Bayes Guide", &["bookmark", "naive", "ml"]),
-        mk_item("Straße Maps", &["bookmark", "strasse", "maps"]),
+        mk_item("Café Menu", &["bookmark", "coffee"]),
+        mk_item("Über Eats", &["bookmark", "food"]),
+        mk_item("Naïve Bayes Guide", &["bookmark", "ml"]),
+        mk_item("Straße Maps", &["bookmark", "maps"]),
         mk_item("Crème Brûlée Recipe", &["bookmark", "recipe"]),
         mk_item("São Paulo Weather", &["bookmark", "weather"]),
         mk_item("Zürich Transit", &["bookmark", "transit"]),
@@ -1240,11 +1241,12 @@ fn main() {
             }
             timings_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
+            let search_pipeline = SearchPipeline::new(Arc::clone(engine), Vec::new(), 16);
             let mut arbiter_ok = 0usize;
             for (raw_q, expected_conf) in arbiter_cases {
                 let norm = collapse_repeated_spaces(&raw_q.to_lowercase());
-                let full_scored = engine.calculate_scores(&index, &norm).await;
-                let res = arbitrate_results(
+                let full_scored = search_pipeline.search(&index, &norm).await;
+                let res_full = arbitrate_results(
                     raw_q,
                     false,
                     full_scored,
@@ -1253,7 +1255,31 @@ fn main() {
                     &feedback,
                     10,
                 );
-                if res.confidence == expected_conf {
+                let (fast_scored, fast_signals) = engine
+                    .calculate_scores_fast(&index, &norm, None)
+                    .await
+                    .expect("un-cancelled arbiter check");
+                let mut pairs: Vec<(ScoredCandidate, CandidateArbiterSignals)> = fast_scored
+                    .into_iter()
+                    .zip(fast_signals)
+                    .filter(|(c, _)| c.score.is_finite())
+                    .collect();
+                pairs.sort_by(|(a, _), (b, _)| b.score.total_cmp(&a.score));
+                let (sorted_fast, sorted_signals): (Vec<_>, Vec<_>) =
+                    pairs.into_iter().take(16).unzip();
+                let res_fast = arbitrate_results_with_signals(
+                    raw_q,
+                    false,
+                    sorted_fast,
+                    Some(&sorted_signals),
+                    &cached,
+                    Vec::new(),
+                    &feedback,
+                    10,
+                );
+                if res_full.confidence == expected_conf
+                    && res_fast.confidence == res_full.confidence
+                {
                     arbiter_ok += 1;
                 }
             }
