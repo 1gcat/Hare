@@ -17,6 +17,7 @@ use crate::core::action_ids::{ACTION_ACTIVATE_WINDOW, ACTION_EXECUTE};
 use crate::core::session_state::{
     ActiveSession, HostView, InputMatch, PluginIdentity, PluginView, SessionOwner,
 };
+use crate::runtime;
 
 /// 确认结局 —— Dispatcher 层语义，核心程序专属（无流程抽象）。
 ///
@@ -202,7 +203,7 @@ impl SessionDispatcher {
                     .await
                 {
                     Ok(()) => {
-                        self.spawn_flush_runtime_state();
+                        self.schedule_runtime_state_flush();
                         Ok(RoutedConfirm {
                             outcome: ConfirmOutcome::Executed,
                             generation: session.generation,
@@ -401,7 +402,7 @@ impl SessionDispatcher {
                     &normalized_query,
                     was_after_strong,
                 );
-                self.spawn_flush_runtime_state();
+                self.schedule_runtime_state_flush();
                 Ok(RoutedConfirm {
                     outcome: ConfirmOutcome::Executed,
                     generation: session_generation,
@@ -473,7 +474,7 @@ impl SessionDispatcher {
                             &normalized_query,
                             was_after_strong,
                         );
-                        self.spawn_flush_runtime_state();
+                        self.schedule_runtime_state_flush();
                         Ok(RoutedConfirm {
                             outcome: ConfirmOutcome::EnteredPluginSession {
                                 plugin_id,
@@ -519,7 +520,7 @@ impl SessionDispatcher {
                             &normalized_query,
                             was_after_strong,
                         );
-                        self.spawn_flush_runtime_state();
+                        self.schedule_runtime_state_flush();
                         Ok(RoutedConfirm {
                             outcome: ConfirmOutcome::EnteredPluginSession {
                                 plugin_id,
@@ -541,7 +542,7 @@ impl SessionDispatcher {
         }
     }
 
-    /// 当普通搜索候选项在当前轮被确认且首位曾为动态插件时，记录跳过负反馈并落盘运行态。
+    /// 当普通搜索候选项在当前轮被确认且首位曾为动态插件时，记录跳过负反馈并调度运行态落盘。
     fn record_skip_if_applicable(&self, session_generation: u64, query_text: &str) {
         let skip_info = {
             let table = self.active_dynamic_triggers.read();
@@ -567,7 +568,7 @@ impl SessionDispatcher {
         if !effective_query.is_empty() {
             self.feedback_store()
                 .record_skip(&effective_query, &top_pid);
-            self.spawn_flush_runtime_state();
+            self.schedule_runtime_state_flush();
         }
     }
 
@@ -696,12 +697,12 @@ impl SessionDispatcher {
             let query_text = query_text.to_string();
             let flusher = self.runtime_state_flusher.read().clone();
             let index = cached.shared_index();
-            crate::runtime::spawn(async move {
+            runtime::spawn(async move {
                 pipeline.record(candidate_id, &index, &query_text).await;
-                // 记录后在阻塞线程池落盘组件运行态（启动历史/查询亲和），避免同步文件 I/O 阻塞 Tokio 工作线程；
+                // 记录后触发组件运行态落盘（生产装配层注入 5s 防抖调度；经阻塞线程池调用以兼容同步刷盘回调）。
                 // 未注入回调（CLI 场景）时跳过。
                 if let Some(flusher) = flusher {
-                    let _ = crate::runtime::spawn_blocking(move || {
+                    let _ = runtime::spawn_blocking(move || {
                         flusher();
                     })
                     .await;

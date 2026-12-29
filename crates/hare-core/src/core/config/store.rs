@@ -109,13 +109,13 @@ impl ConfigStore {
         }
     }
 
-    /// 将各组件运行态快照写入运行态文件（原子写入）。
+    /// 将各组件运行态快照以紧凑 JSON 写入运行态文件（原子写入）。
     pub fn save_runtime_state(
         &self,
         states: &HashMap<String, serde_json::Value>,
     ) -> Result<(), ConfigError> {
         let path = self.runtime_state_file_path();
-        let content = serde_json::to_string_pretty(states)?;
+        let content = serde_json::to_string(states)?;
         self.write_atomic(&path, &content)?;
         debug!("运行态已保存到: {:?}", path);
         Ok(())
@@ -343,6 +343,30 @@ mod tests {
 
         std::fs::write(dir.path().join("runtime_state.json"), "{not json").unwrap();
         assert!(store.load_runtime_state().is_empty(), "损坏文件应返回空表");
+    }
+
+    #[test]
+    fn save_runtime_state_writes_compact_json_readable_by_load() {
+        let (store, dir) = temp_store();
+        let mut states = HashMap::new();
+        states.insert(
+            "history-booster".to_string(),
+            json!({
+                "history_launch_time": { "C:/app.exe": 5, "C:/tool.exe": 2 },
+                "launch_time": [{ "date": "2026-12-29", "counts": { "C:/app.exe": 1 } }],
+            }),
+        );
+        store.save_runtime_state(&states).expect("保存运行态失败");
+
+        let raw = std::fs::read_to_string(dir.path().join("runtime_state.json"))
+            .expect("读取运行态文件失败");
+        assert!(
+            !raw.contains('\n') && !raw.contains('\r'),
+            "运行态文件应使用紧凑 JSON（无换行缩进），实际: {raw}"
+        );
+
+        let loaded = store.load_runtime_state();
+        assert_eq!(loaded, states);
     }
 
     #[test]

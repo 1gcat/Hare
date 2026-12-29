@@ -19,13 +19,15 @@ use hare_plugin_api::services::timer::TokioTimerManager;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 
 use crate::cli_server::server::apply_enabled_with as apply_cli_server_enabled_with;
 use crate::core::agent::AgentHistoryStore;
 use crate::core::app_command;
 use crate::core::config::bias_settings::{BiasSettings, bias_settings_to_rules};
-use crate::core::config::event::create_plugin_event_bus;
+use crate::core::config::event::{ConfigEventReceiver, create_plugin_event_bus};
 use crate::core::config::{
     APPEARANCE_CONFIG_ID, AppearanceSettings, ConfigEvent, ConfigManager, GENERAL_CONFIG_ID,
     GeneralSettings, HOTKEY_CONFIG_ID, HotkeySettings, SMART_TRIGGER_CONFIG_ID,
@@ -117,40 +119,106 @@ fn spawn_startup_update_check_task(state: Arc<AppState>) {
     });
 }
 
-/// 启动定时自动刷新任务。
+/// 定时自动刷新配置组件 ID。
+const AUTO_REFRESH_CONFIG_ID: &str = "auto-refresh-config";
+
+/// 计算距离下次自动刷新的剩余等待时长。
 ///
-/// 每分钟醒来一次，读取 auto-refresh-config 的间隔配置（分钟，0=禁用）；
-/// 距上次刷新（SessionDispatcher.last_refresh，所有触发源共享的单一时间基准）
-/// 达到间隔时触发 refresh_candidates —— 监控/手动/配置联动刷新后自动重置基准，
-/// 天然避免短时间重复刷新，无需老版 RefreshScheduler 的调度线程与条件变量。
+/// 参数：
+/// - `interval_mins`：配置的刷新间隔（分钟；非有限值、`<= 0` 或折算后为 0 时视为禁用）。
+/// - `elapsed`：距上次候选项刷新的已过去时长。
+///
+/// 返回：`None` 表示禁用定时刷新；`Some(Duration::ZERO)` 表示已到期；
+/// 否则返回精确的剩余等待时长。
+fn remaining_auto_refresh_wait(interval_mins: f64, elapsed: Duration) -> Option<Duration> {
+    if !interval_mins.is_finite() || interval_mins <= 0.0 {
+        return None;
+    }
+    let interval = Duration::try_from_secs_f64(interval_mins * 60.0).ok()?;
+    if interval.is_zero() {
+        return None;
+    }
+    Some(interval.saturating_sub(elapsed))
+}
+
+/// 等待 `auto-refresh-config` 相关配置变更或事件滞后通知（忽略无关组件事件）。
+///
+/// 参数：`rx` - `ConfigEvent` 广播接收端。
+/// 返回：`true` 表示应重新读取配置并重算等待时长；`false` 表示广播通道已关闭，任务应退出。
+async fn wait_auto_refresh_config_change(rx: &mut ConfigEventReceiver) -> bool {
+    loop {
+        match rx.recv().await {
+            Ok(ConfigEvent::SettingsChanged { component_id, .. })
+            | Ok(ConfigEvent::EnabledChanged { component_id, .. })
+            | Ok(ConfigEvent::Registered { component_id, .. })
+            | Ok(ConfigEvent::Unregistered { component_id })
+                if component_id == AUTO_REFRESH_CONFIG_ID =>
+            {
+                return true;
+            }
+            Ok(_) => continue,
+            Err(RecvError::Lagged(_)) => return true,
+            Err(RecvError::Closed) => return false,
+        }
+    }
+}
+
+/// 启动事件驱动的定时自动刷新任务。
+///
+/// 依据 `auto-refresh-config` 的间隔配置（分钟，0=禁用）与 `SessionDispatcher.last_refresh`
+/// 精确休眠剩余等待时长；禁用期间仅阻塞在配置变更事件上（零定时器唤醒），
+/// 配置变更、广播滞后或休眠到期时重新核对时间基准并按需触发 `refresh_candidates`。
 fn spawn_auto_refresh_task(state: Arc<AppState>) {
+    let config_manager = state.get_config_manager();
+    let mut event_rx = config_manager.event_sender().subscribe();
     runtime::spawn(async move {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
-            ticker.tick().await;
-            // 读取定时刷新配置；组件缺失或解析失败按禁用处理
-            let interval_mins = state
-                .get_config_manager()
-                .get_settings("auto-refresh-config")
+            let interval_mins = config_manager
+                .get_settings(AUTO_REFRESH_CONFIG_ID)
                 .and_then(|v| serde_json::from_value::<AutoRefreshSettings>(v).ok())
                 .map(|s| s.auto_refresh_interval_mins)
                 .unwrap_or(0.0);
-            if interval_mins <= 0.0 {
-                continue;
-            }
             let dispatcher = state.get_session_dispatcher();
-            // 启动预热未完成时跳过：预热结束会写入 last_refresh 基准；
-            // 此刻发起的请求只会并入预热那一轮，或在其后再补扫一轮，纯属浪费。
-            if !dispatcher.candidates_ready() {
-                continue;
-            }
-            let interval = std::time::Duration::from_secs_f64(interval_mins * 60.0);
-            if dispatcher.last_refresh_elapsed() >= interval {
-                dispatcher.refresh_candidates().await;
-                info!(
-                    "定时刷新完成，共 {} 个候选项",
-                    dispatcher.get_cached_candidates_count()
-                );
+            let wait =
+                remaining_auto_refresh_wait(interval_mins, dispatcher.last_refresh_elapsed());
+
+            match wait {
+                // 禁用定时刷新：纯事件等待，零定时器唤醒。
+                None => {
+                    if !wait_auto_refresh_config_change(&mut event_rx).await {
+                        break;
+                    }
+                }
+                // 启动预热未完成时等待预热就绪或配置变更，避免提前刷新或忙等。
+                Some(_) if !dispatcher.candidates_ready() => {
+                    tokio::select! {
+                        _ = dispatcher.wait_candidates_ready(Duration::from_secs(60)) => {}
+                        alive = wait_auto_refresh_config_change(&mut event_rx) => {
+                            if !alive {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some(remaining) if remaining.is_zero() => {
+                    dispatcher.refresh_candidates().await;
+                    info!(
+                        "定时刷新完成，共 {} 个候选项",
+                        dispatcher.get_cached_candidates_count()
+                    );
+                }
+                Some(remaining) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(remaining) => {
+                            // 回到循环顶部重新读取配置并复核 last_refresh_elapsed（期间可能已由监控/手动刷新过）。
+                        }
+                        alive = wait_auto_refresh_config_change(&mut event_rx) => {
+                            if !alive {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
     });
@@ -508,9 +576,10 @@ pub(crate) async fn init_plugin_system(
     let data_dir_for_events = app_data_dir.to_path_buf();
 
     session_dispatcher.set_config_reader(config_manager.clone());
+    // 常规确认/跳过/触发反馈走 5s 防抖合并落盘；退出前与插件卸载仍走立即刷盘。
     let cm_for_sd_flush = config_manager.clone();
     session_dispatcher.set_runtime_state_flusher(Arc::new(move || {
-        cm_for_sd_flush.flush_runtime_state();
+        cm_for_sd_flush.schedule_runtime_state_flush();
     }));
     session_dispatcher.set_i18n_manager(state.get_i18n_manager());
 
@@ -1047,5 +1116,45 @@ mod tests {
 
         i18n.set_language("en");
         assert_eq!(setting_window_title(&state), "Hare · Settings");
+    }
+
+    #[test]
+    fn remaining_auto_refresh_wait_handles_disabled_elapsed_and_remaining() {
+        assert_eq!(
+            remaining_auto_refresh_wait(0.0, std::time::Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            remaining_auto_refresh_wait(-5.0, std::time::Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            remaining_auto_refresh_wait(f64::NAN, std::time::Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            remaining_auto_refresh_wait(f64::INFINITY, std::time::Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            remaining_auto_refresh_wait(1e-12, std::time::Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            remaining_auto_refresh_wait(1.0, std::time::Duration::from_secs(20)),
+            Some(std::time::Duration::from_secs(40))
+        );
+        assert_eq!(
+            remaining_auto_refresh_wait(1.0, std::time::Duration::from_secs(60)),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            remaining_auto_refresh_wait(1.0, std::time::Duration::from_secs(90)),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            remaining_auto_refresh_wait(30.0, std::time::Duration::MAX),
+            Some(std::time::Duration::ZERO)
+        );
     }
 }

@@ -14,8 +14,12 @@ use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 use tracing::{error, info, warn};
+
+/// 运行态防抖落盘合并窗口时长（5 秒）。
+const RUNTIME_STATE_FLUSH_DEBOUNCE: Duration = Duration::from_secs(5);
 
 /// 配置管理中枢的共享内部状态。
 /// 封装同步调用路径与异步 `spawn_blocking` 路径共同访问的注册表、存储与持久化事务锁。
@@ -44,6 +48,11 @@ struct ConfigInner {
     /// 运行态快照采集与落盘串行锁：横跨 `registry.get_all()` 采集与 `store.save_runtime_state()`，
     /// 防止并发刷新导致先采集的陈旧快照后落盘覆盖新快照。
     runtime_state_lock: parking_lot::Mutex<()>,
+    /// 运行态待落盘脏标记：由 `schedule_runtime_state_flush` 置位，
+    /// 在 `flush_runtime_state` 采集快照之前清零，确保落盘期间的新变更触发补刷。
+    runtime_state_dirty: AtomicBool,
+    /// 是否已有在途防抖落盘定时任务，确保突发写入只创建一个定时器。
+    runtime_state_timer_active: AtomicBool,
     /// 组件注册表结构变更单调代数：每次 `register` / `unregister` 递增，
     /// 供 `AgentService` 设置说明书缓存做 O(1) 失效判定。
     registry_generation: AtomicU64,
@@ -208,6 +217,9 @@ impl ConfigInner {
     /// 持运行态互斥锁串行采集全部已注册组件运行态快照并原子落盘，保证快照单调不倒退。
     fn flush_runtime_state(&self) {
         let _runtime_guard = self.runtime_state_lock.lock();
+        // 先清零脏标记再采集快照：若采集或写盘期间发生新写入，脏标记会被重新置位，
+        // 防抖循环复查时会补刷一轮，避免丢失更新。
+        self.runtime_state_dirty.store(false, Ordering::SeqCst);
         let mut states: HashMap<String, serde_json::Value> = HashMap::new();
         for component in self.registry.get_all() {
             if let Some(state) = component.runtime_state() {
@@ -220,6 +232,53 @@ impl ConfigInner {
         if let Err(e) = self.store.save_runtime_state(&states) {
             warn!("运行态保存失败: {}", e);
         }
+    }
+
+    /// 标记运行态脏位并启动至多一个防抖合并任务，到期后经 `spawn_blocking` 执行落盘。
+    /// 参数：`delay` - 防抖合并窗口时长。
+    /// 返回：无。
+    fn schedule_runtime_state_flush_with_delay(self: &Arc<Self>, delay: Duration) {
+        self.runtime_state_dirty.store(true, Ordering::SeqCst);
+        if self
+            .runtime_state_timer_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        let inner = Arc::clone(self);
+        drop(runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(delay).await;
+                // 若等待期间已被立即刷盘清零脏位，则跳过本次冗余写盘。
+                if inner.runtime_state_dirty.load(Ordering::SeqCst) {
+                    let inner_for_flush = Arc::clone(&inner);
+                    if let Err(e) =
+                        runtime::spawn_blocking(move || inner_for_flush.flush_runtime_state()).await
+                    {
+                        warn!("防抖运行态保存任务异常中止: {}", e);
+                    }
+                }
+                if inner.runtime_state_dirty.load(Ordering::SeqCst) {
+                    continue;
+                }
+                // 先释放 timer_active 再复查 dirty（SeqCst）：与调用方「先置 dirty 再抢 CAS」
+                // 构成全序配对，确保并发写入不会在任务退出窗口丢失补刷。
+                inner
+                    .runtime_state_timer_active
+                    .store(false, Ordering::SeqCst);
+                if inner.runtime_state_dirty.load(Ordering::SeqCst)
+                    && inner
+                        .runtime_state_timer_active
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            }
+        }));
     }
 }
 
@@ -245,6 +304,8 @@ impl ConfigManager {
                 plugin_registered_components: DashMap::new(),
                 persist_lock: parking_lot::FairMutex::new(()),
                 runtime_state_lock: parking_lot::Mutex::new(()),
+                runtime_state_dirty: AtomicBool::new(false),
+                runtime_state_timer_active: AtomicBool::new(false),
                 registry_generation: AtomicU64::new(0),
             }),
             event_sender,
@@ -988,15 +1049,31 @@ impl ConfigManager {
         .map_err(|e| ConfigError::ApplyFailed(format!("卸载清理配置任务异常中止: {e}")))?
     }
 
-    /// 将各组件运行态写入独立的运行态文件（与用户配置分离）。
+    /// 将各组件运行态立即写入独立的运行态文件（与用户配置分离）。
     ///
-    /// 调用方：启动记录后（近实时落盘）与退出前清理。失败仅告警——
+    /// 调用方：插件卸载、退出前清理及需要同步落盘的测试；常规启动记录与反馈走
+    /// [`Self::schedule_runtime_state_flush`] 的 5s 防抖合并路径。失败仅告警——
     /// 运行态是可再生的统计数据，写入失败不应影响主流程。
     pub fn flush_runtime_state(&self) {
         self.inner.flush_runtime_state();
     }
 
-    /// 异步将各组件运行态快照经 `spawn_blocking` 串行采集并原子落盘，避免在异步线程阻塞磁盘 I/O。
+    /// 标记运行态已变更并调度一次 5 秒防抖合并的异步落盘。
+    /// 若写盘期间又有新变更，会在下一轮窗口补刷；调用 [`Self::flush_runtime_state_async`]
+    /// 会立即落盘并清零脏标记。
+    pub fn schedule_runtime_state_flush(&self) {
+        self.schedule_runtime_state_flush_with_delay(RUNTIME_STATE_FLUSH_DEBOUNCE);
+    }
+
+    /// 使用指定防抖延迟调度运行态异步落盘（供内部与单元测试使用）。
+    /// 参数：`delay` - 防抖合并窗口时长。
+    /// 返回：无。
+    pub(crate) fn schedule_runtime_state_flush_with_delay(&self, delay: Duration) {
+        self.inner.schedule_runtime_state_flush_with_delay(delay);
+    }
+
+    /// 异步将各组件运行态快照经 `spawn_blocking` 立即串行采集并原子落盘，
+    /// 同时清零防抖脏标记，避免在异步线程阻塞磁盘 I/O 或退出后遗留未写变更。
     pub async fn flush_runtime_state_async(&self) {
         let inner = Arc::clone(&self.inner);
         if let Err(e) = runtime::spawn_blocking(move || inner.flush_runtime_state()).await {
@@ -2455,5 +2532,79 @@ mod tests {
         )));
 
         cm.flush_runtime_state_async().await;
+    }
+
+    /// 验证 5s 防抖调度（测试注入短窗口）合并突发写入，且立即刷盘会清零脏标记避免冗余落盘。
+    #[tokio::test]
+    async fn schedule_runtime_state_flush_coalesces_burst_and_immediate_flush_clears_dirty() {
+        struct CountingRuntimeComponent {
+            core: ComponentCore,
+            counter: Arc<AtomicU64>,
+            calls: Arc<AtomicU64>,
+        }
+        impl Configurable for CountingRuntimeComponent {
+            fn core(&self) -> &ComponentCore {
+                &self.core
+            }
+            fn setting_schema(&self) -> Vec<SettingDefinition> {
+                Vec::new()
+            }
+            fn get_settings(&self) -> serde_json::Value {
+                json!({})
+            }
+            fn runtime_state(&self) -> Option<serde_json::Value> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Some(json!({ "counter": self.counter.load(Ordering::SeqCst) }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cm = ConfigManager::new(dir.path().to_path_buf());
+        let counter = Arc::new(AtomicU64::new(0));
+        let calls = Arc::new(AtomicU64::new(0));
+        let comp = Arc::new(CountingRuntimeComponent {
+            core: ComponentCore::new(
+                "counting-runtime".into(),
+                "counting-runtime".into(),
+                String::new(),
+                ComponentType::Core,
+                0,
+            ),
+            counter: Arc::clone(&counter),
+            calls: Arc::clone(&calls),
+        });
+        cm.register(comp as Arc<dyn Configurable>).await.unwrap();
+
+        // 突发 10 次更新应只触发 1 次防抖落盘，并写入最终值 10。
+        for i in 1..=10 {
+            counter.store(i, Ordering::SeqCst);
+            cm.schedule_runtime_state_flush_with_delay(std::time::Duration::from_millis(80));
+        }
+        assert!(cm.inner.runtime_state_dirty.load(Ordering::SeqCst));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "防抖窗口未到期前不应写盘");
+
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "突发写入应合并为 1 次落盘");
+        assert!(!cm.inner.runtime_state_dirty.load(Ordering::SeqCst));
+        let disk = ConfigStore::new(dir.path().to_path_buf()).load_runtime_state();
+        assert_eq!(disk["counting-runtime"]["counter"], 10);
+
+        // 等待期间调用 flush_runtime_state_async 应立即落盘并清零脏标记，定时器到期不再补刷。
+        counter.store(42, Ordering::SeqCst);
+        cm.schedule_runtime_state_flush_with_delay(std::time::Duration::from_millis(120));
+        assert!(cm.inner.runtime_state_dirty.load(Ordering::SeqCst));
+
+        cm.flush_runtime_state_async().await;
+        assert!(!cm.inner.runtime_state_dirty.load(Ordering::SeqCst));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let disk = ConfigStore::new(dir.path().to_path_buf()).load_runtime_state();
+        assert_eq!(disk["counting-runtime"]["counter"], 42);
+
+        tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "立即刷盘清零脏标记后，已过期的防抖任务不得重复落盘"
+        );
     }
 }

@@ -56,6 +56,7 @@ use crate::core::session_state::{
     ActiveSession, HostView, InputMatch, PluginIdentity, PluginPanelContent, PluginView,
     ResultActionDto, SessionOwner, SessionStateEmitter, SessionStateEvent,
 };
+use crate::runtime;
 use crate::sdk::HostApi;
 use crate::utils::coalescing_refresh::CoalescingRefresh;
 
@@ -532,10 +533,11 @@ impl SessionDispatcher {
         *self.active_dynamic_triggers.write() = DynamicTriggerTable::default();
     }
 
-    /// 在阻塞线程池中异步刷新运行时持久化文件（`runtime_state.json`）；未注入回调（CLI/单测）时静默跳过。
-    pub(super) fn spawn_flush_runtime_state(&self) {
+    /// 触发已注入的运行态落盘回调（生产装配层注入 5s 防抖调度；经阻塞线程池调用以兼容同步刷盘回调）。
+    /// 未注入回调（CLI/单测）时静默跳过。
+    pub(super) fn schedule_runtime_state_flush(&self) {
         if let Some(flusher) = self.runtime_state_flusher.read().clone() {
-            drop(crate::runtime::spawn_blocking(move || {
+            drop(runtime::spawn_blocking(move || {
                 flusher();
             }));
         }

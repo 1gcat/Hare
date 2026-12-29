@@ -38,9 +38,10 @@ pub trait ConfigReader: Send + Sync {
     fn find_configurable(&self, component_id: &str) -> Option<Arc<dyn Configurable>>;
 }
 
-/// 运行态刷新回调：由装配层注入，触发配置中心将各组件运行态快照落盘。
+/// 运行态刷新回调：由装配层注入，触发配置中心将各组件运行态快照落盘或调度防抖落盘。
 ///
-/// 通过函数句柄解耦 `SessionDispatcher` / `PluginManager` 与 `ConfigManager` 的直接持有关系。
+/// 通过函数句柄解耦 `SessionDispatcher`（常规写入走防抖合并）/ `PluginManager`（卸载清理走立即刷盘）
+/// 与 `ConfigManager` 的直接持有关系。
 pub type RuntimeStateFlusher = Arc<dyn Fn() + Send + Sync>;
 
 impl ConfigReader for ConfigManager {

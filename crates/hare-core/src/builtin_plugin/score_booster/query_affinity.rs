@@ -16,6 +16,10 @@ use tracing::{error, warn};
 /// 约束运行态文件规模：查询串种类随使用时间增长，不设上限将无界膨胀。
 const MAX_AFFINITY_ENTRIES_PER_METHOD: usize = 128;
 
+/// 查询亲和表保留的目标（程序）数量上限，超出时淘汰最近启动时间最早的目标。
+/// 约束常驻内存与运行态文件规模，避免随历史路径长期无界增长。
+const MAX_AFFINITY_METHODS: usize = 2_000;
+
 /// 查询亲和度数据
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct QueryAffinityData {
@@ -140,7 +144,16 @@ impl QueryAffinityBoosterInner {
         }
     }
 
-    /// 记录查询-程序启动关联（衰减累积 + 冷却机制）
+    /// 计算单个目标桶内最近一次启动时间；空桶返回 `i64::MIN` 以便优先淘汰。
+    fn bucket_last_used_at(entries: &[QueryAffinityEntry]) -> i64 {
+        entries
+            .iter()
+            .map(|entry| entry.data.last_launch_time)
+            .max()
+            .unwrap_or(i64::MIN)
+    }
+
+    /// 记录查询-程序启动关联（衰减累积 + 冷却机制 + 目标数量上限淘汰）
     /// query 须已归一化（小写 + 折叠空格），record 由调用方统一归一化。
     fn record_query_launch(
         &mut self,
@@ -152,6 +165,21 @@ impl QueryAffinityBoosterInner {
         let current_time = get_current_time();
         let cooldown = cooldown.max(0);
         let time_decay = time_decay.max(1);
+
+        // 插入新目标前执行容量上限淘汰，确保同秒突发插入时不会误淘汰刚写入的新目标。
+        if !self.method_affinity.contains_key(method_text) {
+            while self.method_affinity.len() >= MAX_AFFINITY_METHODS {
+                let Some(oldest_method) = self
+                    .method_affinity
+                    .iter()
+                    .min_by_key(|(_, entries)| Self::bucket_last_used_at(entries))
+                    .map(|(method, _)| method.clone())
+                else {
+                    break;
+                };
+                self.method_affinity.remove(&oldest_method);
+            }
+        }
 
         let bucket = self
             .method_affinity
@@ -309,9 +337,10 @@ impl QueryAffinityBoosterInner {
         }
     }
 
-    /// 从运行态快照重建内部状态，过滤掉非有限或负数的损坏 `effective_count` 条目。
+    /// 从运行态快照重建内部状态，过滤掉非有限或负数的损坏 `effective_count` 条目，
+    /// 并按最近启动时间执行每目标条目上限与全局目标数上限裁剪。
     fn restore(state: QueryAffinityState) -> Self {
-        let method_affinity = state
+        let mut buckets: Vec<(String, i64, Vec<QueryAffinityEntry>)> = state
             .method_affinity
             .into_iter()
             .filter_map(|(method, entries)| {
@@ -325,8 +354,20 @@ impl QueryAffinityBoosterInner {
                     cleaned.sort_by_key(|a| std::cmp::Reverse(a.data.last_launch_time));
                     cleaned.truncate(MAX_AFFINITY_ENTRIES_PER_METHOD);
                 }
-                (!cleaned.is_empty()).then_some((method, cleaned))
+                if cleaned.is_empty() {
+                    return None;
+                }
+                let last_used = Self::bucket_last_used_at(&cleaned);
+                Some((method, last_used, cleaned))
             })
+            .collect();
+        if buckets.len() > MAX_AFFINITY_METHODS {
+            buckets.sort_by_key(|(_, last_used, _)| std::cmp::Reverse(*last_used));
+            buckets.truncate(MAX_AFFINITY_METHODS);
+        }
+        let method_affinity = buckets
+            .into_iter()
+            .map(|(method, _, entries)| (method, entries))
             .collect();
         QueryAffinityBoosterInner { method_affinity }
     }
@@ -542,15 +583,17 @@ impl ScoreBooster for QueryAffinityBooster {
                 current_time,
                 time_decay,
             );
-            let boost_value = weight * affinity_score;
-            candidate.score += boost_value;
+            if affinity_score > 0.0 {
+                let boost_value = weight * affinity_score;
+                candidate.score += boost_value;
 
-            candidate.detailed_score.push(ScoreDetail {
-                score: affinity_score,
-                weight,
-                description: "查询亲和分数".to_string(),
-                kind: ScoreDetailKind::Add,
-            });
+                candidate.detailed_score.push(ScoreDetail {
+                    score: affinity_score,
+                    weight,
+                    description: "查询亲和分数".to_string(),
+                    kind: ScoreDetailKind::Add,
+                });
+            }
         }
     }
 }
@@ -751,6 +794,92 @@ mod tests {
         assert!(
             (score_backward - 5.0f64.ln_1p() * 10.0).abs() < 1e-6,
             "回拨时时间差钳位为 0，衰减因子为 1"
+        );
+    }
+
+    #[test]
+    fn method_affinity_evicts_least_recent_methods_above_2000_on_record_and_restore() {
+        let mut state = QueryAffinityState {
+            method_affinity: HashMap::new(),
+        };
+        for i in 0..2_005usize {
+            state.method_affinity.insert(
+                format!("method-{i}.exe"),
+                vec![QueryAffinityEntry {
+                    recorded_query: "app".to_string(),
+                    data: QueryAffinityData {
+                        effective_count: 1.0,
+                        last_launch_time: 1_000 + i as i64,
+                        last_record_time: 1_000 + i as i64,
+                    },
+                }],
+            );
+        }
+
+        let mut inner = QueryAffinityBoosterInner::restore(state);
+        assert_eq!(
+            inner.method_affinity.len(),
+            2_000,
+            "restore 应将目标数量封顶在 2000"
+        );
+        for i in 0..5 {
+            assert!(
+                !inner
+                    .method_affinity
+                    .contains_key(&format!("method-{i}.exe")),
+                "restore 应淘汰最久未启动的 method-{i}.exe"
+            );
+        }
+        assert!(inner.method_affinity.contains_key("method-5.exe"));
+        assert!(inner.method_affinity.contains_key("method-2004.exe"));
+
+        // 新增目标时应淘汰当前桶内 max(last_launch_time) 最小的 method-5.exe，并保留新目标
+        inner.record_query_launch("new", "brand-new.exe", 0, 3_600_000);
+        assert_eq!(inner.method_affinity.len(), 2_000);
+        assert!(
+            !inner.method_affinity.contains_key("method-5.exe"),
+            "record 应淘汰最久未启动的 method-5.exe"
+        );
+        assert!(inner.method_affinity.contains_key("brand-new.exe"));
+
+        // 同秒突发写入 2005 个不同目标时也必须维持上限且保留最新写入目标
+        let mut burst = QueryAffinityBoosterInner::new();
+        for i in 0..2_005usize {
+            burst.record_query_launch("q", &format!("burst-{i}.exe"), 0, 3_600_000);
+        }
+        assert_eq!(burst.method_affinity.len(), 2_000);
+        assert!(burst.method_affinity.contains_key("burst-2004.exe"));
+    }
+
+    #[tokio::test]
+    async fn boost_skips_zero_affinity_score_detail() {
+        use hare_plugin_api::services::IconRequest;
+        use hare_plugin_api::{CachedCandidateData, ExecutionTarget, SearchCandidate};
+
+        let mut cache = CachedCandidateData::new();
+        cache.add_candidate(SearchCandidate {
+            id: 0,
+            name: "App".to_string(),
+            icon: IconRequest::Path("C:/app.exe".to_string()),
+            target: ExecutionTarget::Path("C:/app.exe".to_string()),
+            keywords: vec!["app".to_string()],
+            bias: 0.0,
+            trigger_keywords: Vec::new(),
+        });
+        let index = cache.to_index();
+        let booster = QueryAffinityBooster::new();
+        let mut candidates = vec![ScoredCandidate {
+            candidate_id: 1,
+            score: 15.0,
+            detailed_score: Vec::new(),
+        }];
+
+        booster.boost(&mut candidates, &index, "app").await;
+
+        assert_eq!(candidates[0].score, 15.0);
+        assert!(
+            candidates[0].detailed_score.is_empty(),
+            "亲和分为 0 时不得写入 ScoreDetail"
         );
     }
 }
