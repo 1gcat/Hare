@@ -373,6 +373,16 @@ pub trait SearchEngine: Configurable {
         }
         Some((scored, Vec::new()))
     }
+
+    /// 计算候选项标题在当前查询词下的高亮区间（UTF-8 字节半开区间）。
+    ///
+    /// 仅由宿主在 Phase-2 Top-K 投影阶段调用，绝不进入 `calculate_scores_fast` 热路径；
+    /// 默认返回空向量，第三方远端引擎无需覆写且零额外 RPC 开销。
+    /// 参数：`title` - 候选项原始展示标题；`query` - 归一化后的查询词。
+    /// 返回：按起始偏移升序且合并重叠后的 [`HighlightSpan`] 列表。
+    fn highlight_title(&self, _title: &str, _query: &str) -> Vec<HighlightSpan> {
+        Vec::new()
+    }
 }
 
 // 表示一个分数优化器，用于对搜索候选项的分数进行优化
@@ -772,6 +782,19 @@ pub enum QueryResponse {
     },
 }
 
+/// 文本高亮区间（原始字符串上的 UTF-8 字节半开区间 `[start, end)`）。
+///
+/// 跨宿主与插件进程序列化时，消费方需保证 `start <= end` 且两端均落在合法 UTF-8 字符边界上。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HighlightSpan {
+    /// 高亮起始字节偏移（含）。
+    #[serde(rename = "start", default)]
+    pub start: u32,
+    /// 高亮结束字节偏移（不含）。
+    #[serde(rename = "end", default)]
+    pub end: u32,
+}
+
 /// 插件返回给宿主的搜索结果项。
 /// 服务于结果聚合、排序与 UI 渲染。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -808,6 +831,12 @@ pub struct ListItem {
     /// 动态触发项关联的插件与规则引用；None 表示非动态第一候选项。
     #[serde(rename = "pluginTrigger", default)]
     pub plugin_trigger: Option<PluginTriggerRef>,
+    /// 标题中匹配查询词的高亮区间（UTF-8 字节半开区间，已排序并合并重叠）。
+    #[serde(rename = "titleHighlights", default)]
+    pub title_highlights: Vec<HighlightSpan>,
+    /// 副标题中匹配查询词的高亮区间（UTF-8 字节半开区间，已排序并合并重叠）。
+    #[serde(rename = "subtitleHighlights", default)]
+    pub subtitle_highlights: Vec<HighlightSpan>,
 }
 
 /// 动态触发项的插件与规则引用 —— 用于标识第一候选项的归属。
@@ -1608,5 +1637,30 @@ mod tests {
             serde_json::from_value(encoded).expect("ScoreDetail 应可反序列化");
         assert_eq!(decoded.description, "固定偏移");
         assert_eq!(decoded.kind, ScoreDetailKind::Add);
+    }
+
+    #[test]
+    fn list_item_legacy_json_without_highlights_deserializes_to_empty() {
+        let legacy_json = json!({
+            "id": 7,
+            "title": "Visual Studio Code",
+            "subtitle": "C:\\VSCode\\Code.exe",
+            "icon": { "type": "path", "value": "C:\\VSCode\\Code.exe" },
+            "score": 42.5,
+            "actions": [],
+            "targetType": "App",
+            "userArgCount": 0,
+            "hasSystemParams": false,
+            "triggerKeywords": ["code"]
+        });
+
+        let item: super::ListItem =
+            serde_json::from_value(legacy_json).expect("旧版 ListItem JSON 应兼容反序列化");
+        assert!(item.title_highlights.is_empty());
+        assert!(item.subtitle_highlights.is_empty());
+
+        let reencoded = serde_json::to_value(&item).expect("ListItem 应可完整序列化");
+        assert_eq!(reencoded.get("titleHighlights"), Some(&json!([])));
+        assert_eq!(reencoded.get("subtitleHighlights"), Some(&json!([])));
     }
 }

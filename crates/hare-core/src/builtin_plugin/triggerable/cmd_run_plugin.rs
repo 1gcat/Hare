@@ -191,6 +191,8 @@ impl Plugin for CmdRunPlugin {
                 trigger_keywords: vec![TRIGGER.to_string()],
                 source_badge: None,
                 plugin_trigger: None,
+                title_highlights: Vec::new(),
+                subtitle_highlights: Vec::new(),
             }],
         })
     }

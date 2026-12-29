@@ -10,6 +10,7 @@
 
 pub mod filetime;
 pub mod fold;
+pub mod highlight;
 pub mod index;
 pub mod layout;
 pub mod pinyin;

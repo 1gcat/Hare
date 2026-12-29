@@ -3859,6 +3859,8 @@ async fn evaluate_query_overrides_builtin_action_hotkeys_and_isolates_third_part
                     trigger_keywords: Vec::new(),
                     source_badge: None,
                     plugin_trigger: None,
+                    title_highlights: Vec::new(),
+                    subtitle_highlights: Vec::new(),
                 }],
             })
         }
@@ -6320,4 +6322,149 @@ async fn capture_parameter_snapshot_skips_selection_provider_when_no_consumer_an
     );
     assert_eq!(snap.get("clipboard"), "shared-clip-value");
     assert_eq!(snap.get("selection"), "shared-clip-value");
+}
+
+/// Phase-2 Top-K 高亮接线测试：匹配的静态候选返回非空 `title_highlights`，
+/// 仅靠偏置浮出的未匹配静态候选与动态触发项均不会 panic 且不生成脏高亮。
+#[tokio::test]
+async fn default_search_populates_title_highlights_for_top_k_static_items_only() {
+    use crate::plugin_framework::highlight::highlight_folded_or_pinyin;
+    use hare_plugin_api::{HighlightSpan, ScoredCandidate, SearchEngine};
+
+    /// 模拟带高亮能力的搜索引擎桩（仅限本测试函数内使用，遵守分层规范不引入 `builtin_plugin`）。
+    struct HighlightStubEngine {
+        /// 组件身份核心。
+        core: ComponentCore,
+    }
+
+    impl Configurable for HighlightStubEngine {
+        fn core(&self) -> &ComponentCore {
+            &self.core
+        }
+        fn setting_schema(&self) -> Vec<SettingDefinition> {
+            Vec::new()
+        }
+    }
+
+    #[async_trait]
+    impl SearchEngine for HighlightStubEngine {
+        async fn calculate_scores(
+            &self,
+            index: &hare_plugin_api::CandidateIndex,
+            query: &str,
+        ) -> Vec<ScoredCandidate> {
+            index
+                .entries
+                .iter()
+                .map(|entry| {
+                    let matched = entry
+                        .keywords
+                        .iter()
+                        .any(|kw| kw.to_lowercase().contains(&query.to_lowercase()));
+                    ScoredCandidate {
+                        candidate_id: entry.id,
+                        score: if matched {
+                            100.0 + entry.bias
+                        } else {
+                            entry.bias
+                        },
+                        detailed_score: Vec::new(),
+                    }
+                })
+                .collect()
+        }
+
+        fn highlight_title(&self, title: &str, query: &str) -> Vec<HighlightSpan> {
+            highlight_folded_or_pinyin(title, query)
+        }
+    }
+
+    let dispatcher = SessionDispatcher::new(Arc::new(PluginRegistry::new()));
+    let mut cache = CachedCandidateData::new();
+    cache.add_candidate(SearchCandidate {
+        id: 0,
+        name: "Visual Studio Code".to_string(),
+        icon: IconRequest::Path(String::new()),
+        target: ExecutionTarget::Path("C:\\vscode.exe".to_string()),
+        keywords: vec!["visual studio code".to_string()],
+        bias: 0.0,
+        trigger_keywords: Vec::new(),
+    });
+    cache.add_candidate(SearchCandidate {
+        id: 0,
+        name: "Unrelated High Bias".to_string(),
+        icon: IconRequest::Path(String::new()),
+        target: ExecutionTarget::Path("C:\\bias.exe".to_string()),
+        keywords: vec!["unrelated".to_string()],
+        bias: 50.0,
+        trigger_keywords: Vec::new(),
+    });
+    *dispatcher.cached_candidates.write() = Arc::new(cache);
+
+    let engine: Arc<dyn SearchEngine> = Arc::new(HighlightStubEngine {
+        core: ComponentCore::new(
+            "highlight-stub-engine".to_string(),
+            "HighlightStub".to_string(),
+            String::new(),
+            ComponentType::SearchEngine,
+            0,
+        ),
+    });
+    dispatcher.set_search_pipeline(SearchPipeline::new(engine, Vec::new(), 10));
+
+    let mut dynamic_plugin =
+        SmartTriggerStubPlugin::new("test.dynamic-hl", "DynamicHL", PluginMode::Inline);
+    dynamic_plugin.metadata.match_rules = vec![MatchRule::Regex {
+        id: "rule".to_string(),
+        label: "Dynamic Result".to_string(),
+        description: Some("dynamic".to_string()),
+        pattern: "^studio$".to_string(),
+        ambiguous: true,
+        min_length: 1,
+        max_length: 64,
+        refine: RefineMode::None,
+    }];
+    let dynamic_plugin = Arc::new(dynamic_plugin);
+    dispatcher.register_plugin(dynamic_plugin.clone(), dynamic_plugin.metadata_arc(), true);
+
+    let routed = dispatcher
+        .route_query_ui(
+            "trace-hl",
+            &Query {
+                id: "q-hl".to_string(),
+                raw_query: "studio".to_string(),
+                search_term: "studio".to_string(),
+                confirm: false,
+                is_paste: false,
+            },
+        )
+        .await
+        .expect("查询应成功");
+
+    let QueryResponse::List { results } = routed.response else {
+        panic!("预期返回列表响应");
+    };
+    let vscode = results
+        .iter()
+        .find(|item| item.title == "Visual Studio Code")
+        .expect("应包含 Visual Studio Code");
+    assert_eq!(vscode.title_highlights.len(), 1);
+    let span = vscode.title_highlights[0];
+    assert_eq!(
+        &vscode.title[span.start as usize..span.end as usize],
+        "Studio"
+    );
+    assert!(vscode.subtitle_highlights.is_empty());
+
+    if let Some(unmatched) = results
+        .iter()
+        .find(|item| item.title == "Unrelated High Bias")
+    {
+        assert!(unmatched.title_highlights.is_empty());
+        assert!(unmatched.subtitle_highlights.is_empty());
+    }
+    if let Some(dynamic) = results.iter().find(|item| item.plugin_trigger.is_some()) {
+        assert!(dynamic.title_highlights.is_empty());
+        assert!(dynamic.subtitle_highlights.is_empty());
+    }
 }

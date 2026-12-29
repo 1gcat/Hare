@@ -1,6 +1,6 @@
 use hare_plugin_api::{
-    CandidateArbiterSignals, CandidateId, CandidateIndex, QueryRevisionGate, ScoreBooster,
-    ScoredCandidate, SearchEngine,
+    CandidateArbiterSignals, CandidateId, CandidateIndex, HighlightSpan, QueryRevisionGate,
+    ScoreBooster, ScoredCandidate, SearchEngine,
 };
 use std::sync::Arc;
 
@@ -210,6 +210,18 @@ impl SearchPipeline {
     /// 当前管道使用的搜索引擎（诊断/测试用）；无引擎时返回 None。
     pub fn engine(&self) -> Option<&Arc<dyn SearchEngine>> {
         self.engine.as_ref()
+    }
+
+    /// 计算候选项标题在当前查询词下的高亮区间（仅 Phase-2 Top-K 投影阶段调用）。
+    ///
+    /// 未配置搜索引擎时返回空列表。
+    /// 参数：`title` - 候选项原始展示标题；`query` - 归一化后的查询词。
+    /// 返回：按起始偏移升序且合并重叠后的 [`HighlightSpan`] 列表。
+    pub fn highlight_title(&self, title: &str, query: &str) -> Vec<HighlightSpan> {
+        match &self.engine {
+            Some(engine) => engine.highlight_title(title, query),
+            None => Vec::new(),
+        }
     }
 
     /// 记录候选项被选中启动，通知所有 ScoreBooster 学习用户习惯

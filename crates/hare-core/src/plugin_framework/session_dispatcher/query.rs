@@ -19,6 +19,7 @@ use super::super::inspector::RoutedQueryRecord;
 use super::super::intent_arbiter::{
     ArbitratedEntry, SearchConfidence, arbitrate_results_with_signals,
 };
+use super::super::search_pipeline::SearchPipeline;
 use super::super::trigger_matcher::{
     ResolvedTriggerCandidate, TRIGGER_REFINE_DEADLINE, TriggerMatchInput,
     resolve_trigger_candidates,
@@ -410,11 +411,13 @@ impl SessionDispatcher {
             .collect()
     }
 
-    /// 将普通搜索候选映射为前端展示 `ListItem`。
+    /// 将普通搜索候选映射为前端展示 `ListItem`（仅 Phase-2 Top-K 投影阶段计算标题高亮）。
     fn build_static_list_item(
         &self,
         candidate: ScoredCandidate,
         cached: &CachedCandidateData,
+        pipeline: &SearchPipeline,
+        highlight_query: &str,
     ) -> Option<ListItem> {
         let Some(search_candidate) = cached.get_candidate(candidate.candidate_id) else {
             warn!(
@@ -454,6 +457,11 @@ impl SessionDispatcher {
                     .any(|p| matches!(p, Placeholder::System(_))),
             )
         };
+        let title_highlights = if highlight_query.trim().is_empty() {
+            Vec::new()
+        } else {
+            pipeline.highlight_title(&search_candidate.name, highlight_query)
+        };
         Some(ListItem {
             id: search_candidate.id,
             title: search_candidate.name.clone(),
@@ -467,6 +475,8 @@ impl SessionDispatcher {
             trigger_keywords: search_candidate.trigger_keywords.clone(),
             source_badge: None,
             plugin_trigger: None,
+            title_highlights,
+            subtitle_highlights: Vec::new(),
         })
     }
 
@@ -510,6 +520,8 @@ impl SessionDispatcher {
                 plugin_id: cand.plugin_id.clone(),
                 rule_id: cand.rule_id.clone(),
             }),
+            title_highlights: Vec::new(),
+            subtitle_highlights: Vec::new(),
         }
     }
 
@@ -802,7 +814,9 @@ impl SessionDispatcher {
             for entry in arbitrated.entries {
                 match entry {
                     ArbitratedEntry::Static(candidate) => {
-                        if let Some(item) = self.build_static_list_item(candidate, &cached) {
+                        if let Some(item) =
+                            self.build_static_list_item(candidate, &cached, &pipeline, &normalized)
+                        {
                             seen_static = true;
                             results.push(item);
                         }

@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use hare_plugin_api::config::{ComponentCore, ComponentType, Configurable, SettingDefinition};
 use hare_plugin_api::{
-    CandidateArbiterSignals, CandidateIndex, CandidateIndexEntry, QueryRevisionGate, ScoreDetail,
-    ScoreDetailKind, ScoredCandidate, SearchEngine,
+    CandidateArbiterSignals, CandidateIndex, CandidateIndexEntry, HighlightSpan, QueryRevisionGate,
+    ScoreDetail, ScoreDetailKind, ScoredCandidate, SearchEngine,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -110,6 +110,11 @@ impl SearchEngine for LaunchySearchModel {
             }
         }
         Some((scored, signals))
+    }
+
+    /// 计算候选项标题在当前查询词下的高亮区间（仅 Phase-2 Top-K 投影阶段调用）。
+    fn highlight_title(&self, title: &str, query: &str) -> Vec<HighlightSpan> {
+        crate::plugin_framework::highlight::highlight_folded_or_pinyin(title, query)
     }
 }
 

@@ -11,10 +11,10 @@ pub use trigger::keyword_trigger_match;
 pub use types::{
     ActionExecutor, CandidateArbiterSignals, CandidateId, CandidateMatchOutcome,
     CandidateMatchPreview, CandidateMatchRequest, DataSource, ExecutionContext, ExecutionError,
-    ExecutionTarget, KeywordInjector, KeywordInputSource, KeywordOptimizer, ListItem, MatchRule,
-    MatchTier, PanelInteraction, PanelKeyAction, PanelKeyBinding, PanelQueryTrigger, PluginContext,
-    PluginError, PluginKind, PluginMetadata, PluginMode, PluginTriggerRef, Query, QueryChannel,
-    QueryResponse, QueryRevisionGate, RefineMode, RegistrationError, ResultAction, ScoreBooster,
-    ScoreDetail, ScoreDetailKind, ScoredCandidate, SearchCandidate, SearchEngine, TargetType,
-    TriggerAction, TriggerActionBehavior,
+    ExecutionTarget, HighlightSpan, KeywordInjector, KeywordInputSource, KeywordOptimizer,
+    ListItem, MatchRule, MatchTier, PanelInteraction, PanelKeyAction, PanelKeyBinding,
+    PanelQueryTrigger, PluginContext, PluginError, PluginKind, PluginMetadata, PluginMode,
+    PluginTriggerRef, Query, QueryChannel, QueryResponse, QueryRevisionGate, RefineMode,
+    RegistrationError, ResultAction, ScoreBooster, ScoreDetail, ScoreDetailKind, ScoredCandidate,
+    SearchCandidate, SearchEngine, TargetType, TriggerAction, TriggerActionBehavior,
 };

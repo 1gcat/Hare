@@ -4,6 +4,7 @@ mod candidate_pipeline;
 pub mod circuit_breaker;
 pub mod component_registry;
 mod executor_registry;
+pub mod highlight;
 pub mod host_handler;
 pub mod inspector;
 pub(crate) mod intent_arbiter;

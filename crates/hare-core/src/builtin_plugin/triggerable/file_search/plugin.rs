@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Local};
 use filesearch_core::VolumeStatus;
 use filesearch_core::filetime::{filetime_to_unix_ms, format_filetime_utc};
+use filesearch_core::highlight::{ByteSpan, compute_file_hit_highlights};
 use filesearch_core::proto::{SearchHit, SortMode, StatusResp};
+use filesearch_core::query::{UtcClock, parse_query_at};
 use hare_plugin_api::config::{
     ComponentCore, ComponentType, ConfigActionDef, ConfigError, Configurable, EffectActionBinding,
     PathMode, PrimitiveType, SettingDefinition,
@@ -16,9 +18,9 @@ use hare_plugin_api::host::{OpenTarget, PluginHandle};
 use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::services::path::KnownPath;
 use hare_plugin_api::{
-    CandidateId, ListItem, PanelInteraction, PanelQueryTrigger, Plugin, PluginContext, PluginError,
-    PluginKind, PluginMetadata, PluginMode, Query, QueryChannel, QueryResponse, ResultAction,
-    TargetType,
+    CandidateId, HighlightSpan, ListItem, PanelInteraction, PanelQueryTrigger, Plugin,
+    PluginContext, PluginError, PluginKind, PluginMetadata, PluginMode, Query, QueryChannel,
+    QueryResponse, ResultAction, TargetType,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -369,24 +371,39 @@ fn format_modified_date(ft: i64) -> String {
     utc.split('T').next().unwrap_or(&utc).to_string()
 }
 
-/// 按规范 `父目录 · 人类可读大小 · yyyy-MM-dd` 格式化搜索结果副标题（目录省略大小）。
-pub(crate) fn format_hit_subtitle(hit: &SearchHit) -> String {
+/// 将 `filesearch_core::highlight::ByteSpan` 列表转换为 SDK `HighlightSpan` 列表。
+fn byte_spans_to_highlights(spans: Vec<ByteSpan>) -> Vec<HighlightSpan> {
+    spans
+        .into_iter()
+        .map(|s| HighlightSpan {
+            start: s.start,
+            end: s.end,
+        })
+        .collect()
+}
+
+/// 按规范 `父目录 · 人类可读大小 · yyyy-MM-dd` 格式化搜索结果副标题（目录省略大小），并返回与副标题开头字节严格对齐的父目录前缀。
+fn format_hit_subtitle_parts(hit: &SearchHit) -> (String, String) {
+    let parent_dir = Path::new(&hit.path)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut parts = Vec::with_capacity(3);
-    if let Some(parent) = Path::new(&hit.path).parent() {
-        let parent_text = parent.to_string_lossy();
-        if !parent_text.is_empty() {
-            parts.push(parent_text.into_owned());
-        }
+    if !parent_dir.is_empty() {
+        parts.push(parent_dir.as_str());
     }
-    if !hit.is_dir
-        && let Some(size) = hit.size
-    {
-        parts.push(format_human_size(size));
+    let size_text = (!hit.is_dir)
+        .then_some(hit.size)
+        .flatten()
+        .map(format_human_size);
+    if let Some(ref size) = size_text {
+        parts.push(size.as_str());
     }
-    if let Some(ft) = hit.modified_ft {
-        parts.push(format_modified_date(ft));
+    let date_text = hit.modified_ft.map(format_modified_date);
+    if let Some(ref date) = date_text {
+        parts.push(date.as_str());
     }
-    parts.join(" · ")
+    (parts.join(" · "), parent_dir)
 }
 
 /// 内置 `file-search` 行内文件检索插件。
@@ -543,6 +560,8 @@ impl FileSearchPlugin {
             trigger_keywords: vec![TRIGGER.to_string()],
             source_badge: None,
             plugin_trigger: None,
+            title_highlights: Vec::new(),
+            subtitle_highlights: Vec::new(),
         }
     }
 
@@ -1336,6 +1355,7 @@ impl Plugin for FileSearchPlugin {
                 };
 
                 let total = resp.hits.len();
+                let parsed_query = parse_query_at(term, false, &UtcClock).ok();
                 let entry_targets: Vec<(PathBuf, bool)> = resp
                     .hits
                     .iter()
@@ -1354,7 +1374,25 @@ impl Plugin for FileSearchPlugin {
                     } else {
                         hit.name.clone()
                     };
-                    let subtitle = format_hit_subtitle(hit);
+                    let (subtitle, parent_dir) = format_hit_subtitle_parts(hit);
+                    let (title_highlights, subtitle_highlights) = if let Some(ref parsed) =
+                        parsed_query
+                        && !hit.name.is_empty()
+                    {
+                        let (title_spans, sub_spans) = compute_file_hit_highlights(
+                            parsed,
+                            enable_pinyin,
+                            &title,
+                            &parent_dir,
+                            hit.matched_via_pinyin,
+                        );
+                        (
+                            byte_spans_to_highlights(title_spans),
+                            byte_spans_to_highlights(sub_spans),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
                     let icon = icon_for_entry(&full_path, hit.is_dir);
                     let actions = build_actions_for_entry(runas_flags[idx]);
                     let target_type = if hit.is_dir {
@@ -1377,6 +1415,8 @@ impl Plugin for FileSearchPlugin {
                         trigger_keywords: vec![TRIGGER.to_string()],
                         source_badge: None,
                         plugin_trigger: None,
+                        title_highlights,
+                        subtitle_highlights,
                     });
                     cache_entries.push((id, full_path));
                 }
@@ -2127,6 +2167,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(plugin.cache.read().resolve(file_id), Some(notes_path));
+    }
+
+    #[tokio::test]
+    async fn query_computes_phase2_title_and_scoped_subtitle_highlights() {
+        let modified = FILETIME_UNIX_EPOCH + 1_700_000_000 * 10_000_000;
+        #[cfg(windows)]
+        let parent_dir = r"C:\dev\core";
+        #[cfg(not(windows))]
+        let parent_dir = "/dev/core";
+        let full_path = PathBuf::from(parent_dir).join("main.rs");
+
+        let backend = Arc::new(FileSearchBackend::with_unavailable_fallback_for_test(
+            Arc::new(ReadyMockDaemonConnector {
+                hits: vec![SearchHit {
+                    path: full_path.to_string_lossy().into_owned(),
+                    name: "main.rs".into(),
+                    is_dir: false,
+                    size: Some(1228),
+                    modified_ft: Some(modified),
+                    match_score: 100,
+                    matched_via_pinyin: false,
+                }],
+                incomplete: true,
+            }),
+        ));
+        let plugin = FileSearchPlugin::with_backend(backend);
+        let (handle, _, _) = mock_plugin_handle_recording();
+
+        let mut ctx = PluginContext::new("hl-trace");
+        ctx.locale = "en".to_string();
+        ctx.query_channel = QueryChannel::Ui;
+        plugin.init(&ctx, Some(handle)).await.unwrap();
+
+        let resp = plugin
+            .query(
+                &ctx,
+                &Query {
+                    id: "hl-1".into(),
+                    raw_query: "f path:core main".into(),
+                    search_term: "path:core main".into(),
+                    confirm: false,
+                    is_paste: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        let QueryResponse::List { results } = resp else {
+            panic!("expected List response");
+        };
+        assert_eq!(results.len(), 2);
+        let hit_item = &results[0];
+        assert_eq!(hit_item.title_highlights.len(), 1);
+        let ts = hit_item.title_highlights[0];
+        assert_eq!(&hit_item.title[ts.start as usize..ts.end as usize], "main");
+        assert_eq!(hit_item.subtitle_highlights.len(), 1);
+        let ss = hit_item.subtitle_highlights[0];
+        assert!(ss.end as usize <= parent_dir.len());
+        assert_eq!(
+            &hit_item.subtitle[ss.start as usize..ss.end as usize],
+            "core"
+        );
+        assert!(results[1].title_highlights.is_empty());
+        assert!(results[1].subtitle_highlights.is_empty());
     }
 
     #[tokio::test]

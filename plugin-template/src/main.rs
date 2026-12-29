@@ -132,6 +132,8 @@ impl Plugin for TemplatePlugin {
             trigger_keywords: Vec::new(),
             source_badge: None,
             plugin_trigger: None,
+            title_highlights: Vec::new(),
+            subtitle_highlights: Vec::new(),
         };
         Ok(QueryResponse::List {
             results: vec![item],
