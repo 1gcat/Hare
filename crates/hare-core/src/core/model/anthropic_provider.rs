@@ -49,6 +49,7 @@ impl AnthropicProvider {
     /// 参数：`config` - 包含协议、地址、密钥、鉴权头模式与模型列表的配置快照。
     /// 返回：就绪的 `AnthropicProvider` 实例。
     pub fn new(config: ProviderConfig) -> Self {
+        crate::ensure_rustls_ring_provider();
         let http_client = HttpClient::builder()
             .user_agent(MODEL_HTTP_USER_AGENT)
             .connect_timeout(MODEL_CONNECT_TIMEOUT)

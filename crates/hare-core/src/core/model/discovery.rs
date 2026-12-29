@@ -29,6 +29,7 @@ const OLLAMA_SHOW_CONCURRENCY: usize = 4;
 
 /// 模型发现与连接探测复用的共享 HTTP 客户端（全局单实例共享连接池与超时配置）。
 static DISCOVERY_HTTP_CLIENT: LazyLock<Result<HttpClient, String>> = LazyLock::new(|| {
+    crate::ensure_rustls_ring_provider();
     HttpClient::builder()
         .user_agent(MODEL_HTTP_USER_AGENT)
         .connect_timeout(MODEL_CONNECT_TIMEOUT)

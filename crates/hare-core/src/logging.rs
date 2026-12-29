@@ -6,7 +6,6 @@
 //! - 覆盖全工作区 crate 的可重载 `EnvFilter`
 //! - 系统信息记录、Panic 处理与流式日志导出
 
-use backtrace::Backtrace;
 use chrono::{DateTime, Local, NaiveDate};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -788,7 +787,7 @@ fn setup_panic_hook() {
                 message
             );
 
-            let backtrace = Backtrace::new();
+            let backtrace = std::backtrace::Backtrace::force_capture();
             let _ = writeln!(file, "\n堆栈跟踪:");
             let _ = writeln!(file, "{:?}", backtrace);
 

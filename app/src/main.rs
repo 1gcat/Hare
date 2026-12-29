@@ -56,6 +56,8 @@ use crate::shell::PluginUiHost;
 const APP_ID: &str = "com.hare.app";
 
 fn main() {
+    hare_core::ensure_rustls_ring_provider();
+
     // 在主线程持有 COM STA 守卫至事件循环退出，与 GPUI 的 OleInitialize/OleUninitialize 严格配对。
     #[cfg(windows)]
     let _com_guard = unsafe { ComGuard::init() };

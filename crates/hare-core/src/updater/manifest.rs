@@ -252,6 +252,7 @@ pub(crate) fn is_allowed_url(raw: &str, allow_loopback_http: bool) -> bool {
 /// 参数：`allow_loopback_http` - 生产恒为 `false`（启用 `https_only(true)`）；测试环境允许本地回环 HTTP 桩服务。
 /// 返回：配置完成且可复用的 `reqwest::Client`。
 pub(crate) fn build_update_http_client(allow_loopback_http: bool) -> reqwest::Client {
+    crate::ensure_rustls_ring_provider();
     let policy = redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECT_HOPS {
             return attempt.error("更新请求重定向次数过多");

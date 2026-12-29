@@ -1501,6 +1501,13 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn ring_provider_install_is_idempotent_and_builds_https_client() {
+        crate::ensure_rustls_ring_provider();
+        crate::ensure_rustls_ring_provider();
+        let _client = build_update_http_client(false);
+    }
+
     #[tokio::test]
     async fn production_update_manager_client_rejects_http_urls() {
         let updater = UpdateManager::new();

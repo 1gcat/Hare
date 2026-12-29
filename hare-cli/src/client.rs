@@ -40,6 +40,16 @@ pub fn is_connection_error(err: &anyhow::Error) -> bool {
     })
 }
 
+/// 幂等安装进程级 `rustls` 默认 `ring` 后端，满足 `reqwest::blocking::Client` 构建要求。
+///
+/// 参数：无。
+/// 返回：无。重复调用时静默忽略已安装错误。
+fn ensure_rustls_ring_provider() {
+    // 统一选用纯 Rust ring 后端以避免引入 aws-lc-sys（CMake/NASM），此处忽略 rustls 对无后量子支持的弃用提示。
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// 连接到 Hare 主进程 HTTP 服务的客户端。
 ///
 /// 仅在 hare-cli 的 main.rs 中使用：加载 cli-token.json
@@ -67,6 +77,7 @@ impl CliClient {
             )
         })?;
         let token_data: Value = serde_json::from_str(&content)?;
+        ensure_rustls_ring_provider();
         Ok(Self {
             host: token_data["host"]
                 .as_str()
@@ -89,6 +100,7 @@ impl CliClient {
         port: u16,
         token: impl Into<String>,
     ) -> Result<Self> {
+        ensure_rustls_ring_provider();
         Ok(Self {
             host: host.into(),
             port,

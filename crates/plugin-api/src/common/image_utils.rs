@@ -6,13 +6,7 @@ use image::ImageFormat;
 use image::Limits;
 use image::Rgba;
 use image::RgbaImage;
-use kmeans_colors::get_kmeans;
-use palette::{IntoColor, Lab, Srgb};
-use rand::RngExt;
-use rayon::prelude::*;
 use std::io::Cursor;
-use std::sync::Arc;
-use tracing::info;
 
 /// SVG 光栅化单边最大像素上限，防止恶意小体积 SVG 声明超大宽高触发 OOM。
 const MAX_SVG_DIM: u32 = 512;
@@ -239,17 +233,13 @@ impl ImageUtils {
             let mut img = if image::guess_format(&image_data).is_ok() {
                 Self::decode_raster_image(&image_data)?.0
             } else {
-                let tree = usvg::Tree::from_data(
-                    &image_data,
-                    &usvg::Options::default(),
-                    &usvg::Resolvers::default(),
-                )
-                .map_err(|e| {
-                    ImageUtilsError::ProcessingError(format!(
-                        "Failed to decode image as raster or SVG: {}",
-                        e
-                    ))
-                })?;
+                let tree =
+                    usvg::Tree::from_data(&image_data, &usvg::Options::default()).map_err(|e| {
+                        ImageUtilsError::ProcessingError(format!(
+                            "Failed to decode image as raster or SVG: {}",
+                            e
+                        ))
+                    })?;
                 let pixmap = Self::render_svg_to_pixmap(&tree)?;
                 Self::pixmap_to_dynamic_image(&pixmap)?
             };
@@ -284,11 +274,7 @@ impl ImageUtils {
         }
 
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ImageUtilsError> {
-            match usvg::Tree::from_data(
-                &image_data,
-                &usvg::Options::default(),
-                &usvg::Resolvers::default(),
-            ) {
+            match usvg::Tree::from_data(&image_data, &usvg::Options::default()) {
                 Ok(tree) => {
                     let pixmap = Self::render_svg_to_pixmap(&tree)?;
                     let png_data = pixmap.encode_png().map_err(|e| {
@@ -471,87 +457,6 @@ impl ImageUtils {
             })?;
         Ok(buffer)
     }
-
-    /// 获取图片的主色调。
-    /// 使用 K-Means 聚类算法分析图片中非透明像素的颜色分布。
-    /// 参数：image_data - PNG 格式图片字节数据。
-    /// 返回：(R, G, B) 主色调元组，失败返回 ImageUtilsError。
-    pub async fn get_dominant_color(image_data: Vec<u8>) -> Result<(u8, u8, u8), ImageUtilsError> {
-        tokio::task::spawn_blocking(move || -> Result<(u8, u8, u8), ImageUtilsError> {
-            let (img, _) = Self::decode_raster_image(&image_data)?;
-            let rgba_img = img.to_rgba8();
-
-            let pixels: Vec<[u8; 3]> = rgba_img
-                .pixels()
-                .par_bridge()
-                .filter_map(|pixel| {
-                    if pixel[3] != 0 {
-                        Some([pixel[0], pixel[1], pixel[2]])
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            if pixels.is_empty() {
-                return Err(ImageUtilsError::ProcessingError(
-                    "No visible pixels found in image for color analysis".to_string(),
-                ));
-            }
-
-            let lab_samples: Vec<Lab> = pixels
-                .par_iter()
-                .map(|&rgb| Srgb::from(rgb).into_format::<f32>().into_color())
-                .collect();
-
-            let cluster_count = 5;
-            let max_iterations = 20;
-            let tolerance = 1.0;
-            let runs = 3;
-            let verbose = false;
-
-            let lab_samples_arc = Arc::new(lab_samples);
-            let best_result = (0..runs)
-                .into_par_iter()
-                .map(|_| {
-                    let seed = rand::rng().random::<u64>();
-                    let samples = Arc::clone(&lab_samples_arc);
-                    get_kmeans(
-                        cluster_count,
-                        max_iterations,
-                        tolerance,
-                        verbose,
-                        &samples,
-                        seed,
-                    )
-                })
-                .min_by(|a, b| a.score.total_cmp(&b.score))
-                .expect("Should have at least one clustering result");
-
-            let mut cluster_counts = vec![0usize; cluster_count];
-            for &idx in &best_result.indices {
-                if let Some(slot) = cluster_counts.get_mut(idx as usize) {
-                    *slot += 1;
-                }
-            }
-
-            let (dominant_idx, _) = cluster_counts
-                .iter()
-                .enumerate()
-                .max_by_key(|&(_, count)| count)
-                .expect("Should have at least one cluster count");
-
-            let dominant_lab = best_result.centroids[dominant_idx];
-            let srgb: Srgb = dominant_lab.into_color();
-            let rgb = srgb.into_format::<u8>();
-            let (r, g, b) = rgb.into_components();
-
-            info!("Dominant color analysis complete: RGB({}, {}, {})", r, g, b);
-            Ok((r, g, b))
-        })
-        .await
-        .map_err(|e| ImageUtilsError::TaskJoinError(format!("Task join error: {}", e)))?
-    }
 }
 
 #[cfg(test)]
@@ -642,9 +547,9 @@ mod tests {
         assert!(matches!(err2, super::ImageUtilsError::ProcessingError(_)));
     }
 
-    /// 单趟 `process_icon_to_webp` 应裁剪白边、缩放至 128 以内并输出无损 WebP，同时 `get_dominant_color` 正常返回主色调。
+    /// 单趟 `process_icon_to_webp` 应裁剪白边、缩放至 128 以内并输出无损 WebP。
     #[tokio::test]
-    async fn process_icon_to_webp_trims_resizes_and_dominant_color_works() {
+    async fn process_icon_to_webp_trims_and_resizes_to_lossless_webp() {
         let mut rgba = image::RgbaImage::from_pixel(200, 200, image::Rgba([255, 255, 255, 255]));
         for y in 20..180 {
             for x in 20..180 {
@@ -662,13 +567,5 @@ mod tests {
         let decoded = image::load_from_memory(&webp).unwrap();
         assert_eq!(decoded.width(), 128);
         assert_eq!(decoded.height(), 128);
-
-        let (r, g, b) = ImageUtils::get_dominant_color(webp)
-            .await
-            .expect("get_dominant_color 应返回主色调");
-        assert!(
-            b > g && g > r,
-            "主色调应接近 RGB(20, 120, 220)，实际: ({r}, {g}, {b})"
-        );
     }
 }

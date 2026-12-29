@@ -461,6 +461,12 @@ mod tests {
         }
     }
 
+    /// 构造已安装 `ring` 后端的测试用 HTTP 客户端。
+    fn test_http_client() -> reqwest::Client {
+        crate::ensure_rustls_ring_provider();
+        reqwest::Client::new()
+    }
+
     #[tokio::test]
     async fn download_verified_installer_streams_verifies_sha256_and_renames() {
         let payload = vec![0x5A_u8; 64 * 1024];
@@ -487,7 +493,7 @@ mod tests {
         );
         let mut progress_events = Vec::new();
         let path = download_verified_installer(
-            &reqwest::Client::new(),
+            &test_http_client(),
             &asset,
             dir.path(),
             CancellationToken::new(),
@@ -554,7 +560,7 @@ mod tests {
         };
         let mut progress_sources = Vec::new();
         let path = download_verified_installer(
-            &reqwest::Client::new(),
+            &test_http_client(),
             &asset,
             dir.path(),
             CancellationToken::new(),
@@ -583,7 +589,7 @@ mod tests {
             sha256: sha256_hex(&payload),
         };
         let path2 = download_verified_installer(
-            &reqwest::Client::new(),
+            &test_http_client(),
             &asset_corrupt,
             dir2.path(),
             CancellationToken::new(),
@@ -630,7 +636,7 @@ mod tests {
         let target = dir.path().join(&asset.name);
         std::fs::write(&target, &payload).unwrap();
         let reused = download_verified_installer(
-            &reqwest::Client::new(),
+            &test_http_client(),
             &asset,
             dir.path(),
             CancellationToken::new(),
@@ -645,7 +651,7 @@ mod tests {
         let tampered = vec![b'X'; payload.len()];
         std::fs::write(&target, &tampered).unwrap();
         let redownloaded = download_verified_installer(
-            &reqwest::Client::new(),
+            &test_http_client(),
             &asset,
             dir.path(),
             CancellationToken::new(),
@@ -677,7 +683,7 @@ mod tests {
             sha256_hex(&[0_u8; 100]),
         );
         let err = download_verified_installer(
-            &reqwest::Client::new(),
+            &test_http_client(),
             &asset,
             dir.path(),
             CancellationToken::new(),
@@ -715,7 +721,7 @@ mod tests {
             "f".repeat(64),
         );
         let err = download_verified_installer(
-            &reqwest::Client::new(),
+            &test_http_client(),
             &asset,
             dir.path(),
             CancellationToken::new(),
@@ -762,7 +768,7 @@ mod tests {
             sha256_hex(&payload),
         );
         download_verified_installer(
-            &reqwest::Client::new(),
+            &test_http_client(),
             &asset,
             dir.path(),
             CancellationToken::new(),
@@ -822,15 +828,10 @@ mod tests {
             cancel_trigger.cancel();
         });
 
-        let err = download_verified_installer(
-            &reqwest::Client::new(),
-            &asset,
-            dir.path(),
-            cancel,
-            |_| {},
-        )
-        .await
-        .expect_err("取消下载应返回 Cancelled 且不切备用源重试");
+        let err =
+            download_verified_installer(&test_http_client(), &asset, dir.path(), cancel, |_| {})
+                .await
+                .expect_err("取消下载应返回 Cancelled 且不切备用源重试");
         assert!(matches!(err, DownloadError::Cancelled));
         assert!(!dir.path().join(format!("{}.part", asset.name)).exists());
         server.abort();
@@ -852,15 +853,10 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
 
-        let err = download_verified_installer(
-            &reqwest::Client::new(),
-            &asset,
-            dir.path(),
-            cancel,
-            |_| {},
-        )
-        .await
-        .expect_err("取消令牌已触发时命中缓存也必须返回 Cancelled");
+        let err =
+            download_verified_installer(&test_http_client(), &asset, dir.path(), cancel, |_| {})
+                .await
+                .expect_err("取消令牌已触发时命中缓存也必须返回 Cancelled");
         assert!(matches!(err, DownloadError::Cancelled));
     }
 }

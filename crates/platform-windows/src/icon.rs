@@ -260,6 +260,9 @@ impl WindowsIconExtractor {
     /// 参数：default_app_icon_path - 默认应用图标路径；default_web_icon_path - 默认网址图标路径。
     /// 返回：初始化后的 WindowsIconExtractor。
     pub fn new(default_app_icon_path: String, default_web_icon_path: String) -> Self {
+        // 统一选用纯 Rust ring 后端以避免引入 aws-lc-sys（CMake/NASM），此处忽略 rustls 对无后量子支持的弃用提示。
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http_client = reqwest::Client::builder()
             .user_agent(FAVICON_USER_AGENT)
             .connect_timeout(Duration::from_secs(5))

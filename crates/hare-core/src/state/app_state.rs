@@ -60,6 +60,7 @@ impl Default for AppState {
 
 impl AppState {
     pub fn new() -> Self {
+        crate::ensure_rustls_ring_provider();
         let plugin_registry = Arc::new(PluginRegistry::new());
         let session_dispatcher = Arc::new(SessionDispatcher::new(plugin_registry));
 

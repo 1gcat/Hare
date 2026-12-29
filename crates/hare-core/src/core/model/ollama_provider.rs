@@ -283,6 +283,7 @@ impl OllamaProvider {
     /// 参数：`config` - 提供商实例配置。
     /// 返回：构造完成的 Ollama 提供方实例。
     pub fn new(config: ProviderConfig) -> Self {
+        crate::ensure_rustls_ring_provider();
         let client = reqwest::Client::builder()
             .user_agent(MODEL_HTTP_USER_AGENT)
             .connect_timeout(MODEL_CONNECT_TIMEOUT)

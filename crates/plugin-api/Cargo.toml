@@ -15,10 +15,6 @@ host-utils = [
     "dep:resvg",
     "dep:usvg",
     "dep:tiny-skia",
-    "dep:kmeans_colors",
-    "dep:palette",
-    "dep:rand",
-    "dep:rayon",
     "dep:blake3",
     "dep:bincode-next",
     "dep:tokio",
@@ -47,10 +43,6 @@ resvg = { workspace = true, optional = true }
 usvg = { workspace = true, optional = true }
 tiny-skia = { workspace = true, optional = true }
 tokio = { workspace = true, default-features = false, optional = true }
-kmeans_colors = { workspace = true, optional = true }
-palette = { workspace = true, optional = true }
-rand = { workspace = true, optional = true }
-rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

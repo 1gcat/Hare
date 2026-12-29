@@ -36,13 +36,13 @@ dashmap.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 parking_lot.workspace = true
-backtrace.workspace = true
 anyhow.workspace = true
 async-openai.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 ollama-rs.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 semver.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-util.workspace = true
