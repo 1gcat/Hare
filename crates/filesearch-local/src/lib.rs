@@ -23,19 +23,18 @@ use filesearch_core::query::{DateOrder, LocalClock, UtcClock};
 use filesearch_core::snapshot::{
     FAST_COMPRESSION_LEVEL, encode_snapshot, load_verified, write_encoded_atomic,
 };
-use filesearch_core::source::{
-    BootstrapStream, EntryId, SyncCursor, VolumeDelta, VolumeKey, VolumeStatus,
-};
+use filesearch_core::source::{BootstrapStream, SyncCursor, VolumeDelta, VolumeKey, VolumeStatus};
 use filesearch_core::types::{Frn, NIL, SortSpec};
 use filesearch_core::{EntryRecord, IndexStore, QueryExecError, QuerySpec, VolumeIndex};
 use parking_lot::{Condvar, Mutex, RwLock};
 use rustc_hash::FxHashSet;
 use tracing::{debug, info, warn};
 
-use crate::id_map::{IdMap, ROOT_ENTRY_ID, fold_key_component};
+use crate::id_map::{ROOT_ENTRY_ID, VolumeTracker, fold_key_component};
 use crate::walker::{ExcludeMatcher, LocalBootstrapStream, is_existing_dir};
 use crate::watcher::{
-    EventTranslator, RawWatchHandle, RecvOutcome, WatchedRoot, recv_coalesced_events,
+    BatchApplyOutcome, EventTranslator, RawWatchHandle, RecvOutcome, WatchedRoot,
+    recv_coalesced_events,
 };
 
 /// 单次本地查询最大执行时间预算（对齐守护进程 3 秒预算）。
@@ -45,7 +44,7 @@ const MAX_LOCAL_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
 /// 后台自动刷新脏快照的静默间隔。
 const BACKGROUND_FLUSH_IDLE: Duration = Duration::from_secs(30);
 /// 对账清理与大批量监听增量应用时的单次写锁分块上限，避免长时间阻塞并发检索读锁。
-const WRITE_BATCH_CHUNK: usize = 4096;
+pub(crate) const WRITE_BATCH_CHUNK: usize = 4096;
 /// 协调线程空闲期检查名池/目录大小紧缩的周期。
 const PERIODIC_COMPACT_INTERVAL: Duration = Duration::from_secs(60);
 /// 夏令时前跳间隙探测的最大向前步进分钟数（3 小时）。
@@ -274,8 +273,8 @@ fn drain_stale_watch_events(rx: &mpsc::Receiver<CoordinatorMsg>) -> DrainOutcome
 struct ActiveVolume {
     /// 规范化根目录信息。
     spec: NormalizedRoot,
-    /// 该卷的合成条目标识映射。
-    id_map: Arc<Mutex<IdMap>>,
+    /// 该卷的轻量级合成 ID 分配器与未扫描目录追踪器（替代常驻双重路径树）。
+    tracker: Arc<Mutex<VolumeTracker>>,
     /// 该卷对应的磁盘快照持久化路径（空表示禁用持久化）。
     snapshot_path: PathBuf,
 }
@@ -323,7 +322,7 @@ fn try_load_all_snapshots(
     specs: &[NormalizedRoot],
     base_snapshot_path: &Path,
     expected_roots_hash: [u8; 32],
-) -> Option<Vec<(VolumeIndex, IdMap)>> {
+) -> Option<Vec<(VolumeIndex, VolumeTracker)>> {
     if specs.is_empty() || base_snapshot_path.as_os_str().is_empty() {
         return None;
     }
@@ -362,8 +361,8 @@ fn try_load_all_snapshots(
 
         vol_index.set_mount_prefix(&spec.mount_prefix);
         vol_index.set_status(VolumeStatus::RecoveringSnapshot);
-        let id_map = IdMap::from_volume_index(&vol_index);
-        loaded.push((vol_index, id_map));
+        let tracker = VolumeTracker::from_volume_index(&vol_index);
+        loaded.push((vol_index, tracker));
     }
 
     Some(loaded)
@@ -377,7 +376,7 @@ fn is_snapshot_dirty(mutation_gen: &AtomicU64, flushed_gen: &AtomicU64) -> bool 
 
 /// 推进索引单调变更代数（在持有 `store.write()` 期间调用，保证读锁快照捕获严格序）。
 #[inline]
-fn bump_mutation_gen(mutation_gen: &AtomicU64) {
+pub(crate) fn bump_mutation_gen(mutation_gen: &AtomicU64) {
     mutation_gen.fetch_add(1, Ordering::Release);
 }
 
@@ -431,7 +430,7 @@ impl LocalIndexEngine {
             try_load_all_snapshots(&active_specs, &base_snapshot_path, roots_hash)
         {
             loaded_from_snapshot = true;
-            for (idx, (spec, (vol_index, id_map))) in
+            for (idx, (spec, (vol_index, tracker))) in
                 active_specs.iter().zip(loaded_pairs).enumerate()
             {
                 let snap_path = volume_snapshot_path(
@@ -444,7 +443,7 @@ impl LocalIndexEngine {
                 volume_snapshots.push((spec.volume_key, snap_path));
                 active_volumes.push(ActiveVolume {
                     spec: spec.clone(),
-                    id_map: Arc::new(Mutex::new(id_map)),
+                    tracker: Arc::new(Mutex::new(tracker)),
                     snapshot_path: volume_snapshots.last().expect("just pushed").1.clone(),
                 });
             }
@@ -464,7 +463,7 @@ impl LocalIndexEngine {
                 volume_snapshots.push((spec.volume_key, snap_path.clone()));
                 active_volumes.push(ActiveVolume {
                     spec: spec.clone(),
-                    id_map: Arc::new(Mutex::new(IdMap::new(ROOT_ENTRY_ID))),
+                    tracker: Arc::new(Mutex::new(VolumeTracker::new(ROOT_ENTRY_ID))),
                     snapshot_path: snap_path,
                 });
             }
@@ -921,11 +920,15 @@ fn coordinator_loop(
             root: v.spec.root_path.clone(),
             canonical_root: v.spec.canonical_root.clone(),
             volume_key: v.spec.volume_key,
-            id_map: Arc::clone(&v.id_map),
+            tracker: Arc::clone(&v.tracker),
         })
         .collect();
-    let mut translator = EventTranslator::new(watched_roots, excludes.clone(), Arc::clone(&stop));
-    let mut routed_deltas = Vec::new();
+    let mut translator = EventTranslator::new(
+        watched_roots,
+        excludes.clone(),
+        Arc::clone(&stop),
+        Arc::clone(&mutation_gen),
+    );
     let mut last_dirty_at: Option<Instant> = None;
     let mut compact_due_at: Option<Instant> =
         loaded_from_snapshot.then(|| Instant::now() + PERIODIC_COMPACT_INTERVAL);
@@ -969,9 +972,10 @@ fn coordinator_loop(
             .flatten()
             .min();
 
+        let mut batch_outcome = BatchApplyOutcome::default();
         match recv_coalesced_events(&msg_rx, &stop, next_deadline) {
             RecvOutcome::Events(batch) => {
-                translator.process_batch(batch, &mut routed_deltas);
+                batch_outcome.merge(translator.process_batch(batch, &store));
             }
             RecvOutcome::Timeout => {}
             RecvOutcome::Rescan => {
@@ -980,30 +984,14 @@ fn coordinator_loop(
             }
             RecvOutcome::Shutdown => break,
         }
-        translator.flush_expired_rename(&mut routed_deltas);
+        batch_outcome.merge(translator.flush_expired_rename(&store));
 
-        if !routed_deltas.is_empty() {
-            let mut sync_lost = false;
-            // 分块持短写锁应用增量事件，防止大目录创建/移动一次性长时间阻塞查询读锁。
-            let mut pending = std::mem::take(&mut routed_deltas).into_iter().peekable();
-            while pending.peek().is_some() {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                let mut guard = store.write();
-                for item in pending.by_ref().take(WRITE_BATCH_CHUNK) {
-                    if matches!(item.delta, VolumeDelta::SyncLost { .. }) {
-                        sync_lost = true;
-                    }
-                    guard.apply_delta(&item.volume_key, item.delta);
-                }
-                bump_mutation_gen(&mutation_gen);
-            }
+        if batch_outcome.mutated || batch_outcome.sync_lost {
             let now = Instant::now();
             last_dirty_at = Some(now);
             compact_due_at.get_or_insert(now + PERIODIC_COMPACT_INTERVAL);
 
-            if sync_lost {
+            if batch_outcome.sync_lost {
                 incomplete.store(true, Ordering::Release);
                 translator.clear_pending_rename();
                 match drain_stale_watch_events(&msg_rx) {
@@ -1051,7 +1039,7 @@ fn coordinator_loop(
     }
 }
 
-/// 首次无快照启动：使用 `jwalk` 分批全量构建每个活动根目录索引并进入 `InSync`。
+/// 首次无快照启动：使用 `jwalk` 分批全量构建每个活动根目录索引并进入 `InSync`（跳过 `seen_ids` 且仅临时缓存目录）。
 fn bootstrap_volumes(
     volumes: &[ActiveVolume],
     excludes: &ExcludeMatcher,
@@ -1064,11 +1052,11 @@ fn bootstrap_volumes(
         if stop.load(Ordering::Acquire) {
             return;
         }
-        let Ok(mut stream) = LocalBootstrapStream::new(
+        let Ok(mut stream) = LocalBootstrapStream::new_cold(
             vol.spec.root_path.clone(),
             excludes,
             roots_hash,
-            Arc::clone(&vol.id_map),
+            Arc::clone(&vol.tracker),
             Arc::clone(stop),
         ) else {
             let mut guard = store.write();
@@ -1110,12 +1098,13 @@ fn bootstrap_volumes(
     }
 }
 
-/// 快照恢复对账或手动/断链重扫：流式分批复用既有 `IdMap` 遍历磁盘，以短写锁增量应用差异与去重删除，并在需要时锁外规划紧缩。
+/// 快照恢复对账或手动/断链重扫：通过 `VolumeIndex::find_child` 流式复用既有 `EntryId` 遍历磁盘，
+/// 以短写锁增量应用差异并按后序差集清理已删除条目，需要时在锁外规划紧缩。
 fn reconcile_volumes(
     volumes: &[ActiveVolume],
     excludes: &ExcludeMatcher,
     roots_hash: [u8; 32],
-    store: &RwLock<IndexStore>,
+    store: &Arc<RwLock<IndexStore>>,
     stop: &Arc<AtomicBool>,
     mutation_gen: &AtomicU64,
 ) {
@@ -1125,11 +1114,16 @@ fn reconcile_volumes(
         }
         if !is_existing_dir(&vol.spec.root_path) {
             let removed_ids = {
-                let mut id_map = vol.id_map.lock();
-                let ids = id_map.all_non_root_ids();
-                *id_map = IdMap::new(ROOT_ENTRY_ID);
-                ids
+                let guard = store.read();
+                if let Some(idx) = guard.get(&vol.spec.volume_key) {
+                    let mut ids = idx.collect_subtree_ids_post_order(idx.root());
+                    ids.extend(idx.collect_subtree_ids_post_order(idx.lost_found()));
+                    ids
+                } else {
+                    Vec::new()
+                }
             };
+            vol.tracker.lock().clear_unwalked();
             for chunk in removed_ids.chunks(WRITE_BATCH_CHUNK) {
                 if stop.load(Ordering::Acquire) {
                     return;
@@ -1154,12 +1148,13 @@ fn reconcile_volumes(
             continue;
         }
 
-        let prev_ids = vol.id_map.lock().all_non_root_set();
-        let Ok(mut stream) = LocalBootstrapStream::new(
+        let Ok(mut stream) = LocalBootstrapStream::new_reconcile(
             vol.spec.root_path.clone(),
             excludes,
             roots_hash,
-            Arc::clone(&vol.id_map),
+            Arc::clone(&vol.tracker),
+            Arc::clone(store),
+            vol.spec.volume_key,
             Arc::clone(stop),
         ) else {
             continue;
@@ -1194,33 +1189,25 @@ fn reconcile_volumes(
         if stop.load(Ordering::Acquire) {
             return;
         }
-        let seen_ids = stream.into_seen_ids();
+        let seen_ids = stream.into_seen_ids().unwrap_or_default();
 
-        // 计算磁盘已消失的旧条目（先移除 IdMap 节点并利用 FxHashSet 去重，同时保留后序删除顺序）。
-        let mut stale_ids: Vec<EntryId> = prev_ids.difference(&seen_ids).copied().collect();
-        let mut removed_seen: FxHashSet<EntryId> = FxHashSet::default();
-        let mut removed_for_index: Vec<EntryId> = Vec::new();
-        if !stale_ids.is_empty() {
-            let mut id_map = vol.id_map.lock();
-            for eid in stale_ids.drain(..) {
-                let subtree = id_map.remove_subtree(eid);
-                if subtree.is_empty() {
-                    if removed_seen.insert(eid) {
-                        removed_for_index.push(eid);
-                    }
-                } else {
-                    for sub_id in subtree {
-                        if removed_seen.insert(sub_id) {
-                            removed_for_index.push(sub_id);
-                        }
-                    }
-                }
+        // 直接从唯一权威 VolumeIndex 按后序收集全部非合成条目并差集保留磁盘已消失项（天然子先于父且无重复）。
+        let stale_ids = {
+            let guard = store.read();
+            if let Some(idx) = guard.get(&vol.spec.volume_key) {
+                let mut ids = idx.collect_subtree_ids_post_order(idx.root());
+                ids.extend(idx.collect_subtree_ids_post_order(idx.lost_found()));
+                ids.retain(|id| !seen_ids.contains(id));
+                ids
+            } else {
+                Vec::new()
             }
-        }
+        };
+        vol.tracker.lock().clear_unwalked();
 
-        if !removed_for_index.is_empty() {
+        if !stale_ids.is_empty() {
             any_changed = true;
-            for chunk in removed_for_index.chunks(WRITE_BATCH_CHUNK) {
+            for chunk in stale_ids.chunks(WRITE_BATCH_CHUNK) {
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
@@ -1341,6 +1328,7 @@ fn current_local_cursor(roots_hash: [u8; 32]) -> SyncCursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use filesearch_core::EntryId;
     use std::fs;
     use std::time::Instant;
     use tempfile::TempDir;
@@ -1885,5 +1873,144 @@ mod tests {
         }
         assert_eq!(flushed_gen.load(Ordering::Acquire), 6);
         assert!(snap_path.is_file());
+    }
+
+    #[test]
+    fn reconcile_preserves_stable_ids_distinguishes_accented_dirs_and_cleans_offline_subtree_without_orphans()
+     {
+        use crate::id_map::PATH_CASE_SENSITIVE;
+
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        let cafe_dir = root.join("cafe");
+        let cafe_accent_dir = root.join("caf\u{00E9}");
+        let stale_nested = root.join("stale_dir").join("sub");
+        fs::create_dir_all(&cafe_dir).unwrap();
+        fs::create_dir_all(&cafe_accent_dir).unwrap();
+        fs::create_dir_all(&stale_nested).unwrap();
+        fs::write(cafe_dir.join("plain.txt"), b"plain").unwrap();
+        fs::write(cafe_accent_dir.join("accent.txt"), b"accent").unwrap();
+        fs::write(stale_nested.join("gone.txt"), b"gone").unwrap();
+
+        let excludes = ExcludeMatcher::default();
+        let (specs, roots_hash) = normalize_roots_and_hash(std::slice::from_ref(&root), &excludes);
+        assert_eq!(specs.len(), 1);
+        let spec = specs[0].clone();
+        let vol_key = spec.volume_key;
+
+        let mut vol = VolumeIndex::with_root(ROOT_ENTRY_ID);
+        vol.set_mount_prefix(&spec.mount_prefix);
+        vol.set_folder_sizes(true);
+        let mut store_inner = IndexStore::new();
+        store_inner.insert_volume(vol_key, vol);
+        let store = Arc::new(RwLock::new(store_inner));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mutation_gen = Arc::new(AtomicU64::new(0));
+
+        let volumes = vec![ActiveVolume {
+            spec,
+            tracker: Arc::new(Mutex::new(VolumeTracker::new(ROOT_ENTRY_ID))),
+            snapshot_path: PathBuf::new(),
+        }];
+
+        // 1. 冷启动建库：cafe 与 café 共存且不发生碰撞。
+        bootstrap_volumes(
+            &volumes,
+            &excludes,
+            roots_hash,
+            &store,
+            &stop,
+            &mutation_gen,
+        );
+
+        let (cafe_id, cafe_accent_id, plain_id, accent_id) = {
+            let guard = store.read();
+            let vol = guard.get(&vol_key).unwrap();
+            let c_idx = vol
+                .find_child(vol.root(), b"cafe", PATH_CASE_SENSITIVE)
+                .expect("cafe dir must exist");
+            let ca_idx = vol
+                .find_child(vol.root(), "caf\u{00E9}".as_bytes(), PATH_CASE_SENSITIVE)
+                .expect("café dir must exist");
+            assert_ne!(c_idx, ca_idx, "cafe and café must be distinct entries");
+            let p_idx = vol
+                .find_child(c_idx, b"plain.txt", PATH_CASE_SENSITIVE)
+                .expect("cafe/plain.txt must exist");
+            let a_idx = vol
+                .find_child(ca_idx, b"accent.txt", PATH_CASE_SENSITIVE)
+                .expect("café/accent.txt must exist");
+            (
+                EntryId(vol.entry(c_idx).frn().0),
+                EntryId(vol.entry(ca_idx).frn().0),
+                EntryId(vol.entry(p_idx).frn().0),
+                EntryId(vol.entry(a_idx).frn().0),
+            )
+        };
+
+        // 2. 无磁盘变更执行对账：不推进 mutation_gen，既有 EntryId 全部稳定不变。
+        let gen_after_boot = mutation_gen.load(Ordering::Acquire);
+        reconcile_volumes(
+            &volumes,
+            &excludes,
+            roots_hash,
+            &store,
+            &stop,
+            &mutation_gen,
+        );
+        assert_eq!(
+            mutation_gen.load(Ordering::Acquire),
+            gen_after_boot,
+            "unchanged reconcile must not bump mutation_gen"
+        );
+
+        // 3. 离线删除嵌套目录 stale_dir 并新增 cafe/added.txt：对账后无孤儿且既有 ID 不变。
+        fs::remove_dir_all(root.join("stale_dir")).unwrap();
+        fs::write(cafe_dir.join("added.txt"), b"added").unwrap();
+        reconcile_volumes(
+            &volumes,
+            &excludes,
+            roots_hash,
+            &store,
+            &stop,
+            &mutation_gen,
+        );
+
+        let guard = store.read();
+        let vol = guard.get(&vol_key).unwrap();
+        assert!(
+            !vol.has_orphans(),
+            "offline subtree cleanup must leave zero orphans"
+        );
+        assert_eq!(
+            vol.find_child(vol.root(), b"stale_dir", PATH_CASE_SENSITIVE),
+            None
+        );
+
+        let c_idx = vol
+            .find_child(vol.root(), b"cafe", PATH_CASE_SENSITIVE)
+            .unwrap();
+        let ca_idx = vol
+            .find_child(vol.root(), "caf\u{00E9}".as_bytes(), PATH_CASE_SENSITIVE)
+            .unwrap();
+        let p_idx = vol
+            .find_child(c_idx, b"plain.txt", PATH_CASE_SENSITIVE)
+            .unwrap();
+        let a_idx = vol
+            .find_child(ca_idx, b"accent.txt", PATH_CASE_SENSITIVE)
+            .unwrap();
+        let added_idx = vol
+            .find_child(c_idx, b"added.txt", PATH_CASE_SENSITIVE)
+            .expect("offline added.txt must be indexed under cafe");
+
+        assert_eq!(EntryId(vol.entry(c_idx).frn().0), cafe_id);
+        assert_eq!(EntryId(vol.entry(ca_idx).frn().0), cafe_accent_id);
+        assert_eq!(EntryId(vol.entry(p_idx).frn().0), plain_id);
+        assert_eq!(EntryId(vol.entry(a_idx).frn().0), accent_id);
+        assert_ne!(EntryId(vol.entry(added_idx).frn().0), plain_id);
+        assert_eq!(
+            vol.entry_count(),
+            5,
+            "cafe, café, plain.txt, accent.txt, added.txt"
+        );
     }
 }

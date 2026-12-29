@@ -2494,3 +2494,178 @@ fn root_record_and_mismatched_sequence_mutations_never_corrupt_root_or_hang_subt
         walked_cycle.len()
     );
 }
+
+#[test]
+fn find_child_distinguishes_accents_when_case_insensitive_and_respects_case_when_sensitive() {
+    use crate::types::NIL;
+
+    let mut idx = new_index();
+    let root = idx.root();
+
+    let cafe_dir_frn = frn(10);
+    let cafe_accent_dir_frn = frn(11);
+    let report_file_frn = frn(12);
+    let rep_accent_file_frn = frn(13);
+
+    idx.insert_enum(&create(cafe_dir_frn, NTFS_ROOT_FRN, "cafe", true));
+    idx.insert_enum(&create(
+        cafe_accent_dir_frn,
+        NTFS_ROOT_FRN,
+        "caf\u{00E9}",
+        true,
+    ));
+    idx.insert_enum(&create(report_file_frn, NTFS_ROOT_FRN, "Report.txt", false));
+    idx.insert_enum(&create(
+        rep_accent_file_frn,
+        NTFS_ROOT_FRN,
+        "r\u{00E9}p.txt",
+        false,
+    ));
+
+    let cafe_idx = idx.head_of(cafe_dir_frn).unwrap();
+    let cafe_accent_idx = idx.head_of(cafe_accent_dir_frn).unwrap();
+    let report_idx = idx.head_of(report_file_frn).unwrap();
+    let rep_accent_idx = idx.head_of(rep_accent_file_frn).unwrap();
+
+    // 大小写不敏感（Windows 语义）：保留重音符号区分，不得因 dir_children 使用去重音 fold() 而碰撞。
+    assert_eq!(idx.find_child(root, b"CAFE", false), Some(cafe_idx));
+    assert_eq!(
+        idx.find_child(root, "CAF\u{00C9}".as_bytes(), false),
+        Some(cafe_accent_idx)
+    );
+    // NFD 组合形式与 NFC 形式在 fold_exact 下保持等价。
+    assert_eq!(
+        idx.find_child(root, "CAFE\u{0301}".as_bytes(), false),
+        Some(cafe_accent_idx)
+    );
+    assert_eq!(idx.find_child(root, b"REPORT.TXT", false), Some(report_idx));
+    assert_eq!(idx.find_child(root, b"rep.txt", false), None);
+    assert_eq!(
+        idx.find_child(root, "R\u{00C9}P.TXT".as_bytes(), false),
+        Some(rep_accent_idx)
+    );
+
+    // 大小写敏感（Unix 语义）：仅精确原始字节命中。
+    assert_eq!(idx.find_child(root, b"cafe", true), Some(cafe_idx));
+    assert_eq!(idx.find_child(root, b"CAFE", true), None);
+    assert_eq!(idx.find_child(root, b"Report.txt", true), Some(report_idx));
+    assert_eq!(idx.find_child(root, b"report.txt", true), None);
+    assert_eq!(
+        idx.find_child(root, "caf\u{00E9}".as_bytes(), true),
+        Some(cafe_accent_idx)
+    );
+    assert_eq!(idx.find_child(root, "CAF\u{00C9}".as_bytes(), true), None);
+
+    // 构造超过 64 条同名链以覆盖回退 children(parent) 扫描路径。
+    let mut target_dir_idx = NIL;
+    let mut target_file_idx = NIL;
+    for i in 0..70u64 {
+        let dir_frn = frn(1000 + i * 2);
+        let file_frn = frn(1001 + i * 2);
+        idx.insert_enum(&create(dir_frn, NTFS_ROOT_FRN, &format!("d{i}"), true));
+        idx.insert_enum(&create(file_frn, dir_frn, "Index.js", false));
+        if i == 0 {
+            target_dir_idx = idx.head_of(dir_frn).unwrap();
+            target_file_idx = idx.head_of(file_frn).unwrap();
+        }
+    }
+    assert_eq!(
+        idx.find_child(target_dir_idx, b"Index.js", true),
+        Some(target_file_idx)
+    );
+    assert_eq!(idx.find_child(target_dir_idx, b"index.js", true), None);
+    assert_eq!(
+        idx.find_child(target_dir_idx, b"index.js", false),
+        Some(target_file_idx)
+    );
+
+    // 边界保护：空名称或非法父索引安全返回 None。
+    assert_eq!(idx.find_child(root, b"", false), None);
+    assert_eq!(idx.find_child(NIL, b"cafe", false), None);
+}
+
+#[test]
+fn collect_subtree_ids_post_order_yields_children_before_parents() {
+    use crate::source::{EntryId, VolumeDelta};
+    use crate::types::NIL;
+
+    let mut idx = new_index();
+    let a = frn(10);
+    let b = frn(11);
+    let c = frn(12);
+    let d = frn(13);
+    let e = frn(14);
+    let sibling = frn(15);
+
+    idx.insert_enum(&create(a, NTFS_ROOT_FRN, "a", true));
+    idx.insert_enum(&create(b, a, "b", true));
+    idx.insert_enum(&create(c, b, "c.txt", false));
+    idx.insert_enum(&create(d, b, "d.txt", false));
+    idx.insert_enum(&create(e, a, "e.txt", false));
+    idx.insert_enum(&create(sibling, NTFS_ROOT_FRN, "other.txt", false));
+
+    let a_idx = idx.head_of(a).unwrap();
+    let ids = idx.collect_subtree_ids_post_order(a_idx);
+    assert_eq!(ids.len(), 5);
+    assert_eq!(ids.last().copied(), Some(EntryId(a.0)));
+    assert!(!ids.contains(&EntryId(sibling.0)));
+
+    let pos = |f: Frn| ids.iter().position(|&id| id == EntryId(f.0)).unwrap();
+    assert!(pos(c) < pos(b));
+    assert!(pos(d) < pos(b));
+    assert!(pos(b) < pos(a));
+    assert!(pos(e) < pos(a));
+
+    // 按后序逐条删除整个子树，每一步均不得触发 lost_found 孤儿。
+    for entry_id in ids {
+        idx.apply_delta(VolumeDelta::Remove { entry_id });
+        assert!(
+            !idx.has_orphans(),
+            "post-order removal must never leave orphans in lost+found"
+        );
+    }
+    assert_eq!(path_set(&idx), BTreeSet::from(["other.txt".to_string()]));
+
+    // 对合成根节点调用时不包含 root 自身，仅返回全部真实后代。
+    let root_ids = idx.collect_subtree_ids_post_order(idx.root());
+    assert_eq!(root_ids, vec![EntryId(sibling.0)]);
+    assert!(idx.collect_subtree_ids_post_order(NIL).is_empty());
+}
+
+#[test]
+fn is_ancestor_and_max_entry_id_low48() {
+    use crate::types::NIL;
+
+    let mut idx = new_index();
+    let root = idx.root();
+    assert_eq!(idx.max_entry_id_low48(), NTFS_ROOT_FRN.record_number());
+
+    let dir_a = frn(20);
+    let dir_b = frn(21);
+    let leaf = frn_seq(77, 9);
+    let sibling = frn(30);
+
+    idx.insert_enum(&create(dir_a, NTFS_ROOT_FRN, "a", true));
+    idx.insert_enum(&create(dir_b, dir_a, "b", true));
+    idx.insert_enum(&create(leaf, dir_b, "leaf.txt", false));
+    idx.insert_enum(&create(sibling, NTFS_ROOT_FRN, "sib", true));
+
+    let a_idx = idx.head_of(dir_a).unwrap();
+    let b_idx = idx.head_of(dir_b).unwrap();
+    let leaf_idx = idx.head_of(leaf).unwrap();
+    let sib_idx = idx.head_of(sibling).unwrap();
+
+    assert!(idx.is_ancestor(root, root));
+    assert!(idx.is_ancestor(root, leaf_idx));
+    assert!(idx.is_ancestor(a_idx, a_idx));
+    assert!(idx.is_ancestor(a_idx, b_idx));
+    assert!(idx.is_ancestor(a_idx, leaf_idx));
+    assert!(!idx.is_ancestor(leaf_idx, a_idx));
+    assert!(!idx.is_ancestor(b_idx, a_idx));
+    assert!(!idx.is_ancestor(a_idx, sib_idx));
+    assert!(!idx.is_ancestor(NIL, a_idx));
+    assert!(!idx.is_ancestor(a_idx, NIL));
+
+    // 低 48 位最大值应忽略高 16 位序列号与 u64::MAX 的合成 lost+found。
+    assert_eq!(idx.max_entry_id_low48(), 77);
+}

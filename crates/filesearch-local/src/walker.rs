@@ -4,7 +4,9 @@
 //! - 强制 `follow_links(false)` 与 `skip_hidden(false)`：绝不跟随符号链接或 Windows 目录联接（防环路挂起），
 //!   并交由 [`ExcludeMatcher`] 显式剪枝排除目录（Windows 下忽略大小写）；
 //! - 缺失目录或不可读子目录优雅跳过，不阻断其余根目录建库；
-//! - 元数据仅通过不跟随链接的 `symlink_metadata` 提取大小与修改时间（FILETIME 100ns tick）。
+//! - 元数据仅通过不跟随链接的 `symlink_metadata` 提取大小与修改时间（FILETIME 100ns tick）；
+//! - 冷启动期间仅维护临时的**仅目录**路径映射并在遍历结束立即释放，同时跳过 `seen_ids` 全量集合分配；
+//!   对账模式通过 `VolumeIndex::find_child` 复用既有条目的稳定 [`EntryId`]。
 
 use std::ffi::OsStr;
 use std::fs;
@@ -16,16 +18,19 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use filesearch_core::filetime::FILETIME_UNIX_EPOCH;
+use filesearch_core::types::Frn;
 use filesearch_core::{
-    BootstrapBatch, BootstrapStream, CompactName, EntryId, EntryRecord, SourceError, SyncCursor,
+    BootstrapBatch, BootstrapStream, CompactName, EntryId, EntryRecord, IndexStore, SourceError,
+    SyncCursor, VolumeIndex, VolumeKey,
 };
 use jwalk::{ClientState, DirEntryIter, Parallelism, WalkDirGeneric};
-use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::debug;
 
 use crate::id_map::{
-    IdMap, ROOT_ENTRY_ID, fold_key_component, fold_os_component, os_str_to_compact_name,
+    PATH_CASE_SENSITIVE, ROOT_ENTRY_ID, VolumeTracker, fold_key_component, fold_os_component,
+    os_str_to_compact_name,
 };
 
 /// 单批全量引导流产出条目上限（控制单次写锁持有时间）。
@@ -50,6 +55,21 @@ pub(crate) struct WalkClientState;
 impl ClientState for WalkClientState {
     type ReadDirState = ();
     type DirEntryState = WalkEntryMeta;
+}
+
+/// 新建目录递归补扫阶段在锁外采集的单条原始条目信息。
+///
+/// 仅限 `filesearch-local` 内部在 `walker` 与 `watcher` 之间传递，
+/// 保证磁盘遍历完全在无锁状态下执行，随后由 `watcher` 分块持有短写锁提交到 [`VolumeIndex`]。
+pub(crate) struct WalkedSubtreeEntry {
+    /// 相对于卷根目录的各段原始文件名组件（非空）。
+    pub(crate) components: Vec<CompactName>,
+    /// 是否为真实目录（不含符号链接与 Windows 目录联接）。
+    pub(crate) is_dir: bool,
+    /// 文件逻辑字节大小；目录或符号链接为 `None`。
+    pub(crate) size: Option<u64>,
+    /// 最近修改时间（Windows FILETIME 100 ns 刻）；读取失败时为 `None`。
+    pub(crate) modified_ft: Option<i64>,
 }
 
 /// 排除目录名匹配器（按规范化折叠键进行 $O(1)$ 判断）。
@@ -174,13 +194,32 @@ pub(crate) fn strip_relative_components<'a>(
     None
 }
 
+/// 在既有卷索引 `vol` 中按父 [`EntryId`] 与原始子名查找匹配子节点并提取其 [`EntryId`]。
+///
+/// 入参：`vol` 为当前卷只读索引，`parent_id` 为父目录标识，`raw_name` 为待查子项原始字节。
+/// 返回：命中时返回既有 [`EntryId`]，否则返回 `None`。
+fn lookup_existing_child_id(
+    vol: &VolumeIndex,
+    parent_id: EntryId,
+    raw_name: &[u8],
+) -> Option<EntryId> {
+    let parent_idx = vol.head_of(Frn(parent_id.0))?;
+    let child_idx = vol.find_child(parent_idx, raw_name, PATH_CASE_SENSITIVE)?;
+    Some(EntryId(vol.entry(child_idx).frn().0))
+}
+
 /// 将单条 `jwalk` 目录条目转化为一个或多个 [`EntryRecord`]（含按需补齐的中间祖先目录）。
 ///
-/// 直接复用工作线程在 `process_read_dir` 中并行采集的 [`WalkEntryMeta`]，不在消费者线程执行文件元数据系统调用。
+/// - 仅将目录条目写入临时 `dir_ids` 映射，文件条目永不进入 `dir_ids`；
+/// - 对账模式（`existing_vol == Some(...)`）优先经 `VolumeIndex::find_child` 复用既有 `EntryId`，
+///   确保跨对账条目 ID 稳定；
+/// - 直接复用工作线程在 `process_read_dir` 中并行采集的 [`WalkEntryMeta`]，不在消费者线程执行元数据系统调用。
 fn append_jwalk_entry_records(
     entry: &jwalk::DirEntry<WalkClientState>,
     components: &[&OsStr],
-    id_map: &Mutex<IdMap>,
+    existing_vol: Option<&VolumeIndex>,
+    dir_ids: &mut FxHashMap<(EntryId, Box<[u8]>), EntryId>,
+    tracker: &mut VolumeTracker,
     mut seen_ids: Option<&mut FxHashSet<EntryId>>,
     out: &mut Vec<EntryRecord>,
 ) {
@@ -193,39 +232,87 @@ fn append_jwalk_entry_records(
     };
     let modified_ft = entry.client_state.modified_ft;
 
-    let Some(ensured) = ({
-        let mut guard = id_map.lock();
-        let ensured = guard.ensure_rel_path(components);
-        if is_dir && let Some(ref e) = ensured {
-            guard.mark_children_walked(e.entry_id);
+    let last_idx = components.len() - 1;
+    let mut parent_id = ROOT_ENTRY_ID;
+
+    // 1. 解析或补建所有中间祖先目录（仅目录进入 `dir_ids` 临时映射）。
+    for &comp in &components[..last_idx] {
+        let compact = os_str_to_compact_name(comp);
+        if compact.as_bytes().is_empty() {
+            return;
         }
-        ensured
-    }) else {
+        let key = (parent_id, fold_key_component(compact.as_bytes()));
+        if let Some(&cached_id) = dir_ids.get(&key) {
+            if let Some(seen) = seen_ids.as_deref_mut() {
+                seen.insert(cached_id);
+            }
+            parent_id = cached_id;
+            continue;
+        }
+
+        if let Some(existing_id) = existing_vol
+            .and_then(|vol| lookup_existing_child_id(vol, parent_id, compact.as_bytes()))
+        {
+            dir_ids.insert(key, existing_id);
+            if let Some(seen) = seen_ids.as_deref_mut() {
+                seen.insert(existing_id);
+            }
+            parent_id = existing_id;
+        } else {
+            let anc_id = tracker.alloc_id();
+            dir_ids.insert(key, anc_id);
+            if let Some(seen) = seen_ids.as_deref_mut() {
+                seen.insert(anc_id);
+            }
+            out.push(EntryRecord {
+                entry_id: anc_id,
+                parent_id,
+                name: compact,
+                is_dir: true,
+                size: None,
+                modified_ft: None,
+                attributes: None,
+            });
+            parent_id = anc_id;
+        }
+    }
+
+    // 2. 解析/分配叶子条目；仅当叶子是目录时才缓存到 `dir_ids`。
+    let leaf_name = os_str_to_compact_name(entry.file_name());
+    if leaf_name.as_bytes().is_empty() {
         return;
+    }
+
+    let entry_id = if is_dir {
+        let key = (parent_id, fold_key_component(leaf_name.as_bytes()));
+        if let Some(&cached_id) = dir_ids.get(&key) {
+            cached_id
+        } else if let Some(existing_id) = existing_vol
+            .and_then(|vol| lookup_existing_child_id(vol, parent_id, leaf_name.as_bytes()))
+        {
+            dir_ids.insert(key, existing_id);
+            existing_id
+        } else {
+            let new_id = tracker.alloc_id();
+            dir_ids.insert(key, new_id);
+            new_id
+        }
+    } else {
+        existing_vol
+            .and_then(|vol| lookup_existing_child_id(vol, parent_id, leaf_name.as_bytes()))
+            .unwrap_or_else(|| tracker.alloc_id())
     };
 
-    for (anc_parent, anc_id, anc_name) in ensured.new_ancestors {
-        if let Some(seen) = seen_ids.as_deref_mut() {
-            seen.insert(anc_id);
-        }
-        out.push(EntryRecord {
-            entry_id: anc_id,
-            parent_id: anc_parent,
-            name: anc_name,
-            is_dir: true,
-            size: None,
-            modified_ft: None,
-            attributes: None,
-        });
+    if is_dir {
+        tracker.take_unwalked(entry_id);
     }
-
     if let Some(seen) = seen_ids {
-        seen.insert(ensured.entry_id);
+        seen.insert(entry_id);
     }
     out.push(EntryRecord {
-        entry_id: ensured.entry_id,
-        parent_id: ensured.parent_id,
-        name: os_str_to_compact_name(entry.file_name()),
+        entry_id,
+        parent_id,
+        name: leaf_name,
         is_dir,
         size,
         modified_ft,
@@ -308,14 +395,23 @@ pub(crate) fn build_jwalk_iter(
     }
 }
 
-/// 基于 `jwalk` 的流式 [`BootstrapStream`] 实现，供 `LocalIndexEngine` 全量引导遍历使用。
+/// 基于 `jwalk` 的流式 [`BootstrapStream`] 实现，供 `LocalIndexEngine` 冷启动与增量对账遍历使用。
+///
+/// 仅在 `filesearch-local` 内部由 `bootstrap_volumes` 与 `reconcile_volumes` 驱动：
+/// - 冷启动（`reconcile_source == None`）跳过 `seen_ids` 集合分配，并仅维护临时目录映射 `dir_ids`；
+/// - 对账模式（`reconcile_source == Some(...)`）通过 `VolumeIndex::find_child` 保持既有 `EntryId` 稳定，
+///   并记录 `seen_ids` 供结束后差集删旧。
 pub struct LocalBootstrapStream {
     /// 待索引根目录路径。
     root: PathBuf,
     /// 所属多根配置联合哈希。
     roots_hash: [u8; 32],
-    /// 共享条目标识双向映射。
-    id_map: Arc<Mutex<IdMap>>,
+    /// 单卷轻量级合成 ID 分配器与未扫描目录追踪器。
+    tracker: Arc<Mutex<VolumeTracker>>,
+    /// 对账只读查询源 `(store, volume_key)`：`None` 表示冷启动建库，`Some` 表示复用既有 `EntryId` 对账。
+    reconcile_source: Option<(Arc<RwLock<IndexStore>>, VolumeKey)>,
+    /// 遍历期间临时的**仅目录**路径映射 `(parent_id, folded_name) -> dir_entry_id`（流释放即归零）。
+    dir_ids: FxHashMap<(EntryId, Box<[u8]>), EntryId>,
     /// 协作式中止标志。
     stop: Arc<AtomicBool>,
     /// 单次 [`BootstrapStream::next_batch`] 上限。
@@ -324,23 +420,69 @@ pub struct LocalBootstrapStream {
     emitted_root: bool,
     /// 当前遍历状态（完成后置 `None`）。
     iter: Option<DirEntryIter<WalkClientState>>,
-    /// 本次引导遍历实际访问到的全量 [`EntryId`]（供对账清理失效条目复用）。
-    seen_ids: FxHashSet<EntryId>,
+    /// 对账遍历实际访问到的全量 [`EntryId`]；冷启动保持 `None` 以避免无用集合内存开销。
+    seen_ids: Option<FxHashSet<EntryId>>,
 }
 
 impl LocalBootstrapStream {
-    /// 为指定根目录创建流式 `jwalk` 引导采集流。
+    /// 为冷启动建库创建流式 `jwalk` 引导采集流（`seen_ids = None`，仅缓存临时目录路径映射）。
     ///
-    /// - `root`：待扫描目录路径；
+    /// - `root`：待扫描根目录路径；
     /// - `excludes`：排除目录匹配器；
     /// - `roots_hash`：配置指纹；
-    /// - `id_map`：共享双向标识映射；
-    /// - `stop`：可选协作取消令牌。
-    pub fn new(
+    /// - `tracker`：单卷合成标识追踪器；
+    /// - `stop`：协作取消令牌。
+    ///
+    /// # 错误
+    /// 当 `root` 不存在或不是目录时返回 [`SourceError::Unavailable`]。
+    pub fn new_cold(
         root: PathBuf,
         excludes: &ExcludeMatcher,
         roots_hash: [u8; 32],
-        id_map: Arc<Mutex<IdMap>>,
+        tracker: Arc<Mutex<VolumeTracker>>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, SourceError> {
+        Self::build(root, excludes, roots_hash, tracker, None, stop)
+    }
+
+    /// 为快照恢复对账或手动重扫创建流式 `jwalk` 采集流（通过 `VolumeIndex::find_child` 复用既有 ID 并记录 `seen_ids`）。
+    ///
+    /// - `root`：待扫描根目录路径；
+    /// - `excludes`：排除目录匹配器；
+    /// - `roots_hash`：配置指纹；
+    /// - `tracker`：单卷合成标识追踪器；
+    /// - `store`：共享多卷索引容器（仅在每批解析阶段持短读锁）；
+    /// - `volume_key`：目标卷标识；
+    /// - `stop`：协作取消令牌。
+    ///
+    /// # 错误
+    /// 当 `root` 不存在或不是目录时返回 [`SourceError::Unavailable`]。
+    pub fn new_reconcile(
+        root: PathBuf,
+        excludes: &ExcludeMatcher,
+        roots_hash: [u8; 32],
+        tracker: Arc<Mutex<VolumeTracker>>,
+        store: Arc<RwLock<IndexStore>>,
+        volume_key: VolumeKey,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, SourceError> {
+        Self::build(
+            root,
+            excludes,
+            roots_hash,
+            tracker,
+            Some((store, volume_key)),
+            stop,
+        )
+    }
+
+    /// 内部统一构造入口：按 `reconcile_source` 区分冷启动（`seen_ids = None`）与对账（`seen_ids = Some`）。
+    fn build(
+        root: PathBuf,
+        excludes: &ExcludeMatcher,
+        roots_hash: [u8; 32],
+        tracker: Arc<Mutex<VolumeTracker>>,
+        reconcile_source: Option<(Arc<RwLock<IndexStore>>, VolumeKey)>,
         stop: Arc<AtomicBool>,
     ) -> Result<Self, SourceError> {
         if !is_existing_dir(&root) {
@@ -350,12 +492,17 @@ impl LocalBootstrapStream {
             )));
         }
         let iter = build_jwalk_iter(&root, excludes, &stop, 1);
-        let mut seen_ids = FxHashSet::default();
-        seen_ids.insert(ROOT_ENTRY_ID);
+        let seen_ids = reconcile_source.as_ref().map(|_| {
+            let mut set = FxHashSet::default();
+            set.insert(ROOT_ENTRY_ID);
+            set
+        });
         Ok(Self {
             root,
             roots_hash,
-            id_map,
+            tracker,
+            reconcile_source,
+            dir_ids: FxHashMap::default(),
             stop,
             batch_size: DEFAULT_BOOTSTRAP_BATCH_SIZE,
             emitted_root: false,
@@ -364,8 +511,8 @@ impl LocalBootstrapStream {
         })
     }
 
-    /// 消费并返回本次遍历所见全部 [`EntryId`] 集合（供快照启动对账剔除磁盘已删除条目）。
-    pub fn into_seen_ids(self) -> FxHashSet<EntryId> {
+    /// 消费并返回本次遍历所见全部 [`EntryId`] 集合（冷启动模式下返回 `None`）。
+    pub fn into_seen_ids(self) -> Option<FxHashSet<EntryId>> {
         self.seen_ids
     }
 }
@@ -406,7 +553,10 @@ impl BootstrapStream for LocalBootstrapStream {
             };
         };
 
-        while records.len() < self.batch_size {
+        // 先在完全无锁状态下从 jwalk 拉取本批原始目录项，避免持锁等待磁盘 I/O。
+        let remaining = self.batch_size.saturating_sub(records.len());
+        let mut raw_entries = Vec::with_capacity(remaining);
+        while raw_entries.len() < remaining {
             if self.stop.load(Ordering::Acquire) {
                 self.iter = None;
                 break;
@@ -415,28 +565,45 @@ impl BootstrapStream for LocalBootstrapStream {
                 self.iter = None;
                 break;
             };
-            let entry = match entry_res {
-                Ok(e) => e,
+            match entry_res {
+                Ok(entry) => raw_entries.push(entry),
                 Err(err) => {
                     debug!(root = %self.root.display(), error = %err, "skipping jwalk entry error");
+                }
+            }
+        }
+
+        if !raw_entries.is_empty() {
+            // 严格遵守先 `store.read()` 后 `tracker.lock()` 的加锁顺序；冷启动全程不触碰 `store`。
+            let store_guard = self
+                .reconcile_source
+                .as_ref()
+                .map(|(store, _)| store.read());
+            let existing_vol = store_guard
+                .as_deref()
+                .zip(self.reconcile_source.as_ref())
+                .and_then(|(guard, (_, key))| guard.get(key));
+            let mut tracker = self.tracker.lock();
+
+            for entry in &raw_entries {
+                let full_path = entry.path();
+                let Some(components) = strip_relative_components(&self.root, None, &full_path)
+                else {
+                    continue;
+                };
+                if components.is_empty() {
                     continue;
                 }
-            };
-
-            let full_path = entry.path();
-            let Some(components) = strip_relative_components(&self.root, None, &full_path) else {
-                continue;
-            };
-            if components.is_empty() {
-                continue;
+                append_jwalk_entry_records(
+                    entry,
+                    &components,
+                    existing_vol,
+                    &mut self.dir_ids,
+                    &mut tracker,
+                    self.seen_ids.as_mut(),
+                    &mut records,
+                );
             }
-            append_jwalk_entry_records(
-                &entry,
-                &components,
-                &self.id_map,
-                Some(&mut self.seen_ids),
-                &mut records,
-            );
         }
 
         if records.is_empty() {
@@ -464,17 +631,30 @@ impl BootstrapStream for LocalBootstrapStream {
     }
 }
 
-/// 使用 `jwalk` 递归采集给定子目录内的全部条目（供实时目录新建/移入事件补全子节点使用）。
+/// 在无锁状态下使用 `jwalk` 递归采集给定新建子目录的全部条目，并按 `chunk_size` 分块回调给调用方提交。
+///
+/// 磁盘遍历与元数据提取全程在 `on_chunk` 之外执行，调用方仅在 `on_chunk` 回调内短暂获取写锁分块写入 `VolumeIndex`。
+///
+/// 入参：
+/// - `root` / `canonical_root`：所属监控根目录及其规范物理路径；
+/// - `subtree_dir`：待递归补扫的新建目录路径；
+/// - `excludes`：排除目录匹配器；
+/// - `stop`：协作式停止标记；
+/// - `chunk_size`：单次回调提交的分块条目上限（至少为 `1`）；
+/// - `on_chunk`：消费每块 [`WalkedSubtreeEntry`] 切片的提交闭包。
 pub(crate) fn walk_created_subtree(
     root: &Path,
     canonical_root: Option<&Path>,
     subtree_dir: &Path,
     excludes: &ExcludeMatcher,
-    id_map: &Arc<Mutex<IdMap>>,
     stop: &Arc<AtomicBool>,
-) -> Vec<EntryRecord> {
-    let mut records = Vec::new();
+    chunk_size: usize,
+    mut on_chunk: impl FnMut(&[WalkedSubtreeEntry]),
+) {
+    let chunk_cap = chunk_size.max(1);
+    let mut chunk = Vec::with_capacity(chunk_cap.min(DEFAULT_BOOTSTRAP_BATCH_SIZE));
     let iter = build_jwalk_iter(subtree_dir, excludes, stop, 1);
+
     for entry_res in iter {
         if stop.load(Ordering::Acquire) {
             break;
@@ -489,13 +669,36 @@ pub(crate) fn walk_created_subtree(
         if components.is_empty() {
             continue;
         }
-        let is_dir = entry.file_type.is_dir() && !entry.file_type.is_symlink();
+        let is_symlink = entry.file_type.is_symlink();
+        let is_dir = entry.file_type.is_dir() && !is_symlink;
         if excludes.has_excluded_rel_component(&components, is_dir) {
             continue;
         }
-        append_jwalk_entry_records(&entry, &components, id_map, None, &mut records);
+        let compact_components: Vec<CompactName> =
+            components.into_iter().map(os_str_to_compact_name).collect();
+        if compact_components.iter().any(|c| c.as_bytes().is_empty()) {
+            continue;
+        }
+        let size = if !is_dir && !is_symlink {
+            entry.client_state.size
+        } else {
+            None
+        };
+        chunk.push(WalkedSubtreeEntry {
+            components: compact_components,
+            is_dir,
+            size,
+            modified_ft: entry.client_state.modified_ft,
+        });
+        if chunk.len() >= chunk_cap {
+            on_chunk(&chunk);
+            chunk.clear();
+        }
     }
-    records
+
+    if !chunk.is_empty() && !stop.load(Ordering::Acquire) {
+        on_chunk(&chunk);
+    }
 }
 
 #[cfg(test)]
@@ -539,6 +742,105 @@ mod tests {
                 .all(|e| e.file_name != OsStr::new("ignored.txt")),
             "excluded directory children must not be visited"
         );
+    }
+
+    #[test]
+    fn bootstrap_stream_cold_boot_skips_seen_ids_and_caches_dirs_only_while_reconcile_preserves_ids()
+     {
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        let sub = root.join("docs").join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(root.join("top.txt"), b"top").unwrap();
+        fs::write(root.join("docs").join("a.txt"), b"a").unwrap();
+        fs::write(sub.join("b.txt"), b"b").unwrap();
+
+        let excludes = ExcludeMatcher::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let tracker = Arc::new(Mutex::new(VolumeTracker::new(ROOT_ENTRY_ID)));
+
+        // 1. 冷启动：seen_ids 必须为 None，且 dir_ids 仅包含 2 个目录（docs 与 nested），不含任何文件。
+        let mut cold_stream = LocalBootstrapStream::new_cold(
+            root.clone(),
+            &excludes,
+            [1u8; 32],
+            Arc::clone(&tracker),
+            Arc::clone(&stop),
+        )
+        .unwrap();
+        assert!(cold_stream.seen_ids.is_none());
+
+        let vol_key = VolumeKey::from_bytes([9u8; 16]);
+        let mut vol = VolumeIndex::with_root(ROOT_ENTRY_ID);
+        vol.set_mount_prefix(format!("{}\\", root.display()));
+        while let Some(batch) = cold_stream.next_batch().unwrap() {
+            vol.apply_bootstrap_batch(&batch.records);
+        }
+        assert_eq!(
+            cold_stream.dir_ids.len(),
+            2,
+            "cold boot dir_ids must only store directories, never files"
+        );
+        assert!(cold_stream.into_seen_ids().is_none());
+        vol.finish_bootstrap(None);
+
+        let docs_idx = vol
+            .find_child(vol.root(), b"docs", PATH_CASE_SENSITIVE)
+            .unwrap();
+        let a_idx = vol
+            .find_child(docs_idx, b"a.txt", PATH_CASE_SENSITIVE)
+            .unwrap();
+        let orig_docs_id = EntryId(vol.entry(docs_idx).frn().0);
+        let orig_a_id = EntryId(vol.entry(a_idx).frn().0);
+
+        // 离线新增一个文件，准备对账。
+        fs::write(sub.join("offline_new.txt"), b"new").unwrap();
+
+        let mut store_inner = IndexStore::new();
+        store_inner.insert_volume(vol_key, vol);
+        let store = Arc::new(RwLock::new(store_inner));
+        let tracker2 = Arc::new(Mutex::new(VolumeTracker::from_volume_index(
+            store.read().get(&vol_key).unwrap(),
+        )));
+
+        // 2. 对账模式：seen_ids 为 Some，既有条目复用原 EntryId，新条目分配新 ID。
+        let mut rec_stream = LocalBootstrapStream::new_reconcile(
+            root,
+            &excludes,
+            [1u8; 32],
+            tracker2,
+            Arc::clone(&store),
+            vol_key,
+            stop,
+        )
+        .unwrap();
+        let mut collected = Vec::new();
+        while let Some(batch) = rec_stream.next_batch().unwrap() {
+            collected.extend(batch.records);
+        }
+        let seen = rec_stream
+            .into_seen_ids()
+            .expect("reconcile stream must collect seen_ids");
+
+        let docs_rec = collected
+            .iter()
+            .find(|r| r.name.as_bytes() == b"docs")
+            .unwrap();
+        let a_rec = collected
+            .iter()
+            .find(|r| r.name.as_bytes() == b"a.txt")
+            .unwrap();
+        let new_rec = collected
+            .iter()
+            .find(|r| r.name.as_bytes() == b"offline_new.txt")
+            .unwrap();
+        assert_eq!(docs_rec.entry_id, orig_docs_id);
+        assert_eq!(a_rec.entry_id, orig_a_id);
+        assert!(seen.contains(&orig_docs_id));
+        assert!(seen.contains(&orig_a_id));
+        assert!(seen.contains(&new_rec.entry_id));
+        assert_ne!(new_rec.entry_id, orig_docs_id);
+        assert_ne!(new_rec.entry_id, orig_a_id);
     }
 
     #[cfg(windows)]

@@ -409,6 +409,19 @@ impl NameStore {
         id
     }
 
+    /// 按原始大小写字节切片 $O(1)$ 查找已驻留且仍存活的 [`NameId`]；未命中返回 `None`。
+    ///
+    /// 入参：`name` 为原始文件名字节切片（UTF-8 / WTF-8）。
+    /// 返回：唯一匹配且存活的 [`NameId`]；若不存在返回 `None`。
+    pub(crate) fn lookup_raw(&self, name: &[u8]) -> Option<NameId> {
+        let hash = hash_bytes(name);
+        self.by_bytes
+            .find(hash, |&id| {
+                self.raw_bytes_of(self.pairs[id as usize]) == name
+            })
+            .copied()
+    }
+
     /// Appends `bytes` and their NUL separator to an arena, growing it as a
     /// settled buffer when `settled` (see [`room_for`]).
     fn push(buf: &mut Vec<u8>, bytes: &[u8], settled: bool) -> NameRef {

@@ -1411,6 +1411,173 @@ impl VolumeIndex {
             })
     }
 
+    /// 按平台文件名语义在直接父目录 `parent` 下查找名为 `raw_name` 的非合成直接子节点。
+    ///
+    /// 入参：
+    /// - `parent`：父目录条目槽位索引（越界或墓碑槽安全返回 `None`）；
+    /// - `raw_name`：原始文件名字节切片（UTF-8 / WTF-8，空切片返回 `None`）；
+    /// - `case_sensitive`：`true` 表示按原始字节精确匹配（Unix 语义）；
+    ///   `false` 表示大小写不敏感但**保留重音符号区分**（Windows `fold_exact` 语义，
+    ///   严格区分 `"cafe"` 与 `"café"`，避免 `dir_children` 的去重音 `fold()` 哈希碰撞）。
+    ///
+    /// 返回：命中的非合成子节点槽位索引；未找到返回 `None`。
+    pub fn find_child(
+        &self,
+        parent: EntryIdx,
+        raw_name: &[u8],
+        case_sensitive: bool,
+    ) -> Option<EntryIdx> {
+        const NAME_CHAIN_FAST_LIMIT: usize = 64;
+
+        if raw_name.is_empty()
+            || (parent as usize) >= self.entries.capacity()
+            || self.entries.is_tombstone(parent)
+        {
+            return None;
+        }
+
+        if case_sensitive {
+            // 大小写敏感模式：唯一名池 `by_bytes` 与存活原始名称一一对应，未命中即可 O(1) 返回 None。
+            let id = self.names.lookup_raw(raw_name)?;
+            // 路径 1（目录 O(1)）：复用已存储的折叠字节查询 dir_children，再校验精确 NameId。
+            if self.names.may_bear_folder(id) {
+                let folded = self.names.folded_bytes_of(id);
+                if let Some(d) = self
+                    .child_dirs(parent, folded)
+                    .find(|&d| self.entries.name_id(d) == id && !self.is_synthetic(d))
+                {
+                    return Some(d);
+                }
+            }
+            // 路径 2（文件精确字节 O(1)）：在同名链 ≤ 64 步内查找父节点匹配的存活条目。
+            for idx in self.name_chain(id).take(NAME_CHAIN_FAST_LIMIT) {
+                if self.entries.parent(idx) == parent && !self.is_synthetic(idx) {
+                    return Some(idx);
+                }
+            }
+            if (self.names.refcount(id) as usize) <= NAME_CHAIN_FAST_LIMIT {
+                return None;
+            }
+            // 路径 3（超长同名链回退）：扫描父目录直接子链比对精确 NameId。
+            return self
+                .children(parent)
+                .find(|&child| self.entries.name_id(child) == id && !self.is_synthetic(child));
+        }
+
+        // 大小写不敏感但保留重音区分（Windows 语义）：所有路径候选均须通过 raw_name / fold_exact 校验。
+        let raw_is_ascii = raw_name.is_ascii();
+        let mut exact_target: Option<Vec<u8>> = None;
+        let mut exact_scratch: Vec<u8> = Vec::new();
+        let matches_case_insensitive = |cand_raw: &[u8],
+                                        exact_target: &mut Option<Vec<u8>>,
+                                        exact_scratch: &mut Vec<u8>|
+         -> bool {
+            if cand_raw == raw_name {
+                return true;
+            }
+            if raw_is_ascii && cand_raw.is_ascii() {
+                return cand_raw.eq_ignore_ascii_case(raw_name);
+            }
+            let target = exact_target.get_or_insert_with(|| crate::fold::fold_exact(raw_name));
+            exact_scratch.clear();
+            crate::fold::fold_exact_into(cand_raw, exact_scratch);
+            exact_scratch.as_slice() == target.as_slice()
+        };
+
+        // 路径 1（目录 O(1)）：查 dir_children 后逐项以 raw_name / fold_exact 二次校验，消除去重音桶碰撞。
+        let mut ascii_folded = [0u8; 256];
+        let owned_folded;
+        let dir_folded: &[u8] = if raw_is_ascii && raw_name.len() <= ascii_folded.len() {
+            for (dst, &src) in ascii_folded.iter_mut().zip(raw_name) {
+                *dst = src.to_ascii_lowercase();
+            }
+            &ascii_folded[..raw_name.len()]
+        } else {
+            owned_folded = crate::fold::fold(raw_name);
+            &owned_folded
+        };
+        for d in self.child_dirs(parent, dir_folded) {
+            if self.is_synthetic(d) {
+                continue;
+            }
+            let cand_raw = self.names.raw_bytes(self.entries.name_id(d));
+            if matches_case_insensitive(cand_raw, &mut exact_target, &mut exact_scratch) {
+                return Some(d);
+            }
+        }
+
+        // 路径 2（文件精确字节 O(1)）：绝大多数同大小写查询经 lookup_raw + 同名链 ≤ 64 步直接命中。
+        if let Some(id) = self.names.lookup_raw(raw_name) {
+            for idx in self.name_chain(id).take(NAME_CHAIN_FAST_LIMIT) {
+                if self.entries.parent(idx) == parent && !self.is_synthetic(idx) {
+                    return Some(idx);
+                }
+            }
+        }
+
+        // 路径 3（回退）：扫描父目录直接子链并按 fold_exact 比对。
+        for child in self.children(parent) {
+            if self.is_synthetic(child) {
+                continue;
+            }
+            let cand_raw = self.names.raw_bytes(self.entries.name_id(child));
+            if matches_case_insensitive(cand_raw, &mut exact_target, &mut exact_scratch) {
+                return Some(child);
+            }
+        }
+        None
+    }
+
+    /// 按后序（全部子孙严格先于父节点）收集以 `root` 为根的子树中所有非合成条目的 [`EntryId`]。
+    ///
+    /// 删除或覆盖目录子树时按返回顺序逐条移除，可避免触发 `orphan_children` 将子节点移入 `$LostFound`。
+    /// 当 `root` 本身为合成节点（如卷根或 `$LostFound`）时，结果仅包含其真实后代而不包含 `root` 自身；
+    /// 若 `root` 越界或为墓碑槽则返回空向量。
+    pub fn collect_subtree_ids_post_order(&self, root: EntryIdx) -> Vec<EntryId> {
+        if (root as usize) >= self.entries.capacity() || self.entries.is_tombstone(root) {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        if !self.is_synthetic(root) {
+            ids.push(EntryId(self.entries.frn(root).0));
+        }
+        for idx in self.subtree_entries(root) {
+            if !self.is_synthetic(idx) {
+                ids.push(EntryId(self.entries.frn(idx).0));
+            }
+        }
+        ids.reverse();
+        ids
+    }
+
+    /// 判断 `ancestor` 是否等于 `node` 或为其父链上的祖先节点（受 [`MAX_PATH_HOPS`] 上限保护）。
+    ///
+    /// 供重命名/移动前的防成环校验使用；若任一槽位越界或已墓碑化则安全返回 `false`。
+    pub fn is_ancestor(&self, ancestor: EntryIdx, node: EntryIdx) -> bool {
+        let cap = self.entries.capacity();
+        if (ancestor as usize) >= cap
+            || (node as usize) >= cap
+            || self.entries.is_tombstone(ancestor)
+            || self.entries.is_tombstone(node)
+        {
+            return false;
+        }
+        self.is_at_or_below(node, ancestor)
+    }
+
+    /// 扫描卷内所有存活的非合成条目，返回低 48 位记录号的最大值（下界为卷根记录号）。
+    ///
+    /// 供磁盘快照加载后恢复合成 [`EntryId`] 分配器的单调起始序号，跳过 `$LostFound` 等合成节点。
+    pub fn max_entry_id_low48(&self) -> u64 {
+        let mut max_low48 = self.entries.frn(self.root).record_number();
+        for idx in self.live_entries() {
+            if !self.is_synthetic(idx) {
+                max_low48 = max_low48.max(self.entries.frn(idx).record_number());
+            }
+        }
+        max_low48
+    }
+
     /// Read access to a live entry's fields (for the query engine / tests).
     pub fn entry(&self, idx: EntryIdx) -> EntryView<'_> {
         EntryView { index: self, idx }

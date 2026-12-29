@@ -3,27 +3,33 @@
 //! 职责：
 //! - 使用 `notify::recommended_watcher` 对每个存在的根目录开启递归监听；
 //! - 短窗口事件合并（含 Windows `RenameMode::From` + `RenameMode::To` 配对与突发写入去重）；
-//! - 将 Create / Modify / Rename / Remove 翻译为平台无关 [`VolumeDelta`]；
+//! - 将 Create / Modify / Rename / Remove 直接按因果顺序施加至唯一权威 [`VolumeIndex`]，
+//!   同时保证新建目录的磁盘遍历严格在无锁状态下执行并按 `WRITE_BATCH_CHUNK` 分块提交；
 //! - 遇到队列溢出或内核重扫标志（`Event::need_rescan()`）时发出 [`VolumeDelta::SyncLost`]。
 
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use filesearch_core::{EntryRecord, SourceError, SyncLostReason, VolumeDelta, VolumeKey};
+use filesearch_core::types::{EntryIdx, Frn};
+use filesearch_core::{
+    CompactName, EntryId, EntryRecord, IndexStore, SourceError, SyncLostReason, VolumeDelta,
+    VolumeIndex, VolumeKey,
+};
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tracing::{debug, warn};
 
-use crate::id_map::{IdMap, os_str_to_compact_name};
+use crate::id_map::{PATH_CASE_SENSITIVE, VolumeTracker, os_str_to_compact_name};
 use crate::walker::{
     ExcludeMatcher, strip_relative_components, system_time_to_filetime, walk_created_subtree,
 };
+use crate::{WRITE_BATCH_CHUNK, bump_mutation_gen};
 
 /// 突发事件短合并等待窗口（兼顾瞬时写聚合与低延迟响应）。
 pub(crate) const COALESCE_WINDOW: Duration = Duration::from_millis(25);
@@ -76,16 +82,18 @@ impl RawWatchHandle {
 }
 
 /// 单个受监控根目录在事件翻译器中的静态上下文。
+///
+/// 仅在 `filesearch-local` 的监听翻译器与协调循环中使用。
 #[derive(Clone)]
 pub(crate) struct WatchedRoot {
     /// 用户配置/规范化后的监控根路径。
     pub root: PathBuf,
-    /// `fs::canonicalize` 后的真实物理路径（用于 macOS `/var` -> `/private/var` 等平台路径匹配兜底）。
+    /// `fs::canonicalize` 后的真实物理路径（用于辅助剥离 OS 事件前缀）。
     pub canonical_root: Option<PathBuf>,
     /// 该根目录在 `IndexStore` 中对应的卷标识。
     pub volume_key: VolumeKey,
-    /// 该根目录专用的合成 ID 双向映射。
-    pub id_map: Arc<Mutex<IdMap>>,
+    /// 该根目录专用的轻量级合成 ID 分配器与未扫描目录追踪器。
+    pub tracker: Arc<Mutex<VolumeTracker>>,
 }
 
 impl WatchedRoot {
@@ -96,6 +104,8 @@ impl WatchedRoot {
 }
 
 /// 待配对的重命名源路径状态（覆盖 Windows `From` + `To` 拆分事件）。
+///
+/// 仅限本文件（`watcher.rs`）内使用。
 struct PendingRenameFrom {
     /// 所属根目录索引。
     root_idx: usize,
@@ -107,16 +117,112 @@ struct PendingRenameFrom {
     received_at: Instant,
 }
 
-/// 翻译后的单条增量动作（附带目标卷键）。
-#[derive(Debug)]
-pub(crate) struct RoutedDelta {
-    /// 目标卷标识。
-    pub volume_key: VolumeKey,
-    /// 平台无关增量事件。
-    pub delta: VolumeDelta,
+/// 单次监听事件批处理或重命名超时冲刷作用于 [`IndexStore`] 后的汇总结果。
+///
+/// 仅在 `filesearch-local` 内部由 [`EventTranslator`] 返回给协调主循环，
+/// 用于更新刷盘/紧缩计时器并在同步断链时触发全量对账。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatchApplyOutcome {
+    /// 本次处理是否向任意卷的 [`VolumeIndex`] 施加了至少一次变更。
+    pub mutated: bool,
+    /// 本次处理是否触发了 [`VolumeDelta::SyncLost`]（事件溢出、内核要求重扫或监听错误）。
+    pub sync_lost: bool,
 }
 
-/// 将 `notify` 原始事件流按短时间窗口合并并翻译为 [`VolumeDelta`] 的有状态转换器。
+impl BatchApplyOutcome {
+    /// 合并另一次事件处理结果的脏变与同步丢失标志。
+    #[inline]
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.mutated |= other.mutated;
+        self.sync_lost |= other.sync_lost;
+    }
+}
+
+/// 在 [`VolumeIndex`] 中按相对路径组件逐段解析条目槽位索引。
+///
+/// 入参：`vol` 为目标卷只读引用，`components` 为相对根目录的路径组件切片。
+/// 返回：完整命中的条目 [`EntryIdx`]；任一段不存在或含空组件时返回 `None`。
+fn resolve_rel_path(vol: &VolumeIndex, components: &[&OsStr]) -> Option<EntryIdx> {
+    let mut cur = vol.root();
+    for comp in components {
+        let compact = os_str_to_compact_name(comp);
+        if compact.as_bytes().is_empty() {
+            return None;
+        }
+        cur = vol.find_child(cur, compact.as_bytes(), PATH_CASE_SENSITIVE)?;
+    }
+    Some(cur)
+}
+
+/// 确保相对目录链 `dir_components` 在 [`VolumeIndex`] 中逐级存在；缺失的中间目录按序补建。
+///
+/// 入参：
+/// - `vol`：待更新卷索引；
+/// - `tracker`：该卷合成标识追踪器；
+/// - `dir_components`：自顶向下的父目录组件名切片；
+/// - `mark_missing_unwalked`：新建缺失祖先目录时是否加入 `unwalked_dirs`（监听乱序事件传 `true`，
+///   正在整棵子树递归补扫的 `walk_created_subtree` 回调传 `false`）。
+///
+/// 返回：末尾目录的 `(EntryIdx, EntryId)`；若出现空组件名返回 `None`。
+fn ensure_compact_dir_chain(
+    vol: &mut VolumeIndex,
+    tracker: &mut VolumeTracker,
+    dir_components: &[CompactName],
+    mark_missing_unwalked: bool,
+) -> Option<(EntryIdx, EntryId)> {
+    let mut cur_idx = vol.root();
+    let mut cur_id = vol.root_entry_id();
+    for compact in dir_components {
+        if compact.as_bytes().is_empty() {
+            return None;
+        }
+        if let Some(child_idx) = vol.find_child(cur_idx, compact.as_bytes(), PATH_CASE_SENSITIVE) {
+            let child_id = EntryId(vol.entry(child_idx).frn().0);
+            if !vol.entry(child_idx).is_dir() {
+                // 原文件节点已变为子路径的真实祖先目录，立即原位升级为目录。
+                if mark_missing_unwalked {
+                    tracker.mark_unwalked(child_id);
+                }
+                vol.apply_delta(VolumeDelta::Upsert(EntryRecord {
+                    entry_id: child_id,
+                    parent_id: cur_id,
+                    name: compact.clone(),
+                    is_dir: true,
+                    size: None,
+                    modified_ft: None,
+                    attributes: None,
+                }));
+            }
+            cur_idx = child_idx;
+            cur_id = child_id;
+        } else {
+            let new_id = tracker.alloc_id();
+            if mark_missing_unwalked {
+                tracker.mark_unwalked(new_id);
+            }
+            vol.apply_delta(VolumeDelta::Upsert(EntryRecord {
+                entry_id: new_id,
+                parent_id: cur_id,
+                name: compact.clone(),
+                is_dir: true,
+                size: None,
+                modified_ft: None,
+                attributes: None,
+            }));
+            let new_idx = vol
+                .head_of(Frn(new_id.0))
+                .expect("just upserted ancestor directory must exist in VolumeIndex");
+            cur_idx = new_idx;
+            cur_id = new_id;
+        }
+    }
+    Some((cur_idx, cur_id))
+}
+
+/// 将 `notify` 原始事件流按短时间窗口合并并直接施加到 [`IndexStore`] 的有状态转换器。
+///
+/// 仅在 `filesearch-local` 的协调线程中使用；批内事件按序落地到 [`VolumeIndex`]，
+/// 确保同批 `Create -> Rename -> Remove` 具备完整因果可见性。
 pub(crate) struct EventTranslator {
     /// 受监控根目录列表。
     roots: Vec<WatchedRoot>,
@@ -124,21 +230,28 @@ pub(crate) struct EventTranslator {
     excludes: ExcludeMatcher,
     /// 协作中止标志（用于快速中断新建目录递归补全）。
     stop: Arc<AtomicBool>,
+    /// 索引变更单调代数（每次持写锁修改 `IndexStore` 时同步递增）。
+    mutation_gen: Arc<AtomicU64>,
     /// 尚未配对的 `RenameMode::From` 源端缓存。
     pending_from: Option<PendingRenameFrom>,
 }
 
 impl EventTranslator {
     /// 构造基于多根目录上下文的增量事件翻译器。
+    ///
+    /// 入参：`roots` 为受监控根目录列表，`excludes` 为排除目录匹配器，
+    /// `stop` 为协作停止令牌，`mutation_gen` 为共享索引变更代数计数器。
     pub(crate) fn new(
         roots: Vec<WatchedRoot>,
         excludes: ExcludeMatcher,
         stop: Arc<AtomicBool>,
+        mutation_gen: Arc<AtomicU64>,
     ) -> Self {
         Self {
             roots,
             excludes,
             stop,
+            mutation_gen,
             pending_from: None,
         }
     }
@@ -156,15 +269,20 @@ impl EventTranslator {
             .map(|(i, _, _)| i)
     }
 
-    /// 如果 `pending_from` 已超过配对窗口则将其冲刷为 `VolumeDelta::Remove`。
-    pub(crate) fn flush_expired_rename(&mut self, out: &mut Vec<RoutedDelta>) {
+    /// 如果 `pending_from` 已超过配对窗口则将其作为移除事件直接施加到 `store`。
+    pub(crate) fn flush_expired_rename(
+        &mut self,
+        store: &Arc<RwLock<IndexStore>>,
+    ) -> BatchApplyOutcome {
         let expired = self
             .pending_from
             .as_ref()
             .is_some_and(|p| p.received_at.elapsed() >= RENAME_PAIR_TIMEOUT);
+        let mut outcome = BatchApplyOutcome::default();
         if expired && let Some(pending) = self.pending_from.take() {
-            self.emit_remove(pending.root_idx, &pending.path, out);
+            outcome.mutated |= self.apply_remove(pending.root_idx, &pending.path, store);
         }
+        outcome
     }
 
     /// 若当前正等待 `RenameMode::To` 配对，返回距离配对超时的剩余等待时长。
@@ -179,16 +297,18 @@ impl EventTranslator {
         self.pending_from = None;
     }
 
-    /// 处理一批已从 `notify` 通道收集的原始结果并追加翻译后的 [`RoutedDelta`]。
+    /// 处理一批从 `notify` 通道收集的原始事件并按因果顺序直接施加到 `store`。
+    ///
+    /// 批内每个结构变更立即对后续事件可见；新建目录的子树磁盘遍历全程在无锁状态下执行，
+    /// 并按 `WRITE_BATCH_CHUNK` 分块短暂持写锁提交。
     pub(crate) fn process_batch(
         &mut self,
         raw_events: Vec<notify::Result<Event>>,
-        out: &mut Vec<RoutedDelta>,
-    ) {
+        store: &Arc<RwLock<IndexStore>>,
+    ) -> BatchApplyOutcome {
         if raw_events.len() > MAX_BUFFERED_RAW_EVENTS {
             self.pending_from = None;
-            self.emit_sync_lost(SyncLostReason::EventOverflow, out);
-            return;
+            return self.apply_sync_lost(SyncLostReason::EventOverflow, store);
         }
 
         // 在保留因果顺序的前提下合并连续重复的同路径 Create/Modify 事件。
@@ -198,8 +318,7 @@ impl EventTranslator {
                 Ok(ev) => {
                     if ev.need_rescan() {
                         self.pending_from = None;
-                        self.emit_sync_lost(SyncLostReason::EventOverflow, out);
-                        return;
+                        return self.apply_sync_lost(SyncLostReason::EventOverflow, store);
                     }
                     if let Some(prev) = coalesced.last_mut()
                         && is_coalesceable_upsert(&prev.kind)
@@ -217,28 +336,33 @@ impl EventTranslator {
                 Err(err) => {
                     debug!(error = %err, "notify watcher reported error; requesting rescan");
                     self.pending_from = None;
-                    self.emit_sync_lost(SyncLostReason::Other(err.to_string()), out);
-                    return;
+                    return self.apply_sync_lost(SyncLostReason::Other(err.to_string()), store);
                 }
             }
         }
 
+        let mut outcome = BatchApplyOutcome::default();
         for ev in coalesced {
-            self.process_single_event(ev, out);
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            outcome.mutated |= self.process_single_event(ev, store);
         }
+        outcome
     }
 
-    /// 翻译单个 `notify::Event`。
-    fn process_single_event(&mut self, ev: Event, out: &mut Vec<RoutedDelta>) {
+    /// 翻译并立即施加单个 `notify::Event` 到 `store`。
+    fn process_single_event(&mut self, ev: Event, store: &Arc<RwLock<IndexStore>>) -> bool {
+        let mut mutated = false;
         match ev.kind {
             EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
                 if ev.paths.len() >= 2 {
-                    self.flush_pending_from_as_remove(out);
-                    self.handle_rename_pair(&ev.paths[0], &ev.paths[1], out);
+                    mutated |= self.flush_pending_from_as_remove(store);
+                    mutated |= self.apply_rename_pair(&ev.paths[0], &ev.paths[1], store);
                 }
             }
             EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-                self.flush_pending_from_as_remove(out);
+                mutated |= self.flush_pending_from_as_remove(store);
                 let tracker = ev.tracker();
                 if let Some(path) = ev.paths.into_iter().next()
                     && let Some(root_idx) = self.locate_root(&path)
@@ -254,7 +378,7 @@ impl EventTranslator {
             EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
                 let to_tracker = ev.tracker();
                 let Some(to_path) = ev.paths.into_iter().next() else {
-                    return;
+                    return false;
                 };
                 if let Some(pending) = self.pending_from.take() {
                     let tracker_ok = match (pending.tracker, to_tracker) {
@@ -262,33 +386,32 @@ impl EventTranslator {
                         _ => true,
                     };
                     if tracker_ok {
-                        self.handle_rename_pair(&pending.path, &to_path, out);
-                        return;
+                        return self.apply_rename_pair(&pending.path, &to_path, store);
                     }
-                    self.emit_remove(pending.root_idx, &pending.path, out);
+                    mutated |= self.apply_remove(pending.root_idx, &pending.path, store);
                 }
                 if let Some(root_idx) = self.locate_root(&to_path) {
-                    self.emit_upsert(root_idx, &to_path, true, out);
+                    mutated |= self.apply_upsert(root_idx, &to_path, true, store);
                 }
             }
             EventKind::Modify(ModifyKind::Name(_)) => {
-                self.flush_pending_from_as_remove(out);
+                mutated |= self.flush_pending_from_as_remove(store);
                 for path in ev.paths {
                     let Some(root_idx) = self.locate_root(&path) else {
                         continue;
                     };
                     if fs::symlink_metadata(&path).is_ok() {
-                        self.emit_upsert(root_idx, &path, true, out);
+                        mutated |= self.apply_upsert(root_idx, &path, true, store);
                     } else {
-                        self.emit_remove(root_idx, &path, out);
+                        mutated |= self.apply_remove(root_idx, &path, store);
                     }
                 }
             }
             EventKind::Create(_) => {
-                self.flush_pending_from_as_remove(out);
+                mutated |= self.flush_pending_from_as_remove(store);
                 for path in ev.paths {
                     if let Some(root_idx) = self.locate_root(&path) {
-                        self.emit_upsert(root_idx, &path, true, out);
+                        mutated |= self.apply_upsert(root_idx, &path, true, store);
                     }
                 }
             }
@@ -296,31 +419,34 @@ impl EventTranslator {
                 // 不主动冲刷 pending_from：Windows 重命名期间偶发夹带原路径或父目录的 Modify 事件。
                 for path in ev.paths {
                     if let Some(root_idx) = self.locate_root(&path) {
-                        self.emit_upsert(root_idx, &path, false, out);
+                        mutated |= self.apply_upsert(root_idx, &path, false, store);
                     }
                 }
             }
             EventKind::Remove(_) => {
-                self.flush_pending_from_as_remove(out);
+                mutated |= self.flush_pending_from_as_remove(store);
                 for path in ev.paths {
                     if let Some(root_idx) = self.locate_root(&path) {
-                        self.emit_remove(root_idx, &path, out);
+                        mutated |= self.apply_remove(root_idx, &path, store);
                     }
                 }
             }
             EventKind::Access(_) | EventKind::Any | EventKind::Other => {}
         }
+        mutated
     }
 
-    /// 将尚在缓存中的 `pending_from` 冲刷为移除事件。
-    fn flush_pending_from_as_remove(&mut self, out: &mut Vec<RoutedDelta>) {
+    /// 将尚在缓存中的 `pending_from` 冲刷为移除操作。
+    fn flush_pending_from_as_remove(&mut self, store: &Arc<RwLock<IndexStore>>) -> bool {
         if let Some(pending) = self.pending_from.take() {
-            self.emit_remove(pending.root_idx, &pending.path, out);
+            self.apply_remove(pending.root_idx, &pending.path, store)
+        } else {
+            false
         }
     }
 
-    /// 处理已配对的跨路径或同目录重命名/移动。
-    fn handle_rename_pair(&self, from: &Path, to: &Path, out: &mut Vec<RoutedDelta>) {
+    /// 处理已配对的跨路径或同目录重命名/移动（含排除检测、自后代防环与覆盖目标后序清理）。
+    fn apply_rename_pair(&self, from: &Path, to: &Path, store: &Arc<RwLock<IndexStore>>) -> bool {
         let from_root = self.locate_root(from);
         let to_root = self.locate_root(to);
 
@@ -328,111 +454,203 @@ impl EventTranslator {
             (Some(ri_from), Some(ri_to)) if ri_from == ri_to => {
                 let root_ctx = &self.roots[ri_from];
                 let Some(old_comps) = root_ctx.strip_relative(from) else {
-                    return;
+                    return false;
                 };
                 let Some(new_comps) = root_ctx.strip_relative(to) else {
-                    return;
+                    return false;
                 };
                 if old_comps.is_empty() || new_comps.is_empty() {
-                    return;
+                    return false;
                 }
 
-                let meta_opt = fs::symlink_metadata(to).ok();
-                let target_is_dir = meta_opt.as_ref().is_some_and(|m| m.file_type().is_dir());
+                // 锁外读取目标元数据，避免持索引写锁期间执行文件系统 I/O。
+                let meta_is_dir = fs::symlink_metadata(to)
+                    .ok()
+                    .map(|m| m.file_type().is_dir());
 
-                // 若目标路径命中排除规则（例如把文件夹重命名为 node_modules 或移入 .git），从索引移除原子树。
-                if self
-                    .excludes
-                    .has_excluded_rel_component(&new_comps, target_is_dir)
+                let parent_compact: Vec<CompactName> = new_comps[..new_comps.len() - 1]
+                    .iter()
+                    .map(|c| os_str_to_compact_name(c))
+                    .collect();
+                let new_compact =
+                    os_str_to_compact_name(new_comps.last().expect("checked non-empty"));
+                if new_compact.as_bytes().is_empty()
+                    || parent_compact.iter().any(|c| c.as_bytes().is_empty())
                 {
-                    self.emit_remove(ri_from, from, out);
-                    return;
+                    return false;
                 }
 
-                let old_id_opt = root_ctx.id_map.lock().get_rel(&old_comps);
-                if let Some(old_id) = old_id_opt {
-                    let parent_comps = &new_comps[..new_comps.len() - 1];
-                    let new_leaf = *new_comps.last().expect("checked non-empty");
-                    let new_compact = os_str_to_compact_name(new_leaf);
+                /// 同卷重命名持写锁判定后的后续执行分支。
+                ///
+                /// 仅限 `apply_rename_pair` 内部使用，用于将锁外磁盘遍历/分块删除与写锁判定解耦。
+                enum RenameNext {
+                    /// 已在当前写锁内完成处理或安全忽略，携带是否发生索引变更。
+                    Done(bool),
+                    /// 源路径不在索引中，需在锁外按新建并递归补扫处理。
+                    FallbackUpsert,
+                    /// 目标路径命中排除规则，需在锁外按子树移除原路径处理。
+                    RemoveSource,
+                    /// 目标路径被覆盖的子树超过单批上限，需先分块删旧再执行重命名。
+                    ChunkedOverwrite {
+                        /// 待移动源条目的合成标识。
+                        old_id: EntryId,
+                        /// 目标父目录合成标识。
+                        new_parent_id: EntryId,
+                        /// 目标新文件名。
+                        new_name: CompactName,
+                        /// 被覆盖目标子树的后序待删合成标识列表。
+                        overwritten_ids: Vec<EntryId>,
+                    },
+                }
 
-                    let (new_parent_id, new_ancestors, overwritten) = {
-                        let mut guard = root_ctx.id_map.lock();
-                        let Some(ensured) = guard.ensure_rel_path(parent_comps) else {
-                            return;
-                        };
-                        let Some(overwritten) =
-                            guard.rename(old_id, ensured.entry_id, new_compact.as_bytes())
-                        else {
-                            return;
-                        };
-                        (ensured.entry_id, ensured.new_ancestors, overwritten)
+                let next = (|| {
+                    let mut guard = store.write();
+                    let Some(vol) = guard.get_mut(&root_ctx.volume_key) else {
+                        return RenameNext::Done(false);
                     };
+                    let Some(old_idx) = resolve_rel_path(vol, &old_comps) else {
+                        return RenameNext::FallbackUpsert;
+                    };
+                    if old_idx == vol.root() || vol.is_synthetic(old_idx) {
+                        return RenameNext::Done(false);
+                    }
+                    let target_is_dir = meta_is_dir.unwrap_or_else(|| vol.entry(old_idx).is_dir());
+                    // 若目标路径命中排除规则（例如重命名为 node_modules 或移入 .git），从索引移除原子树。
+                    if self
+                        .excludes
+                        .has_excluded_rel_component(&new_comps, target_is_dir)
+                    {
+                        return RenameNext::RemoveSource;
+                    }
+                    // 预检已有前缀不经过 old_idx 或其后代，防止在拒绝成环重命名前补建幽灵祖先目录。
+                    let mut check_idx = vol.root();
+                    for comp in &parent_compact {
+                        if let Some(next_idx) =
+                            vol.find_child(check_idx, comp.as_bytes(), PATH_CASE_SENSITIVE)
+                        {
+                            if vol.is_ancestor(old_idx, next_idx) {
+                                return RenameNext::Done(false);
+                            }
+                            check_idx = next_idx;
+                        } else {
+                            break;
+                        }
+                    }
 
-                    for (anc_parent, anc_id, anc_name) in new_ancestors {
-                        out.push(RoutedDelta {
-                            volume_key: root_ctx.volume_key,
-                            delta: VolumeDelta::Upsert(EntryRecord {
-                                entry_id: anc_id,
-                                parent_id: anc_parent,
-                                name: anc_name,
-                                is_dir: true,
-                                size: None,
-                                modified_ft: None,
-                                attributes: None,
-                            }),
-                        });
+                    let old_id = EntryId(vol.entry(old_idx).frn().0);
+                    let mut tracker = root_ctx.tracker.lock();
+                    let Some((new_parent_idx, new_parent_id)) =
+                        ensure_compact_dir_chain(vol, &mut tracker, &parent_compact, true)
+                    else {
+                        return RenameNext::Done(false);
+                    };
+                    if vol.is_ancestor(old_idx, new_parent_idx) {
+                        return RenameNext::Done(false);
                     }
-                    for ov_id in overwritten {
-                        out.push(RoutedDelta {
-                            volume_key: root_ctx.volume_key,
-                            delta: VolumeDelta::Remove { entry_id: ov_id },
-                        });
-                    }
-                    out.push(RoutedDelta {
-                        volume_key: root_ctx.volume_key,
-                        delta: VolumeDelta::Rename {
+                    let overwritten_ids = vol
+                        .find_child(new_parent_idx, new_compact.as_bytes(), PATH_CASE_SENSITIVE)
+                        .filter(|&target_idx| {
+                            target_idx != old_idx && !vol.is_synthetic(target_idx)
+                        })
+                        .map(|target_idx| vol.collect_subtree_ids_post_order(target_idx))
+                        .unwrap_or_default();
+
+                    if overwritten_ids.len() <= WRITE_BATCH_CHUNK {
+                        if !overwritten_ids.is_empty() {
+                            tracker.remove_unwalked_ids(&overwritten_ids);
+                            for ov_id in overwritten_ids {
+                                vol.apply_delta(VolumeDelta::Remove { entry_id: ov_id });
+                            }
+                        }
+                        vol.apply_delta(VolumeDelta::Rename {
                             entry_id: old_id,
                             new_parent_id,
                             new_name: new_compact,
-                        },
-                    });
-                } else {
-                    // 原路径未入库（例如从排除目录外移入），按新建处理并在目录时递归补扫。
-                    self.emit_upsert(ri_to, to, true, out);
+                        });
+                        bump_mutation_gen(&self.mutation_gen);
+                        RenameNext::Done(true)
+                    } else {
+                        tracker.remove_unwalked_ids(&overwritten_ids);
+                        RenameNext::ChunkedOverwrite {
+                            old_id,
+                            new_parent_id,
+                            new_name: new_compact,
+                            overwritten_ids,
+                        }
+                    }
+                })();
+
+                match next {
+                    RenameNext::Done(mutated) => mutated,
+                    RenameNext::FallbackUpsert => {
+                        // 原路径未入库（例如从排除目录外移入），按新建处理并在目录时锁外递归补扫。
+                        self.apply_upsert(ri_to, to, true, store)
+                    }
+                    RenameNext::RemoveSource => self.apply_remove(ri_from, from, store),
+                    RenameNext::ChunkedOverwrite {
+                        old_id,
+                        new_parent_id,
+                        new_name,
+                        overwritten_ids,
+                    } => {
+                        for chunk in overwritten_ids.chunks(WRITE_BATCH_CHUNK) {
+                            if self.stop.load(Ordering::Acquire) {
+                                return true;
+                            }
+                            let mut guard = store.write();
+                            if let Some(vol) = guard.get_mut(&root_ctx.volume_key) {
+                                for &ov_id in chunk {
+                                    vol.apply_delta(VolumeDelta::Remove { entry_id: ov_id });
+                                }
+                                bump_mutation_gen(&self.mutation_gen);
+                            }
+                        }
+                        if !self.stop.load(Ordering::Acquire) {
+                            let mut guard = store.write();
+                            if let Some(vol) = guard.get_mut(&root_ctx.volume_key) {
+                                vol.apply_delta(VolumeDelta::Rename {
+                                    entry_id: old_id,
+                                    new_parent_id,
+                                    new_name,
+                                });
+                                bump_mutation_gen(&self.mutation_gen);
+                            }
+                        }
+                        true
+                    }
                 }
             }
             (Some(ri_from), Some(ri_to)) => {
-                self.emit_remove(ri_from, from, out);
-                self.emit_upsert(ri_to, to, true, out);
+                let m1 = self.apply_remove(ri_from, from, store);
+                let m2 = self.apply_upsert(ri_to, to, true, store);
+                m1 || m2
             }
-            (Some(ri_from), None) => {
-                self.emit_remove(ri_from, from, out);
-            }
-            (None, Some(ri_to)) => {
-                self.emit_upsert(ri_to, to, true, out);
-            }
-            (None, None) => {}
+            (Some(ri_from), None) => self.apply_remove(ri_from, from, store),
+            (None, Some(ri_to)) => self.apply_upsert(ri_to, to, true, store),
+            (None, None) => false,
         }
     }
 
-    /// 针对新建或修改事件向指定卷生成 `VolumeDelta::Upsert`；新目录在 `walk_new_dir == true` 时顺带补全子项。
-    fn emit_upsert(
+    /// 针对新建或修改事件直接更新 [`VolumeIndex`]；新目录或未扫描目录在 `walk_new_dir == true` 时
+    /// 严格在锁外递归遍历子项并按 `WRITE_BATCH_CHUNK` 分块提交。
+    fn apply_upsert(
         &self,
         root_idx: usize,
         path: &Path,
         walk_new_dir: bool,
-        out: &mut Vec<RoutedDelta>,
-    ) {
+        store: &Arc<RwLock<IndexStore>>,
+    ) -> bool {
         let root_ctx = &self.roots[root_idx];
         let Some(components) = root_ctx.strip_relative(path) else {
-            return;
+            return false;
         };
         if components.is_empty() {
-            return;
+            return false;
         }
+        // 锁外读取磁盘元数据。
         let Ok(meta) = fs::symlink_metadata(path) else {
             // 文件可能已被迅速删除或重命名，忽略以避免写入幻影条目。
-            return;
+            return false;
         };
         let is_symlink = meta.file_type().is_symlink();
         let is_dir = meta.file_type().is_dir() && !is_symlink;
@@ -440,107 +658,204 @@ impl EventTranslator {
             .excludes
             .has_excluded_rel_component(&components, is_dir)
         {
-            return;
+            return false;
         }
 
-        let (ensured, needs_walk) = {
-            let mut guard = root_ctx.id_map.lock();
-            let Some(ensured) = guard.ensure_rel_path(&components) else {
-                return;
-            };
-            // 仅凭 `was_new` 会在子事件或 Modify 先到达时漏扫目录子项；改以 `children_walked`
-            // 追踪该目录是否已完成完整子树扫描。
-            let needs_walk = is_dir && walk_new_dir && !guard.is_children_walked(ensured.entry_id);
-            if needs_walk {
-                guard.mark_children_walked(ensured.entry_id);
-            }
-            (ensured, needs_walk)
-        };
-
-        for (anc_parent, anc_id, anc_name) in ensured.new_ancestors {
-            out.push(RoutedDelta {
-                volume_key: root_ctx.volume_key,
-                delta: VolumeDelta::Upsert(EntryRecord {
-                    entry_id: anc_id,
-                    parent_id: anc_parent,
-                    name: anc_name,
-                    is_dir: true,
-                    size: None,
-                    modified_ft: None,
-                    attributes: None,
-                }),
-            });
-        }
-
-        let size = if !is_dir && !is_symlink {
-            Some(meta.len())
-        } else {
-            None
-        };
-        let modified_ft = meta.modified().ok().map(system_time_to_filetime);
+        let parent_compact: Vec<CompactName> = components[..components.len() - 1]
+            .iter()
+            .map(|c| os_str_to_compact_name(c))
+            .collect();
         let leaf_name = os_str_to_compact_name(components.last().expect("checked non-empty"));
-        out.push(RoutedDelta {
-            volume_key: root_ctx.volume_key,
-            delta: VolumeDelta::Upsert(EntryRecord {
-                entry_id: ensured.entry_id,
-                parent_id: ensured.parent_id,
+        if leaf_name.as_bytes().is_empty() || parent_compact.iter().any(|c| c.as_bytes().is_empty())
+        {
+            return false;
+        }
+        let size = (!is_dir && !is_symlink).then_some(meta.len());
+        let modified_ft = meta.modified().ok().map(system_time_to_filetime);
+
+        let needs_walk = {
+            let mut guard = store.write();
+            let Some(vol) = guard.get_mut(&root_ctx.volume_key) else {
+                return false;
+            };
+            let mut tracker = root_ctx.tracker.lock();
+            let Some((parent_idx, parent_id)) =
+                ensure_compact_dir_chain(vol, &mut tracker, &parent_compact, true)
+            else {
+                return false;
+            };
+
+            let (entry_id, needs_walk) = if let Some(existing_idx) =
+                vol.find_child(parent_idx, leaf_name.as_bytes(), PATH_CASE_SENSITIVE)
+            {
+                let eid = EntryId(vol.entry(existing_idx).frn().0);
+                let was_dir = vol.entry(existing_idx).is_dir();
+                if is_dir {
+                    let was_unwalked = tracker.take_unwalked(eid);
+                    if walk_new_dir {
+                        (eid, was_unwalked || !was_dir)
+                    } else {
+                        if was_unwalked || !was_dir {
+                            tracker.mark_unwalked(eid);
+                        }
+                        (eid, false)
+                    }
+                } else {
+                    tracker.take_unwalked(eid);
+                    (eid, false)
+                }
+            } else {
+                let eid = tracker.alloc_id();
+                if is_dir {
+                    if walk_new_dir {
+                        (eid, true)
+                    } else {
+                        tracker.mark_unwalked(eid);
+                        (eid, false)
+                    }
+                } else {
+                    (eid, false)
+                }
+            };
+
+            vol.apply_delta(VolumeDelta::Upsert(EntryRecord {
+                entry_id,
+                parent_id,
                 name: leaf_name,
                 is_dir,
                 size,
                 modified_ft,
                 attributes: None,
-            }),
-        });
+            }));
+            bump_mutation_gen(&self.mutation_gen);
+            needs_walk
+        };
 
+        // 严格在释放 store.write() 之后执行新建目录磁盘递归扫描，并按 WRITE_BATCH_CHUNK 分块提交。
         if needs_walk {
-            let children = walk_created_subtree(
+            walk_created_subtree(
                 &root_ctx.root,
                 root_ctx.canonical_root.as_deref(),
                 path,
                 &self.excludes,
-                &root_ctx.id_map,
                 &self.stop,
+                WRITE_BATCH_CHUNK,
+                |chunk| {
+                    let mut guard = store.write();
+                    let Some(vol) = guard.get_mut(&root_ctx.volume_key) else {
+                        return;
+                    };
+                    let mut tracker = root_ctx.tracker.lock();
+                    for item in chunk {
+                        if item.components.is_empty() {
+                            continue;
+                        }
+                        let last_idx = item.components.len() - 1;
+                        let Some((parent_idx, parent_id)) = ensure_compact_dir_chain(
+                            vol,
+                            &mut tracker,
+                            &item.components[..last_idx],
+                            false,
+                        ) else {
+                            continue;
+                        };
+                        let leaf = &item.components[last_idx];
+                        let entry_id = if let Some(existing_idx) =
+                            vol.find_child(parent_idx, leaf.as_bytes(), PATH_CASE_SENSITIVE)
+                        {
+                            EntryId(vol.entry(existing_idx).frn().0)
+                        } else {
+                            tracker.alloc_id()
+                        };
+                        if item.is_dir {
+                            tracker.take_unwalked(entry_id);
+                        }
+                        vol.apply_delta(VolumeDelta::Upsert(EntryRecord {
+                            entry_id,
+                            parent_id,
+                            name: leaf.clone(),
+                            is_dir: item.is_dir,
+                            size: item.size,
+                            modified_ft: item.modified_ft,
+                            attributes: None,
+                        }));
+                    }
+                    bump_mutation_gen(&self.mutation_gen);
+                },
             );
-            for rec in children {
-                out.push(RoutedDelta {
-                    volume_key: root_ctx.volume_key,
-                    delta: VolumeDelta::Upsert(rec),
-                });
-            }
         }
+
+        true
     }
 
-    /// 针对移除事件从 `IdMap` 级联移除子树并为每个条目发出 `VolumeDelta::Remove`。
-    fn emit_remove(&self, root_idx: usize, path: &Path, out: &mut Vec<RoutedDelta>) {
+    /// 针对移除事件从 [`VolumeIndex`] 按后序收集子树 ID 并按 `WRITE_BATCH_CHUNK` 分块移除。
+    fn apply_remove(&self, root_idx: usize, path: &Path, store: &Arc<RwLock<IndexStore>>) -> bool {
         let root_ctx = &self.roots[root_idx];
         let Some(components) = root_ctx.strip_relative(path) else {
-            return;
+            return false;
         };
         if components.is_empty() {
-            return;
+            return false;
         }
         // 只检查父祖先目录名是否被排除，避免被移除文件自身同名时误跳。
         if self.excludes.has_excluded_rel_component(&components, false) {
-            return;
+            return false;
         }
-        let removed_ids = root_ctx.id_map.lock().remove_rel(&components);
-        for eid in removed_ids {
-            out.push(RoutedDelta {
-                volume_key: root_ctx.volume_key,
-                delta: VolumeDelta::Remove { entry_id: eid },
-            });
+
+        let removed_ids = {
+            let guard = store.read();
+            let Some(vol) = guard.get(&root_ctx.volume_key) else {
+                return false;
+            };
+            let Some(target_idx) = resolve_rel_path(vol, &components) else {
+                return false;
+            };
+            if target_idx == vol.root() || vol.is_synthetic(target_idx) {
+                return false;
+            }
+            vol.collect_subtree_ids_post_order(target_idx)
+        };
+        if removed_ids.is_empty() {
+            return false;
         }
+
+        root_ctx.tracker.lock().remove_unwalked_ids(&removed_ids);
+        for chunk in removed_ids.chunks(WRITE_BATCH_CHUNK) {
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let mut guard = store.write();
+            if let Some(vol) = guard.get_mut(&root_ctx.volume_key) {
+                for &entry_id in chunk {
+                    vol.apply_delta(VolumeDelta::Remove { entry_id });
+                }
+                bump_mutation_gen(&self.mutation_gen);
+            }
+        }
+        true
     }
 
-    /// 向所有受管卷广播 [`VolumeDelta::SyncLost`]。
-    fn emit_sync_lost(&self, reason: SyncLostReason, out: &mut Vec<RoutedDelta>) {
-        for r in &self.roots {
-            out.push(RoutedDelta {
-                volume_key: r.volume_key,
-                delta: VolumeDelta::SyncLost {
-                    reason: reason.clone(),
-                },
-            });
+    /// 向所有受管卷施加 [`VolumeDelta::SyncLost`] 并返回同步丢失汇总状态。
+    fn apply_sync_lost(
+        &self,
+        reason: SyncLostReason,
+        store: &Arc<RwLock<IndexStore>>,
+    ) -> BatchApplyOutcome {
+        if !self.roots.is_empty() {
+            let mut guard = store.write();
+            for r in &self.roots {
+                guard.apply_delta(
+                    &r.volume_key,
+                    VolumeDelta::SyncLost {
+                        reason: reason.clone(),
+                    },
+                );
+            }
+            bump_mutation_gen(&self.mutation_gen);
+        }
+        BatchApplyOutcome {
+            mutated: !self.roots.is_empty(),
+            sync_lost: true,
         }
     }
 }
@@ -623,8 +938,57 @@ pub(crate) fn recv_coalesced_events(
 mod tests {
     use super::*;
     use crate::id_map::ROOT_ENTRY_ID;
-    use notify::event::{CreateKind, DataChange};
+    use notify::event::{CreateKind, DataChange, RemoveKind};
     use tempfile::TempDir;
+
+    /// 单卷监听测试夹具，封装共享索引容器、追踪器与事件翻译器。
+    ///
+    /// 仅限 `watcher::tests` 模块内复用。
+    struct TestTranslatorFixture {
+        /// 共享多卷索引容器。
+        store: Arc<RwLock<IndexStore>>,
+        /// 测试卷标识。
+        vol_key: VolumeKey,
+        /// 测试卷合成 ID 与未扫描目录追踪器。
+        tracker: Arc<Mutex<VolumeTracker>>,
+        /// 测试卷单调变更代数计数器。
+        mutation_gen: Arc<AtomicU64>,
+        /// 待测增量事件翻译器。
+        translator: EventTranslator,
+    }
+
+    /// 构造包含单卷空索引的测试夹具。
+    fn make_test_translator(root: &Path, key_byte: u8) -> TestTranslatorFixture {
+        let vol_key = VolumeKey::from_bytes([key_byte; 16]);
+        let mut vol = VolumeIndex::with_root(ROOT_ENTRY_ID);
+        vol.set_mount_prefix(format!("{}\\", root.display()));
+        vol.finish_bootstrap(None);
+        let mut store_inner = IndexStore::new();
+        store_inner.insert_volume(vol_key, vol);
+        let store = Arc::new(RwLock::new(store_inner));
+
+        let tracker = Arc::new(Mutex::new(VolumeTracker::new(ROOT_ENTRY_ID)));
+        let mutation_gen = Arc::new(AtomicU64::new(0));
+        let watched = WatchedRoot {
+            volume_key: vol_key,
+            root: root.to_path_buf(),
+            canonical_root: fs::canonicalize(root).ok(),
+            tracker: Arc::clone(&tracker),
+        };
+        let translator = EventTranslator::new(
+            vec![watched],
+            ExcludeMatcher::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&mutation_gen),
+        );
+        TestTranslatorFixture {
+            store,
+            vol_key,
+            tracker,
+            mutation_gen,
+            translator,
+        }
+    }
 
     #[test]
     fn process_batch_upgrades_modify_followed_by_create_to_walk_new_directory() {
@@ -635,18 +999,12 @@ mod tests {
         fs::create_dir_all(&new_dir).unwrap();
         fs::write(&child_file, b"hello").unwrap();
 
-        let id_map = Arc::new(Mutex::new(IdMap::new(ROOT_ENTRY_ID)));
-        let watched = WatchedRoot {
-            volume_key: VolumeKey::from_bytes([1u8; 16]),
-            root: root.clone(),
-            canonical_root: fs::canonicalize(&root).ok(),
-            id_map,
-        };
-        let mut translator = EventTranslator::new(
-            vec![watched],
-            ExcludeMatcher::default(),
-            Arc::new(AtomicBool::new(false)),
-        );
+        let TestTranslatorFixture {
+            store,
+            vol_key,
+            mut translator,
+            ..
+        } = make_test_translator(&root, 1);
 
         let batch = vec![
             Ok(Event {
@@ -656,31 +1014,26 @@ mod tests {
             }),
             Ok(Event {
                 kind: EventKind::Create(CreateKind::Folder),
-                paths: vec![new_dir.clone()],
+                paths: vec![new_dir],
                 attrs: Default::default(),
             }),
         ];
 
-        let mut out = Vec::new();
-        translator.process_batch(batch, &mut out);
+        let outcome = translator.process_batch(batch, &store);
+        assert!(outcome.mutated);
+        assert!(!outcome.sync_lost);
 
-        let names: Vec<String> = out
-            .iter()
-            .filter_map(|r| match &r.delta {
-                VolumeDelta::Upsert(rec) => {
-                    Some(String::from_utf8_lossy(rec.name.as_bytes()).into_owned())
-                }
-                _ => None,
-            })
-            .collect();
+        let guard = store.read();
+        let vol = guard.get(&vol_key).unwrap();
+        let dir_idx = vol
+            .find_child(vol.root(), b"fresh_dir", PATH_CASE_SENSITIVE)
+            .expect("must index newly created dir");
         assert!(
-            names.iter().any(|n| n == "fresh_dir"),
-            "must emit upsert for newly created dir, got {names:?}"
+            vol.find_child(dir_idx, b"inside.txt", PATH_CASE_SENSITIVE)
+                .is_some(),
+            "upgrading Modify->Create must walk newly created directory children"
         );
-        assert!(
-            names.iter().any(|n| n == "inside.txt"),
-            "upgrading Modify->Create must walk newly created directory children, got {names:?}"
-        );
+        assert!(!vol.has_orphans());
     }
 
     #[test]
@@ -697,73 +1050,95 @@ mod tests {
         fs::write(&child_b, b"b").unwrap();
         fs::write(&deep, b"deep").unwrap();
 
-        let id_map = Arc::new(Mutex::new(IdMap::new(ROOT_ENTRY_ID)));
-        let watched = WatchedRoot {
-            volume_key: VolumeKey::from_bytes([2u8; 16]),
-            root: root.clone(),
-            canonical_root: fs::canonicalize(&root).ok(),
-            id_map,
-        };
-        let mut translator = EventTranslator::new(
-            vec![watched],
-            ExcludeMatcher::default(),
-            Arc::new(AtomicBool::new(false)),
-        );
+        let TestTranslatorFixture {
+            store,
+            vol_key,
+            tracker,
+            mutation_gen,
+            mut translator,
+        } = make_test_translator(&root, 2);
 
-        // 批次 1：子文件 Create 先于父目录到达，隐式在 IdMap 中创建 ooo_dir（children_walked == false）。
-        let mut out1 = Vec::new();
-        translator.process_batch(
+        // 批次 1：子文件 Create 先于父目录到达，隐式在 VolumeIndex 创建 ooo_dir 并记入 unwalked_dirs。
+        let out1 = translator.process_batch(
             vec![Ok(Event {
                 kind: EventKind::Create(CreateKind::File),
-                paths: vec![child_a.clone()],
+                paths: vec![child_a],
                 attrs: Default::default(),
             })],
-            &mut out1,
+            &store,
+        );
+        assert!(out1.mutated);
+        let ooo_dir_id = {
+            let guard = store.read();
+            let vol = guard.get(&vol_key).unwrap();
+            let dir_idx = vol
+                .find_child(vol.root(), b"ooo_dir", PATH_CASE_SENSITIVE)
+                .unwrap();
+            EntryId(vol.entry(dir_idx).frn().0)
+        };
+        assert!(
+            tracker.lock().is_unwalked(ooo_dir_id),
+            "implicitly created ancestor dir must be tracked in unwalked_dirs"
         );
 
-        // 批次 2：随后父目录 Create（或 RenameMode::To）到达，必须仍补扫整个子树找到 child_b 与 sub/deep.txt。
-        let mut out2 = Vec::new();
-        translator.process_batch(
+        // 批次 2：随后父目录 Create 到达，必须补扫整个子树发现 child_b 与 sub/deep.txt 且不重复 child_a。
+        let out2 = translator.process_batch(
             vec![Ok(Event {
                 kind: EventKind::Create(CreateKind::Folder),
                 paths: vec![new_dir.clone()],
                 attrs: Default::default(),
             })],
-            &mut out2,
+            &store,
         );
-        let names2: Vec<String> = out2
-            .iter()
-            .filter_map(|r| match &r.delta {
-                VolumeDelta::Upsert(rec) => {
-                    Some(String::from_utf8_lossy(rec.name.as_bytes()).into_owned())
-                }
-                _ => None,
-            })
-            .collect();
+        assert!(out2.mutated);
         assert!(
-            names2.iter().any(|n| n == "child_b.txt"),
-            "delayed dir Create must discover sibling child_b.txt, got {names2:?}"
+            !tracker.lock().is_unwalked(ooo_dir_id),
+            "walked dir must be cleared from unwalked_dirs"
         );
-        assert!(
-            names2.iter().any(|n| n == "deep.txt"),
-            "delayed dir Create must discover nested sub/deep.txt, got {names2:?}"
-        );
+        {
+            let guard = store.read();
+            let vol = guard.get(&vol_key).unwrap();
+            let dir_idx = vol
+                .find_child(vol.root(), b"ooo_dir", PATH_CASE_SENSITIVE)
+                .unwrap();
+            let sub_idx = vol
+                .find_child(dir_idx, b"sub", PATH_CASE_SENSITIVE)
+                .expect("delayed dir Create must discover nested sub dir");
+            assert!(
+                vol.find_child(dir_idx, b"child_a.txt", PATH_CASE_SENSITIVE)
+                    .is_some()
+            );
+            assert!(
+                vol.find_child(dir_idx, b"child_b.txt", PATH_CASE_SENSITIVE)
+                    .is_some(),
+                "delayed dir Create must discover sibling child_b.txt"
+            );
+            assert!(
+                vol.find_child(sub_idx, b"deep.txt", PATH_CASE_SENSITIVE)
+                    .is_some(),
+                "delayed dir Create must discover nested sub/deep.txt"
+            );
+            assert_eq!(vol.entry_count(), 5);
+            assert!(!vol.has_orphans());
+        }
 
-        // 批次 3：再次收到同一目录的 Create 时，因 children_walked 已为 true，不再重复递归补扫。
-        let mut out3 = Vec::new();
-        translator.process_batch(
+        // 批次 3：再次收到同一目录的 Create 时，已不在 unwalked_dirs 中，仅刷新目录自身，不再重复补扫子树。
+        let gen_before = mutation_gen.load(Ordering::Acquire);
+        let out3 = translator.process_batch(
             vec![Ok(Event {
                 kind: EventKind::Create(CreateKind::Folder),
                 paths: vec![new_dir],
                 attrs: Default::default(),
             })],
-            &mut out3,
+            &store,
         );
+        assert!(out3.mutated);
         assert_eq!(
-            out3.len(),
+            mutation_gen.load(Ordering::Acquire) - gen_before,
             1,
             "already-walked dir must not redundantly re-walk subtree"
         );
+        assert_eq!(store.read().get(&vol_key).unwrap().entry_count(), 5);
     }
 
     #[test]
@@ -773,36 +1148,214 @@ mod tests {
         let file = root.join("keep.txt");
         fs::write(&file, b"keep").unwrap();
 
-        let id_map = Arc::new(Mutex::new(IdMap::new(ROOT_ENTRY_ID)));
-        id_map
-            .lock()
-            .get_or_insert_child(ROOT_ENTRY_ID, b"keep.txt");
-        let watched = WatchedRoot {
-            volume_key: VolumeKey::from_bytes([3u8; 16]),
-            root: root.clone(),
-            canonical_root: fs::canonicalize(&root).ok(),
-            id_map,
-        };
-        let mut translator = EventTranslator::new(
-            vec![watched],
-            ExcludeMatcher::default(),
-            Arc::new(AtomicBool::new(false)),
+        let TestTranslatorFixture {
+            store,
+            vol_key,
+            mut translator,
+            ..
+        } = make_test_translator(&root, 3);
+        let create_out = translator.process_batch(
+            vec![Ok(Event {
+                kind: EventKind::Create(CreateKind::File),
+                paths: vec![file.clone()],
+                attrs: Default::default(),
+            })],
+            &store,
         );
+        assert!(create_out.mutated);
 
-        let mut out = Vec::new();
-        translator.process_batch(
+        let from_out = translator.process_batch(
             vec![Ok(Event {
                 kind: EventKind::Modify(ModifyKind::Name(RenameMode::From)),
                 paths: vec![file],
                 attrs: Default::default(),
             })],
-            &mut out,
+            &store,
         );
+        assert!(!from_out.mutated);
         assert!(translator.next_deadline().is_some());
 
         translator.clear_pending_rename();
         assert!(translator.next_deadline().is_none());
-        translator.flush_expired_rename(&mut out);
-        assert!(out.is_empty(), "cleared pending rename must emit no Remove");
+        let flush_out = translator.flush_expired_rename(&store);
+        assert!(
+            !flush_out.mutated,
+            "cleared pending rename must emit no Remove"
+        );
+        assert!(
+            store
+                .read()
+                .get(&vol_key)
+                .unwrap()
+                .find_child(
+                    store.read().get(&vol_key).unwrap().root(),
+                    b"keep.txt",
+                    PATH_CASE_SENSITIVE
+                )
+                .is_some(),
+            "keep.txt must remain indexed after cleared pending rename"
+        );
+    }
+
+    #[test]
+    fn coalesced_batch_create_rename_remove_maintains_causal_visibility_without_orphans() {
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        let dir_a = root.join("dir_a");
+        let nested = dir_a.join("sub");
+        let leaf = nested.join("leaf.txt");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(&leaf, b"payload").unwrap();
+        let dir_b = root.join("dir_b");
+
+        let TestTranslatorFixture {
+            store,
+            vol_key,
+            mut translator,
+            ..
+        } = make_test_translator(&root, 4);
+
+        let batch = vec![
+            Ok(Event {
+                kind: EventKind::Create(CreateKind::Folder),
+                paths: vec![dir_a.clone()],
+                attrs: Default::default(),
+            }),
+            Ok(Event {
+                kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                paths: vec![dir_a, dir_b.clone()],
+                attrs: Default::default(),
+            }),
+            Ok(Event {
+                kind: EventKind::Remove(RemoveKind::Folder),
+                paths: vec![dir_b],
+                attrs: Default::default(),
+            }),
+        ];
+
+        let outcome = translator.process_batch(batch, &store);
+        assert!(outcome.mutated);
+        assert!(!outcome.sync_lost);
+
+        let guard = store.read();
+        let vol = guard.get(&vol_key).unwrap();
+        assert_eq!(vol.find_child(vol.root(), b"dir_a", false), None);
+        assert_eq!(vol.find_child(vol.root(), b"dir_b", false), None);
+        assert_eq!(
+            vol.entry_count(),
+            0,
+            "all created/renamed entries must be cleanly removed"
+        );
+        assert!(!vol.has_orphans(), "must leave zero orphan entries");
+    }
+
+    #[test]
+    fn rename_overwrite_cleans_target_subtree_and_rejects_cyclic_self_descendant_rename() {
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        let src = root.join("src");
+        let src_file = src.join("keep.txt");
+        let dst = root.join("dst");
+        let dst_nested = dst.join("old_sub");
+        let dst_file = dst_nested.join("stale.txt");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(&src_file, b"keep").unwrap();
+        fs::create_dir_all(&dst_nested).unwrap();
+        fs::write(&dst_file, b"stale").unwrap();
+
+        let TestTranslatorFixture {
+            store,
+            vol_key,
+            mut translator,
+            ..
+        } = make_test_translator(&root, 5);
+
+        // 先建立 src 与 dst 两棵子树。
+        let init_out = translator.process_batch(
+            vec![
+                Ok(Event {
+                    kind: EventKind::Create(CreateKind::Folder),
+                    paths: vec![src.clone()],
+                    attrs: Default::default(),
+                }),
+                Ok(Event {
+                    kind: EventKind::Create(CreateKind::Folder),
+                    paths: vec![dst.clone()],
+                    attrs: Default::default(),
+                }),
+            ],
+            &store,
+        );
+        assert!(init_out.mutated);
+
+        // 1. 尝试将 src 移动到自身后代（含尚未存在的新中间目录），必须被拒绝且不留幽灵目录或环。
+        let cyclic_out = translator.process_batch(
+            vec![
+                Ok(Event {
+                    kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                    paths: vec![src.clone(), src.join("phantom").join("src")],
+                    attrs: Default::default(),
+                }),
+                Ok(Event {
+                    kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                    paths: vec![src.clone(), src.join("self_child")],
+                    attrs: Default::default(),
+                }),
+            ],
+            &store,
+        );
+        assert!(!cyclic_out.mutated);
+        {
+            let guard = store.read();
+            let vol = guard.get(&vol_key).unwrap();
+            let src_idx = vol
+                .find_child(vol.root(), b"src", PATH_CASE_SENSITIVE)
+                .unwrap();
+            assert_eq!(
+                vol.find_child(src_idx, b"phantom", PATH_CASE_SENSITIVE),
+                None
+            );
+            assert!(!vol.has_parent_cycle());
+            assert!(!vol.has_orphans());
+        }
+
+        // 2. 将 src 重命名覆盖已有目录 dst：dst 及其子孙（old_sub/stale.txt）按后序清理且无孤儿，src/keep.txt 迁移至 dst/keep.txt。
+        let overwrite_out = translator.process_batch(
+            vec![Ok(Event {
+                kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                paths: vec![src, dst],
+                attrs: Default::default(),
+            })],
+            &store,
+        );
+        assert!(overwrite_out.mutated);
+        {
+            let guard = store.read();
+            let vol = guard.get(&vol_key).unwrap();
+            assert_eq!(
+                vol.find_child(vol.root(), b"src", PATH_CASE_SENSITIVE),
+                None
+            );
+            let dst_idx = vol
+                .find_child(vol.root(), b"dst", PATH_CASE_SENSITIVE)
+                .expect("dst must now hold moved src");
+            assert!(
+                vol.find_child(dst_idx, b"keep.txt", PATH_CASE_SENSITIVE)
+                    .is_some(),
+                "moved subtree child must follow renamed directory"
+            );
+            assert_eq!(
+                vol.find_child(dst_idx, b"old_sub", PATH_CASE_SENSITIVE),
+                None,
+                "overwritten target subtree must be removed"
+            );
+            assert_eq!(
+                vol.entry_count(),
+                2,
+                "only dst and dst/keep.txt should remain"
+            );
+            assert!(!vol.has_orphans());
+            assert!(!vol.has_parent_cycle());
+        }
     }
 }
