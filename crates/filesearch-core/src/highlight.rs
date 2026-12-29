@@ -7,12 +7,12 @@
 //! - [`compute_file_hit_highlights`] 将 [`ParsedQuery`] 投影为标题与副标题（严格限定在 `parent_dir` 字节范围内）的高亮区间。
 
 use memchr::memmem;
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use unicode_normalization::char::canonical_combining_class;
 
 use crate::fold::fold;
 use crate::pinyin::{char_pinyin, contains_cjk, is_pinyin_eligible_term};
+use crate::query::engine::build_fuzzy_pattern;
 use crate::query::parse::strip_explicit_fuzzy_prefix;
 use crate::query::{Expr, Leaf, ParsedQuery, Target};
 
@@ -503,12 +503,10 @@ fn highlight_fuzzy_spans(name: &str, term: &str, match_case: bool) -> Vec<ByteSp
     if name.is_empty() || term.is_empty() {
         return Vec::new();
     }
-    let case_matching = if match_case {
-        CaseMatching::Respect
-    } else {
-        CaseMatching::Smart
-    };
-    let pattern = Pattern::parse(term, case_matching, Normalization::Smart);
+    let (pattern, _) = build_fuzzy_pattern(term, match_case);
+    if pattern.atoms.is_empty() {
+        return Vec::new();
+    }
     let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
     let mut char_buf = Vec::new();
     let haystack = Utf32Str::new(name, &mut char_buf);
@@ -747,5 +745,48 @@ mod tests {
             compute_file_hit_highlights(&parsed_ext, false, "filesearch_core.rs", "", false);
         assert!(ext_title.is_empty());
         assert!(ext_sub.is_empty());
+    }
+
+    #[test]
+    fn fuzzy_highlight_respects_match_case_and_treats_metacharacters_literally() {
+        for raw in ["FCRS", "~FCRS"] {
+            let insensitive = parse_query_at(raw, false, &UtcClock).unwrap();
+            let (title_ci, _) =
+                compute_file_hit_highlights(&insensitive, false, "filesearch_core.rs", "", false);
+            let covered_ci: String = title_ci
+                .iter()
+                .map(|&s| slice_span("filesearch_core.rs", s))
+                .collect();
+            assert_eq!(covered_ci, "fcrs", "raw={raw}");
+
+            let sensitive = parse_query_at(raw, true, &UtcClock).unwrap();
+            let (title_cs_miss, _) =
+                compute_file_hit_highlights(&sensitive, false, "filesearch_core.rs", "", false);
+            assert!(title_cs_miss.is_empty(), "raw={raw}");
+            let (title_cs_hit, _) =
+                compute_file_hit_highlights(&sensitive, false, "FileSearch_Core.RS", "", false);
+            let covered_cs: String = title_cs_hit
+                .iter()
+                .map(|&s| slice_span("FileSearch_Core.RS", s))
+                .collect();
+            assert_eq!(covered_cs, "FCRS", "raw={raw}");
+        }
+
+        for (raw, miss_name, hit_name, want) in [
+            ("a$", "beta", "a$note.txt", "a$"),
+            ("~a$", "alpha.txt", "a$note.txt", "a$"),
+            ("^a", "alpha.txt", "^abc.txt", "^a"),
+            ("'a", "alpha.txt", "'arc.txt", "'a"),
+        ] {
+            let parsed = parse_query_at(raw, false, &UtcClock).unwrap();
+            let (miss_spans, _) = compute_file_hit_highlights(&parsed, false, miss_name, "", false);
+            assert!(
+                miss_spans.is_empty(),
+                "query {raw:?} must not highlight {miss_name:?}, got {miss_spans:?}"
+            );
+            let (hit_spans, _) = compute_file_hit_highlights(&parsed, false, hit_name, "", false);
+            let covered: String = hit_spans.iter().map(|&s| slice_span(hit_name, s)).collect();
+            assert_eq!(covered, want, "raw={raw} hit_name={hit_name}");
+        }
     }
 }

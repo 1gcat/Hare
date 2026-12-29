@@ -36,7 +36,7 @@ use crate::types::{EntryIdx, Frn, NIL, SortDir, SortKey, SortSpec};
 use crate::wtf8::to_string_lossy;
 use aho_corasick::{AhoCorasick, MatchKind};
 use memchr::memmem;
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -412,43 +412,80 @@ fn fuzzy_fallback_term<'a>(
     (trimmed.chars().count() >= 2).then_some((trimmed, false))
 }
 
+/// 按空白分词将查询词构造为纯字面模糊 [`Pattern`]（禁用 `^`、`$`、`'`、`!`、`\` 修饰符解析）。
+///
+/// 供 `fuzzy_relevance_top_k` 与 `highlight.rs::highlight_fuzzy_spans` 共同复用，确保匹配与高亮单一权威。
+///
+/// 入参：`term` 为已剥离合法 `~` 前缀的查询词，`match_case` 为是否区分大小写。
+/// 返回：`(pattern, pat_len)`，其中 `pat_len` 为参与匹配的非空白字符总数。
+pub(crate) fn build_fuzzy_pattern(term: &str, match_case: bool) -> (Pattern, usize) {
+    let case_matching = if match_case {
+        CaseMatching::Respect
+    } else {
+        CaseMatching::Ignore
+    };
+    let mut pattern = Pattern::default();
+    let mut pat_len = 0usize;
+    for token in term.split_whitespace() {
+        pat_len += token.chars().count();
+        pattern.atoms.push(Atom::new(
+            token,
+            case_matching,
+            Normalization::Smart,
+            AtomKind::Fuzzy,
+            false,
+        ));
+    }
+    (pattern, pat_len)
+}
+
+/// 判断字符下标 `idx` 是否位于文件名开头、常见分隔符之后或小写→大写驼峰边界。
+#[inline]
+fn is_fuzzy_word_boundary(chars: &[char], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = chars[idx - 1];
+    let cur = chars[idx];
+    matches!(prev, '_' | '-' | '.' | '/' | '\\' | ' ')
+        || (prev.is_lowercase() && cur.is_uppercase())
+}
+
 /// 判断模糊子序列匹配是否满足紧凑度护栏（抑制长文件名上的零碎噪音命中）。
 ///
 /// 规则：
-/// - 统计已升序去重字符索引中的非连续空洞数（`indices[i] > indices[i - 1] + 1`）；
-/// - 若 `holes <= 2.max(pat_len / 2 + 1)` 直接接受；
-/// - 否则仅当每个命中字符都落在索引 0、常见分隔符（`_`、`-`、`.`、`/`、`\`、空格）之后或小写→大写驼峰边界时接受。
+/// - 统计已升序去重字符索引中的非连续空洞数（`indices[i] > indices[i - 1] + 1`）与总跨度
+///   （`span = last - first + 1`）；
+/// - 零分配快路径要求同时满足 `holes <= 2.max(pat_len / 2 + 1)` 与 `span <= pat_len * 4 + 8`；
+/// - 否则仅当每个连续匹配段的首字符都落在索引 0、常见分隔符（`_`、`-`、`.`、`/`、`\`、空格）之后
+///   或小写→大写驼峰边界时接受。
 ///
 /// 入参：`name` 为原始文件名，`indices` 为已升序去重的 Unicode 字符下标，`pat_len` 为模式有效字符数。
 /// 返回：通过紧凑度校验返回 `true`，否则返回 `false`。
 fn passes_fuzzy_compactness(name: &str, indices: &[u32], pat_len: usize) -> bool {
-    if indices.is_empty() {
+    let (Some(&first), Some(&last)) = (indices.first(), indices.last()) else {
         return false;
-    }
+    };
     let mut holes = 0usize;
     for pair in indices.windows(2) {
         if pair[1] > pair[0] + 1 {
             holes += 1;
         }
     }
+    let span = (last.saturating_sub(first)) as usize + 1;
     let max_holes = 2.max(pat_len / 2 + 1);
-    if holes <= max_holes {
+    let max_span = pat_len.saturating_mul(4).saturating_add(8);
+    if holes <= max_holes && span <= max_span {
         return true;
     }
-    // 仅在空洞数超限时才收集字符表检查词边界/驼峰边界，保持常规路径零堆分配。
+    // 仅在空洞数或跨度超限时才收集字符表检查各连续匹配段首字符边界，保持常规路径零堆分配。
     let chars: SmallVec<char, 64> = name.chars().collect();
-    indices.iter().all(|&raw_idx| {
+    indices.iter().enumerate().all(|(pos, &raw_idx)| {
         let idx = raw_idx as usize;
         if idx >= chars.len() {
             return false;
         }
-        if idx == 0 {
-            return true;
-        }
-        let prev = chars[idx - 1];
-        let cur = chars[idx];
-        matches!(prev, '_' | '-' | '.' | '/' | '\\' | ' ')
-            || (prev.is_lowercase() && cur.is_uppercase())
+        (pos > 0 && idx == indices[pos - 1] as usize + 1) || is_fuzzy_word_boundary(&chars, idx)
     })
 }
 
@@ -487,12 +524,7 @@ fn fuzzy_relevance_top_k(
         };
     }
 
-    let case_matching = if match_case {
-        CaseMatching::Respect
-    } else {
-        CaseMatching::Smart
-    };
-    let pattern = Pattern::parse(fuzzy_term, case_matching, Normalization::Smart);
+    let (pattern, pat_len) = build_fuzzy_pattern(fuzzy_term, match_case);
     if pattern.atoms.is_empty() {
         return Ok(VolumeQuerySlice {
             hits: Vec::new(),
@@ -501,7 +533,12 @@ fn fuzzy_relevance_top_k(
             sort_keys: Vec::new(),
         });
     }
-    let pat_len = fuzzy_term.chars().filter(|c| !c.is_whitespace()).count();
+    let may_have_unpresentable = index.may_have_unpresentable();
+    let sep = if index.mount_prefix().starts_with('/') {
+        b'/'
+    } else {
+        b'\\'
+    };
     let use_bounded =
         limit.is_some_and(|l| (offset as usize).saturating_add(l as usize) <= TOP_K_MAX);
     let want = if use_bounded {
@@ -535,6 +572,7 @@ fn fuzzy_relevance_top_k(
         let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
         let mut char_buf = Vec::new();
         let mut indices = Vec::new();
+        let mut path_buf = Vec::new();
         let mut depth_memo: FxHashMap<EntryIdx, u8> = FxHashMap::default();
         let mut watch = Watch::new(budget);
         let mut count = 0u64;
@@ -590,7 +628,7 @@ fn fuzzy_relevance_top_k(
                     min_key > effective_cut
                 }
             };
-            if pruned {
+            if pruned && !may_have_unpresentable {
                 count += entries_bearing(index, id);
                 continue;
             }
@@ -601,7 +639,16 @@ fn fuzzy_relevance_top_k(
                 if index.is_synthetic(idx) {
                     continue;
                 }
+                if may_have_unpresentable {
+                    path_buf.clear();
+                    if index.path_of_with_sep(idx, sep, &mut path_buf) != PathStatus::Ok {
+                        continue;
+                    }
+                }
                 count += 1;
+                if pruned {
+                    continue;
+                }
                 let entry = index.entry(idx);
                 let depth = entry_depth_memo(index, idx, &mut depth_memo);
                 let score = finish_fuzzy_score(name_base, u32::from(depth), entry.mtime(), now_ft)
@@ -13168,8 +13215,11 @@ mod tests {
         let mut names = vec![
             "filesearch_core.rs",
             "Cargo.toml",
+            "annual_report.pdf",
+            "VisualStudioCode.exe",
             "f_xxxx_c_yyyy_r_zzzz_s_wwww.dat",
             "fxxxxxxxxxxcyyyyyyyyyyrzzzzzzzzzzswwwwwwwwwwtzzzzzzzzzzz.dat",
+            "axxxxxxxxxxxxxxxxxxxxxb.dat",
             "~$report.docx",
         ];
         if include_exact {
@@ -13218,6 +13268,50 @@ mod tests {
             assert!(!hit.matched_via_pinyin);
         }
         assert_eq!(out.hits[0].name, "filesearch_core.rs");
+        assert!(
+            !out.hits
+                .iter()
+                .any(|h| h.name == "fxxxxxxxxxxcyyyyyyyyyyrzzzzzzzzzzswwwwwwwwwwtzzzzzzzzzzz.dat"),
+            "4-char query fcrs must reject 60-char non-boundary filename, got {:?}",
+            out.hits
+        );
+        // 合法 4 词 snake_case 缩写仍可保留，但必须排在 filesearch_core.rs 之后。
+        if let Some(snake_pos) = out
+            .hits
+            .iter()
+            .position(|h| h.name == "f_xxxx_c_yyyy_r_zzzz_s_wwww.dat")
+        {
+            assert!(snake_pos > 0);
+        }
+
+        // 2-3 字符合法缩写（ar / vsc）接受，分散无边界长匹配（ab / frs）被紧凑度护栏拒收。
+        let ar_out = idx_no_exact.query(&QuerySpec::new("~ar"), &cancel, budget);
+        assert!(ar_out.hits.iter().any(|h| h.name == "annual_report.pdf"));
+        let vsc_out = idx_no_exact.query(&QuerySpec::new("vsc"), &cancel, budget);
+        assert!(
+            vsc_out
+                .hits
+                .iter()
+                .any(|h| h.name == "VisualStudioCode.exe")
+        );
+        let ab_out = idx_no_exact.query(&QuerySpec::new("~ab"), &cancel, budget);
+        assert!(
+            !ab_out
+                .hits
+                .iter()
+                .any(|h| h.name == "axxxxxxxxxxxxxxxxxxxxxb.dat"),
+            "2-char query ~ab must reject wide non-boundary filename, got {:?}",
+            ab_out.hits
+        );
+        let frs_out = idx_no_exact.query(&QuerySpec::new("frs"), &cancel, budget);
+        assert!(
+            !frs_out
+                .hits
+                .iter()
+                .any(|h| h.name == "fxxxxxxxxxxcyyyyyyyyyyrzzzzzzzzzzswwwwwwwwwwtzzzzzzzzzzz.dat"),
+            "3-char query frs must reject wide non-boundary filename, got {:?}",
+            frs_out.hits
+        );
 
         // 2. 存在 fcrs_exact.txt 时仅返回字面命中（total_matched == 1），绝不触发模糊扫描。
         let idx_exact = build_fuzzy_test_index(true);
@@ -13336,6 +13430,12 @@ mod tests {
             &[0, 11, 16, 17],
             4
         ));
+        assert!(passes_fuzzy_compactness("annual_report.pdf", &[0, 7], 2));
+        assert!(passes_fuzzy_compactness(
+            "VisualStudioCode.exe",
+            &[0, 6, 12],
+            3
+        ));
         // 空洞数超限（5 > max(2, 6/2 + 1) = 4），但全部落在分隔符或驼峰边界，仍应接受。
         assert!(passes_fuzzy_compactness(
             "a_b_c_d_e_f.dat",
@@ -13347,6 +13447,27 @@ mod tests {
             &[0, 5, 9, 14, 19, 26],
             6
         ));
+        // 2/3/4 字符宽跨度且无词边界的零碎命中必须拒收。
+        assert!(!passes_fuzzy_compactness(
+            "axxxxxxxxxxxxxxxxxxxxxb.dat",
+            &[0, 22],
+            2
+        ));
+        assert!(!passes_fuzzy_compactness(
+            "xxaxxxxxxxxxxxxxxxxxxxxx_b.dat",
+            &[2, 25],
+            2
+        ));
+        assert!(!passes_fuzzy_compactness(
+            "fxxxxxxxxxxcyyyyyyyyyyrzzzzzzzzzzswwwwwwwwwwtzzzzzzzzzzz.dat",
+            &[0, 22, 33],
+            3
+        ));
+        assert!(!passes_fuzzy_compactness(
+            "fxxxxxxxxxxcyyyyyyyyyyrzzzzzzzzzzswwwwwwwwwwtzzzzzzzzzzz.dat",
+            &[0, 11, 22, 33],
+            4
+        ));
         // 空洞数超限（4 > max(2, 5/2 + 1) = 3）且并非全部落在词边界，必须拒收。
         assert!(!passes_fuzzy_compactness(
             "fxxxxxxxxxxcyyyyyyyyyyrzzzzzzzzzzswwwwwwwwwwtzzzzzzzzzzz.dat",
@@ -13354,6 +13475,175 @@ mod tests {
             5
         ));
         assert!(!passes_fuzzy_compactness("empty", &[], 2));
+    }
+
+    #[test]
+    fn fuzzy_case_matching_ignores_case_unless_match_case_is_set() {
+        use crate::{CompactName, EntryId, EntryRecord};
+        use std::time::Duration;
+
+        let root_id = EntryId(5);
+        let records = vec![
+            EntryRecord {
+                entry_id: root_id,
+                parent_id: EntryId(0),
+                name: CompactName::from_utf8(""),
+                is_dir: true,
+                size: None,
+                modified_ft: None,
+                attributes: None,
+            },
+            EntryRecord {
+                entry_id: EntryId(100),
+                parent_id: root_id,
+                name: CompactName::from_utf8("filesearch_core.rs"),
+                is_dir: false,
+                size: Some(128),
+                modified_ft: Some(133_800_000_000_000_000),
+                attributes: None,
+            },
+            EntryRecord {
+                entry_id: EntryId(101),
+                parent_id: root_id,
+                name: CompactName::from_utf8("FileSearch_Core.RS"),
+                is_dir: false,
+                size: Some(128),
+                modified_ft: Some(133_800_000_000_000_000),
+                attributes: None,
+            },
+        ];
+        let mut idx = VolumeIndex::with_root(root_id);
+        idx.set_mount_prefix(r"C:\");
+        idx.apply_bootstrap(&records, None);
+
+        let cancel = AtomicBool::new(false);
+        let budget = Duration::from_secs(5);
+
+        for raw in ["FCRS", "~FCRS"] {
+            let insensitive = idx.query(
+                &QuerySpec {
+                    match_case: false,
+                    ..QuerySpec::new(raw)
+                },
+                &cancel,
+                budget,
+            );
+            assert_eq!(insensitive.total_matched, 2, "raw={raw}");
+            assert!(
+                insensitive
+                    .hits
+                    .iter()
+                    .any(|h| h.name == "filesearch_core.rs")
+            );
+            assert!(
+                insensitive
+                    .hits
+                    .iter()
+                    .any(|h| h.name == "FileSearch_Core.RS")
+            );
+
+            let sensitive = idx.query(
+                &QuerySpec {
+                    match_case: true,
+                    ..QuerySpec::new(raw)
+                },
+                &cancel,
+                budget,
+            );
+            assert_eq!(sensitive.total_matched, 1, "raw={raw}");
+            assert_eq!(sensitive.hits[0].name, "FileSearch_Core.RS");
+        }
+    }
+
+    #[test]
+    fn fuzzy_pattern_treats_nucleo_metacharacters_literally() {
+        use crate::{CompactName, EntryId, EntryRecord};
+        use std::time::Duration;
+
+        let root_id = EntryId(5);
+        let mut records = vec![EntryRecord {
+            entry_id: root_id,
+            parent_id: EntryId(0),
+            name: CompactName::from_utf8(""),
+            is_dir: true,
+            size: None,
+            modified_ft: None,
+            attributes: None,
+        }];
+        for (i, name) in ["alpha.txt", "beta", "a$note.txt", "^abc.txt", "'arc.txt"]
+            .into_iter()
+            .enumerate()
+        {
+            records.push(EntryRecord {
+                entry_id: EntryId(100 + i as u64),
+                parent_id: root_id,
+                name: CompactName::from_utf8(name),
+                is_dir: false,
+                size: Some(64),
+                modified_ft: Some(133_800_000_000_000_000),
+                attributes: None,
+            });
+        }
+        let mut idx = VolumeIndex::with_root(root_id);
+        idx.set_mount_prefix(r"C:\");
+        idx.apply_bootstrap(&records, None);
+
+        let cancel = AtomicBool::new(false);
+        let budget = Duration::from_secs(5);
+
+        for (raw, want) in [
+            ("a$", "a$note.txt"),
+            ("~a$", "a$note.txt"),
+            ("^a", "^abc.txt"),
+            ("'a", "'arc.txt"),
+        ] {
+            let out = idx.query(&QuerySpec::new(raw), &cancel, budget);
+            assert_eq!(
+                out.total_matched, 1,
+                "query {raw:?} must match only literal {want:?}, got {:?}",
+                out.hits
+            );
+            assert_eq!(out.hits[0].name, want);
+        }
+    }
+
+    #[test]
+    fn fuzzy_relevance_top_k_excludes_unpresentable_orphans() {
+        use std::time::Duration;
+
+        let mut idx = VolumeIndex::new(NTFS_ROOT_FRN, FrnMap::sparse());
+        idx.set_mount_prefix(r"C:\");
+        idx.insert_enum(&enum_rec(
+            frn(100),
+            NTFS_ROOT_FRN,
+            "filesearch_core.rs",
+            false,
+        ));
+        // 孤儿条目父目录 999 不存在，path_of 不可展示；且短名 fcrs_g.rs 若不先判可展示性会收紧全局阈值。
+        idx.insert_enum(&enum_rec(frn(200), frn(999), "fcrs_g.rs", false));
+        idx.insert_enum(&enum_rec(
+            frn(201),
+            frn(999),
+            "filesearch_core_ghost.rs",
+            false,
+        ));
+        assert!(idx.may_have_unpresentable());
+
+        let cancel = AtomicBool::new(false);
+        let budget = Duration::from_secs(5);
+        for limit in [None, Some(10), Some(1)] {
+            let out = idx.query(
+                &QuerySpec {
+                    limit,
+                    ..QuerySpec::new("~fcrs")
+                },
+                &cancel,
+                budget,
+            );
+            assert_eq!(out.total_matched, 1, "limit={limit:?}");
+            assert_eq!(out.hits.len(), 1, "limit={limit:?}");
+            assert_eq!(out.hits[0].name, "filesearch_core.rs");
+        }
     }
 
     #[test]
