@@ -31,6 +31,18 @@ pub use source::{
     SyncLostReason, VolumeDelta, VolumeKey, VolumeStatus,
 };
 
+/// 初始化进程级全局 Rayon 线程池线程数上限（幂等：若全局线程池已存在则静默忽略）。
+///
+/// 应在启动任何 `filesearch-core` 索引或查询任务前调用，避免默认按全核数创建线程。
+///
+/// 参数：
+/// - `threads`：全局 Rayon 线程池的最大工作线程数（至少为 `1`）。
+pub fn init_global_rayon_pool(threads: usize) {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .build_global();
+}
+
 #[cfg(test)]
 pub(crate) mod test_rng {
     /// 轻量级确定性伪随机数生成器（xorshift64*），供单元属性扫描测试使用。

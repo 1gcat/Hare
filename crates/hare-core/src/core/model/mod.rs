@@ -647,11 +647,14 @@ impl ModelService for ModelManager {
     /// 查询向量与多个目标向量的相似度：按模型元数据 similarity 公式计算。
     ///
     /// 向量必须同维度（与 query 一致）；计算公式由模型元数据指定，
-    /// 目标向量两两独立，用 rayon 并行加速。非 embedding 模型返回 NotSupported。
+    /// 目标向量两两独立，当总元素数达到 `100_000` 时用 rayon 并行加速，否则顺序计算。
+    /// 非 embedding 模型返回 NotSupported。
     async fn similarity(
         &self,
         req: ModelSimilarityRequest,
     ) -> Result<ModelSimilarityResponse, ModelError> {
+        const SIMILARITY_PARALLEL_THRESHOLD: usize = 100_000;
+
         let model_info = self
             .model_info(&req.model_id)
             .ok_or_else(|| ModelError::ModelNotFound(req.model_id.clone()))?;
@@ -659,12 +662,13 @@ impl ModelService for ModelManager {
             return Err(ModelError::NotSupported);
         };
         let similarity = *similarity;
-        let query = req.query.clone();
+        let query = req.query;
         let dim = query.len();
         if dim == 0 {
             return Err(ModelError::InvalidRequest("查询向量为空".to_string()));
         }
-        if req.targets.iter().any(|t| t.len() != dim) {
+        let targets = req.targets;
+        if targets.iter().any(|t| t.len() != dim) {
             return Err(ModelError::InvalidRequest(
                 "目标向量维度与查询向量不一致".to_string(),
             ));
@@ -680,13 +684,19 @@ impl ModelService for ModelManager {
             }
         };
         // 相似度计算是 CPU 密集纯函数：移出 async 上下文（spawn_blocking），
-        // 避免 rayon par_iter 同步阻塞 tokio worker 线程。
-        let targets = req.targets.clone();
+        // 避免阻塞 tokio worker 线程；仅大批量才派发 Rayon 并行，小批量直接顺序迭代。
         let similarities: Vec<f32> = crate::runtime::spawn_blocking(move || {
-            targets
-                .par_iter()
-                .map(|target| metric(&query, target))
-                .collect()
+            if targets.len().saturating_mul(dim) >= SIMILARITY_PARALLEL_THRESHOLD {
+                targets
+                    .par_iter()
+                    .map(|target| metric(&query, target))
+                    .collect()
+            } else {
+                targets
+                    .iter()
+                    .map(|target| metric(&query, target))
+                    .collect()
+            }
         })
         .await
         .map_err(|e| ModelError::Internal(format!("相似度计算任务失败: {}", e)))?;
@@ -1103,6 +1113,95 @@ mod tests {
         assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
         // 维度不一致视为不相似。
         assert_eq!(cosine_similarity(&[1.0], &[1.0, 0.0]), 0.0);
+    }
+
+    /// 验证 `ModelManager::similarity` 在小批量（`< 100_000` 顺序迭代）与大批量（`>= 100_000` 并行迭代）下产生完全一致的相似度结果。
+    #[tokio::test]
+    async fn similarity_small_and_large_batches_produce_identical_results() {
+        let dim = 100usize;
+        let query: Vec<f32> = (0..dim).map(|i| ((i % 7) as f32 + 1.0) * 0.1).collect();
+        let make_target = |idx: usize| -> Vec<f32> {
+            (0..dim)
+                .map(|j| (((idx * 13 + j * 5) % 19) as f32 - 9.0) * 0.05)
+                .collect()
+        };
+
+        let small_len = 999usize; // 99_900 < 100_000（顺序分支）
+        let large_len = 1_000usize; // 100_000 >= 100_000（并行分支）
+        let small_targets: Vec<Vec<f32>> = (0..small_len).map(make_target).collect();
+        let large_targets: Vec<Vec<f32>> = (0..large_len).map(make_target).collect();
+
+        for (model_id, metric_kind, metric_fn) in [
+            (
+                "emb-parity/cosine",
+                ModelSimilarity::Cosine,
+                cosine_similarity as fn(&[f32], &[f32]) -> f32,
+            ),
+            (
+                "emb-parity/dot",
+                ModelSimilarity::DotProduct,
+                dot_product as fn(&[f32], &[f32]) -> f32,
+            ),
+            (
+                "emb-parity/euclid",
+                ModelSimilarity::Euclidean,
+                (|q, t| -euclidean_distance(q, t)) as fn(&[f32], &[f32]) -> f32,
+            ),
+        ] {
+            let registry = ModelManager::new();
+            registry.register_provider(Arc::new(StubProvider {
+                id: "emb-parity",
+                models: vec![model(
+                    model_id,
+                    ModelKind::Embedding {
+                        context_window: None,
+                        dimensions: Some(dim as u32),
+                        similarity: metric_kind,
+                        capabilities: vec![],
+                    },
+                )],
+                chat_result: Err(ModelError::NotSupported),
+                embedding_result: Err(ModelError::NotSupported),
+                chat_calls: Arc::new(Default::default()),
+            }));
+            registry.refresh_models().await;
+
+            let small_resp = registry
+                .similarity(ModelSimilarityRequest {
+                    model_id: model_id.to_string(),
+                    query: query.clone(),
+                    targets: small_targets.clone(),
+                })
+                .await
+                .unwrap();
+            let large_resp = registry
+                .similarity(ModelSimilarityRequest {
+                    model_id: model_id.to_string(),
+                    query: query.clone(),
+                    targets: large_targets.clone(),
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(small_resp.similarities.len(), small_len);
+            assert_eq!(large_resp.similarities.len(), large_len);
+            for i in 0..small_len {
+                let expected = metric_fn(&query, &small_targets[i]);
+                assert!(
+                    (small_resp.similarities[i] - expected).abs() < 1e-6,
+                    "small mismatch at {i} for {model_id}"
+                );
+                assert!(
+                    (large_resp.similarities[i] - small_resp.similarities[i]).abs() < 1e-6,
+                    "large/small parity mismatch at {i} for {model_id}"
+                );
+            }
+            let expected_last = metric_fn(&query, &large_targets[large_len - 1]);
+            assert!(
+                (large_resp.similarities[large_len - 1] - expected_last).abs() < 1e-6,
+                "large tail mismatch for {model_id}"
+            );
+        }
     }
 
     /// 带列表延迟与握手信号的可替换测试提供方：仅限本测试模块验证慢刷新期间快照一致性。

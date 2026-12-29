@@ -9,9 +9,24 @@ use std::sync::LazyLock;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::task::JoinHandle;
 
+/// 计算 `hare-core` 全局 Tokio runtime 的工作线程上限（限制在 `2..=4`）。
+///
+/// 参数：
+/// - `avail`：当前环境可用逻辑核心数。
+///
+/// 返回：封顶后的 worker 线程数（`avail.clamp(2, 4)`）。
+fn core_worker_threads(avail: usize) -> usize {
+    avail.clamp(2, 4)
+}
+
 /// 进程内唯一的 Tokio runtime；首次访问时创建多线程 runtime。
 static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+    let avail = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2);
     Builder::new_multi_thread()
+        .worker_threads(core_worker_threads(avail))
+        .max_blocking_threads(32)
         .enable_all()
         .thread_name("hare")
         .build()
@@ -46,4 +61,18 @@ where
 /// 仅用于启动、测试与命令同步边界；不得在 runtime 工作线程内调用。
 pub fn block_on<F: Future>(future: F) -> F::Output {
     RUNTIME.block_on(future)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::core_worker_threads;
+
+    /// 验证 `core_worker_threads` 将不同逻辑核心数封顶在 `2..=4`。
+    #[test]
+    fn core_worker_threads_clamps_logical_cores() {
+        let cases = [(1, 2), (2, 2), (4, 4), (8, 4), (16, 4), (32, 4)];
+        for (cores, expected) in cases {
+            assert_eq!(core_worker_threads(cores), expected, "cores={cores}");
+        }
+    }
 }

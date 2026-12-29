@@ -270,6 +270,8 @@ impl PipeServer {
         ready: impl FnOnce(),
     ) -> Result<()> {
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(16)
             .enable_all()
             .build()
             .context("building tokio runtime")?;

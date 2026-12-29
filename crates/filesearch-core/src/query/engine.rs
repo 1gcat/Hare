@@ -2320,6 +2320,16 @@ fn chunk_words(names: usize) -> usize {
         .max(CHUNK_NAMES_MIN / 64)
 }
 
+/// 计算文件名称检索专用线程池 `name_pool` 的线程数上限（限制在 `2..=6`）。
+///
+/// 参数：
+/// - `avail`：当前环境可用逻辑核心数。
+///
+/// 返回：封顶后的线程数（`avail.clamp(2, 6)`）。
+fn name_pool_threads(avail: usize) -> usize {
+    avail.clamp(2, 6)
+}
+
 /// The pool the passes over the names run their chunks on. Rayon's global
 /// pool also runs the long sorts, of every match of a broad unlimited query
 /// or of a rebuilt name order, and a pass queued behind one of them held its
@@ -2329,7 +2339,11 @@ fn chunk_words(names: usize) -> usize {
 fn name_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
+        let avail = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(2);
         rayon::ThreadPoolBuilder::new()
+            .num_threads(name_pool_threads(avail))
             .thread_name(|i| format!("goz-names-{i}"))
             .build()
             .ok()
@@ -12058,6 +12072,15 @@ mod tests {
                 "query={raw}"
             );
             assert_eq!(top_k.hits.len(), full.hits.len().min(25), "query={raw}");
+        }
+    }
+
+    /// 验证 `name_pool_threads` 将不同逻辑核心数封顶在 `2..=6`。
+    #[test]
+    fn name_pool_threads_clamps_logical_cores() {
+        let cases = [(1, 2), (2, 2), (4, 4), (8, 6), (16, 6), (32, 6)];
+        for (cores, expected) in cases {
+            assert_eq!(name_pool_threads(cores), expected, "cores={cores}");
         }
     }
 }

@@ -30,7 +30,43 @@ mod volume_state;
 #[cfg(windows)]
 mod watch;
 
-/// 守护进程可执行文件主入口，将控制权移交 [`cli::run`]。
+/// 计算 `hare-fs-daemon` 进程级全局 Rayon 线程池的线程数上限（限制在 `2..=4`）。
+///
+/// 参数：
+/// - `avail`：当前环境可用逻辑核心数。
+///
+/// 返回：封顶后的线程数（`avail.clamp(2, 4)`）。
+#[cfg(any(windows, test))]
+fn daemon_global_rayon_threads(avail: usize) -> usize {
+    avail.clamp(2, 4)
+}
+
+/// 守护进程可执行文件主入口，在 Windows 下先行封顶全局 Rayon 线程池再将控制权移交 [`cli::run`]。
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        let avail = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(2);
+        filesearch_core::init_global_rayon_pool(daemon_global_rayon_threads(avail));
+    }
     cli::run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::daemon_global_rayon_threads;
+
+    /// 验证 `daemon_global_rayon_threads` 将不同逻辑核心数封顶在 `2..=4`。
+    #[test]
+    fn daemon_global_rayon_threads_clamps_logical_cores() {
+        let cases = [(1, 2), (2, 2), (4, 4), (8, 4), (16, 4), (32, 4)];
+        for (cores, expected) in cases {
+            assert_eq!(
+                daemon_global_rayon_threads(cores),
+                expected,
+                "cores={cores}"
+            );
+        }
+    }
 }
