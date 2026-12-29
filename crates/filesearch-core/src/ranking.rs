@@ -1,11 +1,12 @@
 //! 启动器相关性评分、`sort:` 指令探测与跨卷命中排序比较器。
 //!
-//! 严格维持 5 级字面/拼音匹配分层，确保同一查询下任何路径深度或修改时间都无法跨越分层边界：
+//! 严格维持 6 级匹配分层，确保同一查询下任何路径深度或修改时间都无法跨越分层边界：
 //! 1. 精确文件名或精确去扩展名词干（字面命中）
 //! 2. 前缀字面命中
 //! 3. 词边界字面命中（支持空格、`_`、`-`、`.`、`(`、`[`、`/`、`\` 与驼峰边界 `camelCase`）
 //! 4. 普通子串字面命中
 //! 5. 拼音命中（`matched_via_pinyin == true`）
+//! 6. 按需紧凑模糊子序列命中（`TIER_FUZZY`，严格低于 [`TIER_PINYIN`]）
 //!
 //! 同层内按路径深度浅者优先，叠加受严格上限约束的 7 天/30 天修改时间近因微调与名称长度微调。
 
@@ -30,7 +31,19 @@ const TIER_WORD_BOUNDARY: f64 = 3_000_000.0;
 /// 第 4 层基分：普通子串字面命中（或纯过滤无文本词查询）。
 const TIER_SUBSTRING: f64 = 2_000_000.0;
 /// 第 5 层基分：拼音命中（所有分层加成后仍严格低于 [`TIER_SUBSTRING`]）。
-const TIER_PINYIN: f64 = 1_000_000.0;
+pub(crate) const TIER_PINYIN: f64 = 1_000_000.0;
+/// 第 6 层基分：按需紧凑模糊子序列命中（所有加成后仍严格低于 [`TIER_PINYIN`]）。
+pub(crate) const TIER_FUZZY: f64 = 500_000.0;
+
+/// 模糊命中 `nucleo-matcher` 归一化得分上限，确保叠加深度/近因/长度加成后仍严格低于 [`TIER_PINYIN`]。
+const MAX_FUZZY_NUCLEO_BONUS: f64 = 200_000.0;
+/// 将 `nucleo-matcher` 原始分线性映射到 `[0, MAX_FUZZY_NUCLEO_BONUS]` 的缩放系数。
+const FUZZY_NUCLEO_SCORE_SCALE: f64 = 200.0;
+/// 模糊层每浅一层路径的固定加成（上限 `255 * 1_000.0 = 255_000.0`），确保总分严格小于 [`TIER_PINYIN`]。
+const FUZZY_DEPTH_BONUS_PER_LEVEL: f64 = 1_000.0;
+/// 模糊层条目级附加分理论上限（深度 0 + 最大近因加成：`255 * 1_000.0 + 400.0 = 255_400.0`），供上界剪枝复用。
+pub(crate) const MAX_FUZZY_ENTRY_SCORE_BONUS: f64 =
+    (MAX_DEPTH_BONUS_LEVELS as f64) * FUZZY_DEPTH_BONUS_PER_LEVEL + MAX_RECENCY_BONUS;
 
 /// 精确全名相对于精确去扩展名词干的同层微调加成。
 const EXACT_FULL_NAME_BONUS: f64 = 500.0;
@@ -511,6 +524,36 @@ pub(crate) fn finish_launcher_score(
 ) -> f64 {
     let clamped_depth = depth.min(MAX_DEPTH_BONUS_LEVELS);
     let depth_bonus = f64::from(MAX_DEPTH_BONUS_LEVELS - clamped_depth) * DEPTH_BONUS_PER_LEVEL;
+    let recency_bonus = compute_recency_bonus(modified_ft, now_ft);
+    name_base + depth_bonus + recency_bonus
+}
+
+/// 计算模糊子序列命中的名称级基分（`TIER_FUZZY + 归一化 nucleo 加成 + 短名微调`）。
+///
+/// 入参：`nucleo_score` 为 `nucleo-matcher` 返回的原始匹配分，`match_hay_len` 为折叠文件名字节长度。
+/// 返回：落在 `[TIER_FUZZY, TIER_FUZZY + MAX_FUZZY_NUCLEO_BONUS + MAX_LEN_BONUS]` 内的名称级基分。
+#[inline]
+pub(crate) fn score_fuzzy_name_base(nucleo_score: u32, match_hay_len: usize) -> f64 {
+    let normalized_bonus =
+        (f64::from(nucleo_score) * FUZZY_NUCLEO_SCORE_SCALE).min(MAX_FUZZY_NUCLEO_BONUS);
+    let len_bonus = MAX_LEN_BONUS.saturating_sub(match_hay_len.min(MAX_LEN_BONUS)) as f64;
+    TIER_FUZZY + normalized_bonus + len_bonus
+}
+
+/// 结合模糊名称级基分与条目深度、修改时间近因微调，输出严格落在 `[TIER_FUZZY, TIER_PINYIN)` 的最终分值。
+///
+/// 入参：`name_base` 为 [`score_fuzzy_name_base`] 返回值，`depth` 为目录深度，`modified_ft` 与 `now_ft` 为 FILETIME。
+/// 返回：严格低于 [`TIER_PINYIN`] 的最终模糊相关性分值。
+#[inline]
+pub(crate) fn finish_fuzzy_score(
+    name_base: f64,
+    depth: u32,
+    modified_ft: Option<i64>,
+    now_ft: u64,
+) -> f64 {
+    let clamped_depth = depth.min(MAX_DEPTH_BONUS_LEVELS);
+    let depth_bonus =
+        f64::from(MAX_DEPTH_BONUS_LEVELS - clamped_depth) * FUZZY_DEPTH_BONUS_PER_LEVEL;
     let recency_bonus = compute_recency_bonus(modified_ft, now_ft);
     name_base + depth_bonus + recency_bonus
 }
@@ -1009,5 +1052,21 @@ mod tests {
             let names: Vec<&str> = ext_hits.iter().map(|h| h.name.as_str()).collect();
             assert_eq!(names, want, "DateCreated {dir:?}");
         }
+    }
+
+    #[test]
+    fn fuzzy_tier_stays_strictly_below_pinyin_even_at_max_bonuses() {
+        let now_ft = 133_800_000_000_000_000u64;
+        let max_base = score_fuzzy_name_base(u32::MAX, 1);
+        let max_score = finish_fuzzy_score(max_base, 0, Some(now_ft as i64), now_ft);
+        let min_base = score_fuzzy_name_base(0, 1024);
+        let min_score = finish_fuzzy_score(min_base, u32::MAX, None, now_ft);
+
+        assert!(min_score >= TIER_FUZZY, "min {min_score} < {TIER_FUZZY}");
+        assert!(max_score < TIER_PINYIN, "max {max_score} >= {TIER_PINYIN}");
+        assert!(
+            max_base + MAX_FUZZY_ENTRY_SCORE_BONUS >= max_score,
+            "upper bound must dominate finished score"
+        );
     }
 }

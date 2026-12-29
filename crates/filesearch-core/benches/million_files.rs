@@ -180,6 +180,13 @@ fn main() {
         true,
     );
     bench_query(
+        "relevance-fuzzy",
+        &index,
+        "~anrp",
+        SortMode::LauncherRelevance,
+        false,
+    );
+    bench_query(
         "explicit-dm-desc",
         &index,
         "sort:dm-desc ext:log",

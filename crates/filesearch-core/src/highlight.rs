@@ -7,10 +7,13 @@
 //! - [`compute_file_hit_highlights`] 将 [`ParsedQuery`] 投影为标题与副标题（严格限定在 `parent_dir` 字节范围内）的高亮区间。
 
 use memchr::memmem;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 use unicode_normalization::char::canonical_combining_class;
 
 use crate::fold::fold;
 use crate::pinyin::{char_pinyin, contains_cjk, is_pinyin_eligible_term};
+use crate::query::parse::strip_explicit_fuzzy_prefix;
 use crate::query::{Expr, Leaf, ParsedQuery, Target};
 
 /// 原始 UTF-8 文本上的高亮字节半开区间 `[start, end)`。
@@ -467,9 +470,76 @@ impl<'a> HitHighlightContext<'a> {
     }
 }
 
+/// 从纯文本 [`ParsedQuery`] 提取可用于模糊高亮兜底的查询词（必要时剥离合法 `~<alnum>` 前缀）。
+///
+/// 入参：`parsed` 为已解析查询。
+/// 返回：符合纯文本且有效字符数不少于 2 的模糊查询词；否则返回 `None`。
+fn fuzzy_highlight_term(parsed: &ParsedQuery) -> Option<String> {
+    if !parsed.is_plain_text_query() {
+        return None;
+    }
+    let mut joined = String::new();
+    for (i, term) in parsed.name_terms.iter().enumerate() {
+        let s = core::str::from_utf8(term).ok()?;
+        if i > 0 {
+            joined.push(' ');
+        }
+        joined.push_str(s);
+    }
+    let trimmed = joined.trim();
+    let candidate = if trimmed.starts_with('~') {
+        strip_explicit_fuzzy_prefix(trimmed)?
+    } else {
+        trimmed
+    };
+    (candidate.chars().count() >= 2).then(|| candidate.to_string())
+}
+
+/// 使用 `nucleo_matcher::Pattern::indices` 计算模糊子序列高亮的 UTF-8 字节区间。
+///
+/// 入参：`name` 为原始文件名，`term` 为待匹配模糊词，`match_case` 为是否区分大小写。
+/// 返回：已按起始偏移升序并合并相邻/重叠的 [`ByteSpan`] 列表。
+fn highlight_fuzzy_spans(name: &str, term: &str, match_case: bool) -> Vec<ByteSpan> {
+    if name.is_empty() || term.is_empty() {
+        return Vec::new();
+    }
+    let case_matching = if match_case {
+        CaseMatching::Respect
+    } else {
+        CaseMatching::Smart
+    };
+    let pattern = Pattern::parse(term, case_matching, Normalization::Smart);
+    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+    let mut char_buf = Vec::new();
+    let haystack = Utf32Str::new(name, &mut char_buf);
+    let mut indices = Vec::new();
+    if pattern
+        .indices(haystack, &mut matcher, &mut indices)
+        .is_none()
+        || indices.is_empty()
+    {
+        return Vec::new();
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    let char_bounds: Vec<(usize, usize)> = name
+        .char_indices()
+        .map(|(start, ch)| (start, start + ch.len_utf8()))
+        .collect();
+    let spans = indices
+        .into_iter()
+        .filter_map(|idx| {
+            let &(start, end) = char_bounds.get(idx as usize)?;
+            Some(to_byte_span(start, end))
+        })
+        .collect();
+    merge_and_normalize_spans(spans)
+}
+
 /// 根据已解析的文件查询词为单条命中计算 `(标题高亮区间, 副标题高亮区间)`。
 ///
 /// 副标题高亮严格限定在 `0..parent_dir.len()` 内，绝不会误匹配 `" · size · date"` 元信息后缀；
+/// 当字面与拼音高亮均为空且查询符合纯文本或 `~<alnum>` 模糊语法时，回落 `nucleo_matcher::Pattern::indices`；
 /// 仅应在最终截断后的 Top-K 命中上调用，严禁放入索引扫描热循环。
 ///
 /// 参数：
@@ -501,6 +571,13 @@ pub fn compute_file_hit_highlights(
 
     let mut title_spans = merge_and_normalize_spans(ctx.title_spans);
     let mut subtitle_spans = merge_and_normalize_spans(ctx.subtitle_spans);
+    if title_spans.is_empty()
+        && subtitle_spans.is_empty()
+        && !matched_via_pinyin
+        && let Some(fuzzy_term) = fuzzy_highlight_term(parsed)
+    {
+        title_spans = highlight_fuzzy_spans(name, &fuzzy_term, parsed.match_case);
+    }
     title_spans.retain(|s| {
         let start = s.start as usize;
         let end = s.end as usize;
@@ -633,5 +710,42 @@ mod tests {
         assert_eq!(slice_span("main.rs", unix_title[0]), "main");
         assert_eq!(unix_sub.len(), 1);
         assert_eq!(slice_span("/", unix_sub[0]), "/");
+    }
+
+    #[test]
+    fn fuzzy_fallback_highlights_tilde_and_zero_literal_queries_safely() {
+        let parsed_tilde = parse_query_at("~fcrs", false, &UtcClock).unwrap();
+        let (tilde_title, tilde_sub) =
+            compute_file_hit_highlights(&parsed_tilde, false, "filesearch_core.rs", "", false);
+        assert!(!tilde_title.is_empty());
+        assert!(tilde_sub.is_empty());
+        let covered: String = tilde_title
+            .iter()
+            .map(|&s| slice_span("filesearch_core.rs", s))
+            .collect();
+        assert_eq!(covered, "fcrs");
+
+        // 多字节 UTF-8 前缀后的模糊高亮必须落在合法字符边界。
+        let cjk_name = "报告_filesearch_core.rs";
+        let (cjk_title, _) = compute_file_hit_highlights(&parsed_tilde, false, cjk_name, "", false);
+        let cjk_covered: String = cjk_title.iter().map(|&s| slice_span(cjk_name, s)).collect();
+        assert_eq!(cjk_covered, "fcrs");
+
+        // Office 临时文件保持字面匹配；未字面命中时也不误剥离 `~`。
+        let parsed_office = parse_query_at("~$report.docx", false, &UtcClock).unwrap();
+        let (office_hit, _) =
+            compute_file_hit_highlights(&parsed_office, false, "~$report.docx", "", false);
+        assert_eq!(office_hit.len(), 1);
+        assert_eq!(slice_span("~$report.docx", office_hit[0]), "~$report.docx");
+        let (office_miss, _) =
+            compute_file_hit_highlights(&parsed_office, false, "report.docx", "", false);
+        assert!(office_miss.is_empty());
+
+        // 含过滤指令的查询绝不回落模糊高亮。
+        let parsed_ext = parse_query_at("ext:pdf fcrs", false, &UtcClock).unwrap();
+        let (ext_title, ext_sub) =
+            compute_file_hit_highlights(&parsed_ext, false, "filesearch_core.rs", "", false);
+        assert!(ext_title.is_empty());
+        assert!(ext_sub.is_empty());
     }
 }

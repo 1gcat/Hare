@@ -2936,6 +2936,7 @@ dependencies = [
  "blake3",
  "hashbrown 0.17.2",
  "memchr",
+ "nucleo-matcher",
  "rayon",
  "regex",
  "regex-syntax",

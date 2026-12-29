@@ -18,7 +18,9 @@ use super::disk::{DiskProps, prop_value, sort_column};
 use super::expr::{Expr, Leaf, Target};
 use super::folder_rank::FolderRanks;
 use super::glob::{CodePointBuf, Glob, decode_into};
-use super::parse::{Kind, ParsedQuery, QueryError, SizeRange, Wildcard, parse_query_at};
+use super::parse::{
+    Kind, ParsedQuery, QueryError, SizeRange, Wildcard, parse_query_at, strip_explicit_fuzzy_prefix,
+};
 use super::related::Worked;
 use crate::index::store::NamePair;
 use crate::index::volume::{MAX_PATH_HOPS, PathStatus};
@@ -26,13 +28,16 @@ use crate::index::{NameId, VolumeIndex};
 use crate::pinyin::{NamePinyinSidecar, is_pinyin_eligible_term};
 use crate::proto::{SearchHit, SortMode};
 use crate::ranking::{
-    MAX_ENTRY_SCORE_BONUS, NameBaseScoreInput, current_filetime_u64, finish_launcher_score,
-    score_launcher_name_base, stem_before_dot,
+    MAX_ENTRY_SCORE_BONUS, MAX_FUZZY_ENTRY_SCORE_BONUS, NameBaseScoreInput, current_filetime_u64,
+    finish_fuzzy_score, finish_launcher_score, score_fuzzy_name_base, score_launcher_name_base,
+    stem_before_dot,
 };
 use crate::types::{EntryIdx, Frn, NIL, SortDir, SortKey, SortSpec};
 use crate::wtf8::to_string_lossy;
 use aho_corasick::{AhoCorasick, MatchKind};
 use memchr::memmem;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -162,6 +167,25 @@ pub(crate) fn execute_volume_query(
         .explicit_sort
         .or_else(|| (req.sort_mode == SortMode::Explicit).then_some(req.fallback_sort));
 
+    let now_ft = current_filetime_u64();
+    let fuzzy_candidate = if explicit_sort.is_none() {
+        fuzzy_fallback_term(&req.raw_query, parsed, req)
+    } else {
+        None
+    };
+    if let Some((fuzzy_term, true)) = fuzzy_candidate {
+        return fuzzy_relevance_top_k(
+            index,
+            fuzzy_term,
+            parsed.match_case,
+            offset,
+            limit,
+            now_ft,
+            cancel,
+            budget,
+        );
+    }
+
     let compiled = CompiledQuery::new_with_pinyin(
         index,
         parsed,
@@ -253,7 +277,6 @@ pub(crate) fn execute_volume_query(
         None
     };
     let wildcard_finder = wildcard_hint.as_deref().map(memmem::Finder::new);
-    let now_ft = current_filetime_u64();
     let pinyin_sidecar = compiled.pinyin_sidecar(index);
     let score_ctx = RelevanceScoreContext {
         index,
@@ -267,13 +290,359 @@ pub(crate) fn execute_volume_query(
         budget,
     };
 
-    if let Some(limit) = limit
+    let slice = if let Some(limit) = limit
         && relevance_top_k_applies(index, parsed, &compiled, scope, offset, Some(limit))
     {
-        return relevance_top_k(&score_ctx, offset, limit);
+        relevance_top_k(&score_ctx, offset, limit)?
+    } else {
+        let mut candidates = scan(index, parsed, &compiled, scope);
+        if budget.spent() {
+            return if cancel.load(Ordering::Relaxed) {
+                Err(QueryExecError::Cancelled)
+            } else {
+                Ok(VolumeQuerySlice {
+                    hits: Vec::new(),
+                    total_matched: 0,
+                    timed_out: true,
+                    sort_keys: Vec::new(),
+                })
+            };
+        }
+
+        let total_matched = candidates.len() as u64;
+        let (start, end) = page_bounds(candidates.len(), offset, limit);
+        if start >= end {
+            VolumeQuerySlice {
+                hits: Vec::new(),
+                total_matched,
+                timed_out: false,
+                sort_keys: Vec::new(),
+            }
+        } else {
+            let mut score_scratch = Scratch::default();
+            let mut score_folders = None;
+            let (scored_len, timed_out) = score_relevance_candidates(
+                &score_ctx,
+                &mut candidates,
+                &mut score_folders,
+                &mut score_scratch,
+            )?;
+            if timed_out {
+                candidates.truncate(scored_len);
+            }
+            let (start, end) = page_bounds(candidates.len(), offset, limit);
+            if start >= end {
+                VolumeQuerySlice {
+                    hits: Vec::new(),
+                    total_matched,
+                    timed_out,
+                    sort_keys: Vec::new(),
+                }
+            } else {
+                order_relevance_top(index, &mut candidates, end);
+
+                let mut rel_buf = Vec::new();
+                let hits = candidates[start..end]
+                    .iter()
+                    .filter_map(|c| {
+                        let (score, matched_via_pinyin) = unpack_relevance_key(c.key);
+                        build_search_hit(index, c.idx, score, matched_via_pinyin, &mut rel_buf)
+                    })
+                    .collect();
+
+                VolumeQuerySlice {
+                    hits,
+                    total_matched,
+                    timed_out,
+                    sort_keys: Vec::new(),
+                }
+            }
+        }
+    };
+
+    if slice.total_matched == 0
+        && !slice.timed_out
+        && !budget.spent()
+        && let Some((fuzzy_term, false)) = fuzzy_candidate
+    {
+        return fuzzy_relevance_top_k(
+            index,
+            fuzzy_term,
+            parsed.match_case,
+            offset,
+            limit,
+            now_ft,
+            cancel,
+            budget,
+        );
     }
 
-    let mut candidates = scan(index, parsed, &compiled, scope);
+    Ok(slice)
+}
+
+/// 判定当前查询是否允许进入按需紧凑模糊子序列检索并返回目标词。
+///
+/// 准入规则：
+/// - 仅限 `SortMode::LauncherRelevance` 且无显式 `sort:` 指令；
+/// - 仅限纯文件名文本查询（[`ParsedQuery::is_plain_text_query`]）且不含引号、指令冒号、分组或布尔操作符；
+/// - 显式 `~` 前缀仅在 `~` 后紧跟字母或数字时激活（保留 `~$report.docx` 等 Office 临时文件的字面语义）；
+/// - 目标词字符数至少为 2。
+///
+/// 入参：`raw_query` 为原始查询串，`parsed` 为已解析查询，`req` 为高层请求规格。
+/// 返回：`Some((term, explicit_tilde))`；不符合条件时返回 `None`。
+fn fuzzy_fallback_term<'a>(
+    raw_query: &'a str,
+    parsed: &ParsedQuery,
+    req: &QuerySpec,
+) -> Option<(&'a str, bool)> {
+    if req.sort_mode != SortMode::LauncherRelevance || parsed.explicit_sort.is_some() {
+        return None;
+    }
+    if !parsed.is_plain_text_query() {
+        return None;
+    }
+    let trimmed = raw_query.trim();
+    if trimmed.contains([':', '"', '<', '>', '|', '!']) {
+        return None;
+    }
+    if trimmed.starts_with('~') {
+        let term = strip_explicit_fuzzy_prefix(trimmed)?;
+        return (term.chars().count() >= 2).then_some((term, true));
+    }
+    (trimmed.chars().count() >= 2).then_some((trimmed, false))
+}
+
+/// 判断模糊子序列匹配是否满足紧凑度护栏（抑制长文件名上的零碎噪音命中）。
+///
+/// 规则：
+/// - 统计已升序去重字符索引中的非连续空洞数（`indices[i] > indices[i - 1] + 1`）；
+/// - 若 `holes <= 2.max(pat_len / 2 + 1)` 直接接受；
+/// - 否则仅当每个命中字符都落在索引 0、常见分隔符（`_`、`-`、`.`、`/`、`\`、空格）之后或小写→大写驼峰边界时接受。
+///
+/// 入参：`name` 为原始文件名，`indices` 为已升序去重的 Unicode 字符下标，`pat_len` 为模式有效字符数。
+/// 返回：通过紧凑度校验返回 `true`，否则返回 `false`。
+fn passes_fuzzy_compactness(name: &str, indices: &[u32], pat_len: usize) -> bool {
+    if indices.is_empty() {
+        return false;
+    }
+    let mut holes = 0usize;
+    for pair in indices.windows(2) {
+        if pair[1] > pair[0] + 1 {
+            holes += 1;
+        }
+    }
+    let max_holes = 2.max(pat_len / 2 + 1);
+    if holes <= max_holes {
+        return true;
+    }
+    // 仅在空洞数超限时才收集字符表检查词边界/驼峰边界，保持常规路径零堆分配。
+    let chars: SmallVec<char, 64> = name.chars().collect();
+    indices.iter().all(|&raw_idx| {
+        let idx = raw_idx as usize;
+        if idx >= chars.len() {
+            return false;
+        }
+        if idx == 0 {
+            return true;
+        }
+        let prev = chars[idx - 1];
+        let cur = chars[idx];
+        matches!(prev, '_' | '-' | '.' | '/' | '\\' | ' ')
+            || (prev.is_lowercase() && cur.is_uppercase())
+    })
+}
+
+/// 在 `name_pool` 上按存活唯一 `NameId` 分块并行执行紧凑模糊子序列检索（第 6 层 `TIER_FUZZY`）。
+///
+/// 使用每线程局部 `Matcher::new(Config::DEFAULT.match_paths())`、`Watch::new(budget)` 协作取消与
+/// 跨线程共享 `AtomicU64` 全局阈值剪枝（严格 `>` 比较保留并列同分与精确 `total_matched`）。
+///
+/// 入参：`index` 为卷索引，`fuzzy_term` 为待匹配词（已剥离合法 `~` 前缀），`match_case` 为大小写敏感开关，
+///       `offset`/`limit` 为分页参数，`now_ft` 为当前 UTC FILETIME，`cancel`/`budget` 为取消与预算守卫。
+/// 返回：单卷查询结果片段；取消时返回 [`QueryExecError::Cancelled`]。
+// 单处内部检索入口，直接传递现有标量参数以避免冗余包装结构体。
+#[allow(clippy::too_many_arguments)]
+fn fuzzy_relevance_top_k(
+    index: &VolumeIndex,
+    fuzzy_term: &str,
+    match_case: bool,
+    offset: u32,
+    limit: Option<u32>,
+    now_ft: u64,
+    cancel: &AtomicBool,
+    budget: &Budget<'_>,
+) -> Result<VolumeQuerySlice, QueryExecError> {
+    use rayon::prelude::*;
+
+    if budget.check() {
+        return if cancel.load(Ordering::Relaxed) {
+            Err(QueryExecError::Cancelled)
+        } else {
+            Ok(VolumeQuerySlice {
+                hits: Vec::new(),
+                total_matched: 0,
+                timed_out: true,
+                sort_keys: Vec::new(),
+            })
+        };
+    }
+
+    let case_matching = if match_case {
+        CaseMatching::Respect
+    } else {
+        CaseMatching::Smart
+    };
+    let pattern = Pattern::parse(fuzzy_term, case_matching, Normalization::Smart);
+    if pattern.atoms.is_empty() {
+        return Ok(VolumeQuerySlice {
+            hits: Vec::new(),
+            total_matched: 0,
+            timed_out: false,
+            sort_keys: Vec::new(),
+        });
+    }
+    let pat_len = fuzzy_term.chars().filter(|c| !c.is_whitespace()).count();
+    let use_bounded =
+        limit.is_some_and(|l| (offset as usize).saturating_add(l as usize) <= TOP_K_MAX);
+    let want = if use_bounded {
+        (offset as usize).saturating_add(limit.expect("bounded implies limit") as usize)
+    } else {
+        0
+    };
+    let global_cutoff = AtomicU64::new(u64::MAX);
+    let names = index.name_count();
+    let per = chunk_words(names);
+    let chunks = names.div_ceil(per * 64);
+
+    let bests: Vec<Mutex<Best>> = (0..chunks.min(name_threads()).max(1))
+        .map(|_| {
+            Mutex::new(Best {
+                kept: if use_bounded {
+                    Vec::with_capacity((2 * want).min(BEST_ROOM))
+                } else {
+                    Vec::new()
+                },
+                cutoff: None,
+            })
+        })
+        .collect();
+
+    let cmp = |a: &Candidate, b: &Candidate| cmp_relevance_candidate(index, a, b);
+    let scan_chunk = |i: usize| -> u64 {
+        let slot = rayon::current_thread_index().unwrap_or(0) % bests.len();
+        let mut best = bests[slot].lock().unwrap_or_else(PoisonError::into_inner);
+        let Best { kept, cutoff } = &mut *best;
+        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+        let mut char_buf = Vec::new();
+        let mut indices = Vec::new();
+        let mut depth_memo: FxHashMap<EntryIdx, u8> = FxHashMap::default();
+        let mut watch = Watch::new(budget);
+        let mut count = 0u64;
+        let ids = chunk_ids(i, per, names);
+
+        'chunk: for raw_id in ids {
+            if watch.tick() {
+                break;
+            }
+            let id = raw_id as NameId;
+            if index.name_refcount(id) == 0 {
+                continue;
+            }
+            let raw = index.name_raw(id);
+            if raw.is_empty() {
+                continue;
+            }
+            let name_cow: Cow<'_, str> = match core::str::from_utf8(raw) {
+                Ok(s) => Cow::Borrowed(s),
+                Err(_) => Cow::Owned(to_string_lossy(raw)),
+            };
+            let name_str = name_cow.as_ref();
+            indices.clear();
+            let Some(raw_score) = pattern.indices(
+                Utf32Str::new(name_str, &mut char_buf),
+                &mut matcher,
+                &mut indices,
+            ) else {
+                continue;
+            };
+            indices.sort_unstable();
+            indices.dedup();
+            if !passes_fuzzy_compactness(name_str, &indices, pat_len) {
+                continue;
+            }
+            let folded_len = index.name_folded(id).len();
+            let folded_len_clamped = folded_len.min(REL_KEY_NAME_LEN_MASK) as u64;
+            let name_base = score_fuzzy_name_base(raw_score, folded_len);
+            let pruned = if !use_bounded {
+                false
+            } else if want == 0 {
+                true
+            } else {
+                let global_cut = global_cutoff.load(Ordering::Relaxed);
+                let effective_cut = cutoff.map_or(global_cut, |cut| cut.key.min(global_cut));
+                if effective_cut == u64::MAX {
+                    false
+                } else {
+                    let max_score = (name_base + MAX_FUZZY_ENTRY_SCORE_BONUS)
+                        .round()
+                        .clamp(0.0, f64::from(u32::MAX)) as u32;
+                    let min_key = pack_relevance_key(max_score, 0, false, folded_len_clamped);
+                    min_key > effective_cut
+                }
+            };
+            if pruned {
+                count += entries_bearing(index, id);
+                continue;
+            }
+            for idx in index.name_chain(id) {
+                if watch.tick() {
+                    break 'chunk;
+                }
+                if index.is_synthetic(idx) {
+                    continue;
+                }
+                count += 1;
+                let entry = index.entry(idx);
+                let depth = entry_depth_memo(index, idx, &mut depth_memo);
+                let score = finish_fuzzy_score(name_base, u32::from(depth), entry.mtime(), now_ft)
+                    .round()
+                    .clamp(0.0, f64::from(u32::MAX)) as u32;
+                let c = Candidate {
+                    idx,
+                    key: pack_relevance_key(score, depth, false, folded_len_clamped),
+                };
+                if use_bounded {
+                    if kept.len() == 2 * want {
+                        kept.select_nth_unstable_by(want - 1, cmp);
+                        kept.truncate(want);
+                        let new_cut = kept[want - 1];
+                        *cutoff = Some(new_cut);
+                        if new_cut.key < global_cutoff.load(Ordering::Relaxed) {
+                            global_cutoff.fetch_min(new_cut.key, Ordering::Relaxed);
+                        }
+                    }
+                    if cutoff.is_some_and(|cut| cmp(&c, &cut).is_gt())
+                        || c.key > global_cutoff.load(Ordering::Relaxed)
+                    {
+                        continue;
+                    }
+                }
+                kept.push(c);
+            }
+        }
+        if use_bounded && want > 0 && cutoff.is_none() && kept.len() >= want {
+            kept.select_nth_unstable_by(want - 1, cmp);
+            kept.truncate(want);
+            let new_cut = kept[want - 1];
+            *cutoff = Some(new_cut);
+            if new_cut.key < global_cutoff.load(Ordering::Relaxed) {
+                global_cutoff.fetch_min(new_cut.key, Ordering::Relaxed);
+            }
+        }
+        count
+    };
+
+    let total_matched = on_name_pool(chunks, || (0..chunks).into_par_iter().map(scan_chunk).sum());
     if budget.spent() {
         return if cancel.load(Ordering::Relaxed) {
             Err(QueryExecError::Cancelled)
@@ -287,8 +656,17 @@ pub(crate) fn execute_volume_query(
         };
     }
 
-    let total_matched = candidates.len() as u64;
-    let (start, end) = page_bounds(candidates.len(), offset, limit);
+    let bests: Vec<Best> = bests
+        .into_iter()
+        .map(|best| best.into_inner().unwrap_or_else(PoisonError::into_inner))
+        .collect();
+    let mut kept: Vec<Candidate> = Vec::with_capacity(bests.iter().map(|b| b.kept.len()).sum());
+    for best in &bests {
+        kept.extend_from_slice(&best.kept);
+    }
+    drop(bests);
+
+    let (start, end) = page_bounds(kept.len(), offset, limit);
     if start >= end {
         return Ok(VolumeQuerySlice {
             hits: Vec::new(),
@@ -297,32 +675,10 @@ pub(crate) fn execute_volume_query(
             sort_keys: Vec::new(),
         });
     }
-
-    let mut score_scratch = Scratch::default();
-    let mut score_folders = None;
-    let (scored_len, timed_out) = score_relevance_candidates(
-        &score_ctx,
-        &mut candidates,
-        &mut score_folders,
-        &mut score_scratch,
-    )?;
-    if timed_out {
-        candidates.truncate(scored_len);
-    }
-    let (start, end) = page_bounds(candidates.len(), offset, limit);
-    if start >= end {
-        return Ok(VolumeQuerySlice {
-            hits: Vec::new(),
-            total_matched,
-            timed_out,
-            sort_keys: Vec::new(),
-        });
-    }
-
-    order_relevance_top(index, &mut candidates, end);
+    order_relevance_top(index, &mut kept, end);
 
     let mut rel_buf = Vec::new();
-    let hits = candidates[start..end]
+    let hits = kept[start..end]
         .iter()
         .filter_map(|c| {
             let (score, matched_via_pinyin) = unpack_relevance_key(c.key);
@@ -333,7 +689,7 @@ pub(crate) fn execute_volume_query(
     Ok(VolumeQuerySlice {
         hits,
         total_matched,
-        timed_out,
+        timed_out: false,
         sort_keys: Vec::new(),
     })
 }
@@ -12793,5 +13149,259 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 构造用于模糊子序列兜底测试的小型单卷索引。
+    fn build_fuzzy_test_index(include_exact: bool) -> VolumeIndex {
+        use crate::{CompactName, EntryId, EntryRecord};
+
+        let root_id = EntryId(5);
+        let mut records = vec![EntryRecord {
+            entry_id: root_id,
+            parent_id: EntryId(0),
+            name: CompactName::from_utf8(""),
+            is_dir: true,
+            size: None,
+            modified_ft: None,
+            attributes: None,
+        }];
+        let mut names = vec![
+            "filesearch_core.rs",
+            "Cargo.toml",
+            "f_xxxx_c_yyyy_r_zzzz_s_wwww.dat",
+            "fxxxxxxxxxxcyyyyyyyyyyrzzzzzzzzzzswwwwwwwwwwtzzzzzzzzzzz.dat",
+            "~$report.docx",
+        ];
+        if include_exact {
+            names.push("fcrs_exact.txt");
+        }
+        for (i, name) in names.into_iter().enumerate() {
+            records.push(EntryRecord {
+                entry_id: EntryId(100 + i as u64),
+                parent_id: root_id,
+                name: CompactName::from_utf8(name),
+                is_dir: false,
+                size: Some(128),
+                modified_ft: Some(133_800_000_000_000_000),
+                attributes: None,
+            });
+        }
+        let mut idx = VolumeIndex::with_root(root_id);
+        idx.set_mount_prefix(r"C:\");
+        idx.apply_bootstrap(&records, None);
+        idx
+    }
+
+    #[test]
+    fn fuzzy_fallback_hits_acronyms_on_zero_literal_and_ranks_below_pinyin() {
+        use crate::ranking::{TIER_FUZZY, TIER_PINYIN};
+        use std::time::Duration;
+
+        let cancel = AtomicBool::new(false);
+        let budget = Duration::from_secs(5);
+
+        // 1. 不存在 fcrs_exact.txt 时，零字面命中触发 TIER_FUZZY（严格低于 TIER_PINYIN）。
+        let idx_no_exact = build_fuzzy_test_index(false);
+        let out = idx_no_exact.query(&QuerySpec::new("fcrs"), &cancel, budget);
+        assert!(
+            out.hits.iter().any(|h| h.name == "filesearch_core.rs"),
+            "expected filesearch_core.rs via zero-hit fuzzy fallback, got {:?}",
+            out.hits
+        );
+        for hit in &out.hits {
+            assert!(
+                hit.match_score >= TIER_FUZZY as u32 && hit.match_score < TIER_PINYIN as u32,
+                "fuzzy hit {:?} score {} must stay in [TIER_FUZZY, TIER_PINYIN)",
+                hit.name,
+                hit.match_score
+            );
+            assert!(!hit.matched_via_pinyin);
+        }
+        assert_eq!(out.hits[0].name, "filesearch_core.rs");
+
+        // 2. 存在 fcrs_exact.txt 时仅返回字面命中（total_matched == 1），绝不触发模糊扫描。
+        let idx_exact = build_fuzzy_test_index(true);
+        let exact_out = idx_exact.query(&QuerySpec::new("fcrs"), &cancel, budget);
+        assert_eq!(exact_out.total_matched, 1);
+        assert_eq!(exact_out.hits.len(), 1);
+        assert_eq!(exact_out.hits[0].name, "fcrs_exact.txt");
+        assert!(exact_out.hits[0].match_score >= 2_000_000);
+
+        // 3. 显式 `~fcrs` 即使存在字面命中也直接走模糊检索路径。
+        let tilde_out = idx_exact.query(&QuerySpec::new("~fcrs"), &cancel, budget);
+        assert!(
+            tilde_out
+                .hits
+                .iter()
+                .any(|h| h.name == "filesearch_core.rs"),
+            "expected filesearch_core.rs via explicit ~fcrs, got {:?}",
+            tilde_out.hits
+        );
+        assert!(
+            tilde_out
+                .hits
+                .iter()
+                .all(|h| h.match_score >= TIER_FUZZY as u32 && h.match_score < TIER_PINYIN as u32),
+            "all explicit ~fcrs hits must stay in [TIER_FUZZY, TIER_PINYIN)"
+        );
+
+        // 4. 紧凑度护栏拒收 5 字符无词边界长杂乱匹配（holes = 4 > max(2, 5/2 + 1) = 3）。
+        let noisy_out = idx_no_exact.query(&QuerySpec::new("fcrst"), &cancel, budget);
+        assert_eq!(
+            noisy_out.total_matched, 0,
+            "scattered non-boundary match should be rejected, got {:?}",
+            noisy_out.hits
+        );
+
+        // 5. Office 临时文件 `~$report.docx` 保持字面匹配语义，不误触显式 `~` 模糊前缀。
+        let office_hit = idx_no_exact.query(&QuerySpec::new("~$report.docx"), &cancel, budget);
+        assert_eq!(office_hit.total_matched, 1);
+        assert_eq!(office_hit.hits[0].name, "~$report.docx");
+        assert!(office_hit.hits[0].match_score >= 2_000_000);
+
+        let office_miss = idx_no_exact.query(&QuerySpec::new("~$missing.docx"), &cancel, budget);
+        assert_eq!(office_miss.total_matched, 0);
+    }
+
+    #[test]
+    fn fuzzy_fallback_never_fires_for_filtered_or_explicit_sort_queries() {
+        use crate::query::UtcClock;
+        use std::time::Duration;
+
+        let idx = build_fuzzy_test_index(false);
+        let cancel = AtomicBool::new(false);
+        let budget = Duration::from_secs(5);
+
+        // 通配符 `f*rs`、单字符 `"a"` 与带指令/分组/引号查询本身可能产生字面命中，但绝不得取得模糊准入资格。
+        for disqualified in [
+            "f*rs",
+            "a",
+            "~a",
+            "~$report.docx",
+            "\"fcrs\"",
+            "ext:pdf fcrs",
+            "case: fcrs",
+            "<fcrs>",
+        ] {
+            let parsed = parse_query_at(disqualified, false, &UtcClock).unwrap();
+            assert_eq!(
+                fuzzy_fallback_term(disqualified, &parsed, &QuerySpec::new(disqualified)),
+                None,
+                "{disqualified:?} must not be eligible for fuzzy fallback"
+            );
+        }
+
+        for raw in [
+            "ext:pdf fcrs",
+            "sort:dm-desc fcrs",
+            "regex:fcrs",
+            "path:src fcrs",
+            "fc*rs",
+            "q",
+            "~f",
+            "\"fcrs\"",
+        ] {
+            let out = idx.query(&QuerySpec::new(raw), &cancel, budget);
+            assert_eq!(
+                out.total_matched, 0,
+                "filtered/explicit/short query {raw:?} must not trigger fuzzy fallback, got {:?}",
+                out.hits
+            );
+        }
+
+        // 零预算超时或已取消查询绝不得回落模糊扫描。
+        let timed_out = idx.query(&QuerySpec::new("fcrs"), &cancel, Duration::ZERO);
+        assert!(timed_out.incomplete);
+        assert_eq!(timed_out.total_matched, 0);
+        let cancelled = AtomicBool::new(true);
+        let parsed_tilde = parse_query_at("~fcrs", false, &UtcClock).unwrap();
+        assert!(matches!(
+            execute_volume_query(
+                &idx,
+                &parsed_tilde,
+                &QuerySpec::new("~fcrs"),
+                0,
+                Some(10),
+                &cancelled,
+                &Budget::unlimited()
+            ),
+            Err(QueryExecError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn fuzzy_compactness_accepts_boundaries_and_rejects_scattered_non_boundary_hits() {
+        assert!(passes_fuzzy_compactness(
+            "filesearch_core.rs",
+            &[0, 11, 16, 17],
+            4
+        ));
+        // 空洞数超限（5 > max(2, 6/2 + 1) = 4），但全部落在分隔符或驼峰边界，仍应接受。
+        assert!(passes_fuzzy_compactness(
+            "a_b_c_d_e_f.dat",
+            &[0, 2, 4, 6, 8, 10],
+            6
+        ));
+        assert!(passes_fuzzy_compactness(
+            "alphaBetaGammaDeltaEpsilonZeta",
+            &[0, 5, 9, 14, 19, 26],
+            6
+        ));
+        // 空洞数超限（4 > max(2, 5/2 + 1) = 3）且并非全部落在词边界，必须拒收。
+        assert!(!passes_fuzzy_compactness(
+            "fxxxxxxxxxxcyyyyyyyyyyrzzzzzzzzzzswwwwwwwwwwtzzzzzzzzzzz.dat",
+            &[0, 11, 22, 33, 44],
+            5
+        ));
+        assert!(!passes_fuzzy_compactness("empty", &[], 2));
+    }
+
+    #[test]
+    fn fuzzy_relevance_top_k_matches_unbounded_on_multi_chunk_ties() {
+        use crate::query::UtcClock;
+        use crate::{CompactName, EntryId, EntryRecord};
+
+        let root_id = EntryId(5);
+        let mut records = vec![EntryRecord {
+            entry_id: root_id,
+            parent_id: EntryId(0),
+            name: CompactName::from_utf8(""),
+            is_dir: true,
+            size: None,
+            modified_ft: None,
+            attributes: None,
+        }];
+        let base_ft = 133_800_000_000_000_000i64;
+        for i in 0..240u64 {
+            let name = if i % 2 == 0 {
+                format!("alpha_beta_gamma_{i:03}.rs")
+            } else {
+                format!("other_item_{i:03}.txt")
+            };
+            records.push(EntryRecord {
+                entry_id: EntryId(100 + i),
+                parent_id: root_id,
+                name: CompactName::from_utf8(name),
+                is_dir: false,
+                size: Some(128),
+                modified_ft: Some(base_ft),
+                attributes: None,
+            });
+        }
+        let mut idx = VolumeIndex::with_root(root_id);
+        idx.set_mount_prefix(r"C:\");
+        idx.apply_bootstrap(&records, None);
+
+        let parsed = parse_query_at("~abg", false, &UtcClock).unwrap();
+        let req = QuerySpec::new("~abg");
+        let cancel = AtomicBool::new(false);
+        let budget = Budget::unlimited();
+
+        let full = execute_volume_query(&idx, &parsed, &req, 0, None, &cancel, &budget).unwrap();
+        assert_eq!(full.total_matched, 120);
+        let page =
+            execute_volume_query(&idx, &parsed, &req, 10, Some(25), &cancel, &budget).unwrap();
+        assert_eq!(page.total_matched, full.total_matched);
+        assert_eq!(page.hits, full.hits[10..35]);
     }
 }

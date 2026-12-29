@@ -149,6 +149,31 @@ impl ParsedQuery {
             && self.path_wildcards.is_empty()
             && self.expr.is_none()
     }
+
+    /// 判断查询是否仅包含纯文件名文本词（无布尔表达式、通配符、路径词项或列过滤条件）。
+    ///
+    /// 供按需模糊子序列兜底检索与 Phase-2 模糊高亮共用，确保准入条件单一权威。
+    pub(crate) fn is_plain_text_query(&self) -> bool {
+        self.expr.is_none()
+            && self.wildcards.is_empty()
+            && self.path_wildcards.is_empty()
+            && self.path_terms.is_empty()
+            && self.filters.ext.is_none()
+            && self.filters.size.is_none()
+            && self.filters.kind.is_none()
+            && self.filters.date.is_none()
+            && !self.name_terms.is_empty()
+    }
+}
+
+/// 剥离显式模糊搜索前缀 `~`（仅当 `~` 后紧跟字母或数字时生效）。
+///
+/// 入参：`term` 为不含首尾空白的查询文本。
+/// 返回：剥离前导 `~` 后的剩余查询词；不以 `~` 开头或紧跟非字母数字字符（如 Office 临时文件 `~$report.docx`）时返回 `None`。
+pub(crate) fn strip_explicit_fuzzy_prefix(term: &str) -> Option<&str> {
+    let rest = term.strip_prefix('~')?;
+    let next = rest.chars().next()?;
+    next.is_alphanumeric().then_some(rest)
 }
 
 /// A query that cannot be executed as written.
@@ -3785,5 +3810,15 @@ mod tests {
             parse_query("sort:unknownkey"),
             Err(QueryError::Malformed { what: "sort:", .. })
         ));
+    }
+
+    #[test]
+    fn explicit_fuzzy_prefix_requires_alphanumeric_follower() {
+        assert_eq!(strip_explicit_fuzzy_prefix("~fcrs"), Some("fcrs"));
+        assert_eq!(strip_explicit_fuzzy_prefix("~报告"), Some("报告"));
+        assert_eq!(strip_explicit_fuzzy_prefix("~$report.docx"), None);
+        assert_eq!(strip_explicit_fuzzy_prefix("~_tmp"), None);
+        assert_eq!(strip_explicit_fuzzy_prefix("~"), None);
+        assert_eq!(strip_explicit_fuzzy_prefix("fcrs"), None);
     }
 }
