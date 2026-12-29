@@ -20,6 +20,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use filesearch_core::proto::PROTOCOL_VERSION;
 use filesearch_winfs::{SERVICE_DISPLAY_NAME, SERVICE_NAME, ServiceOwner};
+use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 use windows_service::service::{
     ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
@@ -922,16 +923,19 @@ fn run_service() -> Result<()> {
     let handle_cell: Arc<OnceLock<ServiceStatusHandle>> = Arc::new(OnceLock::new());
     let handler_cell = handle_cell.clone();
 
-    let stopping = Arc::new(AtomicBool::new(false));
+    let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let engine_done = Arc::new(AtomicBool::new(false));
     let checkpoint = Arc::new(AtomicU32::new(0));
-    let handler_stopping = stopping.clone();
+    let handler_stop_signal = stop_signal.clone();
     let handler_checkpoint = checkpoint.clone();
-    let engine_stopping = stopping.clone();
+    let engine_stop_signal = stop_signal.clone();
+    let engine_exit_signal = stop_signal.clone();
+    let engine_exit_done = engine_done.clone();
 
     let event_handler = move |control: ServiceControl| -> ServiceControlHandlerResult {
         match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
-                handler_stopping.store(true, Ordering::Release);
+                signal_stopping(&handler_stop_signal);
                 if let Some(handle) = handler_cell.get() {
                     let _ = handle.set_service_status(stop_pending(&handler_checkpoint));
                 }
@@ -955,7 +959,17 @@ fn run_service() -> Result<()> {
     ))?;
 
     let engine_thread = std::thread::spawn(move || -> Result<()> {
-        let served = serve(stop_rx, &ready_tx, &engine_stopping);
+        struct ExitNotify(Arc<(Mutex<bool>, Condvar)>, Arc<AtomicBool>);
+        impl Drop for ExitNotify {
+            fn drop(&mut self) {
+                self.1.store(true, Ordering::Release);
+                let _guard = self.0.0.lock();
+                self.0.1.notify_all();
+            }
+        }
+        let _exit = ExitNotify(engine_exit_signal, engine_exit_done);
+        let ready_tx = ready_tx;
+        let served = serve(stop_rx, &ready_tx, &engine_stop_signal);
         if let Err(e) = &served {
             let _ = ready_tx.send(Err(format!("{e:#}")));
         }
@@ -1000,9 +1014,15 @@ fn run_service() -> Result<()> {
         }
     }
 
-    wait_for_engine(&ready_rx, &stopping, PENDING_HEARTBEAT, || {
-        let _ = status_handle.set_service_status(stop_pending(&checkpoint));
-    });
+    wait_for_engine(
+        &ready_rx,
+        &stop_signal,
+        &engine_done,
+        PENDING_HEARTBEAT,
+        || {
+            let _ = status_handle.set_service_status(stop_pending(&checkpoint));
+        },
+    );
     let exit_code = service_exit_code(engine_thread.join());
     tracing::info!(?exit_code, "HareFileSearch service stopped");
     status_handle.set_service_status(stopped_report(exit_code))?;
@@ -1013,7 +1033,7 @@ fn run_service() -> Result<()> {
 fn serve(
     stop: watch::Receiver<bool>,
     ready: &mpsc::Sender<Result<(), String>>,
-    stopping: &AtomicBool,
+    stop_signal: &(Mutex<bool>, Condvar),
 ) -> Result<()> {
     let engine = supervisor::start_engine()?;
     let volumes = engine.volumes.clone();
@@ -1021,23 +1041,47 @@ fn serve(
     let served = PipeServer::run(volumes, stop, false, move || {
         let _ = ready.send(Ok(()));
     });
-    stopping.store(true, Ordering::Release);
+    signal_stopping(stop_signal);
     engine.shutdown();
     served
 }
 
-/// 阻塞等待引擎线程结束；当停机标记已置位时按心跳周期回调上报 `StopPending` 检查点。
+/// 将停机状态置为 `true` 并唤醒等待中的服务主线程进入 `StopPending` 心跳循环。
+///
+/// 参数：`stop_signal` 为 `(stopping, condvar)` 共享通知原语。
+fn signal_stopping(stop_signal: &(Mutex<bool>, Condvar)) {
+    let (lock, cv) = stop_signal;
+    *lock.lock() = true;
+    cv.notify_all();
+}
+
+/// 阻塞等待引擎线程结束；运行期零轮询休眠在条件变量上，进入停机态后才启动心跳周期上报 `StopPending`。
+///
+/// 参数：
+/// - `ended`：引擎线程退出时断开的通道接收端；
+/// - `stop_signal`：`(stopping, condvar)`，收到停机信号或引擎退出时被唤醒；
+/// - `engine_done`：引擎线程结束标志（在线程正常返回或 panic 展开时置位）；
+/// - `heartbeat`：停机阶段上报 `StopPending` 的心跳周期；
+/// - `report`：每次停机心跳回调。
 fn wait_for_engine<T>(
     ended: &mpsc::Receiver<T>,
-    stopping: &AtomicBool,
+    stop_signal: &(Mutex<bool>, Condvar),
+    engine_done: &AtomicBool,
     heartbeat: Duration,
     mut report: impl FnMut(),
 ) {
+    {
+        let (lock, cv) = stop_signal;
+        let mut stopping = lock.lock();
+        while !*stopping && !engine_done.load(Ordering::Acquire) {
+            cv.wait(&mut stopping);
+        }
+    }
     loop {
         match ended.recv_timeout(heartbeat) {
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {
-                if stopping.load(Ordering::Acquire) {
+                if *stop_signal.0.lock() {
                     report();
                 }
             }
@@ -1286,8 +1330,10 @@ mod tests {
         ensure_ancestors_no_reparse_if_exists, load_trusted_service_meta_for_install,
         remove_file_with_retry_or_defer, remove_file_with_retry_or_defer_with,
         remove_installed_files, remove_privileged_data_dir_under, rename_with_transient_retry_with,
-        retired_path, same_file, service_exit_code, staged_path, stop_pending, wait_for_engine,
+        retired_path, same_file, service_exit_code, signal_stopping, staged_path, stop_pending,
+        wait_for_engine,
     };
+    use parking_lot::{Condvar, Mutex};
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -1385,21 +1431,48 @@ mod tests {
     fn stop_reports_progress_until_engine_ends() {
         let heartbeat = Duration::from_millis(20);
         let (tx, ended) = mpsc::channel::<()>();
-        let stopping = Arc::new(AtomicBool::new(false));
-        let engine_stopping = stopping.clone();
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let engine_done = Arc::new(AtomicBool::new(false));
+        let engine_stop = stop_signal.clone();
         let engine = std::thread::spawn(move || {
             std::thread::sleep(heartbeat * 5);
-            engine_stopping.store(true, Ordering::Release);
+            signal_stopping(&engine_stop);
             std::thread::sleep(heartbeat * 10);
             drop(tx);
         });
         let mut reports = 0;
-        wait_for_engine(&ended, &stopping, heartbeat, || {
-            assert!(stopping.load(Ordering::Acquire));
+        wait_for_engine(&ended, &stop_signal, &engine_done, heartbeat, || {
+            assert!(*stop_signal.0.lock());
             reports += 1;
         });
         engine.join().expect("engine thread");
         assert!(reports >= 3, "got only {reports} reports");
+    }
+
+    #[test]
+    fn wait_for_engine_exits_without_reports_when_engine_ends_before_stop() {
+        let (tx, ended) = mpsc::channel::<()>();
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let engine_done = Arc::new(AtomicBool::new(false));
+        let exit_signal = stop_signal.clone();
+        let exit_done = engine_done.clone();
+        let engine = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            drop(tx);
+            exit_done.store(true, Ordering::Release);
+            let _guard = exit_signal.0.lock();
+            exit_signal.1.notify_all();
+        });
+        let mut reports = 0;
+        wait_for_engine(
+            &ended,
+            &stop_signal,
+            &engine_done,
+            Duration::from_secs(5),
+            || reports += 1,
+        );
+        engine.join().expect("engine thread");
+        assert_eq!(reports, 0);
     }
 
     #[test]

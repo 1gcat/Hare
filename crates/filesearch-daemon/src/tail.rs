@@ -27,6 +27,7 @@ use filesearch_winfs::{
     ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE,
     JournalInfo, VolumeHandle, read_usn_journal, stat_file,
 };
+use parking_lot::{Condvar, Mutex};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::alloc;
@@ -59,8 +60,6 @@ const READ_BUFFER_BYTES: usize = 512 * 1024;
 const IDLE_POLL_MIN: Duration = Duration::from_millis(50);
 /// 连续空读后的空闲轮询退避上限（500 ms），减少静默卷周期性无效 syscall 唤醒 CPU。
 const IDLE_POLL_MAX: Duration = Duration::from_millis(500);
-/// 空闲退避睡眠的分片检查步长（50 ms），保证停机或外部重扫请求的唤醒延迟不超过 50 ms。
-const IDLE_SLEEP_SLICE: Duration = Duration::from_millis(50);
 /// 连续读取日志失败超过该阈值后，将卷状态降级为 `Rescanning`（诚实标记索引滞后）。
 const DEGRADE_AFTER: Duration = Duration::from_secs(5);
 /// 连续读取日志失败超过该阈值后，停止重试旧游标并触发一次有界全量重扫。
@@ -170,6 +169,8 @@ pub(crate) fn awake_secs() -> u64 {
 pub(crate) struct TailHandle {
     /// 协作式停止标志。
     stop: Arc<AtomicBool>,
+    /// 与所属卷状态共享的条件变量原语，用于立即唤醒空闲退避等待中的追平线程。
+    wake: Arc<(Mutex<()>, Condvar)>,
     /// OS 线程 JoinHandle（`None` 表示已 join）。
     join: Option<JoinHandle<()>>,
     /// 对应卷的挂载前缀，用于诊断日志定位。
@@ -181,17 +182,20 @@ pub(crate) struct TailHandle {
 }
 
 impl TailHandle {
-    /// 置位停止标志并阻塞 join 线程（仅用于已退出或确认会迅速响应的线程）。
+    /// 置位停止标志、唤醒等待中的追平线程并阻塞 join（仅用于已退出或确认会迅速响应的线程）。
     pub(crate) fn shutdown(mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.signal_stop();
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
     }
 
-    /// 非阻塞地通知追平线程准备退出。
+    /// 非阻塞地置位停止标志并通过条件变量立即唤醒追平线程准备退出。
     pub(crate) fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        let (lock, cv) = &*self.wake;
+        let _guard = lock.lock();
+        cv.notify_all();
     }
 
     /// 检查追平线程是否已结束运行。
@@ -209,6 +213,7 @@ impl TailHandle {
 pub(crate) fn spawn(state: Arc<VolumeState>, handle: VolumeHandle) -> std::io::Result<TailHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
+    let wake = Arc::clone(&state.wake);
     let pulse = Arc::new(TailPulse::new());
     let pulse_thread = pulse.clone();
     let mount = state.mount_prefix().to_string();
@@ -231,6 +236,7 @@ pub(crate) fn spawn(state: Arc<VolumeState>, handle: VolumeHandle) -> std::io::R
         .map_err(|e| std::io::Error::other(format!("duplicating tail thread handle: {e}")))?;
     Ok(TailHandle {
         stop,
+        wake,
         join: Some(join),
         mount,
         pulse,
@@ -317,7 +323,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
 
                 if walk.records.is_empty() {
                     start_usn = walk.next_usn;
-                    sleep_idle_interruptible(stop, &state.rescan_requested, idle_poll);
+                    sleep_idle_interruptible(stop, &state.rescan_requested, &state.wake, idle_poll);
                     idle_poll = next_idle_poll(idle_poll);
                     continue;
                 }
@@ -424,7 +430,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                     tracing::warn!(volume = %state.mount_prefix(), error = %e, "journal read failed; retrying");
                 }
                 idle_poll = IDLE_POLL_MIN;
-                sleep_unless_stopped(stop, backoff);
+                sleep_unless_stopped(stop, &state.wake, backoff);
                 backoff = (backoff * 2).min(RETRY_BACKOFF_MAX);
             }
         }
@@ -441,18 +447,26 @@ fn next_idle_poll(current: Duration) -> Duration {
         .clamp(IDLE_POLL_MIN, IDLE_POLL_MAX)
 }
 
-/// 分片休眠 `total` 时长（每片上限 [`IDLE_SLEEP_SLICE`] = 50 ms），
-/// 期间若检测到 `stop` 或外部 `rescan_requested` 置位则立即返回。
+/// 基于共享条件变量阻塞等待 `total` 时长（消除 50 ms 分片轮询），
+/// 期间若 `stop` 或外部 `rescan_requested` 置位并通知 `wake` 则立即返回。
 ///
-/// 参数：`stop` 为线程停机标志；`rescan_requested` 为外部重扫请求标志；`total` 为本轮退避目标时长。
-fn sleep_idle_interruptible(stop: &AtomicBool, rescan_requested: &AtomicBool, total: Duration) {
+/// 参数：`stop` 为线程停机标志；`rescan_requested` 为外部重扫请求标志；
+/// `wake` 为停机/重扫共享条件变量原语；`total` 为本轮退避目标时长。
+fn sleep_idle_interruptible(
+    stop: &AtomicBool,
+    rescan_requested: &AtomicBool,
+    wake: &(Mutex<()>, Condvar),
+    total: Duration,
+) {
     let deadline = Instant::now() + total;
+    let (lock, cv) = wake;
+    let mut guard = lock.lock();
     while !stop.load(Ordering::Acquire) && !rescan_requested.load(Ordering::Acquire) {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return;
         }
-        std::thread::sleep(left.min(IDLE_SLEEP_SLICE));
+        let _ = cv.wait_for(&mut guard, left);
     }
 }
 
@@ -1036,7 +1050,7 @@ fn wait_for_journal(
         while !left.is_zero() {
             pulse.beat();
             let step = left.min(RETRY_BACKOFF_MAX);
-            sleep_unless_stopped(stop, step);
+            sleep_unless_stopped(stop, &state.wake, step);
             if stop.load(Ordering::Acquire) {
                 return None;
             }
@@ -1063,10 +1077,11 @@ fn install(
         .store(matches!(journal, JournalSetup::Refused), Ordering::Release);
 
     let has_cursor = journal.cursor().is_some();
+    let old_index;
     let generation = {
         let mut index = state.index.write();
         let before = index.generation();
-        *index = built.index;
+        old_index = std::mem::replace(&mut *index, built.index);
         index.continue_generation(before);
         *state.metadata_pending.write() = built.metadata_pending;
         *state.journal_max_bytes.write() = journal.cursor().map(|c| c.maximum_size);
@@ -1074,6 +1089,8 @@ fn install(
         state.reset_snapshot_track_on_install(has_cursor);
         index.generation()
     };
+    // 在写锁释放后再析构旧索引，避免大卷重扫释放堆内存期间阻塞并发查询。
+    drop(old_index);
     state.publish(generation);
     if has_cursor {
         crate::watch::wake_snapshot_worker();
@@ -1081,14 +1098,19 @@ fn install(
     journal.cursor()
 }
 
-fn sleep_unless_stopped(stop: &AtomicBool, total: Duration) {
+/// 基于共享条件变量阻塞等待 `total` 时长（消除 50 ms 分片轮询），收到停机通知时立即返回。
+///
+/// 参数：`stop` 为线程停机标志；`wake` 为停机/重扫共享条件变量原语；`total` 为等待目标时长。
+fn sleep_unless_stopped(stop: &AtomicBool, wake: &(Mutex<()>, Condvar), total: Duration) {
     let deadline = Instant::now() + total;
+    let (lock, cv) = wake;
+    let mut guard = lock.lock();
     while !stop.load(Ordering::Acquire) {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return;
         }
-        std::thread::sleep(left.min(IDLE_SLEEP_SLICE));
+        let _ = cv.wait_for(&mut guard, left);
     }
 }
 
@@ -1396,38 +1418,52 @@ mod tests {
             ]
         );
 
-        // 验证 500ms 退避睡眠可在 stop 置位后迅速返回（远小于 500ms）。
+        // 验证 500ms 退避睡眠可在 stop 置位后通过条件变量立即唤醒（< 20ms，无 50ms 切片延迟）。
         let stop = Arc::new(AtomicBool::new(false));
         let rescan = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
-        let t_stop = Instant::now();
+        let wake_bg = Arc::clone(&wake);
+        let signaled_at = Arc::new(std::sync::Mutex::new(None));
+        let signaled_bg = Arc::clone(&signaled_at);
         let waker = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(5));
+            *signaled_bg.lock().unwrap() = Some(Instant::now());
             stop_bg.store(true, Ordering::Release);
+            let _guard = wake_bg.0.lock();
+            wake_bg.1.notify_all();
         });
-        sleep_idle_interruptible(&stop, &rescan, IDLE_POLL_MAX);
+        sleep_idle_interruptible(&stop, &rescan, &wake, IDLE_POLL_MAX);
+        let woke_at = Instant::now();
         waker.join().expect("join waker");
+        let delay = woke_at.saturating_duration_since(signaled_at.lock().unwrap().unwrap());
         assert!(
-            t_stop.elapsed() < Duration::from_millis(250),
-            "sleep_idle_interruptible took {:?} after stop",
-            t_stop.elapsed()
+            delay < Duration::from_millis(20),
+            "sleep_idle_interruptible took {delay:?} after stop (expected < 20ms)"
         );
 
-        // 验证 500ms 退避睡眠同样在 rescan_requested 置位后迅速返回。
+        // 验证 500ms 退避睡眠同样在 rescan_requested 置位后立即唤醒（< 20ms）。
         let stop2 = Arc::new(AtomicBool::new(false));
         let rescan2 = Arc::new(AtomicBool::new(false));
+        let wake2 = Arc::new((Mutex::new(()), Condvar::new()));
         let rescan_bg = Arc::clone(&rescan2);
-        let t_rescan = Instant::now();
+        let wake_bg2 = Arc::clone(&wake2);
+        let signaled_at2 = Arc::new(std::sync::Mutex::new(None));
+        let signaled_bg2 = Arc::clone(&signaled_at2);
         let waker2 = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(5));
+            *signaled_bg2.lock().unwrap() = Some(Instant::now());
             rescan_bg.store(true, Ordering::Release);
+            let _guard = wake_bg2.0.lock();
+            wake_bg2.1.notify_all();
         });
-        sleep_idle_interruptible(&stop2, &rescan2, IDLE_POLL_MAX);
+        sleep_idle_interruptible(&stop2, &rescan2, &wake2, IDLE_POLL_MAX);
+        let woke_at2 = Instant::now();
         waker2.join().expect("join waker2");
+        let delay2 = woke_at2.saturating_duration_since(signaled_at2.lock().unwrap().unwrap());
         assert!(
-            t_rescan.elapsed() < Duration::from_millis(250),
-            "sleep_idle_interruptible took {:?} after rescan_requested",
-            t_rescan.elapsed()
+            delay2 < Duration::from_millis(20),
+            "sleep_idle_interruptible took {delay2:?} after rescan_requested (expected < 20ms)"
         );
     }
 }

@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,14 +34,14 @@ use tracing::{debug, info, warn};
 
 use crate::id_map::{IdMap, ROOT_ENTRY_ID, fold_key_component};
 use crate::walker::{ExcludeMatcher, LocalBootstrapStream, is_existing_dir};
-use crate::watcher::{EventTranslator, RawWatchHandle, WatchedRoot, recv_coalesced_events};
+use crate::watcher::{
+    EventTranslator, RawWatchHandle, RecvOutcome, WatchedRoot, recv_coalesced_events,
+};
 
 /// 单次本地查询最大执行时间预算（对齐守护进程 3 秒预算）。
 const LOCAL_QUERY_BUDGET: Duration = Duration::from_secs(3);
 /// 本地磁盘快照允许加载的最大文件体积上限（256 MiB）。
 const MAX_LOCAL_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
-/// 协调线程无事件时的轮询间隔（兼顾退出响应与低 CPU 唤醒）。
-const COORDINATOR_IDLE_POLL: Duration = Duration::from_millis(100);
 /// 后台自动刷新脏快照的静默间隔。
 const BACKGROUND_FLUSH_IDLE: Duration = Duration::from_secs(30);
 /// 对账清理与大批量监听增量应用时的单次写锁分块上限，避免长时间阻塞并发检索读锁。
@@ -230,12 +230,44 @@ pub struct LocalStatus {
     pub loaded_from_snapshot: bool,
 }
 
-/// 发送给后台协调线程的控制指令。
-enum CoordinatorCmd {
+/// 协调线程统一事件与控制消息载荷（合并 `notify` 监听事件与控制指令，消除空闲轮询）。
+pub(crate) enum CoordinatorMsg {
+    /// 来自 `notify` 的原始文件系统事件或错误。
+    Watch(notify::Result<notify::Event>),
     /// 请求对全部有效根目录执行一次对账重扫。
     Rescan,
     /// 请求立即停止并退出后台循环。
     Shutdown,
+}
+
+/// 清空积压 `Watch` 事件时的控制消息保留结果。
+enum DrainOutcome {
+    /// 未遇到控制命令，继续常规循环。
+    Continue,
+    /// 清空期间遇到挂起的 `Rescan` 请求，须再次执行对账。
+    Rescan,
+    /// 清空期间遇到 `Shutdown` 指令，须立即退出协调线程。
+    Shutdown,
+}
+
+/// 清空通道中积压的过期 `Watch` 事件，同时保留并上报 `Rescan` / `Shutdown` 控制指令。
+///
+/// 参数：`rx` 为协调线程统一消息接收端。
+/// 返回：清空过程中观察到的最高优先级控制指令（[`DrainOutcome`]）。
+fn drain_stale_watch_events(rx: &mpsc::Receiver<CoordinatorMsg>) -> DrainOutcome {
+    let mut saw_rescan = false;
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            CoordinatorMsg::Watch(_) => {}
+            CoordinatorMsg::Rescan => saw_rescan = true,
+            CoordinatorMsg::Shutdown => return DrainOutcome::Shutdown,
+        }
+    }
+    if saw_rescan {
+        DrainOutcome::Rescan
+    } else {
+        DrainOutcome::Continue
+    }
 }
 
 /// 内部单个活动卷运行时上下文。
@@ -369,8 +401,8 @@ pub struct LocalIndexEngine {
     ready_state: Arc<(Mutex<bool>, Condvar)>,
     /// 指示本次启动是否命中并加载了磁盘快照。
     loaded_from_snapshot: bool,
-    /// 向协调线程投递重扫/停止命令的通道。
-    cmd_tx: mpsc::Sender<CoordinatorCmd>,
+    /// 向协调线程投递监听事件及重扫/停止命令的统一通道。
+    cmd_tx: mpsc::Sender<CoordinatorMsg>,
     /// 后台协调线程句柄（在 [`Drop`] 时安全收回）。
     worker_handle: Option<JoinHandle<()>>,
 }
@@ -453,11 +485,14 @@ impl LocalIndexEngine {
             .iter()
             .map(|v| v.spec.root_path.clone())
             .collect();
+        let watch_tx = cmd_tx.clone();
         let raw_watch = if watch_paths.is_empty() {
             None
         } else {
-            match RawWatchHandle::start(&watch_paths) {
-                Ok(pair) => Some(pair),
+            match RawWatchHandle::start(&watch_paths, move |ev| {
+                let _ = watch_tx.send(CoordinatorMsg::Watch(ev));
+            }) {
+                Ok(handle) => Some(handle),
                 Err(err) => {
                     warn!(error = %err, "failed to initialize notify watcher; continuing with static scan");
                     None
@@ -600,7 +635,7 @@ impl LocalIndexEngine {
     /// 手动触发一次全部根目录的增量对账重扫。
     pub fn trigger_rescan(&self) {
         self.incomplete.store(true, Ordering::Release);
-        let _ = self.cmd_tx.send(CoordinatorCmd::Rescan);
+        let _ = self.cmd_tx.send(CoordinatorMsg::Rescan);
     }
 
     /// 在给定时间预算 `timeout` 内将已就绪且脏变的本地卷快照原子刷盘。
@@ -757,7 +792,7 @@ fn await_flush_worker(
 impl Drop for LocalIndexEngine {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = self.cmd_tx.send(CoordinatorCmd::Shutdown);
+        let _ = self.cmd_tx.send(CoordinatorMsg::Shutdown);
         {
             let (lock, cv) = &*self.ready_state;
             let _guard = lock.lock();
@@ -787,17 +822,18 @@ struct CoordinatorShared {
     ready_state: Arc<(Mutex<bool>, Condvar)>,
 }
 
-/// 后台协调主循环：完成初次全量建库或快照对账，随后持续消费增量监听事件与重扫指令。
+/// 后台协调主循环：完成初次全量建库或快照对账，随后通过单一消息通道零轮询阻塞消费增量监听事件与控制指令。
+///
+/// 参数：`volumes` 为活动卷列表；`excludes` 为排除匹配器；`roots_hash` 为规范化根集合哈希；
+/// `loaded_from_snapshot` 标记是否从冷启快照恢复；`raw_watch` 为可选目录监听句柄；
+/// `msg_rx` 为统一 [`CoordinatorMsg`] 通道接收端；`shared` 为共享运行态句柄组。
 fn coordinator_loop(
     volumes: Vec<ActiveVolume>,
     excludes: ExcludeMatcher,
     roots_hash: [u8; 32],
     loaded_from_snapshot: bool,
-    raw_watch: Option<(
-        RawWatchHandle,
-        mpsc::Receiver<notify::Result<notify::Event>>,
-    )>,
-    cmd_rx: mpsc::Receiver<CoordinatorCmd>,
+    raw_watch: Option<RawWatchHandle>,
+    msg_rx: mpsc::Receiver<CoordinatorMsg>,
     shared: CoordinatorShared,
 ) {
     let CoordinatorShared {
@@ -842,11 +878,11 @@ fn coordinator_loop(
         return;
     }
 
-    let Some((_watch_handle, raw_rx)) = raw_watch else {
-        // 无文件系统监听时仅响应 Rescan / Shutdown 指令。
+    let Some(_watch_handle) = raw_watch else {
+        // 无文件系统监听时零轮询阻塞等待 Rescan / Shutdown 指令。
         while !stop.load(Ordering::Acquire) {
-            match cmd_rx.recv_timeout(COORDINATOR_IDLE_POLL) {
-                Ok(CoordinatorCmd::Rescan) => {
+            match msg_rx.recv() {
+                Ok(CoordinatorMsg::Rescan) => {
                     reconcile_volumes(
                         &volumes,
                         &excludes,
@@ -857,8 +893,8 @@ fn coordinator_loop(
                     );
                     incomplete.store(false, Ordering::Release);
                 }
-                Ok(CoordinatorCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {}
+                Ok(CoordinatorMsg::Watch(_)) => {}
+                Ok(CoordinatorMsg::Shutdown) | Err(_) => break,
             }
         }
         return;
@@ -876,23 +912,20 @@ fn coordinator_loop(
     let mut translator = EventTranslator::new(watched_roots, excludes.clone(), Arc::clone(&stop));
     let mut routed_deltas = Vec::new();
     let mut last_dirty_at: Option<Instant> = None;
-    let mut last_compact_check = Instant::now();
+    let mut compact_due_at: Option<Instant> =
+        loaded_from_snapshot.then(|| Instant::now() + PERIODIC_COMPACT_INTERVAL);
+    let mut pending_rescan = false;
 
     while !stop.load(Ordering::Acquire) {
-        // 先检查并响应控制指令。
-        let mut need_rescan = false;
-        loop {
-            match cmd_rx.try_recv() {
-                Ok(CoordinatorCmd::Rescan) => need_rescan = true,
-                Ok(CoordinatorCmd::Shutdown) => return,
-                Err(_) => break,
-            }
-        }
-
-        if need_rescan {
+        if pending_rescan {
+            pending_rescan = false;
             // 清除重扫前遗留的未配对重命名源，防止对账完成后误删仍存在的文件。
             translator.clear_pending_rename();
-            while raw_rx.try_recv().is_ok() {}
+            match drain_stale_watch_events(&msg_rx) {
+                DrainOutcome::Shutdown => return,
+                DrainOutcome::Rescan => pending_rescan = true,
+                DrainOutcome::Continue => {}
+            }
             reconcile_volumes(
                 &volumes,
                 &excludes,
@@ -902,18 +935,35 @@ fn coordinator_loop(
                 &mutation_gen,
             );
             incomplete.store(false, Ordering::Release);
-            last_dirty_at = Some(Instant::now());
-            last_compact_check = Instant::now();
+            let now = Instant::now();
+            last_dirty_at = Some(now);
+            compact_due_at = Some(now + PERIODIC_COMPACT_INTERVAL);
             continue;
         }
 
+        let now = Instant::now();
         let rename_deadline = translator.next_deadline();
-        match recv_coalesced_events(&raw_rx, &stop, rename_deadline, COORDINATOR_IDLE_POLL) {
-            Ok(Some(batch)) => {
+        let flush_deadline = if is_snapshot_dirty(&mutation_gen, &flushed_gen) {
+            last_dirty_at.map(|t| (t + BACKGROUND_FLUSH_IDLE).saturating_duration_since(now))
+        } else {
+            None
+        };
+        let compact_deadline = compact_due_at.map(|t| t.saturating_duration_since(now));
+        let next_deadline = [rename_deadline, flush_deadline, compact_deadline]
+            .into_iter()
+            .flatten()
+            .min();
+
+        match recv_coalesced_events(&msg_rx, &stop, next_deadline) {
+            RecvOutcome::Events(batch) => {
                 translator.process_batch(batch, &mut routed_deltas);
             }
-            Ok(None) => {}
-            Err(()) => break,
+            RecvOutcome::Timeout => {}
+            RecvOutcome::Rescan => {
+                pending_rescan = true;
+                continue;
+            }
+            RecvOutcome::Shutdown => break,
         }
         translator.flush_expired_rename(&mut routed_deltas);
 
@@ -934,12 +984,18 @@ fn coordinator_loop(
                 }
                 bump_mutation_gen(&mutation_gen);
             }
-            last_dirty_at = Some(Instant::now());
+            let now = Instant::now();
+            last_dirty_at = Some(now);
+            compact_due_at.get_or_insert(now + PERIODIC_COMPACT_INTERVAL);
 
             if sync_lost {
                 incomplete.store(true, Ordering::Release);
                 translator.clear_pending_rename();
-                while raw_rx.try_recv().is_ok() {}
+                match drain_stale_watch_events(&msg_rx) {
+                    DrainOutcome::Shutdown => return,
+                    DrainOutcome::Rescan => pending_rescan = true,
+                    DrainOutcome::Continue => {}
+                }
                 reconcile_volumes(
                     &volumes,
                     &excludes,
@@ -949,18 +1005,19 @@ fn coordinator_loop(
                     &mutation_gen,
                 );
                 incomplete.store(false, Ordering::Release);
-                last_dirty_at = Some(Instant::now());
-                last_compact_check = Instant::now();
+                let now = Instant::now();
+                last_dirty_at = Some(now);
+                compact_due_at = Some(now + PERIODIC_COMPACT_INTERVAL);
             }
         } else {
-            if last_compact_check.elapsed() >= PERIODIC_COMPACT_INTERVAL {
+            if compact_due_at.is_some_and(|t| Instant::now() >= t) {
                 for vol in &volumes {
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
                     maybe_compact_volume(&store, &vol.spec.volume_key);
                 }
-                last_compact_check = Instant::now();
+                compact_due_at = None;
             }
             if is_snapshot_dirty(&mutation_gen, &flushed_gen)
                 && last_dirty_at.is_some_and(|t| t.elapsed() >= BACKGROUND_FLUSH_IDLE)

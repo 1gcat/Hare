@@ -26,8 +26,8 @@ use crate::index::{NameId, VolumeIndex};
 use crate::pinyin::{NamePinyinSidecar, is_pinyin_eligible_term};
 use crate::proto::{SearchHit, SortMode};
 use crate::ranking::{
-    NameBaseScoreInput, current_filetime_u64, finish_launcher_score, score_launcher_name_base,
-    stem_before_dot,
+    MAX_ENTRY_SCORE_BONUS, NameBaseScoreInput, current_filetime_u64, finish_launcher_score,
+    score_launcher_name_base, stem_before_dot,
 };
 use crate::types::{EntryIdx, Frn, NIL, SortDir, SortKey, SortSpec};
 use crate::wtf8::to_string_lossy;
@@ -35,7 +35,7 @@ use memchr::memmem;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -434,6 +434,9 @@ fn relevance_top_k(
         })
         .collect();
 
+    let no_entry_filters = parsed.filters.size.is_none()
+        && parsed.filters.date.is_none()
+        && compiled.expr_entry.is_none();
     let cmp = |a: &Candidate, b: &Candidate| cmp_relevance_candidate(index, a, b);
     let scan_chunk = |i: usize| -> u64 {
         let slot = rayon::current_thread_index().unwrap_or(0) % bests.len();
@@ -449,19 +452,56 @@ fn relevance_top_k(
         let ids = chunk_ids(i, per, names);
         let mut seen = compiled.needs_dedup(parsed).then(|| Seen::for_ids(&ids));
 
-        let mut hit = |id: NameId| {
+        let mut hit = |id: NameId| -> ControlFlow<()> {
+            if watch.tick() {
+                return ControlFlow::Break(());
+            }
             if let Some(seen) = seen.as_mut()
                 && !seen.first(id)
             {
-                return;
+                return ControlFlow::Continue(());
             }
             if !compiled.prefilter_decides_name
-                && (watch.tick() || !name_matches(index, parsed, compiled, id, &mut scratch))
+                && !name_matches(index, parsed, compiled, id, &mut scratch)
             {
-                return;
+                return ControlFlow::Continue(());
             }
-            let mut cached = evaluate_name_for_relevance(ctx, id, &mut scratch);
+            let mut cached = (want > 0).then(|| evaluate_name_for_relevance(ctx, id, &mut scratch));
+            let pruned = if want == 0 {
+                true
+            } else if let Some(cut) = *cutoff {
+                let cached = cached.as_mut().expect("want > 0");
+                let can_have_dir =
+                    index.name_may_bear_folder(id) && compiled.kind != Some(Kind::File);
+                let can_have_file = compiled.kind != Some(Kind::Folder);
+                let max_name_base = match (can_have_file, can_have_dir) {
+                    (true, false) => cached.base_score(ctx, id, false, cached.via_pinyin_name),
+                    (false, true) => cached.base_score(ctx, id, true, cached.via_pinyin_name),
+                    (true, true) => cached
+                        .base_score(ctx, id, false, cached.via_pinyin_name)
+                        .max(cached.base_score(ctx, id, true, cached.via_pinyin_name)),
+                    (false, false) => return ControlFlow::Continue(()),
+                };
+                let max_score = (max_name_base + MAX_ENTRY_SCORE_BONUS)
+                    .round()
+                    .clamp(0.0, f64::from(u32::MAX)) as u32;
+                let min_key =
+                    pack_relevance_key(max_score, 0, cached.via_pinyin_name, cached.folded_len);
+                min_key > cut.key
+            } else {
+                false
+            };
+            if no_entry_filters && pruned {
+                count += match compiled.kind {
+                    None => entries_bearing(index, id),
+                    Some(kind) => entries_of_kind(index, id, kind),
+                };
+                return ControlFlow::Continue(());
+            }
             for idx in index.name_chain(id) {
+                if watch.tick() {
+                    return ControlFlow::Break(());
+                }
                 if index.is_synthetic(idx) {
                     continue;
                 }
@@ -480,9 +520,10 @@ fn relevance_top_k(
                     continue;
                 };
                 count += 1;
-                if want == 0 {
+                if pruned {
                     continue;
                 }
+                let cached = cached.as_mut().expect("unpruned implies want > 0");
                 let via_pinyin = resolve_entry_via_pinyin(
                     ctx,
                     idx,
@@ -509,9 +550,12 @@ fn relevance_top_k(
                 }
                 kept.push(c);
             }
+            ControlFlow::Continue(())
         };
         for needle in needles {
-            for_each_needle_hit_in(index, compiled, needle, ids.clone(), &mut hit);
+            if for_each_needle_hit_in(index, compiled, needle, ids.clone(), &mut hit).is_break() {
+                break;
+            }
         }
         count
     };
@@ -1318,7 +1362,7 @@ impl<'a> CompiledQuery<'a> {
             || !parsed.name_terms.is_empty()
             || !parsed.wildcards.is_empty()
             || !name_parts.is_empty();
-        let use_pinyin = enable_pinyin
+        let want_pinyin = enable_pinyin
             && !parsed.match_case
             && (parsed
                 .name_terms
@@ -1328,10 +1372,14 @@ impl<'a> CompiledQuery<'a> {
                     .expr
                     .as_ref()
                     .is_some_and(super::expr::has_pinyin_eligible_leaf));
-        if use_pinyin && volume_admits {
-            // 在进入并行扫描前先完成 OnceLock 惰性初始化，避免多工作线程首次竞争重建。
-            let _ = index.pinyin_sidecar();
-        }
+        let use_pinyin = if want_pinyin && volume_admits {
+            // 在进入并行扫描前先完成 OnceLock 惰性初始化，避免多工作线程首次竞争重建；
+            // 纯 ASCII 卷仍保留已初始化的空侧表，同时关闭拼音扫描与双路去重开销。
+            let sidecar = index.pinyin_sidecar();
+            sidecar.cjk_entry_count() > 0
+        } else {
+            false
+        };
         Self {
             name_proj,
             names_first,
@@ -2112,37 +2160,47 @@ fn wildcards_match(
 /// after a hit the search resumes at the end of that name: a short needle
 /// like `e` occurs about three times in each name it is in, and finding the
 /// rest only to drop them was most of the pass.
-fn for_each_prefilter_hit(index: &VolumeIndex, needle: &[u8], f: impl FnMut(NameId)) {
-    for_each_prefilter_hit_in(index, needle, 0..index.name_count(), f);
+fn for_each_prefilter_hit(index: &VolumeIndex, needle: &[u8], mut f: impl FnMut(NameId)) {
+    let _ = for_each_prefilter_hit_in(index, needle, 0..index.name_count(), |id| {
+        f(id);
+        ControlFlow::Continue(())
+    });
 }
 
 /// 对单个扫描词在 `ids` 范围内同时检索折叠名缓冲区与（在合法条件下）惰性中文拼音侧表。
+///
+/// 当回调 `f` 返回 [`ControlFlow::Break`] 时立即停止扫描剩余字面量或拼音命中并返回 `Break(())`。
 fn for_each_needle_hit_in(
     index: &VolumeIndex,
     compiled: &CompiledQuery<'_>,
     needle: &[u8],
     ids: Range<usize>,
-    mut f: impl FnMut(NameId),
-) {
-    for_each_prefilter_hit_in(index, needle, ids.clone(), &mut f);
-    if compiled.use_pinyin && is_pinyin_eligible_term(needle) {
-        index.pinyin_sidecar().for_each_hit_in(needle, ids, f);
+    mut f: impl FnMut(NameId) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    if for_each_prefilter_hit_in(index, needle, ids.clone(), &mut f).is_break() {
+        return ControlFlow::Break(());
     }
+    if compiled.use_pinyin && is_pinyin_eligible_term(needle) {
+        return index.pinyin_sidecar().for_each_hit_in(needle, ids, f);
+    }
+    ControlFlow::Continue(())
 }
 
 /// [`for_each_prefilter_hit`] over the names with ids in `ids`. The arena
 /// holds the names in id order, so their bytes are one stretch of it, and a
 /// match cannot run past a name's end into the next range.
+///
+/// 当回调 `f` 返回 [`ControlFlow::Break`] 时立即中止分块内扫描并返回 `Break(())`。
 fn for_each_prefilter_hit_in(
     index: &VolumeIndex,
     needle: &[u8],
     ids: Range<usize>,
-    mut f: impl FnMut(NameId),
-) {
+    mut f: impl FnMut(NameId) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     // No name holds a NUL, but one separates each name from the next, so a
     // needle holding a NUL could only match across names.
     if needle.contains(&0) || ids.is_empty() {
-        return;
+        return ControlFlow::Continue(());
     }
     let driver = memmem::Finder::new(needle);
     let all = index.name_pairs();
@@ -2156,12 +2214,15 @@ fn for_each_prefilter_hit_in(
     while let Some(rel) = hay.get(at..).and_then(|rest| driver.find(rest)) {
         let pos = at + rel;
         cursor = name_holding(pairs, cursor, pos);
-        f(cursor as NameId);
+        if f(cursor as NameId).is_break() {
+            return ControlFlow::Break(());
+        }
         // On to the next name. An empty needle, which no caller passes, also
         // matches at the end of the arena: `max` and `get` still end the loop.
         let name = pairs[cursor].folded;
         at = (name.off as usize + name.len as usize + 1).max(pos + 1);
     }
+    ControlFlow::Continue(())
 }
 
 /// The id of the name holding byte `pos` of the folded arena: the last of
@@ -2425,34 +2486,44 @@ fn match_names_as<const UNION: bool, const EXTRA: bool>(
                 } else {
                     None
                 };
-                let mut mark = |id: NameId| {
+                let mut mark = |id: NameId| -> ControlFlow<()> {
+                    // 无条件推进预算观察器，确保单字面量预过滤路径也能即时响应取消与超时。
+                    if watch.tick() {
+                        return ControlFlow::Break(());
+                    }
                     if UNION
                         && let Some(seen) = seen.as_mut()
                         && !seen.first(id)
                     {
-                        return;
+                        return ControlFlow::Continue(());
                     }
-                    // Only testing a name costs more with more terms, so only
-                    // that counts against the budget. Without it this pass is
-                    // bounded by the volume's names, whatever the query.
                     if verify
-                        && (watch.tick()
-                            || !name_matches_as::<EXTRA>(index, parsed, compiled, id, &mut scratch))
+                        && !name_matches_as::<EXTRA>(index, parsed, compiled, id, &mut scratch)
                     {
-                        return;
+                        return ControlFlow::Continue(());
                     }
                     let at = id as usize - base;
                     words[at / 64] |= 1 << (at % 64);
                     len += 1;
                     total += entries_bearing(index, id);
+                    ControlFlow::Continue(())
                 };
                 if needles.is_empty() {
-                    ids.map(|id| id as NameId)
+                    for id in ids
+                        .map(|id| id as NameId)
                         .filter(|&id| index.name_refcount(id) > 0)
-                        .for_each(&mut mark);
+                    {
+                        if mark(id).is_break() {
+                            break;
+                        }
+                    }
                 } else {
                     for needle in needles {
-                        for_each_needle_hit_in(index, compiled, needle, ids.clone(), &mut mark);
+                        if for_each_needle_hit_in(index, compiled, needle, ids.clone(), &mut mark)
+                            .is_break()
+                        {
+                            break;
+                        }
                     }
                 }
                 if let Some(kind) = compiled.kind {
@@ -2587,13 +2658,15 @@ pub(super) fn names_passing(
                 let mut watch = Watch::new(budget);
                 let mut seen = Seen::of(&needles, &ids);
                 let mut len = 0usize;
-                let mut mark = |id: NameId| {
+                let mut mark = |id: NameId| -> ControlFlow<()> {
+                    if watch.tick() {
+                        return ControlFlow::Break(());
+                    }
                     if seen.as_mut().is_some_and(|seen| !seen.first(id))
                         || index.name_refcount(id) == 0
                         || (folders && !index.name_may_bear_folder(id))
-                        || watch.tick()
                     {
-                        return;
+                        return ControlFlow::Continue(());
                     }
                     // A name's own test: the query's case does not reach
                     // it, as it tells only how full paths are folded.
@@ -2609,12 +2682,21 @@ pub(super) fn names_passing(
                         words[at / 64] |= 1 << (at % 64);
                         len += 1;
                     }
+                    ControlFlow::Continue(())
                 };
                 if needles.is_empty() {
-                    ids.map(|id| id as NameId).for_each(&mut mark);
+                    for id in ids.map(|id| id as NameId) {
+                        if mark(id).is_break() {
+                            break;
+                        }
+                    }
                 } else {
                     for needle in &needles {
-                        for_each_prefilter_hit_in(index, needle, ids.clone(), &mut mark);
+                        if for_each_prefilter_hit_in(index, needle, ids.clone(), &mut mark)
+                            .is_break()
+                        {
+                            break;
+                        }
                     }
                 }
                 len
@@ -2840,22 +2922,25 @@ fn top_k_refs(
         let (mut count, mut size) = (0u64, 0u64);
         let ids = chunk_ids(i, per, names);
         let mut seen = compiled.needs_dedup(parsed).then(|| Seen::for_ids(&ids));
-        let mut hit = |id: NameId| {
+        let mut hit = |id: NameId| -> ControlFlow<()> {
+            // 无条件推进预算观察器，确保单字面量及大同名链也能即时响应取消与超时。
+            if watch.tick() {
+                return ControlFlow::Break(());
+            }
             if let Some(seen) = seen.as_mut()
                 && !seen.first(id)
             {
-                return;
+                return ControlFlow::Continue(());
             }
-            // As in `match_names`: only testing a name costs more with more
-            // terms. An entry below costs little whatever the query: no query
-            // here tests a path, and an expression's terms on the entry are
-            // kind, size and date compares, at most the term cap of them.
             if !compiled.prefilter_decides_name
-                && (watch.tick() || !name_matches(index, parsed, compiled, id, &mut scratch))
+                && !name_matches(index, parsed, compiled, id, &mut scratch)
             {
-                return;
+                return ControlFlow::Continue(());
             }
             for idx in index.name_chain(id) {
+                if watch.tick() {
+                    return ControlFlow::Break(());
+                }
                 if index.is_synthetic(idx) {
                     continue;
                 }
@@ -2891,9 +2976,12 @@ fn top_k_refs(
                 }
                 kept.push(c);
             }
+            ControlFlow::Continue(())
         };
         for needle in needles {
-            for_each_needle_hit_in(index, compiled, needle, ids.clone(), &mut hit);
+            if for_each_needle_hit_in(index, compiled, needle, ids.clone(), &mut hit).is_break() {
+                break;
+            }
         }
         (count, size)
     };
@@ -2970,11 +3058,12 @@ fn scan_cost(
         .needs_dedup(parsed)
         .then(|| Seen::for_ids(&(0..total_names)));
     for needle in needles {
-        for_each_needle_hit_in(index, compiled, needle, 0..total_names, |id| {
+        let _ = for_each_needle_hit_in(index, compiled, needle, 0..total_names, |id| {
             if seen.as_mut().is_none_or(|seen| seen.first(id)) {
                 entries += index.name_refcount(id) as usize;
                 ids.push(id);
             }
+            ControlFlow::Continue(())
         });
     }
     *hits = Some(ids);
@@ -3105,15 +3194,15 @@ fn scan_with(
         let mut seen = compiled
             .needs_dedup(parsed)
             .then(|| Seen::for_ids(&(0..total_names)));
-        let mut on_hit = |id: NameId| {
+        let mut on_hit = |id: NameId| -> ControlFlow<()> {
             if let Some(seen) = seen.as_mut()
                 && !seen.first(id)
             {
-                return;
+                return ControlFlow::Continue(());
             }
             for idx in index.name_chain(id) {
                 if watch.tick() {
-                    return;
+                    return ControlFlow::Break(());
                 }
                 if index.is_synthetic(idx) {
                     continue;
@@ -3133,12 +3222,23 @@ fn scan_with(
                     candidates.push(c);
                 }
             }
+            ControlFlow::Continue(())
         };
         match prefilter_hits {
-            Some(ids) => ids.into_iter().for_each(on_hit),
+            Some(ids) => {
+                for id in ids {
+                    if on_hit(id).is_break() {
+                        break;
+                    }
+                }
+            }
             None => {
                 for needle in needles {
-                    for_each_needle_hit_in(index, compiled, needle, 0..total_names, &mut on_hit);
+                    if for_each_needle_hit_in(index, compiled, needle, 0..total_names, &mut on_hit)
+                        .is_break()
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -4759,7 +4859,10 @@ mod tests {
             names - 1..names,
         ] {
             let mut got = Vec::new();
-            for_each_prefilter_hit_in(&idx, b"key", ids.clone(), |id| got.push(id));
+            let _ = for_each_prefilter_hit_in(&idx, b"key", ids.clone(), |id| {
+                got.push(id);
+                ControlFlow::Continue(())
+            });
             assert_eq!(got, every(ids.clone()), "ids {ids:?}");
         }
     }
@@ -11603,5 +11706,358 @@ mod tests {
                 .all(|h| h.matched_via_pinyin),
             "all pinyin hits must sort strictly after all literal hits"
         );
+    }
+
+    #[test]
+    fn single_literal_query_respects_cancel_flag() {
+        use crate::query::UtcClock;
+        use crate::source::{CompactName, EntryId, EntryRecord};
+        use std::time::{Duration, Instant};
+
+        let root_id = EntryId(1);
+        let mut idx = VolumeIndex::with_root(root_id);
+        idx.set_mount_prefix(r"C:\");
+        let mut records = Vec::with_capacity(5_501);
+        records.push(EntryRecord {
+            entry_id: root_id,
+            parent_id: EntryId(0),
+            name: CompactName::from_utf8(""),
+            is_dir: true,
+            size: None,
+            modified_ft: None,
+            attributes: None,
+        });
+        for i in 0..5_500u64 {
+            records.push(EntryRecord {
+                entry_id: EntryId(i + 2),
+                parent_id: root_id,
+                name: CompactName::from_utf8(format!("a_{i:04}.txt")),
+                is_dir: false,
+                size: Some(i),
+                modified_ft: Some(133_800_000_000_000_000),
+                attributes: None,
+            });
+        }
+        idx.apply_bootstrap(&records, None);
+
+        let parsed = parse_query_at("a", false, &UtcClock).unwrap();
+        let cancel = AtomicBool::new(true);
+
+        // 1. match_names_as 单字面量热路径必须及时观察 cancel 并提前中止。
+        let budget_match = Budget::for_duration(Duration::from_secs(60), &cancel);
+        let compiled_match = CompiledQuery::new_with_pinyin(
+            &idx,
+            &parsed,
+            idx.mount_prefix(),
+            &budget_match,
+            None,
+            false,
+        );
+        assert!(compiled_match.prefilter_decides_name);
+        let (_matched, total) = match_names_as::<false, false>(&idx, &parsed, &compiled_match);
+        assert!(
+            budget_match.spent(),
+            "match_names_as must observe cancel flag on single-literal query"
+        );
+        assert!(
+            total < 5_500,
+            "match_names_as must abort early instead of counting all {total} hits"
+        );
+
+        // 2. top_k_refs 单字面量热路径必须返回 Err(Stopped)。
+        let budget_topk = Budget::for_duration(Duration::from_secs(60), &cancel);
+        let compiled_topk = CompiledQuery::new_with_pinyin(
+            &idx,
+            &parsed,
+            idx.mount_prefix(),
+            &budget_topk,
+            None,
+            false,
+        );
+        assert!(compiled_topk.prefilter_decides_name);
+        let res = top_k_refs(
+            &idx,
+            &parsed,
+            &compiled_topk,
+            SortSpec::default(),
+            0,
+            50,
+            false,
+            None,
+        );
+        assert!(
+            matches!(res, Err(Stopped)),
+            "top_k_refs must abort with Stopped on pre-set cancel"
+        );
+
+        // 3. relevance_top_k 在 cancel 置位时返回 Cancelled，在预算超时时返回 timed_out = true。
+        let budget_rel = Budget::for_duration(Duration::from_secs(60), &cancel);
+        let compiled_rel = CompiledQuery::new_with_pinyin(
+            &idx,
+            &parsed,
+            idx.mount_prefix(),
+            &budget_rel,
+            None,
+            false,
+        );
+        let ctx_cancel = RelevanceScoreContext {
+            index: &idx,
+            parsed: &parsed,
+            compiled: &compiled_rel,
+            joined_term: None,
+            wildcard_finder: None,
+            pinyin_sidecar: None,
+            now_ft: 133_800_000_000_000_000,
+            cancel: &cancel,
+            budget: &budget_rel,
+        };
+        assert!(matches!(
+            relevance_top_k(&ctx_cancel, 0, 50),
+            Err(QueryExecError::Cancelled)
+        ));
+
+        let no_cancel = AtomicBool::new(false);
+        let expired = Budget::until(Instant::now(), &no_cancel);
+        let compiled_exp = CompiledQuery::new_with_pinyin(
+            &idx,
+            &parsed,
+            idx.mount_prefix(),
+            &expired,
+            None,
+            false,
+        );
+        let ctx_exp = RelevanceScoreContext {
+            index: &idx,
+            parsed: &parsed,
+            compiled: &compiled_exp,
+            joined_term: None,
+            wildcard_finder: None,
+            pinyin_sidecar: None,
+            now_ft: 133_800_000_000_000_000,
+            cancel: &no_cancel,
+            budget: &expired,
+        };
+        assert!(relevance_top_k(&ctx_exp, 0, 50).unwrap().timed_out);
+
+        // 4. for_each_prefilter_hit_in 在回调返回 Break 时必须立即停止分块扫描。
+        let mut visited = 0usize;
+        let flow = for_each_prefilter_hit_in(&idx, b"a", 0..idx.name_count(), |_| {
+            visited += 1;
+            if visited >= 3 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(flow.is_break());
+        assert_eq!(visited, 3);
+    }
+
+    #[test]
+    fn ascii_only_volume_disables_use_pinyin_and_skips_dedup() {
+        use crate::query::UtcClock;
+        use crate::source::{CompactName, EntryId, EntryRecord};
+
+        let mut ascii_idx = VolumeIndex::with_root(EntryId(1));
+        ascii_idx.set_mount_prefix(r"C:\");
+        ascii_idx.apply_bootstrap(
+            &[
+                EntryRecord {
+                    entry_id: EntryId(1),
+                    parent_id: EntryId(0),
+                    name: CompactName::from_utf8(""),
+                    is_dir: true,
+                    size: None,
+                    modified_ft: None,
+                    attributes: None,
+                },
+                EntryRecord {
+                    entry_id: EntryId(2),
+                    parent_id: EntryId(1),
+                    name: CompactName::from_utf8("notes.txt"),
+                    is_dir: false,
+                    size: Some(64),
+                    modified_ft: None,
+                    attributes: None,
+                },
+                EntryRecord {
+                    entry_id: EntryId(3),
+                    parent_id: EntryId(1),
+                    name: CompactName::from_utf8("baogao.txt"),
+                    is_dir: false,
+                    size: Some(128),
+                    modified_ft: None,
+                    attributes: None,
+                },
+            ],
+            None,
+        );
+
+        let parsed = parse_query_at("baogao", false, &UtcClock).unwrap();
+        let unlimited = Budget::unlimited();
+        let compiled = CompiledQuery::new_with_pinyin(
+            &ascii_idx,
+            &parsed,
+            ascii_idx.mount_prefix(),
+            &unlimited,
+            None,
+            true,
+        );
+
+        assert!(ascii_idx.has_pinyin_sidecar());
+        assert_eq!(ascii_idx.pinyin_sidecar().cjk_entry_count(), 0);
+        assert_eq!(ascii_idx.pinyin_sidecar().allocated_bytes(), 0);
+        assert!(
+            !compiled.use_pinyin,
+            "ASCII-only volume must disable use_pinyin"
+        );
+        assert!(
+            !compiled.needs_dedup(&parsed),
+            "single-needle query on ASCII-only volume must skip Seen dedup bitmap"
+        );
+    }
+
+    #[test]
+    fn relevance_top_k_upper_bound_pruning_preserves_exact_total_matched_with_and_without_filters()
+    {
+        use crate::query::UtcClock;
+        use crate::source::{CompactName, EntryId, EntryRecord};
+
+        let root_id = EntryId(1);
+        let mut idx = VolumeIndex::with_root(root_id);
+        idx.set_mount_prefix(r"C:\");
+        let base_ft = 133_800_000_000_000_000i64;
+        let mut records = Vec::new();
+        records.push(EntryRecord {
+            entry_id: root_id,
+            parent_id: EntryId(0),
+            name: CompactName::from_utf8(""),
+            is_dir: true,
+            size: None,
+            modified_ft: None,
+            attributes: None,
+        });
+
+        let mut next_id = 10u64;
+        let mut dirs = Vec::new();
+        for d in 0..40u64 {
+            let id = EntryId(next_id);
+            next_id += 1;
+            let parent = if d < 10 {
+                root_id
+            } else {
+                dirs[(d as usize) - 10]
+            };
+            dirs.push(id);
+            records.push(EntryRecord {
+                entry_id: id,
+                parent_id: parent,
+                // 混合包含与不含 `.` 的目录名，使同一 NameId 同时被文件与目录承载。
+                name: CompactName::from_utf8(if d % 2 == 0 {
+                    "foo.bar".to_string()
+                } else {
+                    format!("dir_foo_{d:02}")
+                }),
+                is_dir: true,
+                size: None,
+                modified_ft: Some(base_ft - (d as i64) * 864_000_000_000),
+                attributes: None,
+            });
+        }
+
+        // 在不同深度创建大量精确词干 `foo.bar`、前缀 `foo_123.txt`、子串 `xxfooxx.txt` 以及 0 字节文件。
+        for i in 0..5_000usize {
+            let dir_id = dirs[i % dirs.len()];
+            let name = match i % 10 {
+                0 => "foo.bar",
+                1 => "foo.txt",
+                2 => "foo_prefix.txt",
+                3 => "xxfooxx.txt",
+                4 => "foo",
+                5 => "foo.doc",
+                6 => "a_foo_b.log",
+                7 => "fooReport.txt",
+                8 => "foo.bar",
+                _ => "报告.pdf",
+            };
+            let size = if i % 3 == 0 { 0 } else { (i as u64 + 1) * 32 };
+            records.push(EntryRecord {
+                entry_id: EntryId(next_id),
+                parent_id: dir_id,
+                name: CompactName::from_utf8(name),
+                is_dir: false,
+                size: Some(size),
+                modified_ft: Some(base_ft - ((i % 45) as i64) * 864_000_000_000),
+                attributes: None,
+            });
+            next_id += 1;
+        }
+        // 增加若干不同深度的 `foo.bar` 文件确保数量足以触发 cutoff 剪枝。
+        for i in 0..60usize {
+            records.push(EntryRecord {
+                entry_id: EntryId(next_id),
+                parent_id: dirs[i % 10],
+                name: CompactName::from_utf8("foo.bar"),
+                is_dir: false,
+                size: Some(if i % 2 == 0 { 0 } else { 512 }),
+                modified_ft: Some(base_ft),
+                attributes: None,
+            });
+            next_id += 1;
+        }
+        idx.apply_bootstrap(&records, None);
+
+        let cancel = AtomicBool::new(false);
+        let unlimited = Budget::unlimited();
+        fn proj(hits: &[SearchHit]) -> Vec<(&str, &str, u32, bool)> {
+            hits.iter()
+                .map(|h| {
+                    (
+                        h.path.as_str(),
+                        h.name.as_str(),
+                        h.match_score,
+                        h.matched_via_pinyin,
+                    )
+                })
+                .collect()
+        }
+
+        for raw in [
+            "foo",
+            "foo size:>0",
+            "foo folder:",
+            "foo file:",
+            "bg size:>0",
+        ] {
+            let parsed = parse_query_at(raw, false, &UtcClock).unwrap();
+            let req = QuerySpec {
+                raw_query: raw.to_string(),
+                offset: 0,
+                limit: Some(25),
+                sort_mode: SortMode::LauncherRelevance,
+                fallback_sort: SortSpec::default(),
+                match_case: false,
+                enable_pinyin: true,
+            };
+            let top_k = execute_volume_query(&idx, &parsed, &req, 0, Some(25), &cancel, &unlimited)
+                .unwrap();
+            let full =
+                execute_volume_query(&idx, &parsed, &req, 0, None, &cancel, &unlimited).unwrap();
+            let zero =
+                execute_volume_query(&idx, &parsed, &req, 0, Some(0), &cancel, &unlimited).unwrap();
+
+            assert_eq!(top_k.total_matched, full.total_matched, "query={raw}");
+            assert_eq!(
+                zero.total_matched, full.total_matched,
+                "query={raw} limit=0"
+            );
+            assert!(zero.hits.is_empty(), "query={raw} limit=0");
+            assert_eq!(
+                proj(&top_k.hits),
+                proj(&full.hits[..top_k.hits.len()]),
+                "query={raw}"
+            );
+            assert_eq!(top_k.hits.len(), full.hits.len().min(25), "query={raw}");
+        }
     }
 }

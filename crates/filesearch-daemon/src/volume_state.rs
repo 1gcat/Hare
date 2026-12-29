@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use filesearch_core::IndexStore;
 use filesearch_core::index::{FrnMap, NTFS_ROOT_FRN};
 use filesearch_core::{VolumeIndex, VolumeKey, VolumeStatus};
-use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
+use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
 
 #[cfg(test)]
 use crate::watch::announce_change;
@@ -66,6 +66,8 @@ pub(crate) struct VolumeState {
     pub snapshot_only: AtomicBool,
     /// 记录由 `RescanReq` 发起的外部全量重扫请求标志，追平循环消费后清零。
     pub rescan_requested: AtomicBool,
+    /// 追平线程空闲退避与停机/重扫通知共享的条件变量原语。
+    pub wake: Arc<(Mutex<()>, Condvar)>,
     /// 自上次成功保存快照以来累计应用的增量更新条目数（供脏盘节流判断）。
     pub dirty_deltas: AtomicU64,
     /// 磁盘快照异步保存状态追踪（首轮基线待存标志、脏窗口时间与安装代数）。
@@ -96,6 +98,7 @@ impl VolumeState {
             indexed: AtomicBool::new(false),
             snapshot_only: AtomicBool::new(false),
             rescan_requested: AtomicBool::new(false),
+            wake: Arc::new((Mutex::new(()), Condvar::new())),
             dirty_deltas: AtomicU64::new(0),
             snapshot_track: Mutex::new(SnapshotTrack::default()),
             snapshot_save_lock: Mutex::new(()),
@@ -123,6 +126,7 @@ impl VolumeState {
             indexed: AtomicBool::new(false),
             snapshot_only: AtomicBool::new(false),
             rescan_requested: AtomicBool::new(false),
+            wake: Arc::new((Mutex::new(()), Condvar::new())),
             dirty_deltas: AtomicU64::new(0),
             snapshot_track: Mutex::new(SnapshotTrack {
                 initial_save_pending: false,
@@ -159,6 +163,7 @@ impl VolumeState {
             indexed: AtomicBool::new(indexed),
             snapshot_only: AtomicBool::new(false),
             rescan_requested: AtomicBool::new(false),
+            wake: Arc::new((Mutex::new(()), Condvar::new())),
             dirty_deltas: AtomicU64::new(0),
             snapshot_track: Mutex::new(SnapshotTrack::default()),
             snapshot_save_lock: Mutex::new(()),
@@ -304,9 +309,12 @@ impl VolumeState {
         }
     }
 
-    /// 标记触发一次用户请求的异步全量重扫（由追平线程下轮循环执行）。
+    /// 标记触发一次用户请求的异步全量重扫，并立即唤醒处于空闲退避等待中的追平线程。
     pub(crate) fn request_rescan(&self) {
         self.rescan_requested.store(true, Ordering::Release);
+        let (lock, cv) = &*self.wake;
+        let _guard = lock.lock();
+        cv.notify_all();
     }
 
     /// 返回用于路径展示与日志输出的挂载前缀（首选盘符，回退 GUID）。

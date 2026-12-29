@@ -9,7 +9,7 @@ use crate::index::store::NameId;
 use crate::wtf8::CodePoints;
 use memchr::memmem;
 use smallvec::SmallVec;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 /// 单个含中文名称条目在拼音侧面缓冲区的偏移记录（按 [`NameId`] 升序存储）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,15 +143,16 @@ impl NamePinyinSidecar {
 
     /// 在 `ids` 指定 [`NameId`] 范围内扫描全拼与首字母缓冲区，对每个命中的条目回调 `f`。
     ///
-    /// 若同一个条目同时在全拼和首字母中命中，可能会调用两次 `f`，由上层 `Seen` 位图负责跨路去重。
+    /// 若回调返回 [`ControlFlow::Break`] 则立即中止剩余扫描并原样返回；若同一个条目同时在全拼和首字母中命中，
+    /// 可能会调用两次 `f`，由上层 `Seen` 位图负责跨路去重。
     pub(crate) fn for_each_hit_in(
         &self,
         needle: &[u8],
         ids: Range<usize>,
-        mut f: impl FnMut(NameId),
-    ) {
+        mut f: impl FnMut(NameId) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         if self.entries.is_empty() || needle.is_empty() || needle.contains(&0) || ids.is_empty() {
-            return;
+            return ControlFlow::Continue(());
         }
         let e_start = self
             .entries
@@ -159,18 +160,21 @@ impl NamePinyinSidecar {
         let e_end =
             e_start + self.entries[e_start..].partition_point(|e| (e.name_id as usize) < ids.end);
         if e_start == e_end {
-            return;
+            return ControlFlow::Continue(());
         }
         let slice = &self.entries[e_start..e_end];
         let finder = memmem::Finder::new(needle);
-        for_each_arena_hit(slice, &self.full_arena, &finder, ArenaKind::Full, &mut f);
+        if for_each_arena_hit(slice, &self.full_arena, &finder, ArenaKind::Full, &mut f).is_break()
+        {
+            return ControlFlow::Break(());
+        }
         for_each_arena_hit(
             slice,
             &self.init_arena,
             &finder,
             ArenaKind::Initials,
             &mut f,
-        );
+        )
     }
 }
 
@@ -195,13 +199,15 @@ impl PinyinEntry {
 }
 
 /// 在已按 `name_id` 切片的 `entries` 对应的紧凑字节缓冲区范围内连续扫描 `finder`，并将匹配偏移映射回 `NameId`。
+///
+/// 当回调 `f` 返回 [`ControlFlow::Break`] 时立即停止扫描并返回 `Break(())`。
 fn for_each_arena_hit(
     entries: &[PinyinEntry],
     arena: &[u8],
     finder: &memmem::Finder<'_>,
     kind: ArenaKind,
-    f: &mut impl FnMut(NameId),
-) {
+    f: &mut impl FnMut(NameId) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let (first_off, _) = entries[0].span(kind);
     let (last_off, last_len) = entries[entries.len() - 1].span(kind);
     let hay = &arena[..last_off + last_len];
@@ -210,10 +216,13 @@ fn for_each_arena_hit(
     while let Some(rel) = hay.get(at..).and_then(|rest| finder.find(rest)) {
         let pos = at + rel;
         cursor = entry_holding(entries, cursor, pos, kind);
-        f(entries[cursor].name_id);
+        if f(entries[cursor].name_id).is_break() {
+            return ControlFlow::Break(());
+        }
         let (off, len) = entries[cursor].span(kind);
         at = (off + len + 1).max(pos + 1);
     }
+    ControlFlow::Continue(())
 }
 
 /// 定位包含偏移 `pos` 的 `entries` 下标（偏移随下标严格递增）。
@@ -1849,16 +1858,25 @@ mod tests {
         assert!(sidecar.allocated_bytes() > 0);
 
         let mut hits_bg = Vec::new();
-        sidecar.for_each_hit_in(b"bg", 0..4, |id| hits_bg.push(id));
+        let _ = sidecar.for_each_hit_in(b"bg", 0..4, |id| {
+            hits_bg.push(id);
+            ControlFlow::Continue(())
+        });
         assert_eq!(hits_bg, vec![1]);
 
         let mut hits_subrange = Vec::new();
-        sidecar.for_each_hit_in(b"hetong", 2..4, |id| hits_subrange.push(id));
+        let _ = sidecar.for_each_hit_in(b"hetong", 2..4, |id| {
+            hits_subrange.push(id);
+            ControlFlow::Continue(())
+        });
         assert_eq!(hits_subrange, vec![3]);
 
         // 不在区间内的 CJK 条目不会被命中。
         let mut hits_none = Vec::new();
-        sidecar.for_each_hit_in(b"hetong", 0..3, |id| hits_none.push(id));
+        let _ = sidecar.for_each_hit_in(b"hetong", 0..3, |id| {
+            hits_none.push(id);
+            ControlFlow::Continue(())
+        });
         assert!(hits_none.is_empty());
 
         // 含未配对 UTF-16 代理的 WTF-8 字节不会 panic。
@@ -1866,7 +1884,10 @@ mod tests {
         let wtf8_sidecar = NamePinyinSidecar::from_live_names(1, [(5u32, wtf8_bad.as_slice())]);
         assert_eq!(wtf8_sidecar.cjk_entry_count(), 1);
         let mut hits_wtf8 = Vec::new();
-        wtf8_sidecar.for_each_hit_in(b"baogao", 0..6, |id| hits_wtf8.push(id));
+        let _ = wtf8_sidecar.for_each_hit_in(b"baogao", 0..6, |id| {
+            hits_wtf8.push(id);
+            ControlFlow::Continue(())
+        });
         assert_eq!(hits_wtf8, vec![5]);
     }
 }

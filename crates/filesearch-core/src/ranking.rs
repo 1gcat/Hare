@@ -41,6 +41,9 @@ const MAX_DEPTH_BONUS_LEVELS: u32 = 255;
 const DEPTH_BONUS_PER_LEVEL: f64 = 2_000.0;
 /// 7 天/30 天时间衰减最大加成（严格小于单层路径深度步长）。
 const MAX_RECENCY_BONUS: f64 = 400.0;
+/// 条目级附加分理论上限（深度 0 + 最大近因加成：`255 * 2_000.0 + 400.0 = 510_400.0`），供 `NameId` 上界剪枝复用。
+pub(crate) const MAX_ENTRY_SCORE_BONUS: f64 =
+    (MAX_DEPTH_BONUS_LEVELS as f64) * DEPTH_BONUS_PER_LEVEL + MAX_RECENCY_BONUS;
 /// 7 天边界处的近因加成底线（线性过渡至 30 天归零）。
 const SEVEN_DAY_FLOOR_BONUS: f64 = 200.0;
 /// 短文件名最大加成（仅用于同深度、同近因窗口下的微调）。

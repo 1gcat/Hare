@@ -42,12 +42,15 @@ pub(crate) struct RawWatchHandle {
 }
 
 impl RawWatchHandle {
-    /// 为一组已存在根目录启动 `notify::recommended_watcher` 监听。
+    /// 为一组已存在根目录启动 `notify::recommended_watcher` 监听，并将原始事件投递给回调 `on_event`。
+    ///
+    /// 参数：`roots` 为待监听根目录切片；`on_event` 为线程安全的事件投递闭包（通常转发至统一协调通道）。
+    /// 返回：成功返回持有底层监听句柄的 [`RawWatchHandle`]；初始化失败返回 [`SourceError::Io`]。
     pub(crate) fn start(
         roots: &[PathBuf],
-    ) -> Result<(Self, mpsc::Receiver<notify::Result<Event>>), SourceError> {
-        let (tx, rx) = mpsc::channel();
-        let mut watcher = notify::recommended_watcher(tx)
+        on_event: impl FnMut(notify::Result<Event>) + Send + 'static,
+    ) -> Result<Self, SourceError> {
+        let mut watcher = notify::recommended_watcher(on_event)
             .map_err(|e| SourceError::Io(format!("初始化文件系统监听器失败: {e}")))?;
 
         for root in roots {
@@ -68,7 +71,7 @@ impl RawWatchHandle {
             }
         }
 
-        Ok((Self { _watcher: watcher }, rx))
+        Ok(Self { _watcher: watcher })
     }
 }
 
@@ -551,31 +554,54 @@ fn is_coalesceable_upsert(kind: &EventKind) -> bool {
     )
 }
 
-/// 从 `raw_rx` 按 [`COALESCE_WINDOW`] 短窗口拉取并聚合可用 `notify` 事件。
+/// 单次从统一协调消息通道拉取与聚合事件的结果。
+pub(crate) enum RecvOutcome {
+    /// 在短聚合窗口内收集到的原始 `notify` 事件批（保证非空）。
+    Events(Vec<notify::Result<Event>>),
+    /// 在精确截止时间到来前未收到任何新消息。
+    Timeout,
+    /// 收到外部重扫请求（若发生于聚合窗口内，优先中止聚合以立即执行对账）。
+    Rescan,
+    /// 收到停止信号或统一消息通道已断开。
+    Shutdown,
+}
+
+/// 从统一消息通道 `msg_rx` 阻塞等待事件或控制指令，并在收到首条 `Watch` 事件后按 [`COALESCE_WINDOW`] 短窗口聚合。
 ///
-/// 返回 `Ok(None)` 表示在配对超时到期前无新事件；返回 `Err(())` 表示监听通道已断开或收到停止信号。
+/// 参数：`msg_rx` 为统一 [`crate::CoordinatorMsg`] 接收端；`stop` 为协作者停止标志；
+/// `next_deadline` 为最近精确维护截止时间（`None` 时调用 `recv()` 零轮询阻塞）。
+/// 返回：聚合后的 [`RecvOutcome`]。
 pub(crate) fn recv_coalesced_events(
-    raw_rx: &mpsc::Receiver<notify::Result<Event>>,
+    msg_rx: &mpsc::Receiver<crate::CoordinatorMsg>,
     stop: &AtomicBool,
-    rename_deadline: Option<Duration>,
-    idle_poll: Duration,
-) -> Result<Option<Vec<notify::Result<Event>>>, ()> {
+    next_deadline: Option<Duration>,
+) -> RecvOutcome {
     if stop.load(Ordering::Acquire) {
-        return Err(());
+        return RecvOutcome::Shutdown;
     }
 
-    let wait = rename_deadline.map_or(idle_poll, |d| d.min(idle_poll));
-    let first = match raw_rx.recv_timeout(wait) {
-        Ok(ev) => ev,
-        Err(RecvTimeoutError::Timeout) => return Ok(None),
-        Err(RecvTimeoutError::Disconnected) => return Err(()),
+    let first_msg = match next_deadline {
+        Some(wait) => match msg_rx.recv_timeout(wait) {
+            Ok(msg) => msg,
+            Err(RecvTimeoutError::Timeout) => return RecvOutcome::Timeout,
+            Err(RecvTimeoutError::Disconnected) => return RecvOutcome::Shutdown,
+        },
+        None => match msg_rx.recv() {
+            Ok(msg) => msg,
+            Err(_) => return RecvOutcome::Shutdown,
+        },
+    };
+    let first = match first_msg {
+        crate::CoordinatorMsg::Watch(ev) => ev,
+        crate::CoordinatorMsg::Rescan => return RecvOutcome::Rescan,
+        crate::CoordinatorMsg::Shutdown => return RecvOutcome::Shutdown,
     };
 
     let mut batch = vec![first];
     let window_end = Instant::now() + COALESCE_WINDOW;
     while batch.len() <= MAX_BUFFERED_RAW_EVENTS {
         if stop.load(Ordering::Acquire) {
-            return Err(());
+            return RecvOutcome::Shutdown;
         }
         let Some(remaining) = window_end.checked_duration_since(Instant::now()) else {
             break;
@@ -583,13 +609,14 @@ pub(crate) fn recv_coalesced_events(
         if remaining.is_zero() {
             break;
         }
-        match raw_rx.recv_timeout(remaining) {
-            Ok(ev) => batch.push(ev),
-            Err(RecvTimeoutError::Timeout) => break,
-            Err(RecvTimeoutError::Disconnected) => break,
+        match msg_rx.recv_timeout(remaining) {
+            Ok(crate::CoordinatorMsg::Watch(ev)) => batch.push(ev),
+            Ok(crate::CoordinatorMsg::Rescan) => return RecvOutcome::Rescan,
+            Ok(crate::CoordinatorMsg::Shutdown) => return RecvOutcome::Shutdown,
+            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    Ok(Some(batch))
+    RecvOutcome::Events(batch)
 }
 
 #[cfg(test)]
