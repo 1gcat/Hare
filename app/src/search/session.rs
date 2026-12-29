@@ -1318,10 +1318,9 @@ async fn query_backend(
                 data,
                 actions: actions
                     .into_iter()
-                    .map(|action| {
-                        let mut info = ActionInfo::from(action);
-                        info.label = tr(&state, &info.label);
-                        info
+                    .map(|mut action| {
+                        action.label = tr(&state, &action.label);
+                        ActionInfo::from(action)
                     })
                     .collect(),
                 plugin_id: routed.plugin_id,
@@ -1485,10 +1484,9 @@ fn project_session_state(
                     actions: content
                         .actions
                         .into_iter()
-                        .map(|action| {
-                            let mut info = ActionInfo::from(action);
-                            info.label = translate(&info.label);
-                            info
+                        .map(|mut action| {
+                            action.label = translate(&action.label);
+                            ActionInfo::from(action)
                         })
                         .collect(),
                     plugin_id: Some(plugin_id),

@@ -6456,15 +6456,17 @@ async fn default_search_populates_title_highlights_for_top_k_static_items_only()
     );
     assert!(vscode.subtitle_highlights.is_empty());
 
-    if let Some(unmatched) = results
+    let unmatched = results
         .iter()
         .find(|item| item.title == "Unrelated High Bias")
-    {
-        assert!(unmatched.title_highlights.is_empty());
-        assert!(unmatched.subtitle_highlights.is_empty());
-    }
-    if let Some(dynamic) = results.iter().find(|item| item.plugin_trigger.is_some()) {
-        assert!(dynamic.title_highlights.is_empty());
-        assert!(dynamic.subtitle_highlights.is_empty());
-    }
+        .expect("应包含未匹配的高偏置静态候选 Unrelated High Bias");
+    assert!(unmatched.title_highlights.is_empty());
+    assert!(unmatched.subtitle_highlights.is_empty());
+
+    let dynamic = results
+        .iter()
+        .find(|item| item.plugin_trigger.is_some())
+        .expect("应包含动态触发结果行");
+    assert!(dynamic.title_highlights.is_empty());
+    assert!(dynamic.subtitle_highlights.is_empty());
 }

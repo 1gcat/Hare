@@ -57,11 +57,25 @@ pub struct ActionInfo {
     pub keep_window_open: bool,
 }
 
+/// 净化单行展示文本中的 Bidi 与控制字符（已干净时零额外分配直接复用原 `String`）。
+///
+/// 参数：`text` - 待净化的原始展示文本。
+/// 返回：可安全交给 GPUI 渲染的文本。
+fn sanitize_display_owned(text: String) -> String {
+    match sanitize_display_text(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(clean) => clean,
+    }
+}
+
 impl From<ResultAction> for ActionInfo {
+    /// 从内核 `ResultAction` 构造展示动作，并在构造边界净化动作标签中的 Bidi 与控制字符。
+    /// 参数：`action` - 内核动作定义。
+    /// 返回：视图展示用 `ActionInfo`。
     fn from(action: ResultAction) -> Self {
         Self {
             id: action.id,
-            label: action.label,
+            label: sanitize_display_owned(action.label),
             is_default: action.is_default,
             shortcut_key: action.shortcut_key,
             enters_session: action.enters_session,
@@ -71,13 +85,14 @@ impl From<ResultAction> for ActionInfo {
 }
 
 impl From<ResultActionDto> for ActionInfo {
-    /// 从会话事件动作 DTO 构造展示动作（面板推送动作不含 `enters_session` / `keep_window_open`）。
+    /// 从会话事件动作 DTO 构造展示动作（面板推送动作不含 `enters_session` / `keep_window_open`），
+    /// 并在构造边界净化动作标签中的 Bidi 与控制字符。
     /// 参数：action - 后端 `ResultActionDto`。
     /// 返回：视图展示用 `ActionInfo`。
     fn from(action: ResultActionDto) -> Self {
         Self {
             id: action.id,
-            label: action.label,
+            label: sanitize_display_owned(action.label),
             is_default: action.is_default,
             shortcut_key: action.shortcut_key,
             enters_session: false,
@@ -650,9 +665,9 @@ mod tests {
         FILE_SEARCH_TARGET_STATUS, FILE_SEARCH_TARGET_SYNTAX, FILE_SEARCH_TARGET_WARNING,
     };
     use hare_core::builtin_plugin::triggerable::translator::TRANSLATOR_PLUGIN_ID;
-    use hare_core::core::session_state::InputMatch;
+    use hare_core::core::session_state::{InputMatch, ResultActionDto};
     use hare_plugin_api::HighlightSpan;
-    use hare_plugin_api::plugin::{ListItem, PluginTriggerRef};
+    use hare_plugin_api::plugin::{ListItem, PluginTriggerRef, ResultAction};
     use hare_plugin_api::services::IconRequest;
 
     #[test]
@@ -895,7 +910,15 @@ mod tests {
             subtitle: raw_subtitle.to_string(),
             icon: IconRequest::Data(String::new()),
             score: 1.0,
-            actions: Vec::new(),
+            actions: vec![ResultAction {
+                id: "open".to_string(),
+                label: "打开\u{202E}fdp.exe".to_string(),
+                icon: IconRequest::Data(String::new()),
+                is_default: true,
+                shortcut_key: String::new(),
+                enters_session: false,
+                keep_window_open: false,
+            }],
             target_type: "File".to_string(),
             user_arg_count: 0,
             has_system_params: false,
@@ -950,6 +973,18 @@ mod tests {
             "报告"
         );
         assert_eq!(projected.source_badge.as_deref(), Some("插件\\u{202E}来源"));
+        assert_eq!(projected.actions[0].label, "打开\\u{202E}fdp.exe");
+        assert!(!projected.actions[0].label.contains('\u{202E}'));
+
+        let dto_action = ActionInfo::from(ResultActionDto {
+            id: "dto_open".to_string(),
+            label: "打开\u{202E}fdp.exe".to_string(),
+            icon: String::new(),
+            is_default: false,
+            shortcut_key: String::new(),
+        });
+        assert_eq!(dto_action.label, "打开\\u{202E}fdp.exe");
+        assert!(!dto_action.label.contains('\u{202E}'));
     }
 
     #[test]

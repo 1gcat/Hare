@@ -117,7 +117,7 @@ enum TriggerSlot {
 ///
 /// 仅限本文件 (`intent_arbiter.rs`) 内使用，由 `classify_search_confidence` 与 `arbitrate_results` 共享。
 struct NormalizedQueryInfo {
-    /// 去首尾空白、转小写并折叠连续空格后的归一化查询串。
+    /// 去首尾空白、大小写与变音折叠并折叠连续空格后的归一化查询串。
     q: String,
     /// 去除全部空白字符后的紧凑查询串，用于跨空格前缀匹配。
     q_compact: String,
@@ -252,9 +252,15 @@ fn is_excluded_panel_static(
     )
 }
 
-/// 归一化用于客观关键词比对的字符串（去首尾空白 + 小写 + 折叠连续空格）。
+/// 归一化用于客观关键词比对的字符串（去首尾空白 + 大小写与变音折叠 + 折叠连续空格）。
+///
+/// 直接复用 `filesearch_core::fold::fold`，与内置搜索引擎保持单一折叠权威且遵守 `plugin_framework` 分层约束。
+/// 参数：`input` - 原始查询或关键词文本。
+/// 返回：折叠后的归一化字符串。
 pub(crate) fn normalize_keyword(input: &str) -> String {
-    collapse_repeated_spaces(&input.trim().to_lowercase())
+    let folded = filesearch_core::fold::fold(input.trim().as_bytes());
+    let folded = String::from_utf8(folded).expect("valid UTF-8 input must fold to valid UTF-8");
+    collapse_repeated_spaces(&folded)
 }
 
 /// 去除字符串中的所有空白字符，用于连续前缀比较（如 `"visual studio code"` 与 `"visualstudiocode"`）。
@@ -1635,6 +1641,64 @@ mod tests {
             tags,
             vec!["D:p.s1", "D:p.f1", "S:1", "D:p.f_skip", "D:p.f2", "S:2"],
             "Top 满 2 条（p.s1 + p.f1）后溢出的 p.f2/p.f3 应进入 AfterRelevant，与 p.f_skip 合并重排并截断为 2 条"
+        );
+    }
+
+    /// 回归测试：无变音查询命中含变音符号/德语 `ß` 的关键词且引擎返回正分时，
+    /// `normalize_keyword` 应通过 `filesearch_core::fold::fold` 折叠变音并判定为 `Strong`/`Weak`，而非 `Miss`。
+    #[test]
+    fn diacritic_folded_keywords_classify_as_strong_or_weak_not_miss() {
+        let mut cache = CachedCandidateData::new();
+        cache.add_candidate(make_static_candidate(
+            "Café Menu",
+            ExecutionTarget::Path("C:\\cafe.exe".into()),
+            &["Café Menu"],
+            0.0,
+        ));
+        cache.add_candidate(make_static_candidate(
+            "Über Eats",
+            ExecutionTarget::Path("C:\\uber.exe".into()),
+            &["Über Eats"],
+            0.0,
+        ));
+        cache.add_candidate(make_static_candidate(
+            "Straße Maps",
+            ExecutionTarget::Path("C:\\strasse.exe".into()),
+            &["Straße Maps"],
+            0.0,
+        ));
+        cache.add_candidate(make_static_candidate(
+            "Grand Café",
+            ExecutionTarget::Path("C:\\grand-cafe.exe".into()),
+            &["Grand Café"],
+            0.0,
+        ));
+        let empty = HashSet::new();
+
+        assert_eq!(super::normalize_keyword("  Café  "), "cafe");
+        assert_eq!(super::normalize_keyword("  Über  "), "uber");
+        assert_eq!(super::normalize_keyword("  Straße  "), "strasse");
+
+        for (query, candidate_id) in [("cafe", 1), ("uber", 2), ("strasse", 3)] {
+            let confidence = classify_search_confidence(
+                query,
+                &[make_matched_score(candidate_id, 42.0)],
+                &cache,
+                &empty,
+            );
+            assert_eq!(
+                confidence,
+                SearchConfidence::Strong,
+                "无变音前缀查询 \"{query}\" 命中候选 #{candidate_id} 应为 Strong，而非 Miss"
+            );
+        }
+
+        let weak_confidence =
+            classify_search_confidence("cafe", &[make_matched_score(4, 24.0)], &cache, &empty);
+        assert_eq!(
+            weak_confidence,
+            SearchConfidence::Weak,
+            "无变音子串查询 \"cafe\" 命中 \"Grand Café\" 应为 Weak，而非 Miss"
         );
     }
 }
