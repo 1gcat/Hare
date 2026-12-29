@@ -84,10 +84,11 @@ impl Engine {
         let report = save_dirty_snapshots_with_budget(
             &self.volumes.current(),
             SHUTDOWN_SNAPSHOT_BUDGET,
-            |state, encoded, cancel| {
-                bootstrap::save_volume_snapshot_encoded(
+            |state, cursor, index, cancel| {
+                bootstrap::save_volume_snapshot_streaming(
                     state.volume_key,
-                    encoded,
+                    cursor,
+                    index,
                     FAST_COMPRESSION_LEVEL,
                     Some(cancel),
                 )
@@ -281,10 +282,9 @@ fn snapshot_worker_loop(volumes: &VolumeRegistry, stop: &AtomicBool, cancel: &At
     }
 }
 
-/// 在短时读锁内捕获一致的编码快照载荷，并立即释放读锁后再执行锁外压缩与写盘。
-fn capture_snapshot_if_eligible(
+/// 在极短只读锁内捕获在线后台保存所需的一致编码快照载荷，并立即释放读锁后再执行锁外流式压缩与写盘。
+fn capture_background_snapshot_if_eligible(
     state: &VolumeState,
-    for_shutdown: bool,
 ) -> Result<Option<(u64, u64, EncodedSnapshot)>> {
     let index = state.index.read();
     if !matches!(index.status(), VolumeStatus::InSync) {
@@ -293,12 +293,7 @@ fn capture_snapshot_if_eligible(
     let Some(cursor @ SyncCursor::NtfsUsn { .. }) = index.cursor() else {
         return Ok(None);
     };
-    let eligible = if for_shutdown {
-        state.should_shutdown_save()
-    } else {
-        state.should_background_save(Instant::now())
-    };
-    if !eligible {
+    if !state.should_background_save(Instant::now()) {
         return Ok(None);
     }
     let epoch = state.install_epoch();
@@ -307,12 +302,14 @@ fn capture_snapshot_if_eligible(
     Ok(Some((epoch, deltas, encoded)))
 }
 
-/// 对单个卷执行后台异步（`zstd` 级别 3）快照保存；成功写入返回 `Ok(true)`。
+/// 对单个卷执行在线后台异步（`zstd` 级别 3）快照保存；成功写入返回 `Ok(true)`。
+///
+/// 严格保持短读锁 `encode_snapshot` + 释放读锁 + 锁外流式压缩直写，绝不持读锁执行 `zstd`。
 fn save_background_volume(state: &VolumeState, cancel: &AtomicBool) -> Result<bool> {
     let Some(_save_guard) = state.snapshot_save_lock.try_lock() else {
         return Ok(false);
     };
-    let Some((epoch, deltas, encoded)) = capture_snapshot_if_eligible(state, false)? else {
+    let Some((epoch, deltas, encoded)) = capture_background_snapshot_if_eligible(state)? else {
         return Ok(false);
     };
     let saved = bootstrap::save_volume_snapshot_encoded(
@@ -327,10 +324,13 @@ fn save_background_volume(state: &VolumeState, cancel: &AtomicBool) -> Result<bo
     Ok(saved)
 }
 
-/// 对单个卷执行停机快速快照保存（持有单卷保存互斥锁并检查协作取消标志）。
+/// 对单个已停尾卷执行停机全链路流式快照保存（持有单卷保存互斥锁并检查协作取消标志）。
+///
+/// 仅限 `Engine::shutdown` 在管道服务与所有追平线程均已停稳后调用，
+/// 直接借用 `&VolumeIndex` 全链路零缓冲流式编码压缩，将关机落盘峰值额外内存压至 ~256 KiB。
 fn save_shutdown_volume<W>(state: &VolumeState, cancel: &AtomicBool, write_fn: &W) -> Result<bool>
 where
-    W: Fn(&VolumeState, &EncodedSnapshot, &AtomicBool) -> Result<bool>,
+    W: Fn(&VolumeState, &SyncCursor, &filesearch_core::VolumeIndex, &AtomicBool) -> Result<bool>,
 {
     if cancel.load(Ordering::Acquire) {
         return Ok(false);
@@ -339,13 +339,22 @@ where
     if cancel.load(Ordering::Acquire) {
         return Ok(false);
     }
-    let Some((epoch, deltas, encoded)) = capture_snapshot_if_eligible(state, true)? else {
-        return Ok(false);
+    let (epoch, deltas, saved) = {
+        let index = state.index.read();
+        if !matches!(index.status(), VolumeStatus::InSync) {
+            return Ok(false);
+        }
+        let Some(cursor @ SyncCursor::NtfsUsn { .. }) = index.cursor() else {
+            return Ok(false);
+        };
+        if !state.should_shutdown_save() || cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let epoch = state.install_epoch();
+        let deltas = state.dirty_deltas.load(Ordering::Acquire);
+        let saved = write_fn(state, &cursor, &index, cancel)?;
+        (epoch, deltas, saved)
     };
-    if cancel.load(Ordering::Acquire) {
-        return Ok(false);
-    }
-    let saved = write_fn(state, &encoded, cancel)?;
     if saved {
         state.mark_snapshot_saved(deltas, epoch, Instant::now());
     }
@@ -365,7 +374,7 @@ struct ShutdownSaveReport {
     timed_out: usize,
 }
 
-/// 在硬性总超时预算 `budget` 内并发快速保存全部脏卷快照。
+/// 在硬性总超时预算 `budget` 内对已停尾的脏卷并发执行全链路流式快速快照保存。
 ///
 /// 无论底层压缩或磁盘 `sync_all` 是否卡顿，本函数均保证在 `budget` 到期后置位取消令牌并及时返回。
 fn save_dirty_snapshots_with_budget<W>(
@@ -374,7 +383,10 @@ fn save_dirty_snapshots_with_budget<W>(
     write_fn: W,
 ) -> ShutdownSaveReport
 where
-    W: Fn(&VolumeState, &EncodedSnapshot, &AtomicBool) -> Result<bool> + Send + Sync + 'static,
+    W: Fn(&VolumeState, &SyncCursor, &filesearch_core::VolumeIndex, &AtomicBool) -> Result<bool>
+        + Send
+        + Sync
+        + 'static,
 {
     let dirty_states: Vec<Arc<VolumeState>> = volumes
         .iter()
@@ -834,20 +846,11 @@ impl Fleet {
         if to_start.is_empty() {
             return;
         }
-        let states: Vec<Arc<VolumeState>> = if to_start.len() == 1 {
-            vec![Arc::new(build_initial_volume_state(to_start[0]))]
-        } else {
-            std::thread::scope(|s| {
-                let handles: Vec<_> = to_start
-                    .iter()
-                    .map(|vol| s.spawn(move || Arc::new(build_initial_volume_state(vol))))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("snapshot loader thread panicked"))
-                    .collect()
-            })
-        };
+        // 串行加载多卷初始快照（并发度 = 1），避免多卷同时反序列化叠加启动峰值内存。
+        let states: Vec<Arc<VolumeState>> = to_start
+            .iter()
+            .map(|vol| Arc::new(build_initial_volume_state(vol)))
+            .collect();
         for state in states {
             tracing::info!(
                 volume = %state.mount_prefix(),
@@ -1630,17 +1633,18 @@ mod tests {
             state
         };
 
-        // 1. 正常脏卷在预算内完成快速持久化并清除待存状态
+        // 1. 正常脏卷在预算内完成全链路流式持久化并清除待存状态
         let fast_state = make_state(C, r"C:\", 10);
         let dir_fast = dir.clone();
         let report_fast = save_dirty_snapshots_with_budget(
             std::slice::from_ref(&fast_state),
             Duration::from_secs(3),
-            move |state, encoded, cancel| {
+            move |state, cursor, index, cancel| {
                 let path = bootstrap::snapshot_path_in(&dir_fast, state.volume_key);
-                filesearch_core::snapshot::write_encoded_atomic(
+                filesearch_core::snapshot::save_streaming_atomic(
                     &path,
-                    encoded,
+                    cursor,
+                    index,
                     FAST_COMPRESSION_LEVEL,
                     Some(cancel),
                 )
@@ -1678,7 +1682,7 @@ mod tests {
         let report_slow = save_dirty_snapshots_with_budget(
             std::slice::from_ref(&slow_state),
             Duration::from_millis(80),
-            |_state, _encoded, cancel| {
+            |_state, _cursor, _index, cancel| {
                 let wait_until = Instant::now() + Duration::from_millis(600);
                 while Instant::now() < wait_until {
                     if cancel.load(Ordering::Acquire) {

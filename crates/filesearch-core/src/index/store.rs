@@ -208,6 +208,24 @@ fn hash_bytes(b: &[u8]) -> u64 {
     h.finish()
 }
 
+/// 按位读取紧凑 `u64` 位图中的第 `idx` 位（供快照校验复用，替代 `Vec<bool>` 降低 8× 临时内存）。
+#[inline]
+fn bit_get(bits: &[u64], idx: usize) -> bool {
+    (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+}
+
+/// 将紧凑 `u64` 位图中的第 `idx` 位置 1。
+#[inline]
+fn bit_set(bits: &mut [u64], idx: usize) {
+    bits[idx >> 6] |= 1u64 << (idx & 63);
+}
+
+/// 判断给定 `Vec` 是否超出 `shrink_vec` 约 1.6% 头部余量阈值。
+#[inline]
+fn vec_has_excess_slack<T>(v: &Vec<T>) -> bool {
+    v.capacity() > v.len().saturating_add(v.len() / 64).saturating_add(64)
+}
+
 /// Shrinks a Vec to its length plus ~1.6% headroom (see
 /// `NameStore::shrink_with_headroom` for why never to exact-fit).
 fn shrink_vec<T: Clone>(v: &mut Vec<T>) {
@@ -1121,18 +1139,18 @@ impl NameStore {
             }
         }
 
-        let mut seen_order = vec![false; name_count];
-        let mut seen_unranked = vec![false; name_count];
+        let mut seen_order = vec![0u64; name_count.div_ceil(64)];
+        let mut seen_unranked = vec![0u64; name_count.div_ceil(64)];
         let mut dead_ranked = 0usize;
         for (pos, &id) in snap.order.iter().enumerate() {
             let i = id as usize;
             if i >= name_count {
                 return Err("order name id out of bounds".into());
             }
-            if seen_order[i] {
+            if bit_get(&seen_order, i) {
                 return Err("duplicate name id in order".into());
             }
-            seen_order[i] = true;
+            bit_set(&mut seen_order, i);
             if snap.refcount[i] == 0 {
                 dead_ranked += 1;
             } else {
@@ -1147,10 +1165,10 @@ impl NameStore {
             if i >= name_count {
                 return Err("unranked name id out of bounds".into());
             }
-            if seen_unranked[i] || seen_order[i] {
+            if bit_get(&seen_unranked, i) || bit_get(&seen_order, i) {
                 return Err("duplicate or already-ordered name id in unranked".into());
             }
-            seen_unranked[i] = true;
+            bit_set(&mut seen_unranked, i);
             if snap.rank_of[i] != UNRANKED {
                 return Err("unranked name carries non-UNRANKED rank".into());
             }
@@ -1160,10 +1178,10 @@ impl NameStore {
                 return Err("name rank out of order bounds".into());
             }
             if snap.refcount[id] > 0 {
-                if !seen_order[id] && !seen_unranked[id] {
+                if !bit_get(&seen_order, id) && !bit_get(&seen_unranked, id) {
                     return Err("live name missing from both order and unranked".into());
                 }
-            } else if snap.rank_of[id] != UNRANKED && !seen_order[id] {
+            } else if snap.rank_of[id] != UNRANKED && !bit_get(&seen_order, id) {
                 return Err("dead name outside order carries rank".into());
             }
         }
@@ -1210,8 +1228,28 @@ impl NameStore {
             pinyin: std::sync::OnceLock::new(),
             pinyin_gen: 0,
         };
-        if store.settled {
-            store.shrink_with_headroom();
+        // 反序列化后的扁平 Vec 通常已由 bincode 按精确长度分配，且 by_bytes 已按 live_names 精确预留；
+        // 仅在检测到真实超额容量时才收缩对应列，避免解码后无谓的整表双份复制与重哈希。
+        if store.settled
+            && (vec_has_excess_slack(&store.raw)
+                || vec_has_excess_slack(&store.folded)
+                || vec_has_excess_slack(&store.pairs)
+                || vec_has_excess_slack(&store.refcount)
+                || vec_has_excess_slack(&store.head)
+                || vec_has_excess_slack(&store.order)
+                || vec_has_excess_slack(&store.rank_of)
+                || vec_has_excess_slack(&store.unranked)
+                || vec_has_excess_slack(&store.folder_bearer))
+        {
+            shrink_vec(&mut store.raw);
+            shrink_vec(&mut store.folded);
+            shrink_vec(&mut store.pairs);
+            shrink_vec(&mut store.refcount);
+            shrink_vec(&mut store.head);
+            shrink_vec(&mut store.order);
+            shrink_vec(&mut store.rank_of);
+            shrink_vec(&mut store.unranked);
+            shrink_vec(&mut store.folder_bearer);
         }
         Ok(store)
     }
@@ -2001,20 +2039,20 @@ impl EntryTable {
             }
         }
 
-        let mut seen_free = vec![false; n];
+        let mut seen_free = vec![0u64; n.div_ceil(64)];
         for &idx in &snap.free {
             let i = idx as usize;
-            if i >= n || seen_free[i] || !snap.flags[i].contains(EntryFlags::TOMBSTONE) {
+            if i >= n || bit_get(&seen_free, i) || !snap.flags[i].contains(EntryFlags::TOMBSTONE) {
                 return Err("invalid entry in free list".into());
             }
-            seen_free[i] = true;
+            bit_set(&mut seen_free, i);
         }
         let live_expected = n - snap.free.len();
         if snap.live != live_expected as u64 {
             return Err("entry live count mismatch".into());
         }
-        for i in 0..n {
-            if snap.flags[i].contains(EntryFlags::TOMBSTONE) && !seen_free[i] {
+        for (i, flag) in snap.flags.iter().enumerate() {
+            if flag.contains(EntryFlags::TOMBSTONE) && !bit_get(&seen_free, i) {
                 return Err("tombstone slot missing from free list".into());
             }
         }
@@ -2041,10 +2079,32 @@ impl EntryTable {
             live: live_expected,
             settled: snap.settled,
         };
-        if table.settled {
+        // bincode 反序列化各列已按精确长度分配；仅当存在实际超额容量时才触发收缩，避免解码后整表拷贝。
+        if table.settled && table.has_excess_slack() {
             table.shrink_with_headroom();
         }
         Ok(table)
+    }
+
+    /// 检查任意条目列是否超出 `shrink_vec` 余量阈值。
+    fn has_excess_slack(&self) -> bool {
+        vec_has_excess_slack(&self.frn)
+            || vec_has_excess_slack(&self.parent)
+            || vec_has_excess_slack(&self.name_id)
+            || vec_has_excess_slack(&self.flags)
+            || vec_has_excess_slack(&self.size)
+            || vec_has_excess_slack(&self.mtime)
+            || vec_has_excess_slack(&self.next_link)
+            || vec_has_excess_slack(&self.next_same)
+            || vec_has_excess_slack(&self.prev_same)
+            || vec_has_excess_slack(&self.first_child)
+            || vec_has_excess_slack(&self.next_child)
+            || vec_has_excess_slack(&self.prev_child)
+            || vec_has_excess_slack(&self.ctime)
+            || vec_has_excess_slack(&self.atime)
+            || vec_has_excess_slack(&self.rtime)
+            || vec_has_excess_slack(&self.attrib)
+            || vec_has_excess_slack(&self.free)
     }
 }
 
@@ -2209,6 +2269,14 @@ impl FrnMap {
     /// A hash-backed map (the default; safe for any record-number space).
     pub fn sparse() -> Self {
         FrnMap::Sparse(FxHashMap::default())
+    }
+
+    /// 构造按期望键数量预分配容量的稀疏哈希后端（避免快照重建期间多次扩容重哈希）。
+    pub(crate) fn sparse_with_capacity(capacity: usize) -> Self {
+        FrnMap::Sparse(FxHashMap::with_capacity_and_hasher(
+            capacity,
+            Default::default(),
+        ))
     }
 
     /// A dense map pre-sized for record numbers in `0..capacity`. `capacity` is

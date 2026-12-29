@@ -21,7 +21,7 @@ use filesearch_core::filetime::{filetime_to_unix_ms, unix_ms_to_filetime};
 use filesearch_core::proto::{QueryResp, SortMode, VolumeStatusSummary};
 use filesearch_core::query::{DateOrder, LocalClock, UtcClock};
 use filesearch_core::snapshot::{
-    EncodedSnapshot, FAST_COMPRESSION_LEVEL, encode_snapshot, load_verified, write_encoded_atomic,
+    FAST_COMPRESSION_LEVEL, encode_snapshot, load_verified, write_encoded_atomic,
 };
 use filesearch_core::source::{
     BootstrapStream, EntryId, SyncCursor, VolumeDelta, VolumeKey, VolumeStatus,
@@ -719,41 +719,51 @@ fn write_snapshots_serialized(
         return true;
     }
 
-    let (captured_gen, captured): (u64, Vec<(PathBuf, EncodedSnapshot)>) = {
-        let guard = store.read();
-        let current_gen = mutation_gen.load(Ordering::Acquire);
-        let snaps = volume_snapshots
-            .iter()
-            .filter_map(|(key, path)| {
-                if path.as_os_str().is_empty() {
-                    return None;
-                }
-                let vol = guard.get(key)?;
-                if !matches!(vol.status(), VolumeStatus::InSync) {
-                    return None;
-                }
-                let cursor = vol.cursor()?;
-                let encoded = encode_snapshot(&cursor, vol).ok()?;
-                Some((path.clone(), encoded))
-            })
-            .collect();
-        (current_gen, snaps)
-    };
-
-    if captured.is_empty() {
-        return false;
-    }
-
+    // 在首卷编码之前捕获单调变更代数，确保逐卷短锁刷盘期间发生的任意并发变更都能保守维持脏状态。
+    let captured_gen = mutation_gen.load(Ordering::Acquire);
+    let mut wrote_any = false;
     let mut all_ok = true;
-    for (path, encoded) in &captured {
+
+    for (key, path) in volume_snapshots {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
         if cancel.load(Ordering::Acquire) {
             all_ok = false;
             break;
         }
-        match write_encoded_atomic(path, encoded, FAST_COMPRESSION_LEVEL, Some(cancel)) {
-            Ok(true) => {}
+        let encoded = {
+            let guard = store.read();
+            let Some(vol) = guard.get(key) else {
+                continue;
+            };
+            if !matches!(vol.status(), VolumeStatus::InSync) {
+                continue;
+            }
+            let Some(cursor) = vol.cursor() else {
+                continue;
+            };
+            match encode_snapshot(&cursor, vol) {
+                Ok(encoded) => encoded,
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "failed to encode local snapshot");
+                    all_ok = false;
+                    continue;
+                }
+            }
+        };
+        if cancel.load(Ordering::Acquire) {
+            drop(encoded);
+            all_ok = false;
+            break;
+        }
+        match write_encoded_atomic(path, &encoded, FAST_COMPRESSION_LEVEL, Some(cancel)) {
+            Ok(true) => {
+                wrote_any = true;
+            }
             Ok(false) => {
                 all_ok = false;
+                drop(encoded);
                 break;
             }
             Err(err) => {
@@ -761,6 +771,11 @@ fn write_snapshots_serialized(
                 all_ok = false;
             }
         }
+        drop(encoded);
+    }
+
+    if !wrote_any {
+        return false;
     }
     if all_ok {
         flushed_gen.fetch_max(captured_gen, Ordering::Release);

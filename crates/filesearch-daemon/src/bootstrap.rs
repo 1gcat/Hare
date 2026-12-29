@@ -558,7 +558,9 @@ where
     })
 }
 
-/// 基于已打开卷句柄执行原子快照保存（校验路径无重解析点并使用受保护快照目录）。
+/// 在线后台快照保存入口：将锁外捕获的 [`EncodedSnapshot`] 流式压缩并原子写入受保护快照目录。
+///
+/// 校验目标路径无重解析点，并确保 `<KnownProgramData>\Hare\FileSearch\snapshots` 具备受保护 ACL。
 pub(crate) fn save_volume_snapshot_encoded(
     key: VolumeKey,
     encoded: &filesearch_core::snapshot::EncodedSnapshot,
@@ -570,6 +572,31 @@ pub(crate) fn save_volume_snapshot_encoded(
     verify_snapshot_file_not_reparse(&snap_path)?;
     filesearch_core::snapshot::write_encoded_atomic(&snap_path, encoded, compression_level, cancel)
         .with_context(|| format!("writing snapshot {}", snap_path.display()))
+}
+
+/// 停机无并发读写快照保存入口：直接从 [`VolumeIndex`] 全链路零缓冲流式编码、压缩并原子落盘。
+///
+/// 仅限 `Engine::shutdown` 在管道服务与所有追平线程均已退出后调用；
+/// 在线后台保存必须继续使用 [`save_volume_snapshot_encoded`]，以免拉长读锁在 `parking_lot::RwLock`
+/// 写者优先策略下阻塞实时查询。
+pub(crate) fn save_volume_snapshot_streaming(
+    key: VolumeKey,
+    cursor: &SyncCursor,
+    index: &VolumeIndex,
+    compression_level: i32,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool> {
+    let snap_dir = ensure_daemon_snapshot_dir()?;
+    let snap_path = snapshot_path_in(&snap_dir, key);
+    verify_snapshot_file_not_reparse(&snap_path)?;
+    filesearch_core::snapshot::save_streaming_atomic(
+        &snap_path,
+        cursor,
+        index,
+        compression_level,
+        cancel,
+    )
+    .with_context(|| format!("streaming snapshot {}", snap_path.display()))
 }
 
 /// 查询并在必要时创建或扩容卷上的 USN 变更日志。

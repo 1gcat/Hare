@@ -2968,8 +2968,14 @@ impl VolumeIndex {
             check_opt_slot(entries.prev_child(idx))?;
         }
 
+        // 复用单个紧凑 u64 位图完成四趟互不重叠的链表/连通性/硬链接校验（相比 4 个 Vec<bool> 降内存 32×）。
+        let mut marks = vec![0u64; entry_count.div_ceil(64)];
+        let bit_get = |bits: &[u64], idx: usize| (bits[idx >> 6] & (1u64 << (idx & 63))) != 0;
+        let bit_set = |bits: &mut [u64], idx: usize| {
+            bits[idx >> 6] |= 1u64 << (idx & 63);
+        };
+
         // 校验 same-name 双向链表与名称引用计数完全精确匹配。
-        let mut seen_same = vec![false; entry_count];
         let mut total_same = 0usize;
         for id in 0..name_count as NameId {
             let mut cur = names.chain_head(id);
@@ -2977,14 +2983,14 @@ impl VolumeIndex {
             let mut count = 0u32;
             while cur != NIL {
                 let ci = cur as usize;
-                if seen_same[ci]
+                if bit_get(&marks, ci)
                     || entries.is_tombstone(cur)
                     || entries.name_id(cur) != id
                     || entries.prev_same(cur) != prev
                 {
                     return Err("corrupted same-name doubly-linked chain".into());
                 }
-                seen_same[ci] = true;
+                bit_set(&mut marks, ci);
                 prev = cur;
                 cur = entries.next_same(cur);
                 count = count
@@ -3001,7 +3007,7 @@ impl VolumeIndex {
         }
 
         // 校验父子邻接双向链表无环、无重且覆盖除 root / lost_found 外全部存活条目。
-        let mut seen_child = vec![false; entry_count];
+        marks.fill(0);
         let mut total_children = 0usize;
         for p_usize in 0..entry_count {
             let p = p_usize as EntryIdx;
@@ -3012,14 +3018,14 @@ impl VolumeIndex {
             let mut prev = NIL;
             while cur != NIL {
                 let ci = cur as usize;
-                if seen_child[ci]
+                if bit_get(&marks, ci)
                     || entries.is_tombstone(cur)
                     || entries.parent(cur) != p
                     || entries.prev_child(cur) != prev
                 {
                     return Err("corrupted parent-child doubly-linked chain".into());
                 }
-                seen_child[ci] = true;
+                bit_set(&mut marks, ci);
                 prev = cur;
                 cur = entries.next_child(cur);
                 total_children += 1;
@@ -3036,10 +3042,10 @@ impl VolumeIndex {
                 return Err("cycle_suspect slot out of bounds or tombstone".into());
             }
         }
-        let mut visited = vec![false; entry_count];
+        marks.fill(0);
         let mut stack: Vec<EntryIdx> = Vec::with_capacity(entries.live().min(1024));
-        visited[root as usize] = true;
-        visited[lost_found as usize] = true;
+        bit_set(&mut marks, root as usize);
+        bit_set(&mut marks, lost_found as usize);
         stack.push(root);
         stack.push(lost_found);
         let mut total_visited = 2usize;
@@ -3047,10 +3053,10 @@ impl VolumeIndex {
             let mut cur = entries.first_child(p);
             while cur != NIL {
                 let ci = cur as usize;
-                if entries.parent(cur) != p || visited[ci] {
+                if entries.parent(cur) != p || bit_get(&marks, ci) {
                     return Err("cycle or duplicate edge reachable from root/lost_found".into());
                 }
-                visited[ci] = true;
+                bit_set(&mut marks, ci);
                 total_visited += 1;
                 stack.push(cur);
                 cur = entries.next_child(cur);
@@ -3058,8 +3064,8 @@ impl VolumeIndex {
         }
         for &suspect in &snap.cycle_suspects {
             let si = suspect as usize;
-            if !visited[si] {
-                visited[si] = true;
+            if !bit_get(&marks, si) {
+                bit_set(&mut marks, si);
                 total_visited += 1;
                 stack.push(suspect);
                 while let Some(p) = stack.pop() {
@@ -3071,8 +3077,8 @@ impl VolumeIndex {
                                 "corrupted parent link inside cycle_suspect component".into()
                             );
                         }
-                        if !visited[ci] {
-                            visited[ci] = true;
+                        if !bit_get(&marks, ci) {
+                            bit_set(&mut marks, ci);
                             total_visited += 1;
                             stack.push(cur);
                         }
@@ -3085,8 +3091,8 @@ impl VolumeIndex {
             return Err("disconnected parent cycle not tracked in cycle_suspects".into());
         }
 
-        // 校验硬链接单链表无环并一次重建 FRN -> 链头映射表。
-        let mut has_prev_link = vec![false; entry_count];
+        // 校验硬链接单链表无环并按预扫结果直接构建最终 FRN 后端（消除先建 Sparse 再转 Dense 的峰值）。
+        marks.fill(0);
         for i in 0..entry_count {
             let idx = i as EntryIdx;
             if entries.is_tombstone(idx) {
@@ -3099,18 +3105,43 @@ impl VolumeIndex {
                     || nl == root
                     || nl == lost_found
                     || entries.frn(nl) != entries.frn(idx)
-                    || has_prev_link[nl as usize]
+                    || bit_get(&marks, nl as usize)
                 {
                     return Err("corrupted hard-link chain".into());
                 }
-                has_prev_link[nl as usize] = true;
+                bit_set(&mut marks, nl as usize);
             }
         }
-        let mut by_frn = FrnMap::sparse();
-        let mut visited_links = 0usize;
-        for (i, &linked) in has_prev_link.iter().enumerate() {
+        let mut head_count = 0usize;
+        let mut max_rec_num = 0u64;
+        for i in 0..entry_count {
             let head = i as EntryIdx;
-            if entries.is_tombstone(head) || head == lost_found || linked {
+            if entries.is_tombstone(head) || head == lost_found || bit_get(&marks, i) {
+                continue;
+            }
+            head_count += 1;
+            max_rec_num = max_rec_num.max(entries.frn(head).record_number());
+        }
+        let mut by_frn = if snap.frn_map_dense && head_count > 0 {
+            let per_bucket = (size_of::<(u64, EntryIdx)>() + 1) as u128;
+            let buckets = ((head_count as u128 * 8) / 7).max(4).next_power_of_two();
+            let sparse_estimate = buckets.saturating_mul(per_bucket);
+            let dense_bytes =
+                (max_rec_num as u128 + 1).saturating_mul(size_of::<EntryIdx>() as u128);
+            if dense_bytes < sparse_estimate
+                && let Ok(dense_len) = usize::try_from(max_rec_num.saturating_add(1))
+            {
+                FrnMap::dense(dense_len)
+            } else {
+                FrnMap::sparse_with_capacity(head_count)
+            }
+        } else {
+            FrnMap::sparse_with_capacity(head_count)
+        };
+        let mut visited_links = 0usize;
+        for i in 0..entry_count {
+            let head = i as EntryIdx;
+            if entries.is_tombstone(head) || head == lost_found || bit_get(&marks, i) {
                 continue;
             }
             let rec_num = entries.frn(head).record_number();
@@ -3129,9 +3160,6 @@ impl VolumeIndex {
         }
         if visited_links != entries.live().saturating_sub(1) {
             return Err("hard-link cycle disconnected from chain heads".into());
-        }
-        if snap.frn_map_dense {
-            by_frn.densify_if_smaller();
         }
 
         // 重建 `(parent, folded_name) -> folder` 目录作用域索引。
@@ -3232,6 +3260,11 @@ impl VolumeSnapshotOwned {
     /// 仅限测试：覆写快照内的 `cycle_suspects` 列表。
     pub(crate) fn set_cycle_suspects_for_test(&mut self, suspects: Vec<EntryIdx>) {
         self.cycle_suspects = suspects;
+    }
+
+    /// 仅限测试：覆写快照内的 `frn_map_dense` 标记以验证大记录号安全回退。
+    pub(crate) fn set_frn_map_dense_for_test(&mut self, dense: bool) {
+        self.frn_map_dense = dense;
     }
 }
 
