@@ -125,7 +125,7 @@ impl SearchView {
         let candidate_generation = self.candidate_generation;
         let state = self.state.clone();
         self.exclude = None;
-        self.hide_main_window_and_persist_position();
+        self.hide_and_blur(window, cx);
         self.reset_local(window, cx);
         runtime::spawn(async move {
             if let Err(error) = state

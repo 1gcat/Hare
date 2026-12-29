@@ -583,7 +583,7 @@ impl SearchView {
             let request_generation = payload.generation();
             let pre_query_revision = self.state.get_session_dispatcher().current_query_revision();
             self.active = false;
-            self.hide_main_window_and_persist_position();
+            self.hide_and_blur(window, cx);
             self.reset_local(window, cx);
             let state = self.state.clone();
             let host = self.host.clone();

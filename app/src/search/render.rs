@@ -1260,8 +1260,8 @@ impl SearchView {
                     })
                     .text_color(palette.text_secondary)
                     .hover(move |style| style.text_color(palette.text_primary))
-                    .on_click(cx.listener(|this, _, _, _| {
-                        this.open_settings();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings(window, cx);
                     }))
                     .child(tr(&self.state, "footer.settings"))
                     .child(

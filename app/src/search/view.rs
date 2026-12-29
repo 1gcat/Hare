@@ -229,10 +229,13 @@ impl SearchView {
         let state_close = state.clone();
         window.on_window_should_close(cx, {
             let host = host.clone();
-            move |_window, _cx| {
+            move |window, cx| {
                 let drag_enabled = load_window_behavior_settings(&state_close.get_config_manager())
                     .is_enable_drag_window;
-                hide_main_window_and_persist_with(&state_close, &host, drag_enabled);
+                hide_then_blur(
+                    || hide_main_window_and_persist_with(&state_close, &host, drag_enabled),
+                    || window.blur(cx),
+                );
                 state_close.get_session_dispatcher().reset_session(true);
                 false
             }
@@ -321,6 +324,18 @@ impl SearchView {
         self.move_down_key = hotkey_settings.move_down_key;
     }
 
+    /// 统一隐藏搜索主窗口（先同步将宿主可见标志置为 `false` 并按需采集坐标落盘），
+    /// 再立即调用 `window.blur(cx)` 解除输入焦点以停止光标闪烁定时器。
+    ///
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn hide_and_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        hide_then_blur(
+            || self.hide_main_window_and_persist_position(),
+            || window.blur(cx),
+        );
+    }
+
     /// 窗口失焦：隐藏并复位会话。
     fn on_deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.active {
@@ -355,7 +370,7 @@ impl SearchView {
                 || self.inline.is_some(),
             self.status.is_some(),
         );
-        self.hide_main_window_and_persist_position();
+        self.hide_and_blur(window, cx);
         kernel::reset_search_session_on_focus_lost(&self.state);
         if already_clean {
             return;
@@ -982,6 +997,16 @@ fn should_resubmit_query_after_lag(
         && interaction.is_some_and(|policy| policy.query_trigger == PanelQueryTrigger::OnEnter))
 }
 
+/// 先执行隐藏回调使宿主 `visible` 立即置为 `false`，再执行失焦回调以停止光标闪烁，
+/// 避免 `cx.on_focus_lost` 触发 `restore_lost_focus` 时误判窗口仍可见而重新聚焦输入框。
+///
+/// 参数：`hide` - 同步将宿主标记为隐藏并按需采集坐标落盘的回调；`blur` - 解除窗口焦点的回调。
+/// 返回：无。
+fn hide_then_blur(hide: impl FnOnce(), blur: impl FnOnce()) {
+    hide();
+    blur();
+}
+
 /// 判断失焦隐藏时搜索视图本地状态是否已完全干净（无需再执行 `reset_local`）。
 ///
 /// 除模式、查询文本、结果列表及插件/参数子态外，亦要求无残留状态提示（`has_status == false`），
@@ -1203,5 +1228,179 @@ mod tests {
             false,
             false
         ));
+    }
+
+    /// 验证失焦时即便本地搜索状态已干净，`on_deactivated` 仍会先将宿主标记为不可见再 `blur`
+    /// 解除输入框焦点，从而阻止 `restore_lost_focus` 重新聚焦并重新挂起光标闪烁定时器。
+    #[gpui_kit::test]
+    async fn hide_and_blur_marks_invisible_before_blur_and_handles_clean_deactivate(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::sdk::HostApi;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::storage::storage_service::StorageService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::host::GpuiHost;
+        use crate::theme::apply_global_theme;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-search-view-blur-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService) as Arc<dyn StorageService>)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build HostApi"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+
+        cx.executor().allow_parking();
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        // 开启 wayland_main 且保持 main_alive = false，使 is_main_window_visible() 直接反映
+        // host.visible 标志位而不探测无 HWND 的测试窗口，也不会广播 remove_window 销毁测试窗。
+        host.attach(0, true);
+        host.mark_main_window_closed();
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(680.), px(420.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                {
+                    let state = state.clone();
+                    let host = host.clone();
+                    move |window, cx| cx.new(|cx| SearchView::new(state, host, None, window, cx))
+                },
+            )
+        });
+        let (window, view) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open search window");
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |search, cx| {
+                // 0. 显式断言 hide 先于 blur 执行，且进入 blur 时宿主可见标志已为 false。
+                let steps = std::cell::RefCell::new(Vec::new());
+                let mut visible_during_blur = None;
+                search.host.show_main_window();
+                hide_then_blur(
+                    || {
+                        steps.borrow_mut().push("hide");
+                        search.host.hide_main_window();
+                    },
+                    || {
+                        steps.borrow_mut().push("blur");
+                        visible_during_blur = Some(search.host.is_main_window_visible());
+                    },
+                );
+                assert_eq!(*steps.borrow(), vec!["hide", "blur"]);
+                assert_eq!(visible_during_blur, Some(false));
+
+                // 构造“窗口可见、输入框聚焦、本地搜索态完全干净”的前置状态。
+                search.host.show_main_window();
+                search.host.disarm_deactivate_guard();
+                search.active = true;
+                search.focus_input(window, cx);
+                assert!(search.host.is_main_window_visible());
+                assert!(window.focused(cx).is_some());
+                assert!(is_search_state_clean(
+                    search.mode,
+                    &search.query,
+                    search.results.is_empty(),
+                    search.list_plugin_id.is_some()
+                        || search.panel_input_match.is_some()
+                        || search.panel.is_some()
+                        || search.params.is_some()
+                        || search.inline.is_some(),
+                    search.status.is_some(),
+                ));
+
+                // 1. already_clean == true 时，on_deactivated 仍须隐藏并立即 blur。
+                search.on_deactivated(window, cx);
+                assert!(
+                    !search.host.is_main_window_visible(),
+                    "on_deactivated 必须在返回前将宿主标记为不可见"
+                );
+                assert!(
+                    window.focused(cx).is_none(),
+                    "already_clean == true 时 on_deactivated 仍须调用 window.blur(cx) 解除焦点"
+                );
+
+                // 2. 失焦后若触发 restore_lost_focus，因 visible 已为 false 不得重新聚焦输入框。
+                search.restore_lost_focus(window, cx);
+                assert!(
+                    window.focused(cx).is_none(),
+                    "隐藏后 restore_lost_focus 不得重新聚焦输入框"
+                );
+            });
+        })
+        .expect("update search window");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

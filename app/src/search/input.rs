@@ -24,10 +24,11 @@ enum KeyboardActionOutcome {
 }
 
 impl SearchView {
-    /// 隐藏搜索主窗（按拖拽策略持久化坐标）并打开设置窗口。
+    /// 隐藏搜索主窗（按拖拽策略持久化坐标并立即 `blur`）并打开设置窗口。
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
     /// 返回：无。
-    pub(super) fn open_settings(&mut self) {
-        self.hide_main_window_and_persist_position();
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_and_blur(window, cx);
         self.cancel_drag_state();
         self.host.show_settings_window();
     }
@@ -45,7 +46,7 @@ impl SearchView {
         let mods = event.keystroke.modifiers;
 
         if is_open_settings_shortcut(&event.keystroke) {
-            self.open_settings();
+            self.open_settings(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -316,7 +317,7 @@ impl SearchView {
                     return;
                 }
                 if self.esc_hide_priority || self.query.is_empty() {
-                    self.hide_main_window_and_persist_position();
+                    self.hide_and_blur(window, cx);
                     self.reset_local(window, cx);
                 } else {
                     self.query.clear();

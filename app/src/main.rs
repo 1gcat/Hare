@@ -571,20 +571,18 @@ fn open_settings_window(
             let still_want_visible = host.is_settings_window_visible_flag();
             tracing::info!(hwnd, wayland, still_want_visible, "打开设置窗完成");
             host.attach_settings(hwnd, wayland);
-            if wayland {
-                if still_want_visible {
-                    let _ = handle.update(cx, |_, window, _| {
-                        window.activate_window();
-                    });
-                } else {
-                    tracing::info!("Wayland 启动隐藏：remove_window 设置窗");
-                    host.mark_settings_window_closed();
-                    let _ = handle.update(cx, |_, window, _| {
-                        window.remove_window();
-                    });
-                }
+            if !still_want_visible {
+                tracing::info!("设置窗启动即隐藏：remove_window 销毁设置窗");
+                host.mark_settings_window_closed();
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            } else if wayland {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.activate_window();
+                });
             } else {
-                host.finish_initial_settings_window_visibility(hwnd, still_want_visible);
+                host.finish_initial_settings_window_visibility(hwnd, true);
             }
         });
     })

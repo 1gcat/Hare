@@ -2404,8 +2404,16 @@ impl SettingsShell {
                 }
             }
             HostEvent::ApplySettingsWindowVisibility(false) => {
+                if self.host.is_settings_window_visible_flag() {
+                    tracing::info!(
+                        "ApplySettingsWindowVisibility(false): 已被后续 show 取消，改为激活"
+                    );
+                    window.activate_window();
+                    return;
+                }
                 tracing::info!("ApplySettingsWindowVisibility(false): remove_window");
                 self.release_plugin_settings_view();
+                window.blur(cx);
                 self.host.mark_settings_window_closed();
                 window.remove_window();
             }
@@ -3122,6 +3130,7 @@ impl Render for SettingsShell {
 impl Drop for SettingsShell {
     fn drop(&mut self) {
         self.plugins.release_script_view();
+        self.host.mark_settings_window_closed();
     }
 }
 

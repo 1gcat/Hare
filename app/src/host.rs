@@ -102,7 +102,7 @@ pub enum HostEvent {
     /// 真正的显示靠重建 toplevel（HostCommand::OpenMainWindow），因
     /// xdg_toplevel.set_minimized 没有对应的 unset，activate 也需要用户交互 serial。
     ApplyMainWindowVisibility(bool),
-    /// Wayland 下请求销毁设置窗（false）或在仍存活时激活（true）。
+    /// 请求销毁设置窗（`false`，全平台统一）或在仍存活时激活（`true`，Wayland 复用窗口）。
     ApplySettingsWindowVisibility(bool),
 }
 
@@ -124,7 +124,7 @@ pub struct GpuiHost {
     visible: Arc<AtomicBool>,
     /// 搜索主窗口显隐切换代际；每次显示或隐藏递增，用于取消过时前台任务与防 ABA 竞态。
     main_visibility_gen: Arc<AtomicU64>,
-    /// 设置窗最近一次期望的可见状态（供 X11 延后 Unmap 重试对照）。
+    /// 设置窗最近一次期望的可见状态（用于销毁前 ABA 守卫及初始显隐对照）。
     settings_visible: Arc<AtomicBool>,
     /// 设置窗口显隐切换代际；每次显示或隐藏递增，用于取消过时前台任务与防 ABA 竞态。
     settings_visibility_gen: Arc<AtomicU64>,
@@ -222,7 +222,7 @@ impl GpuiHost {
         self.hwnd.store(0, Ordering::Release);
     }
 
-    /// 标记设置窗口已销毁（Wayland remove_window 前调用）。
+    /// 标记设置窗口已销毁（全平台 `remove_window` 前或视图 `Drop` 时调用）。
     pub fn mark_settings_window_closed(&self) {
         self.settings_alive.store(false, Ordering::Release);
         self.settings_hwnd.store(0, Ordering::Release);
@@ -725,32 +725,12 @@ impl Host for GpuiHost {
     }
 
     fn hide_settings_window(&self) {
-        let expected_gen = self.settings_visibility_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.settings_visibility_gen.fetch_add(1, Ordering::AcqRel);
         self.settings_visible.store(false, Ordering::Release);
-        if self.wayland_settings.load(Ordering::Acquire) {
-            if self.settings_alive.load(Ordering::Acquire) {
-                tracing::info!("hide_settings_window: Wayland remove_window");
-                self.publish(HostEvent::ApplySettingsWindowVisibility(false));
-            }
-            return;
+        if self.settings_alive.load(Ordering::Acquire) {
+            tracing::info!("hide_settings_window: 请求销毁设置窗");
+            self.publish(HostEvent::ApplySettingsWindowVisibility(false));
         }
-        let hwnd = self.settings_hwnd.clone();
-        let visibility_gen = self.settings_visibility_gen.clone();
-        self.run_on_foreground(move || {
-            if visibility_gen.load(Ordering::Acquire) == expected_gen {
-                let h = hwnd.load(Ordering::Acquire);
-                platform::hide_window(h);
-            }
-        });
-        // GPUI 在 Linux 上会无条件 map；MapNotify 可能晚于首次 unmap，按代际异步补隐藏。
-        #[cfg(target_os = "linux")]
-        self.spawn_linux_visibility_retries(
-            self.settings_hwnd.clone(),
-            self.settings_visibility_gen.clone(),
-            expected_gen,
-            &[50, 150, 400, 1000],
-            false,
-        );
     }
 
     fn set_settings_window_title(&self, title: &str) {
@@ -1405,5 +1385,29 @@ mod tests {
             events.try_recv().is_err(),
             "过时显隐代际不得重复广播 MainWindowShown"
         );
+    }
+
+    /// 非 Wayland 平台调用 `hide_settings_window` 同样应置 `settings_visible = false`、
+    /// 递增代际号并广播 `ApplySettingsWindowVisibility(false)` 以触发关窗销毁。
+    #[test]
+    fn hide_settings_window_publishes_close_event_on_non_wayland() {
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher).to_send();
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+        host.wayland_settings.store(false, Ordering::Release);
+        host.settings_alive.store(true, Ordering::Release);
+        host.settings_visible.store(true, Ordering::Release);
+        let gen_before = host.settings_visibility_gen.load(Ordering::Acquire);
+        let mut events = host.subscribe();
+
+        host.hide_settings_window();
+
+        assert!(!host.is_settings_window_visible_flag());
+        assert!(host.settings_visibility_gen.load(Ordering::Acquire) > gen_before);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(HostEvent::ApplySettingsWindowVisibility(false))
+        ));
     }
 }
