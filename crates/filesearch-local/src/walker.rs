@@ -29,12 +29,141 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::debug;
 
 use crate::id_map::{
-    PATH_CASE_SENSITIVE, ROOT_ENTRY_ID, VolumeTracker, fold_key_component, fold_os_component,
-    os_str_to_compact_name,
+    ROOT_ENTRY_ID, VolumeTracker, fold_key_component, fold_os_component, os_str_to_compact_name,
 };
 
 /// 单批全量引导流产出条目上限（控制单次写锁持有时间）。
 pub const DEFAULT_BOOTSTRAP_BATCH_SIZE: usize = 4096;
+/// 单次对账或子树补扫期间，临时缓存含既有子项父目录的最大数量上限（按 LRU 淘汰，结束即释放归零）。
+const MAX_PREEXISTING_PARENT_CACHE: usize = 64;
+
+/// 单个含既有子项父目录的临时缓存槽位（携带最近访问时钟与按平台规则折叠的直接子项表）。
+///
+/// 仅限 `walker` 模块的 [`ParentChildLookupCache`] 内部使用。
+#[derive(Debug)]
+struct CachedParentChildren {
+    /// 最近一次命中或构建时的访问时钟，用于 LRU 淘汰。
+    last_used: u64,
+    /// 该父目录既有非合成子项映射：`folded_name -> child EntryId`。
+    children: FxHashMap<Box<[u8]>, EntryId>,
+}
+
+/// 单次目录对账或新建子树补扫期间的临时父目录子项 O(1) 查找缓存。
+///
+/// 仅在 `filesearch-local` 内部由 [`LocalBootstrapStream`]（对账模式）与 `EventTranslator`（新建子树补扫）
+/// 在单次操作局部作用域内持有，操作结束即随对象析构释放（稳态内存开销为 0 字节）。
+///
+/// 失效点与触发者：
+/// - 生命周期严格绑定于单次对账流或单次 `walk_created_subtree` 调用，调用结束即整体失效释放；
+/// - 协调线程为单写者，操作期间无外部并发写入；当活跃含既有子项父目录数超过
+///   [`MAX_PREEXISTING_PARENT_CACHE`] 时，按最近访问时钟自动淘汰最久未用父目录。
+#[derive(Debug, Default)]
+pub(crate) struct ParentChildLookupCache {
+    /// 首次访问时在 `VolumeIndex` 中无任何非合成既有子项的目录集合（命中即可 O(1) 判定无既有子项）。
+    fresh_empty_dirs: FxHashSet<EntryId>,
+    /// 含既有子项的活跃父目录有界 LRU 缓存：`parent_id -> CachedParentChildren`。
+    preexisting_parents: FxHashMap<EntryId, CachedParentChildren>,
+    /// 单调递增访问时钟，用于缓存满时定位最久未用父目录。
+    tick: u64,
+    /// 仅限测试统计：实际扫描 `VolumeIndex::children` 构建父目录子表的次数。
+    #[cfg(test)]
+    children_scan_count: u64,
+}
+
+impl ParentChildLookupCache {
+    /// 创建空的单次遍历父目录子项查找缓存。
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 将本次遍历中新创建的空目录标记为无既有子项，使该目录下全部后续文件均 O(1) 跳过索引查找。
+    ///
+    /// 入参：`dir_id` 为新分配的目录合成标识。
+    pub(crate) fn mark_fresh_empty(&mut self, dir_id: EntryId) {
+        self.fresh_empty_dirs.insert(dir_id);
+    }
+
+    /// 在 `vol` 中按当前平台文件名规则 O(1) 查找 `parent_id` 下的既有非合成子项 [`EntryId`]。
+    ///
+    /// - 若 `parent_id` 在首次触达时没有任何既有子项，将其记录至 `fresh_empty_dirs`，后续全量零分配 O(1) 返回 `None`；
+    /// - 若 `parent_id` 含既有子项，仅扫描其直接子链一次并构建有界 LRU 子表（Windows 按保留重音的 `fold_exact`、
+    ///   Unix 按原始字节），彻底避免扁平大目录插入/对账退化为 $O(N^2)$。
+    ///
+    /// 入参：`vol` 为当前卷索引只读视图，`parent_id` 为父目录合成标识，`raw_name` 为待查子项原始字节。
+    /// 返回：命中既有非合成子项时返回 `Some(EntryId)`，否则返回 `None`。
+    pub(crate) fn lookup_existing(
+        &mut self,
+        vol: &VolumeIndex,
+        parent_id: EntryId,
+        raw_name: &[u8],
+    ) -> Option<EntryId> {
+        if raw_name.is_empty() || self.fresh_empty_dirs.contains(&parent_id) {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        let folded = fold_key_component(raw_name);
+
+        if let Some(cached) = self.preexisting_parents.get_mut(&parent_id) {
+            cached.last_used = now_tick;
+            return cached.children.get(folded.as_ref()).copied();
+        }
+
+        let Some(parent_idx) = vol.head_of(Frn(parent_id.0)) else {
+            self.fresh_empty_dirs.insert(parent_id);
+            return None;
+        };
+        let mut iter = vol.children(parent_idx).filter(|&c| !vol.is_synthetic(c));
+        let Some(first_child) = iter.next() else {
+            self.fresh_empty_dirs.insert(parent_id);
+            return None;
+        };
+
+        #[cfg(test)]
+        {
+            self.children_scan_count += 1;
+        }
+
+        let mut children_map: FxHashMap<Box<[u8]>, EntryId> = FxHashMap::default();
+        let insert_child = |map: &mut FxHashMap<Box<[u8]>, EntryId>, child_idx: u32| {
+            let view = vol.entry(child_idx);
+            let raw = view.name();
+            if !raw.is_empty() {
+                map.entry(fold_key_component(raw))
+                    .or_insert(EntryId(view.frn().0));
+            }
+        };
+        insert_child(&mut children_map, first_child);
+        for child_idx in iter {
+            insert_child(&mut children_map, child_idx);
+        }
+
+        let found = children_map.get(folded.as_ref()).copied();
+        if self.preexisting_parents.len() >= MAX_PREEXISTING_PARENT_CACHE
+            && let Some(&evict_key) = self
+                .preexisting_parents
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k)
+        {
+            self.preexisting_parents.remove(&evict_key);
+        }
+        self.preexisting_parents.insert(
+            parent_id,
+            CachedParentChildren {
+                last_used: now_tick,
+                children: children_map,
+            },
+        );
+        found
+    }
+
+    /// 仅限测试：返回本次操作期间扫描 `VolumeIndex::children` 的总次数。
+    #[cfg(test)]
+    pub(crate) fn children_scan_count(&self) -> u64 {
+        self.children_scan_count
+    }
+}
 
 /// `jwalk` 工作线程在 `process_read_dir` 回调中并行采集的单条目元数据负载。
 ///
@@ -194,30 +323,16 @@ pub(crate) fn strip_relative_components<'a>(
     None
 }
 
-/// 在既有卷索引 `vol` 中按父 [`EntryId`] 与原始子名查找匹配子节点并提取其 [`EntryId`]。
-///
-/// 入参：`vol` 为当前卷只读索引，`parent_id` 为父目录标识，`raw_name` 为待查子项原始字节。
-/// 返回：命中时返回既有 [`EntryId`]，否则返回 `None`。
-fn lookup_existing_child_id(
-    vol: &VolumeIndex,
-    parent_id: EntryId,
-    raw_name: &[u8],
-) -> Option<EntryId> {
-    let parent_idx = vol.head_of(Frn(parent_id.0))?;
-    let child_idx = vol.find_child(parent_idx, raw_name, PATH_CASE_SENSITIVE)?;
-    Some(EntryId(vol.entry(child_idx).frn().0))
-}
-
 /// 将单条 `jwalk` 目录条目转化为一个或多个 [`EntryRecord`]（含按需补齐的中间祖先目录）。
 ///
 /// - 仅将目录条目写入临时 `dir_ids` 映射，文件条目永不进入 `dir_ids`；
-/// - 对账模式（`existing_vol == Some(...)`）优先经 `VolumeIndex::find_child` 复用既有 `EntryId`，
-///   确保跨对账条目 ID 稳定；
+/// - 对账模式（`existing == Some((vol, lookup_cache))`）经 [`ParentChildLookupCache`] 以 $O(1)$ 复用既有 `EntryId`，
+///   既保证跨对账条目 ID 稳定，又避免扁平大目录插入时退化为 $O(N^2)$；
 /// - 直接复用工作线程在 `process_read_dir` 中并行采集的 [`WalkEntryMeta`]，不在消费者线程执行元数据系统调用。
 fn append_jwalk_entry_records(
     entry: &jwalk::DirEntry<WalkClientState>,
     components: &[&OsStr],
-    existing_vol: Option<&VolumeIndex>,
+    mut existing: Option<(&VolumeIndex, &mut ParentChildLookupCache)>,
     dir_ids: &mut FxHashMap<(EntryId, Box<[u8]>), EntryId>,
     tracker: &mut VolumeTracker,
     mut seen_ids: Option<&mut FxHashSet<EntryId>>,
@@ -250,8 +365,9 @@ fn append_jwalk_entry_records(
             continue;
         }
 
-        if let Some(existing_id) = existing_vol
-            .and_then(|vol| lookup_existing_child_id(vol, parent_id, compact.as_bytes()))
+        if let Some(existing_id) = existing
+            .as_mut()
+            .and_then(|(vol, cache)| cache.lookup_existing(vol, parent_id, compact.as_bytes()))
         {
             dir_ids.insert(key, existing_id);
             if let Some(seen) = seen_ids.as_deref_mut() {
@@ -261,6 +377,9 @@ fn append_jwalk_entry_records(
         } else {
             let anc_id = tracker.alloc_id();
             dir_ids.insert(key, anc_id);
+            if let Some((_, cache)) = existing.as_mut() {
+                cache.mark_fresh_empty(anc_id);
+            }
             if let Some(seen) = seen_ids.as_deref_mut() {
                 seen.insert(anc_id);
             }
@@ -287,19 +406,24 @@ fn append_jwalk_entry_records(
         let key = (parent_id, fold_key_component(leaf_name.as_bytes()));
         if let Some(&cached_id) = dir_ids.get(&key) {
             cached_id
-        } else if let Some(existing_id) = existing_vol
-            .and_then(|vol| lookup_existing_child_id(vol, parent_id, leaf_name.as_bytes()))
+        } else if let Some(existing_id) = existing
+            .as_mut()
+            .and_then(|(vol, cache)| cache.lookup_existing(vol, parent_id, leaf_name.as_bytes()))
         {
             dir_ids.insert(key, existing_id);
             existing_id
         } else {
             let new_id = tracker.alloc_id();
             dir_ids.insert(key, new_id);
+            if let Some((_, cache)) = existing.as_mut() {
+                cache.mark_fresh_empty(new_id);
+            }
             new_id
         }
     } else {
-        existing_vol
-            .and_then(|vol| lookup_existing_child_id(vol, parent_id, leaf_name.as_bytes()))
+        existing
+            .as_mut()
+            .and_then(|(vol, cache)| cache.lookup_existing(vol, parent_id, leaf_name.as_bytes()))
             .unwrap_or_else(|| tracker.alloc_id())
     };
 
@@ -412,6 +536,8 @@ pub struct LocalBootstrapStream {
     reconcile_source: Option<(Arc<RwLock<IndexStore>>, VolumeKey)>,
     /// 遍历期间临时的**仅目录**路径映射 `(parent_id, folded_name) -> dir_entry_id`（流释放即归零）。
     dir_ids: FxHashMap<(EntryId, Box<[u8]>), EntryId>,
+    /// 对账期间临时的父目录子项 O(1) 查找缓存（冷启动不占用内存，流释放即归零）。
+    lookup_cache: ParentChildLookupCache,
     /// 协作式中止标志。
     stop: Arc<AtomicBool>,
     /// 单次 [`BootstrapStream::next_batch`] 上限。
@@ -503,6 +629,7 @@ impl LocalBootstrapStream {
             tracker,
             reconcile_source,
             dir_ids: FxHashMap::default(),
+            lookup_cache: ParentChildLookupCache::new(),
             stop,
             batch_size: DEFAULT_BOOTSTRAP_BATCH_SIZE,
             emitted_root: false,
@@ -597,7 +724,7 @@ impl BootstrapStream for LocalBootstrapStream {
                 append_jwalk_entry_records(
                     entry,
                     &components,
-                    existing_vol,
+                    existing_vol.map(|vol| (vol, &mut self.lookup_cache)),
                     &mut self.dir_ids,
                     &mut tracker,
                     self.seen_ids.as_mut(),
@@ -704,7 +831,133 @@ pub(crate) fn walk_created_subtree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::id_map::PATH_CASE_SENSITIVE;
     use tempfile::TempDir;
+
+    #[test]
+    fn parent_child_lookup_cache_classifies_empty_dirs_caches_preexisting_once_and_evicts_lru() {
+        let mut vol = VolumeIndex::with_root(ROOT_ENTRY_ID);
+        vol.set_mount_prefix(r"C:\Test\");
+        let mut records = vec![
+            EntryRecord {
+                entry_id: ROOT_ENTRY_ID,
+                parent_id: EntryId(0),
+                name: CompactName::from_utf8(""),
+                is_dir: true,
+                size: None,
+                modified_ft: None,
+                attributes: None,
+            },
+            EntryRecord {
+                entry_id: EntryId(2),
+                parent_id: ROOT_ENTRY_ID,
+                name: CompactName::from_utf8("empty_dir"),
+                is_dir: true,
+                size: None,
+                modified_ft: None,
+                attributes: None,
+            },
+            EntryRecord {
+                entry_id: EntryId(3),
+                parent_id: ROOT_ENTRY_ID,
+                name: CompactName::from_utf8("flat_dir"),
+                is_dir: true,
+                size: None,
+                modified_ft: None,
+                attributes: None,
+            },
+            EntryRecord {
+                entry_id: EntryId(4),
+                parent_id: EntryId(3),
+                name: CompactName::from_utf8("cafe.txt"),
+                is_dir: false,
+                size: Some(1),
+                modified_ft: None,
+                attributes: None,
+            },
+            EntryRecord {
+                entry_id: EntryId(5),
+                parent_id: EntryId(3),
+                name: CompactName::from_utf8("caf\u{00E9}.txt"),
+                is_dir: false,
+                size: Some(2),
+                modified_ft: None,
+                attributes: None,
+            },
+        ];
+        // 额外构造超过缓存上限的父目录以验证 LRU 淘汰不越界。
+        let mut next_id = 10u64;
+        let mut extra_parents = Vec::new();
+        for i in 0..(MAX_PREEXISTING_PARENT_CACHE + 5) {
+            let dir_id = EntryId(next_id);
+            let child_id = EntryId(next_id + 1);
+            next_id += 2;
+            extra_parents.push((dir_id, child_id));
+            records.push(EntryRecord {
+                entry_id: dir_id,
+                parent_id: ROOT_ENTRY_ID,
+                name: CompactName::from_utf8(format!("p_{i}")),
+                is_dir: true,
+                size: None,
+                modified_ft: None,
+                attributes: None,
+            });
+            records.push(EntryRecord {
+                entry_id: child_id,
+                parent_id: dir_id,
+                name: CompactName::from_utf8("item.txt"),
+                is_dir: false,
+                size: Some(1),
+                modified_ft: None,
+                attributes: None,
+            });
+        }
+        vol.apply_bootstrap(&records, None);
+
+        let mut cache = ParentChildLookupCache::new();
+        // 1. 空目录连续查找 1,000 次新文件，不触发任何子链构建扫描。
+        for i in 0..1000 {
+            assert_eq!(
+                cache.lookup_existing(&vol, EntryId(2), format!("new_{i}.txt").as_bytes()),
+                None
+            );
+        }
+        assert_eq!(cache.children_scan_count(), 0);
+        assert!(cache.fresh_empty_dirs.contains(&EntryId(2)));
+
+        // 2. 含既有子项的扁平目录连续查找 1,000 次仅扫描子链 1 次，且严格区分重音符号。
+        assert_eq!(
+            cache.lookup_existing(&vol, EntryId(3), b"cafe.txt"),
+            Some(EntryId(4))
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                cache.lookup_existing(&vol, EntryId(3), b"CAFE.TXT"),
+                Some(EntryId(4))
+            );
+            assert_eq!(
+                cache.lookup_existing(&vol, EntryId(3), "CAF\u{00C9}.TXT".as_bytes()),
+                Some(EntryId(5))
+            );
+        }
+        for i in 0..1000 {
+            assert_eq!(
+                cache.lookup_existing(&vol, EntryId(3), format!("miss_{i}.txt").as_bytes()),
+                None
+            );
+        }
+        assert_eq!(cache.children_scan_count(), 1);
+
+        // 3. 超过 MAX_PREEXISTING_PARENT_CACHE 个活跃父目录时缓存长度保持有界。
+        for &(dir_id, child_id) in &extra_parents {
+            assert_eq!(
+                cache.lookup_existing(&vol, dir_id, b"item.txt"),
+                Some(child_id)
+            );
+        }
+        assert!(cache.preexisting_parents.len() <= MAX_PREEXISTING_PARENT_CACHE);
+    }
 
     #[test]
     fn jwalk_worker_threads_collect_metadata_into_client_state() {

@@ -23,11 +23,15 @@ use filesearch_core::{
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
 use tracing::{debug, warn};
 
-use crate::id_map::{PATH_CASE_SENSITIVE, VolumeTracker, os_str_to_compact_name};
+use crate::id_map::{
+    PATH_CASE_SENSITIVE, VolumeTracker, fold_key_component, os_str_to_compact_name,
+};
 use crate::walker::{
-    ExcludeMatcher, strip_relative_components, system_time_to_filetime, walk_created_subtree,
+    ExcludeMatcher, ParentChildLookupCache, strip_relative_components, system_time_to_filetime,
+    walk_created_subtree,
 };
 use crate::{WRITE_BATCH_CHUNK, bump_mutation_gen};
 
@@ -154,14 +158,19 @@ fn resolve_rel_path(vol: &VolumeIndex, components: &[&OsStr]) -> Option<EntryIdx
     Some(cur)
 }
 
+/// 子树补扫临时目录映射的键类型 `(parent_id, folded_component)`。
+type DirPathKey = (EntryId, Box<[u8]>);
+/// 子树补扫预热目录链项 `(DirPathKey, dir_entry_id)` 列表。
+type ResolvedDirSeed = Vec<(DirPathKey, EntryId)>;
+
 /// 确保相对目录链 `dir_components` 在 [`VolumeIndex`] 中逐级存在；缺失的中间目录按序补建。
 ///
 /// 入参：
 /// - `vol`：待更新卷索引；
 /// - `tracker`：该卷合成标识追踪器；
 /// - `dir_components`：自顶向下的父目录组件名切片；
-/// - `mark_missing_unwalked`：新建缺失祖先目录时是否加入 `unwalked_dirs`（监听乱序事件传 `true`，
-///   正在整棵子树递归补扫的 `walk_created_subtree` 回调传 `false`）。
+/// - `mark_missing_unwalked`：新建缺失祖先目录时是否加入 `unwalked_dirs`；
+/// - `resolved_chain`：可选输出容器，记录沿途每一段 `(parent_id, folded_name) -> dir_id` 供后续子树补扫预热目录缓存。
 ///
 /// 返回：末尾目录的 `(EntryIdx, EntryId)`；若出现空组件名返回 `None`。
 fn ensure_compact_dir_chain(
@@ -169,6 +178,7 @@ fn ensure_compact_dir_chain(
     tracker: &mut VolumeTracker,
     dir_components: &[CompactName],
     mark_missing_unwalked: bool,
+    mut resolved_chain: Option<&mut ResolvedDirSeed>,
 ) -> Option<(EntryIdx, EntryId)> {
     let mut cur_idx = vol.root();
     let mut cur_id = vol.root_entry_id();
@@ -176,7 +186,9 @@ fn ensure_compact_dir_chain(
         if compact.as_bytes().is_empty() {
             return None;
         }
-        if let Some(child_idx) = vol.find_child(cur_idx, compact.as_bytes(), PATH_CASE_SENSITIVE) {
+        let next = if let Some(child_idx) =
+            vol.find_child(cur_idx, compact.as_bytes(), PATH_CASE_SENSITIVE)
+        {
             let child_id = EntryId(vol.entry(child_idx).frn().0);
             if !vol.entry(child_idx).is_dir() {
                 // 原文件节点已变为子路径的真实祖先目录，立即原位升级为目录。
@@ -193,8 +205,7 @@ fn ensure_compact_dir_chain(
                     attributes: None,
                 }));
             }
-            cur_idx = child_idx;
-            cur_id = child_id;
+            (child_idx, child_id)
         } else {
             let new_id = tracker.alloc_id();
             if mark_missing_unwalked {
@@ -212,9 +223,13 @@ fn ensure_compact_dir_chain(
             let new_idx = vol
                 .head_of(Frn(new_id.0))
                 .expect("just upserted ancestor directory must exist in VolumeIndex");
-            cur_idx = new_idx;
-            cur_id = new_id;
+            (new_idx, new_id)
+        };
+        if let Some(chain) = resolved_chain.as_deref_mut() {
+            chain.push(((cur_id, fold_key_component(compact.as_bytes())), next.1));
         }
+        cur_idx = next.0;
+        cur_id = next.1;
     }
     Some((cur_idx, cur_id))
 }
@@ -540,20 +555,27 @@ impl EventTranslator {
                     let old_id = EntryId(vol.entry(old_idx).frn().0);
                     let mut tracker = root_ctx.tracker.lock();
                     let Some((new_parent_idx, new_parent_id)) =
-                        ensure_compact_dir_chain(vol, &mut tracker, &parent_compact, true)
+                        ensure_compact_dir_chain(vol, &mut tracker, &parent_compact, true, None)
                     else {
                         return RenameNext::Done(false);
                     };
                     if vol.is_ancestor(old_idx, new_parent_idx) {
                         return RenameNext::Done(false);
                     }
-                    let overwritten_ids = vol
-                        .find_child(new_parent_idx, new_compact.as_bytes(), PATH_CASE_SENSITIVE)
-                        .filter(|&target_idx| {
-                            target_idx != old_idx && !vol.is_synthetic(target_idx)
-                        })
-                        .map(|target_idx| vol.collect_subtree_ids_post_order(target_idx))
-                        .unwrap_or_default();
+                    let overwritten_ids = if let Some(target_idx) =
+                        vol.find_child(new_parent_idx, new_compact.as_bytes(), PATH_CASE_SENSITIVE)
+                    {
+                        if target_idx == old_idx || vol.is_synthetic(target_idx) {
+                            Vec::new()
+                        } else if vol.is_ancestor(target_idx, old_idx) {
+                            // 禁止将子孙节点重命名覆盖其自身祖先（如 a/b -> a），避免先删祖先子树误删源节点。
+                            return RenameNext::Done(false);
+                        } else {
+                            vol.collect_subtree_ids_post_order(target_idx)
+                        }
+                    } else {
+                        Vec::new()
+                    };
 
                     if overwritten_ids.len() <= WRITE_BATCH_CHUNK {
                         if !overwritten_ids.is_empty() {
@@ -673,15 +695,21 @@ impl EventTranslator {
         let size = (!is_dir && !is_symlink).then_some(meta.len());
         let modified_ft = meta.modified().ok().map(system_time_to_filetime);
 
-        let needs_walk = {
+        let walk_seed = {
             let mut guard = store.write();
             let Some(vol) = guard.get_mut(&root_ctx.volume_key) else {
                 return false;
             };
             let mut tracker = root_ctx.tracker.lock();
-            let Some((parent_idx, parent_id)) =
-                ensure_compact_dir_chain(vol, &mut tracker, &parent_compact, true)
-            else {
+            let mut seed_dirs =
+                (is_dir && walk_new_dir).then(|| Vec::with_capacity(parent_compact.len() + 1));
+            let Some((parent_idx, parent_id)) = ensure_compact_dir_chain(
+                vol,
+                &mut tracker,
+                &parent_compact,
+                true,
+                seed_dirs.as_mut(),
+            ) else {
                 return false;
             };
 
@@ -718,6 +746,7 @@ impl EventTranslator {
                 }
             };
 
+            let leaf_folded = needs_walk.then(|| fold_key_component(leaf_name.as_bytes()));
             vol.apply_delta(VolumeDelta::Upsert(EntryRecord {
                 entry_id,
                 parent_id,
@@ -728,11 +757,22 @@ impl EventTranslator {
                 attributes: None,
             }));
             bump_mutation_gen(&self.mutation_gen);
-            needs_walk
+
+            if let (Some(mut chain), Some(folded)) = (seed_dirs, leaf_folded) {
+                chain.push(((parent_id, folded), entry_id));
+                Some(chain)
+            } else {
+                None
+            }
         };
 
-        // 严格在释放 store.write() 之后执行新建目录磁盘递归扫描，并按 WRITE_BATCH_CHUNK 分块提交。
-        if needs_walk {
+        // 严格在释放 store.write() 之后执行新建目录磁盘递归扫描，并按 WRITE_BATCH_CHUNK 分块提交；
+        // 使用局部目录映射与 ParentChildLookupCache 保证扁平大目录插入严格 O(N) 且结束即归零释放。
+        if let Some(seed_chain) = walk_seed {
+            let mut dir_ids: FxHashMap<(EntryId, Box<[u8]>), EntryId> =
+                seed_chain.into_iter().collect();
+            let mut lookup_cache = ParentChildLookupCache::new();
+
             walk_created_subtree(
                 &root_ctx.root,
                 root_ctx.canonical_root.as_deref(),
@@ -751,21 +791,77 @@ impl EventTranslator {
                             continue;
                         }
                         let last_idx = item.components.len() - 1;
-                        let Some((parent_idx, parent_id)) = ensure_compact_dir_chain(
-                            vol,
-                            &mut tracker,
-                            &item.components[..last_idx],
-                            false,
-                        ) else {
+                        let mut parent_id = vol.root_entry_id();
+                        let mut valid_chain = true;
+
+                        for comp in &item.components[..last_idx] {
+                            if comp.as_bytes().is_empty() {
+                                valid_chain = false;
+                                break;
+                            }
+                            let key = (parent_id, fold_key_component(comp.as_bytes()));
+                            if let Some(&cached_id) = dir_ids.get(&key) {
+                                parent_id = cached_id;
+                                continue;
+                            }
+                            if let Some(existing_id) =
+                                lookup_cache.lookup_existing(vol, parent_id, comp.as_bytes())
+                            {
+                                if let Some(existing_idx) = vol.head_of(Frn(existing_id.0))
+                                    && !vol.entry(existing_idx).is_dir()
+                                {
+                                    vol.apply_delta(VolumeDelta::Upsert(EntryRecord {
+                                        entry_id: existing_id,
+                                        parent_id,
+                                        name: comp.clone(),
+                                        is_dir: true,
+                                        size: None,
+                                        modified_ft: None,
+                                        attributes: None,
+                                    }));
+                                }
+                                dir_ids.insert(key, existing_id);
+                                parent_id = existing_id;
+                            } else {
+                                let new_id = tracker.alloc_id();
+                                vol.apply_delta(VolumeDelta::Upsert(EntryRecord {
+                                    entry_id: new_id,
+                                    parent_id,
+                                    name: comp.clone(),
+                                    is_dir: true,
+                                    size: None,
+                                    modified_ft: None,
+                                    attributes: None,
+                                }));
+                                dir_ids.insert(key, new_id);
+                                lookup_cache.mark_fresh_empty(new_id);
+                                parent_id = new_id;
+                            }
+                        }
+                        if !valid_chain {
                             continue;
-                        };
+                        }
+
                         let leaf = &item.components[last_idx];
-                        let entry_id = if let Some(existing_idx) =
-                            vol.find_child(parent_idx, leaf.as_bytes(), PATH_CASE_SENSITIVE)
-                        {
-                            EntryId(vol.entry(existing_idx).frn().0)
+                        let entry_id = if item.is_dir {
+                            let key = (parent_id, fold_key_component(leaf.as_bytes()));
+                            if let Some(&cached_id) = dir_ids.get(&key) {
+                                cached_id
+                            } else if let Some(existing_id) =
+                                lookup_cache.lookup_existing(vol, parent_id, leaf.as_bytes())
+                            {
+                                dir_ids.insert(key, existing_id);
+                                existing_id
+                            } else {
+                                let new_id = tracker.alloc_id();
+                                dir_ids.insert(key, new_id);
+                                lookup_cache.mark_fresh_empty(new_id);
+                                new_id
+                            }
                         } else {
-                            tracker.alloc_id()
+                            lookup_cache
+                                .lookup_existing(vol, parent_id, leaf.as_bytes())
+                                .unwrap_or_else(|| tracker.alloc_id())
                         };
                         if item.is_dir {
                             tracker.take_unwalked(entry_id);
@@ -1357,5 +1453,184 @@ mod tests {
             assert!(!vol.has_orphans());
             assert!(!vol.has_parent_cycle());
         }
+    }
+
+    #[test]
+    fn rename_descendant_onto_ancestor_is_rejected_and_preserves_subtree() {
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        let dir_a = root.join("a");
+        let dir_b = dir_a.join("b");
+        let leaf = dir_b.join("leaf.txt");
+        let sibling = dir_a.join("sibling.txt");
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(&leaf, b"leaf").unwrap();
+        fs::write(&sibling, b"sib").unwrap();
+
+        let TestTranslatorFixture {
+            store,
+            vol_key,
+            mut translator,
+            ..
+        } = make_test_translator(&root, 6);
+
+        let init_out = translator.process_batch(
+            vec![Ok(Event {
+                kind: EventKind::Create(CreateKind::Folder),
+                paths: vec![dir_a.clone()],
+                attrs: Default::default(),
+            })],
+            &store,
+        );
+        assert!(init_out.mutated);
+
+        // 尝试将直接子目录 a/b 或更深后代 a/b/leaf.txt 重命名覆盖祖先 a，必须全部安全拒绝。
+        let out = translator.process_batch(
+            vec![
+                Ok(Event {
+                    kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                    paths: vec![dir_b, dir_a.clone()],
+                    attrs: Default::default(),
+                }),
+                Ok(Event {
+                    kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                    paths: vec![leaf, dir_a],
+                    attrs: Default::default(),
+                }),
+            ],
+            &store,
+        );
+        assert!(
+            !out.mutated,
+            "renaming descendant onto ancestor must be rejected without mutating index"
+        );
+
+        let guard = store.read();
+        let vol = guard.get(&vol_key).unwrap();
+        let a_idx = vol
+            .find_child(vol.root(), b"a", PATH_CASE_SENSITIVE)
+            .expect("ancestor directory a must remain intact");
+        assert!(vol.entry(a_idx).is_dir());
+        assert!(
+            vol.find_child(a_idx, b"sibling.txt", PATH_CASE_SENSITIVE)
+                .is_some(),
+            "a/sibling.txt must remain intact"
+        );
+        let b_idx = vol
+            .find_child(a_idx, b"b", PATH_CASE_SENSITIVE)
+            .expect("descendant directory a/b must remain intact");
+        assert!(vol.entry(b_idx).is_dir());
+        assert!(
+            vol.find_child(b_idx, b"leaf.txt", PATH_CASE_SENSITIVE)
+                .is_some(),
+            "a/b/leaf.txt must remain intact"
+        );
+        assert_eq!(vol.entry_count(), 4);
+        assert!(!vol.has_orphans());
+        assert!(!vol.has_parent_cycle());
+    }
+
+    #[test]
+    fn walk_created_subtree_ingests_flat_directory_linearly_without_duplicates_or_orphans() {
+        const FILE_COUNT: usize = 2500;
+
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        let fresh_flat = root.join("fresh_flat");
+        let ooo_flat = root.join("ooo_flat");
+        fs::create_dir_all(&fresh_flat).unwrap();
+        fs::create_dir_all(&ooo_flat).unwrap();
+        for i in 0..FILE_COUNT {
+            fs::write(fresh_flat.join(format!("f_{i:04}.txt")), b"x").unwrap();
+            fs::write(ooo_flat.join(format!("g_{i:04}.txt")), b"y").unwrap();
+        }
+
+        let TestTranslatorFixture {
+            store,
+            vol_key,
+            tracker,
+            mut translator,
+            ..
+        } = make_test_translator(&root, 7);
+
+        // 1. 全新扁平大目录（2,500 文件）：空目录快路径 O(N) 写入，无重复、无孤儿。
+        let out_fresh = translator.process_batch(
+            vec![Ok(Event {
+                kind: EventKind::Create(CreateKind::Folder),
+                paths: vec![fresh_flat],
+                attrs: Default::default(),
+            })],
+            &store,
+        );
+        assert!(out_fresh.mutated);
+
+        // 2. 乱序子文件先到后目录 Create 到达（含 1 个既有子项 + 2,499 个新文件）：
+        //    既有子项保持原 EntryId 不重复，全量条目 O(N) 补齐。
+        let out_pre = translator.process_batch(
+            vec![Ok(Event {
+                kind: EventKind::Create(CreateKind::File),
+                paths: vec![ooo_flat.join("g_0000.txt")],
+                attrs: Default::default(),
+            })],
+            &store,
+        );
+        assert!(out_pre.mutated);
+        let (ooo_dir_id, orig_g0_id) = {
+            let guard = store.read();
+            let vol = guard.get(&vol_key).unwrap();
+            let dir_idx = vol
+                .find_child(vol.root(), b"ooo_flat", PATH_CASE_SENSITIVE)
+                .unwrap();
+            let g0_idx = vol
+                .find_child(dir_idx, b"g_0000.txt", PATH_CASE_SENSITIVE)
+                .unwrap();
+            (
+                EntryId(vol.entry(dir_idx).frn().0),
+                EntryId(vol.entry(g0_idx).frn().0),
+            )
+        };
+        assert!(tracker.lock().is_unwalked(ooo_dir_id));
+
+        let out_ooo = translator.process_batch(
+            vec![Ok(Event {
+                kind: EventKind::Create(CreateKind::Folder),
+                paths: vec![ooo_flat],
+                attrs: Default::default(),
+            })],
+            &store,
+        );
+        assert!(out_ooo.mutated);
+        assert!(!tracker.lock().is_unwalked(ooo_dir_id));
+
+        let guard = store.read();
+        let vol = guard.get(&vol_key).unwrap();
+        let fresh_idx = vol
+            .find_child(vol.root(), b"fresh_flat", PATH_CASE_SENSITIVE)
+            .unwrap();
+        let ooo_idx = vol
+            .find_child(vol.root(), b"ooo_flat", PATH_CASE_SENSITIVE)
+            .unwrap();
+        assert!(
+            vol.find_child(fresh_idx, b"f_2499.txt", PATH_CASE_SENSITIVE)
+                .is_some()
+        );
+        let g0_idx = vol
+            .find_child(ooo_idx, b"g_0000.txt", PATH_CASE_SENSITIVE)
+            .unwrap();
+        assert_eq!(
+            EntryId(vol.entry(g0_idx).frn().0),
+            orig_g0_id,
+            "pre-existing out-of-order child must keep stable EntryId without duplication"
+        );
+        assert!(
+            vol.find_child(ooo_idx, b"g_2499.txt", PATH_CASE_SENSITIVE)
+                .is_some()
+        );
+        assert_eq!(
+            vol.entry_count(),
+            (2 * (FILE_COUNT + 1)) as u64,
+            "expected exactly 2 dirs + 5,000 files with zero duplicates"
+        );
+        assert!(!vol.has_orphans());
     }
 }

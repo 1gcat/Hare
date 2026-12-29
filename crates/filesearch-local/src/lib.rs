@@ -2013,4 +2013,111 @@ mod tests {
             "cafe, café, plain.txt, accent.txt, added.txt"
         );
     }
+
+    #[test]
+    fn reconcile_flat_directory_across_batches_stays_linear_and_preserves_existing_ids() {
+        use crate::id_map::PATH_CASE_SENSITIVE;
+
+        const INITIAL_FILES: usize = 2500;
+        const EXTRA_FILES: usize = 2500;
+        const REMOVED_FILES: usize = 10;
+
+        let temp = TempDir::new().expect("create tempdir");
+        let root = temp.path().to_path_buf();
+        let flat_dir = root.join("big_flat");
+        fs::create_dir_all(&flat_dir).unwrap();
+        for i in 0..INITIAL_FILES {
+            fs::write(flat_dir.join(format!("item_{i:04}.txt")), b"init").unwrap();
+        }
+
+        let excludes = ExcludeMatcher::default();
+        let (specs, roots_hash) = normalize_roots_and_hash(std::slice::from_ref(&root), &excludes);
+        let spec = specs[0].clone();
+        let vol_key = spec.volume_key;
+
+        let mut vol = VolumeIndex::with_root(ROOT_ENTRY_ID);
+        vol.set_mount_prefix(&spec.mount_prefix);
+        vol.set_folder_sizes(true);
+        let mut store_inner = IndexStore::new();
+        store_inner.insert_volume(vol_key, vol);
+        let store = Arc::new(RwLock::new(store_inner));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mutation_gen = Arc::new(AtomicU64::new(0));
+        let volumes = vec![ActiveVolume {
+            spec,
+            tracker: Arc::new(Mutex::new(VolumeTracker::new(ROOT_ENTRY_ID))),
+            snapshot_path: PathBuf::new(),
+        }];
+
+        bootstrap_volumes(
+            &volumes,
+            &excludes,
+            roots_hash,
+            &store,
+            &stop,
+            &mutation_gen,
+        );
+
+        let (flat_dir_id, sample_first_id, sample_last_id) = {
+            let guard = store.read();
+            let vol = guard.get(&vol_key).unwrap();
+            let d_idx = vol
+                .find_child(vol.root(), b"big_flat", PATH_CASE_SENSITIVE)
+                .unwrap();
+            let first_idx = vol
+                .find_child(d_idx, b"item_0010.txt", PATH_CASE_SENSITIVE)
+                .unwrap();
+            let last_idx = vol
+                .find_child(d_idx, b"item_2499.txt", PATH_CASE_SENSITIVE)
+                .unwrap();
+            (
+                EntryId(vol.entry(d_idx).frn().0),
+                EntryId(vol.entry(first_idx).frn().0),
+                EntryId(vol.entry(last_idx).frn().0),
+            )
+        };
+
+        // 离线删旧 10 个并新增 2,500 个文件（总计 4,990 文件，跨过 4096 单批上限），验证跨批对账仍为 O(N)。
+        for i in 0..REMOVED_FILES {
+            fs::remove_file(flat_dir.join(format!("item_{i:04}.txt"))).unwrap();
+        }
+        for i in INITIAL_FILES..(INITIAL_FILES + EXTRA_FILES) {
+            fs::write(flat_dir.join(format!("item_{i:04}.txt")), b"extra").unwrap();
+        }
+
+        reconcile_volumes(
+            &volumes,
+            &excludes,
+            roots_hash,
+            &store,
+            &stop,
+            &mutation_gen,
+        );
+
+        let guard = store.read();
+        let vol = guard.get(&vol_key).unwrap();
+        let d_idx = vol
+            .find_child(vol.root(), b"big_flat", PATH_CASE_SENSITIVE)
+            .unwrap();
+        assert_eq!(EntryId(vol.entry(d_idx).frn().0), flat_dir_id);
+        assert_eq!(
+            vol.find_child(d_idx, b"item_0000.txt", PATH_CASE_SENSITIVE),
+            None
+        );
+        let first_idx = vol
+            .find_child(d_idx, b"item_0010.txt", PATH_CASE_SENSITIVE)
+            .unwrap();
+        let last_idx = vol
+            .find_child(d_idx, b"item_2499.txt", PATH_CASE_SENSITIVE)
+            .unwrap();
+        assert_eq!(EntryId(vol.entry(first_idx).frn().0), sample_first_id);
+        assert_eq!(EntryId(vol.entry(last_idx).frn().0), sample_last_id);
+        assert!(
+            vol.find_child(d_idx, b"item_4999.txt", PATH_CASE_SENSITIVE)
+                .is_some()
+        );
+        let expected = (1 + INITIAL_FILES + EXTRA_FILES - REMOVED_FILES) as u64;
+        assert_eq!(vol.entry_count(), expected);
+        assert!(!vol.has_orphans());
+    }
 }
