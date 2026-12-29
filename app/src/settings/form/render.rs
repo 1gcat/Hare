@@ -3487,49 +3487,6 @@ fn scoped_domain_element_id(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::{HashMap, HashSet};
-
-    use gpui_kit::SharedString;
-
-    use super::scoped_domain_element_id;
-
-    #[test]
-    fn scoped_domain_element_id_stays_stable_and_disambiguates_duplicates_and_empty_keys() {
-        // 首次出现使用基础前缀，重复项在固定前缀附带 `#dup`，与字面量含 `#1` 的键严格不碰撞。
-        let first = scoped_domain_element_id("tag", "dirs", "foo", 0);
-        let second = scoped_domain_element_id("tag", "dirs", "foo", 1);
-        let literal_hash = scoped_domain_element_id("tag", "dirs", "foo#1", 0);
-        assert_eq!(first, SharedString::from("tag:dirs:foo"));
-        assert_eq!(second, SharedString::from("tag#1:dirs:foo"));
-        assert_eq!(literal_hash, SharedString::from("tag:dirs:foo#1"));
-        assert_eq!(HashSet::from([first, second, literal_hash]).len(), 3);
-
-        // 空域键重复时仍产出互异标识且不 panic。
-        let empty_0 = scoped_domain_element_id("md-detail-row", "apps", "", 0);
-        let empty_1 = scoped_domain_element_id("md-detail-row", "apps", "", 1);
-        assert_eq!(empty_0, SharedString::from("md-detail-row:apps:"));
-        assert_eq!(empty_1, SharedString::from("md-detail-row#1:apps:"));
-        assert_ne!(empty_0, empty_1);
-
-        // 模拟单次渲染按出现计数映射分配 ID：筛选删除前置项后，存活行的 ID 保持不变。
-        let assign_ids = |keys: &[&str]| -> Vec<SharedString> {
-            let mut seen: HashMap<&str, usize> = HashMap::new();
-            keys.iter()
-                .map(|&k| {
-                    let dup = *seen.entry(k).and_modify(|c| *c += 1).or_insert(0);
-                    scoped_domain_element_id("md-detail-row", "apps", k, dup)
-                })
-                .collect()
-        };
-        let full = assign_ids(&["alpha", "beta", "gamma"]);
-        let filtered = assign_ids(&["gamma", "beta"]);
-        assert_eq!(filtered[0], full[2]);
-        assert_eq!(filtered[1], full[1]);
-    }
-}
-
 /// 取字符串 schema 的选项。
 /// 参数：schema - 字段 schema。
 /// 返回：(值, 展示文案) 列表。
@@ -3718,4 +3675,47 @@ fn hare_featured_colors() -> Vec<Hsla> {
     .into_iter()
     .map(|hex| rgb(hex).into())
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use gpui_kit::SharedString;
+
+    use super::scoped_domain_element_id;
+
+    #[test]
+    fn scoped_domain_element_id_stays_stable_and_disambiguates_duplicates_and_empty_keys() {
+        // 首次出现使用基础前缀，重复项在固定前缀附带 `#dup`，与字面量含 `#1` 的键严格不碰撞。
+        let first = scoped_domain_element_id("tag", "dirs", "foo", 0);
+        let second = scoped_domain_element_id("tag", "dirs", "foo", 1);
+        let literal_hash = scoped_domain_element_id("tag", "dirs", "foo#1", 0);
+        assert_eq!(first, SharedString::from("tag:dirs:foo"));
+        assert_eq!(second, SharedString::from("tag#1:dirs:foo"));
+        assert_eq!(literal_hash, SharedString::from("tag:dirs:foo#1"));
+        assert_eq!(HashSet::from([first, second, literal_hash]).len(), 3);
+
+        // 空域键重复时仍产出互异标识且不 panic。
+        let empty_0 = scoped_domain_element_id("md-detail-row", "apps", "", 0);
+        let empty_1 = scoped_domain_element_id("md-detail-row", "apps", "", 1);
+        assert_eq!(empty_0, SharedString::from("md-detail-row:apps:"));
+        assert_eq!(empty_1, SharedString::from("md-detail-row#1:apps:"));
+        assert_ne!(empty_0, empty_1);
+
+        // 模拟单次渲染按出现计数映射分配 ID：筛选删除前置项后，存活行的 ID 保持不变。
+        let assign_ids = |keys: &[&str]| -> Vec<SharedString> {
+            let mut seen: HashMap<&str, usize> = HashMap::new();
+            keys.iter()
+                .map(|&k| {
+                    let dup = *seen.entry(k).and_modify(|c| *c += 1).or_insert(0);
+                    scoped_domain_element_id("md-detail-row", "apps", k, dup)
+                })
+                .collect()
+        };
+        let full = assign_ids(&["alpha", "beta", "gamma"]);
+        let filtered = assign_ids(&["gamma", "beta"]);
+        assert_eq!(filtered[0], full[2]);
+        assert_eq!(filtered[1], full[1]);
+    }
 }
