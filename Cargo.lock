@@ -4976,6 +4976,7 @@ dependencies = [
  "freedesktop-desktop-entry",
  "global-hotkey",
  "hare-plugin-api",
+ "libc",
  "notify",
  "open",
  "parking_lot 0.13.0",

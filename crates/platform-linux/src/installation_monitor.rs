@@ -21,13 +21,24 @@ const MAX_DEBOUNCE_MS: u64 = 60_000;
 /// 默认防抖时长（毫秒）。
 const DEFAULT_DEBOUNCE_MS: u64 = 1_000;
 
+/// 安装监控后台线程的单通道消息。
+///
+/// 仅限本文件 (`installation_monitor.rs`) 内使用，合并文件监控回调与停止信号，
+/// 使主循环与防抖循环均可阻塞等待而无需周期性轮询停止通道。
+enum MonitorMsg {
+    /// `notify` 回调投递的文件变更事件或错误。
+    Event(notify::Result<notify::Event>),
+    /// 宿主请求立即停止监控线程。
+    Stop,
+}
+
 /// 后台文件监控线程与停止信号句柄。
 ///
 /// 仅限本文件 (`installation_monitor.rs`) 内使用，由 `LinuxInstallationMonitor::worker`
 /// 在单一互斥锁下持有，确保停止与 `Drop` 时可干净回收线程与 `inotify` 资源。
 struct MonitorWorker {
-    /// 向后台线程发送停止信号的通道发送端。
-    stop_tx: mpsc::Sender<()>,
+    /// 合并事件与停止信号的通道发送端，用于投递 `MonitorMsg::Stop` 立即打断阻塞。
+    stop_tx: mpsc::Sender<MonitorMsg>,
     /// 后台监控线程句柄。
     handle: JoinHandle<()>,
 }
@@ -86,6 +97,77 @@ fn dispatch_installation_event(
     }
 }
 
+/// 运行安装监控事件消费与防抖聚合循环；空闲时完全阻塞在 `rx.recv()`，防抖窗口内单次阻塞等待剩余时长。
+/// 参数：`rx` - 合并了文件事件与停止信号的消息接收端；`callbacks` - 共享回调映射表；
+///       `debounce_ms` - 动态防抖毫秒数原子值。
+/// 返回：无；收到 `MonitorMsg::Stop` 或全部发送端断开时立即退出。
+fn run_monitor_loop(
+    rx: &mpsc::Receiver<MonitorMsg>,
+    callbacks: &DashMap<String, InstallationCallback>,
+    debounce_ms: &AtomicU64,
+) {
+    loop {
+        match rx.recv() {
+            Ok(MonitorMsg::Stop) | Err(_) => break,
+            Ok(MonitorMsg::Event(Err(e))) => warn!("监控事件错误: {e}"),
+            Ok(MonitorMsg::Event(Ok(event))) => {
+                use notify::EventKind;
+                let mut changed_paths: Vec<String> = event
+                    .paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let kind = match event.kind {
+                    EventKind::Create(_) => InstallationEventKind::Created,
+                    EventKind::Remove(_) => InstallationEventKind::Removed,
+                    EventKind::Modify(_) => InstallationEventKind::Modified,
+                    _ => {
+                        // Access/Other：忽略，避免空路径刷屏
+                        continue;
+                    }
+                };
+                let debounce = Duration::from_millis(debounce_ms.load(Ordering::Relaxed));
+                let deadline = std::time::Instant::now() + debounce;
+                let mut stopped = false;
+                loop {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match rx.recv_timeout(remaining) {
+                        Ok(MonitorMsg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            stopped = true;
+                            break;
+                        }
+                        Ok(MonitorMsg::Event(Ok(more))) => {
+                            for p in more.paths {
+                                changed_paths.push(p.to_string_lossy().into_owned());
+                            }
+                        }
+                        Ok(MonitorMsg::Event(Err(e))) => warn!("监控事件错误: {e}"),
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    }
+                }
+                if stopped {
+                    break;
+                }
+                changed_paths.sort();
+                changed_paths.dedup();
+                if changed_paths.is_empty() {
+                    continue;
+                }
+                dispatch_installation_event(
+                    callbacks,
+                    InstallationEvent {
+                        changed_paths,
+                        kind,
+                    },
+                );
+            }
+        }
+    }
+}
+
 /// 监控 XDG applications 目录变化。
 ///
 /// 由 `linux_platform_services()` 装配并经 `PlatformServices` 暴露，
@@ -138,7 +220,7 @@ impl Drop for LinuxInstallationMonitor {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.watching.store(false, Ordering::SeqCst);
         if let Some(worker) = self.worker.get_mut().take() {
-            let _ = worker.stop_tx.send(());
+            let _ = worker.stop_tx.send(MonitorMsg::Stop);
             drop(worker.stop_tx);
             if worker.handle.thread().id() != std::thread::current().id() {
                 let _ = worker.handle.join();
@@ -163,7 +245,8 @@ impl InstallationMonitor for LinuxInstallationMonitor {
         let my_generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.watching.store(true, Ordering::SeqCst);
 
-        let (stop_tx, stop_rx) = mpsc::channel();
+        let (stop_tx, msg_rx) = mpsc::channel();
+        let watcher_tx = stop_tx.clone();
         let paths = self.watch_paths.lock().clone();
         let callbacks = Arc::clone(&self.callbacks);
         let debounce_ms = Arc::clone(&self.debounce_ms);
@@ -178,10 +261,9 @@ impl InstallationMonitor for LinuxInstallationMonitor {
                     generation,
                     my_generation,
                 };
-                let (tx, rx) = mpsc::channel();
                 let mut watcher = match RecommendedWatcher::new(
                     move |res| {
-                        let _ = tx.send(res);
+                        let _ = watcher_tx.send(MonitorMsg::Event(res));
                     },
                     notify::Config::default(),
                 ) {
@@ -200,73 +282,7 @@ impl InstallationMonitor for LinuxInstallationMonitor {
                     }
                 }
                 info!("Linux 安装监控已启动");
-                loop {
-                    match stop_rx.try_recv() {
-                        Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
-                        Err(mpsc::TryRecvError::Empty) => {}
-                    }
-                    match rx.recv_timeout(Duration::from_millis(200)) {
-                        Ok(Ok(event)) => {
-                            use notify::EventKind;
-                            let mut changed_paths: Vec<String> = event
-                                .paths
-                                .iter()
-                                .map(|p| p.to_string_lossy().into_owned())
-                                .collect();
-                            let kind = match event.kind {
-                                EventKind::Create(_) => InstallationEventKind::Created,
-                                EventKind::Remove(_) => InstallationEventKind::Removed,
-                                EventKind::Modify(_) => InstallationEventKind::Modified,
-                                _ => {
-                                    // Access/Other：忽略，避免空路径刷屏
-                                    continue;
-                                }
-                            };
-                            let debounce =
-                                Duration::from_millis(debounce_ms.load(Ordering::Relaxed));
-                            let deadline = std::time::Instant::now() + debounce;
-                            let mut stopped = false;
-                            while std::time::Instant::now() < deadline {
-                                match stop_rx.try_recv() {
-                                    Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
-                                        stopped = true;
-                                        break;
-                                    }
-                                    Err(mpsc::TryRecvError::Empty) => {}
-                                }
-                                let remaining =
-                                    deadline.saturating_duration_since(std::time::Instant::now());
-                                let wait = remaining.min(Duration::from_millis(50));
-                                if wait.is_zero() {
-                                    break;
-                                }
-                                if let Ok(Ok(more)) = rx.recv_timeout(wait) {
-                                    for p in more.paths {
-                                        changed_paths.push(p.to_string_lossy().into_owned());
-                                    }
-                                }
-                            }
-                            if stopped {
-                                break;
-                            }
-                            changed_paths.sort();
-                            changed_paths.dedup();
-                            if changed_paths.is_empty() {
-                                continue;
-                            }
-                            dispatch_installation_event(
-                                &callbacks,
-                                InstallationEvent {
-                                    changed_paths,
-                                    kind,
-                                },
-                            );
-                        }
-                        Ok(Err(e)) => warn!("监控事件错误: {e}"),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
+                run_monitor_loop(&msg_rx, &callbacks, &debounce_ms);
             }) {
             Ok(h) => h,
             Err(e) => {
@@ -290,7 +306,7 @@ impl InstallationMonitor for LinuxInstallationMonitor {
             worker_slot.take()
         };
         if let Some(worker) = worker {
-            let _ = worker.stop_tx.send(());
+            let _ = worker.stop_tx.send(MonitorMsg::Stop);
             drop(worker.stop_tx);
             if worker.handle.thread().id() != std::thread::current().id() {
                 let _ = tokio::task::spawn_blocking(move || {
@@ -398,5 +414,63 @@ mod tests {
 
         assert!(invoked.load(Ordering::SeqCst));
         assert!(callbacks.is_empty());
+    }
+
+    #[test]
+    fn monitor_msg_stop_interrupts_idle_and_debounce_immediately() {
+        // 1. 空闲阻塞等待期间收到 Stop 应立即退出，无需等待超时。
+        let (idle_tx, idle_rx) = mpsc::channel();
+        let idle_callbacks = Arc::new(DashMap::new());
+        let idle_debounce = Arc::new(AtomicU64::new(10_000));
+        let idle_cb_ref = Arc::clone(&idle_callbacks);
+        let idle_db_ref = Arc::clone(&idle_debounce);
+        let idle_thread = std::thread::spawn(move || {
+            run_monitor_loop(&idle_rx, &idle_cb_ref, &idle_db_ref);
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let idle_start = std::time::Instant::now();
+        idle_tx.send(MonitorMsg::Stop).unwrap();
+        idle_thread.join().unwrap();
+        assert!(
+            idle_start.elapsed() < Duration::from_millis(500),
+            "MonitorMsg::Stop 必须在空闲阻塞期间立即终止监控循环"
+        );
+
+        // 2. 防抖窗口（10s）内收到 Stop 应立即中断且不派发未满窗口的事件。
+        let (debounce_tx, debounce_rx) = mpsc::channel();
+        let debounce_callbacks: Arc<DashMap<String, InstallationCallback>> =
+            Arc::new(DashMap::new());
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_ref = Arc::clone(&fired);
+        debounce_callbacks.insert(
+            "probe".to_string(),
+            Arc::new(move |_event| {
+                fired_ref.store(true, Ordering::SeqCst);
+            }),
+        );
+        let long_debounce = Arc::new(AtomicU64::new(10_000));
+        let db_cb_ref = Arc::clone(&debounce_callbacks);
+        let db_ms_ref = Arc::clone(&long_debounce);
+        let debounce_thread = std::thread::spawn(move || {
+            run_monitor_loop(&debounce_rx, &db_cb_ref, &db_ms_ref);
+        });
+        let create_event =
+            notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::File))
+                .add_path(PathBuf::from("/usr/share/applications/demo.desktop"));
+        debounce_tx
+            .send(MonitorMsg::Event(Ok(create_event)))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let debounce_start = std::time::Instant::now();
+        debounce_tx.send(MonitorMsg::Stop).unwrap();
+        debounce_thread.join().unwrap();
+        assert!(
+            debounce_start.elapsed() < Duration::from_millis(500),
+            "MonitorMsg::Stop 必须在防抖等待期间立即终止监控循环"
+        );
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "防抖窗口被 Stop 中断时不得派发尚未到期的事件"
+        );
     }
 }
