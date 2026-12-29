@@ -116,7 +116,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 tracing-appender = "0.2.6"
 aho-corasick = "1.1.5"
 globset = "0.4.22"
-fuzzy-matcher = "0.3.7"
+nucleo-matcher = "0.3"
 tempfile = "3.27.0"
 notify = "9.0.1"
 crossbeam-channel = "0.5.17"

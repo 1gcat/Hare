@@ -355,10 +355,10 @@ struct QueryScorer<'a> {
     ideal: f64,
     /// 查询字符数（长度比率与子集分量纲归一化用）。
     input_len: usize,
-    /// 预切分的查询字符列表（供编辑距离与首字符匹配复用）。
+    /// 预切分的查询字符列表（已折叠，供编辑距离与首字符匹配复用）。
     input_chars: Vec<char>,
-    /// 查询词原文（子串包含检查用）。
-    query: &'a str,
+    /// 折叠后的查询词（子串包含检查用）。
+    folded_query: String,
     /// BM25 词频饱和系数 k1。
     k1: f64,
     /// BM25 文档长度归一化系数 b。
@@ -374,11 +374,12 @@ struct QueryScorer<'a> {
 }
 
 impl<'a> QueryScorer<'a> {
-    /// 构建查询上下文：查询项权重、字符切片与 DP 缓冲只分配一次，供全部候选复用。
-    fn new(query: &'a str, stats: &'a CorpusStats, k1: f64, b: f64) -> Self {
+    /// 构建查询上下文：查询词经 `filesearch_core::fold` 折叠，权重、字符切片与 DP 缓冲只分配一次。
+    fn new(query: &str, stats: &'a CorpusStats, k1: f64, b: f64) -> Self {
+        let folded_query = super::fold_owned(query);
         let mut weights: HashMap<u64, f64> = HashMap::new();
         let mut ideal = 0.0;
-        for_each_bigram(query, |term| {
+        for_each_bigram(&folded_query, |term| {
             if weights.contains_key(&term) {
                 return;
             }
@@ -386,7 +387,7 @@ impl<'a> QueryScorer<'a> {
             weights.insert(term, weight);
             ideal += weight;
         });
-        let input_chars: Vec<char> = query.chars().collect();
+        let input_chars: Vec<char> = folded_query.chars().collect();
         let input_len = input_chars.len();
         Self {
             stats,
@@ -394,7 +395,7 @@ impl<'a> QueryScorer<'a> {
             ideal,
             input_len,
             input_chars,
-            query,
+            folded_query,
             k1,
             b,
             counts: TermCounts::new(),
@@ -440,7 +441,7 @@ impl<'a> QueryScorer<'a> {
 
     /// 计算首字符连续匹配长度与子串包含匹配的加和分数（复用 `self.compare_chars` 与 `self.input_chars`）。
     ///
-    /// 参数：`compare_name` - 目标关键词原串（用于子串包含判定）。
+    /// 参数：`compare_name` - 已折叠目标关键词（用于子串包含判定）。
     /// 返回：首字符匹配分 + 子串匹配分。
     fn kmp_from_compare(&self, compare_name: &str) -> f64 {
         let mut ret: f64 = 0.0;
@@ -451,7 +452,7 @@ impl<'a> QueryScorer<'a> {
                 break;
             }
         }
-        if compare_name.contains(self.query) {
+        if compare_name.contains(&self.folded_query) {
             ret += self.input_len as f64;
         }
         ret
@@ -465,11 +466,13 @@ impl<'a> QueryScorer<'a> {
         let mut best_score: f64 = -10000.0;
         let mut best_raw_score: f64 = 0.0;
         let mut best_components: Option<BestMatchComponents> = None;
+        let mut fold_buf = Vec::new();
 
         for keyword in &candidate.keywords {
+            let folded_kw = super::fold_to_str(keyword, &mut fold_buf);
             let input_len = self.input_len;
             self.compare_chars.clear();
-            self.compare_chars.extend(keyword.chars());
+            self.compare_chars.extend(folded_kw.chars());
             let target_len = self.compare_chars.len();
 
             // 条件容错：短关键字（<=2字符）严格匹配，长关键字允许多打1字符
@@ -505,11 +508,11 @@ impl<'a> QueryScorer<'a> {
             };
 
             // 4. BM25 子集匹配分（命中 bigram 的稀有度加权，取代旧的字符多重集计数）
-            let bm25_subset_score = self.subset_score(keyword);
+            let bm25_subset_score = self.subset_score(folded_kw);
             score += bm25_subset_score;
 
             // 5. KMP 首字符+子串匹配分
-            let kmp_score = self.kmp_from_compare(keyword);
+            let kmp_score = self.kmp_from_compare(folded_kw);
             score += kmp_score;
 
             let raw_score = score;
@@ -700,16 +703,18 @@ struct CorpusStats {
 }
 
 impl CorpusStats {
-    /// 遍历全部候选的全部 keyword 构建统计；剔除空白后无字符的 keyword 不计入语料。
+    /// 遍历全部候选的全部 keyword 构建统计（统一经 `fold` 折叠）；剔除空白后无字符的 keyword 不计入语料。
     fn build(candidates: &[CandidateIndexEntry], version: u64) -> Self {
         let mut df: HashMap<u64, u32> = HashMap::new();
         let mut doc_terms: HashSet<u64> = HashSet::new();
+        let mut fold_buf = Vec::new();
         let mut doc_count = 0u64;
         let mut total_len = 0u64;
         for candidate in candidates {
             for keyword in &candidate.keywords {
+                let folded_kw = super::fold_to_str(keyword, &mut fold_buf);
                 doc_terms.clear();
-                let len = for_each_bigram(keyword, |term| {
+                let len = for_each_bigram(folded_kw, |term| {
                     doc_terms.insert(term);
                 });
                 if len == 0 {
@@ -1091,6 +1096,39 @@ mod tests {
                 .detailed_score
                 .iter()
                 .any(|d| d.description == "固定偏移" && (d.score - 2.5).abs() < f64::EPSILON)
+        );
+    }
+
+    /// 复用 `filesearch_core::fold::fold` 后，无重音查询词应命中含变音符号的候选项。
+    #[tokio::test]
+    async fn diacritic_folded_query_matches_accented_candidate() {
+        let model = StandardSearchModel::new();
+        let mut data = CachedCandidateData::new();
+        data.add_candidate(search_candidate("Café", &["Café"]));
+        data.add_candidate(search_candidate("Über", &["Über"]));
+        data.add_candidate(search_candidate("Notepad", &["Notepad"]));
+        let index = data.to_index();
+
+        let cafe_scores = model.calculate_scores(&index, "cafe").await;
+        assert!(
+            cafe_scores[0].score > cafe_scores[2].score
+                && cafe_scores[0]
+                    .detailed_score
+                    .iter()
+                    .any(|d| d.description == "KMP匹配分" && d.score >= 8.0),
+            "\"cafe\" 应通过 fold 精确命中 \"Café\"，实际明细: {:?}",
+            cafe_scores[0].detailed_score
+        );
+
+        let uber_scores = model.calculate_scores(&index, "uber").await;
+        assert!(
+            uber_scores[1].score > uber_scores[2].score
+                && uber_scores[1]
+                    .detailed_score
+                    .iter()
+                    .any(|d| d.description == "KMP匹配分" && d.score >= 8.0),
+            "\"uber\" 应通过 fold 精确命中 \"Über\"，实际明细: {:?}",
+            uber_scores[1].detailed_score
         );
     }
 }

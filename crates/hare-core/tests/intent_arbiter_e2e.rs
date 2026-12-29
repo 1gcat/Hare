@@ -10,7 +10,7 @@ use hare_core::builtin_plugin::keyword_optimizer::{
 use hare_core::builtin_plugin::score_booster::history_booster::HistoryBooster;
 use hare_core::builtin_plugin::score_booster::query_affinity::QueryAffinityBooster;
 use hare_core::builtin_plugin::search_engine::launchy_search_model::LaunchySearchModel;
-use hare_core::builtin_plugin::search_engine::skim_search_model::SkimSearchModel;
+use hare_core::builtin_plugin::search_engine::nucleo_search_model::NucleoSearchModel;
 use hare_core::builtin_plugin::search_engine::standard_search_model::StandardSearchModel;
 use hare_core::plugin_framework::{
     ArbitratedEntry, CandidatePipeline, PluginRegistry, ResolvedTriggerCandidate, SearchConfidence,
@@ -240,7 +240,7 @@ fn simulated_dynamic_triggers(raw_query: &str) -> Vec<ResolvedTriggerCandidate> 
     triggers
 }
 
-/// Review Focus #1：三大真实内置搜索引擎（Standard / Launchy / Skim）+ 真实 CandidatePipeline 语料回归验证。
+/// Review Focus #1：三大真实内置搜索引擎（Standard / Launchy / Nucleo）+ 真实 CandidatePipeline 语料回归验证。
 #[tokio::test]
 async fn three_engines_protect_multi_word_app_search() {
     let cached = build_real_corpus_cache().await;
@@ -249,7 +249,7 @@ async fn three_engines_protect_multi_word_app_search() {
     let engines: [(&str, Arc<dyn SearchEngine>); 3] = [
         ("standard", Arc::new(StandardSearchModel::new())),
         ("launchy", Arc::new(LaunchySearchModel::new())),
-        ("skim", Arc::new(SkimSearchModel::new())),
+        ("nucleo", Arc::new(NucleoSearchModel::new())),
     ];
 
     // (raw_query, 期望置信度, 期望第1位是动态插件 ID 或 None 表示普通应用第1位, 期望首位应用名称子串(Static时))
@@ -369,7 +369,7 @@ async fn three_engines_protect_multi_word_app_search() {
     }
 }
 
-/// 三大内置引擎（Standard / Launchy / Skim）端到端回归：验证 `Fallback`（translator）在强/弱命中场景
+/// 三大内置引擎（Standard / Launchy / Nucleo）端到端回归：验证 `Fallback`（translator）在强/弱命中场景
 /// 排在头部连续相关静态候选之后、弱子串与无关凑数项之前，并遵守 `Strong<=4` / `Weak<=2` 首屏深度上限。
 #[tokio::test]
 async fn three_engines_place_fallback_after_leading_relevant_hits() {
@@ -488,7 +488,7 @@ async fn three_engines_place_fallback_after_leading_relevant_hits() {
     let engines: [(&str, Arc<dyn SearchEngine>); 3] = [
         ("standard", Arc::new(StandardSearchModel::new())),
         ("launchy", Arc::new(LaunchySearchModel::new())),
-        ("skim", Arc::new(SkimSearchModel::new())),
+        ("nucleo", Arc::new(NucleoSearchModel::new())),
     ];
 
     let entry_label = |entry: &ArbitratedEntry| -> String {
@@ -546,7 +546,7 @@ async fn three_engines_place_fallback_after_leading_relevant_hits() {
                 );
             }
         }
-        // 当引擎本身将 Hare Docs 排在 ShareX 之前（如 Launchy / Skim）时，弱子串 ShareX 也排在 translator 之后
+        // 当引擎本身将 Hare Docs 排在 ShareX 之前（如 Launchy / Nucleo）时，弱子串 ShareX 也排在 translator 之后
         if let Some(sharex_pos) = hare_labels.iter().position(|l| l == "ShareX")
             && hare_docs_pos < sharex_pos
         {
@@ -679,7 +679,7 @@ async fn real_builtin_engines_and_boosters_fast_path_matches_full_path_and_cance
     let engines: Vec<(&str, Arc<dyn SearchEngine>)> = vec![
         ("standard", Arc::new(StandardSearchModel::new())),
         ("launchy", Arc::new(LaunchySearchModel::new())),
-        ("skim", Arc::new(SkimSearchModel::new())),
+        ("nucleo", Arc::new(NucleoSearchModel::new())),
     ];
     let queries = ["vsc", "studio code", "zzzzzz", ""];
 
@@ -1180,7 +1180,7 @@ async fn real_builtin_engines_and_boosters_abort_mid_loop_across_256_chunk_bound
     let engines: Vec<(&str, Arc<dyn SearchEngine>)> = vec![
         ("standard", Arc::new(StandardSearchModel::new())),
         ("launchy", Arc::new(LaunchySearchModel::new())),
-        ("skim", Arc::new(SkimSearchModel::new())),
+        ("nucleo", Arc::new(NucleoSearchModel::new())),
     ];
     for (engine_name, engine) in &engines {
         let latest = Arc::new(AtomicU64::new(1));

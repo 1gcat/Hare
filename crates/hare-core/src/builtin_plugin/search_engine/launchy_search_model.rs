@@ -120,29 +120,32 @@ impl SearchEngine for LaunchySearchModel {
 
 /// Launchy 单次查询的预计算上下文与复用缓冲（仅限本文件内使用）。
 ///
-/// 每次查询仅小写化与字符切分一次，并跨关键词复用字符计数表，消除逐关键词重复堆分配，
-/// 同时按 Unicode 字符数进行位置惩罚与子集匹配，正确支持中文/CJK 输入。
+/// 每次查询通过 `filesearch_core::fold` 折叠并切分字符一次，跨关键词复用字节折叠缓冲与字符计数表，
+/// 消除逐关键词重复堆分配，同时按 Unicode 字符数进行位置惩罚与子集匹配，正确支持中文/CJK 与变音输入。
 struct LaunchyQueryContext {
-    /// 小写化后的用户输入。
-    user_lower: String,
-    /// 小写化后的用户输入字符列表。
+    /// 折叠后的用户输入（大小写与重音不敏感）。
+    user_folded: String,
+    /// 折叠后的用户输入字符列表。
     user_chars: Vec<char>,
     /// 跨关键词复用的字符频次统计缓冲。
     char_counts: HashMap<char, usize>,
+    /// 跨关键词复用的字节折叠缓冲。
+    keyword_fold_buf: Vec<u8>,
 }
 
 impl LaunchyQueryContext {
-    /// 预计算单次查询的小写串与字符切片。
+    /// 预计算单次查询的折叠串与字符切片。
     ///
     /// 参数：`user_input` - 原始用户查询字符串。
     /// 返回：可跨全部候选项复用的 `LaunchyQueryContext`。
     fn new(user_input: &str) -> Self {
-        let user_lower = user_input.to_lowercase();
-        let user_chars: Vec<char> = user_lower.chars().collect();
+        let user_folded = super::fold_owned(user_input);
+        let user_chars: Vec<char> = user_folded.chars().collect();
         Self {
-            user_lower,
+            user_folded,
             user_chars,
             char_counts: HashMap::new(),
+            keyword_fold_buf: Vec::new(),
         }
     }
 }
@@ -178,22 +181,28 @@ fn evaluate_launchy_best_match(
     candidate: &CandidateIndexEntry,
     ctx: &mut LaunchyQueryContext,
 ) -> Option<(f64, LaunchyBestMatch)> {
-    let user_char_count = ctx.user_chars.len();
+    let LaunchyQueryContext {
+        user_folded,
+        user_chars,
+        char_counts,
+        keyword_fold_buf,
+    } = ctx;
+    let user_char_count = user_chars.len();
     let mut best_score: f64 = -1.0;
     let mut best_match: Option<LaunchyBestMatch> = None;
 
     for keyword in &candidate.keywords {
-        let keyword_lower = keyword.to_lowercase();
-        let keyword_char_len = keyword_lower.chars().count();
+        let keyword_folded = super::fold_to_str(keyword, keyword_fold_buf);
+        let keyword_char_len = keyword_folded.chars().count();
         let length_bonus = 10.0 / (keyword_char_len as f64 + 1.0);
 
-        let candidate_match = if keyword_lower == ctx.user_lower {
+        let candidate_match = if keyword_folded == user_folded.as_str() {
             Some((
                 EXACT_MATCH_BASE_SCORE + length_bonus,
                 LaunchyBestMatch::Exact { length_bonus },
             ))
-        } else if let Some(start_byte) = keyword_lower.find(&ctx.user_lower) {
-            let char_pos = keyword_lower[..start_byte].chars().count();
+        } else if let Some(start_byte) = keyword_folded.find(user_folded.as_str()) {
+            let char_pos = keyword_folded[..start_byte].chars().count();
             let position_penalty = (char_pos as f64) * 10.0;
             Some((
                 CONTIGUOUS_MATCH_BASE_SCORE - position_penalty + length_bonus,
@@ -203,14 +212,14 @@ fn evaluate_launchy_best_match(
                 },
             ))
         } else {
-            ctx.char_counts.clear();
-            for c in keyword_lower.chars() {
-                *ctx.char_counts.entry(c).or_insert(0) += 1;
+            char_counts.clear();
+            for c in keyword_folded.chars() {
+                *char_counts.entry(c).or_insert(0) += 1;
             }
 
             let mut matched = 0usize;
-            for &c in &ctx.user_chars {
-                if let Some(count) = ctx.char_counts.get_mut(&c)
+            for &c in user_chars.iter() {
+                if let Some(count) = char_counts.get_mut(&c)
                     && *count > 0
                 {
                     matched += 1;
@@ -488,5 +497,33 @@ mod tests {
         assert!(scores[0].score > scores[1].score);
         assert!(scores[1].score > scores[2].score);
         assert!(scores[2].score >= 1_000.0);
+    }
+
+    /// 复用 `filesearch_core::fold::fold` 后，无重音查询词应精确命中含变音符号的候选项。
+    #[tokio::test]
+    async fn diacritic_folded_query_matches_accented_candidate() {
+        let model = LaunchySearchModel::new();
+        let index = CandidateIndex {
+            version: 1,
+            entries: vec![
+                entry(1, &["Café"]),
+                entry(2, &["Über"]),
+                entry(3, &["Notepad"]),
+            ],
+        };
+
+        let cafe_scores = model.calculate_scores(&index, "cafe").await;
+        assert!(
+            cafe_scores[0].score >= 100_000.0,
+            "\"cafe\" 应精确命中 \"Café\"，实际: {}",
+            cafe_scores[0].score
+        );
+
+        let uber_scores = model.calculate_scores(&index, "uber").await;
+        assert!(
+            uber_scores[1].score >= 100_000.0,
+            "\"uber\" 应精确命中 \"Über\"，实际: {}",
+            uber_scores[1].score
+        );
     }
 }

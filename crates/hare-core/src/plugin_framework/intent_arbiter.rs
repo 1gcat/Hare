@@ -15,7 +15,7 @@ use hare_plugin_api::{
 };
 use std::collections::HashSet;
 
-/// 无引擎命中时 `StandardSearchModel` / `LaunchySearchModel` / `SkimSearchModel` 统一输出的明细描述。
+/// 无引擎命中时 `StandardSearchModel` / `LaunchySearchModel` / `NucleoSearchModel` 统一输出的明细描述。
 const NO_MATCH_DETAIL_DESC: &str = "固定偏移(无匹配)";
 
 /// 有效引擎匹配时固定偏移量的明细描述。

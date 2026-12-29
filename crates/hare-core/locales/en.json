@@ -2195,6 +2195,10 @@
         }
       }
     },
+    "nucleo-search-model": {
+      "name": "Nucleo Search Engine",
+      "description": "High-performance fuzzy matching engine powered by nucleo-matcher with smart case, word-boundary, and Unicode normalization"
+    },
     "standard-search-model": {
       "groups": {
         "bm25": "BM25 matching"

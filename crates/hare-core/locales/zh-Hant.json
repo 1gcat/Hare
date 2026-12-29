@@ -2195,6 +2195,10 @@
         }
       }
     },
+    "nucleo-search-model": {
+      "name": "Nucleo 搜尋引擎",
+      "description": "基於 nucleo-matcher 的高效能模糊匹配引擎，支援智慧大小寫、詞邊界加權與 Unicode 正規化"
+    },
     "standard-search-model": {
       "groups": {
         "bm25": "BM25 匹配設定"
