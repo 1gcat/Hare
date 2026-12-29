@@ -198,6 +198,31 @@ impl DoubleCtrlRawKeyTracker {
         }
     }
 
+    /// 检查内部按压位图中是否存在任意非 Control 键仍处于按下状态。
+    /// 参数：`control_codes` - Control 键码列表。
+    /// 返回：存在任一非 Control 键位时返回 `true`，否则返回 `false`。
+    fn has_non_control_down(&self, control_codes: &[u8]) -> bool {
+        any_non_control_down(&self.down_keys, control_codes)
+    }
+
+    /// 用 `XQueryKeymap` 返回的实时键位快照校正内部按压状态，清除丢失释放事件导致的粘滞键位。
+    /// 参数：`keys` - 32 字节 X11 实时键位图；`control_codes` - Control 键码列表；
+    ///       `pending_press_keycode` - 即将交给 `on_raw_key` 处理的按下键码（若该位已出现在
+    ///       `keys` 中则先清除，防止紧随其后的按下事件被误判为重复按键而丢弃）。
+    /// 返回：无。
+    fn sync_keymap(
+        &mut self,
+        keys: [u8; 32],
+        control_codes: &[u8],
+        pending_press_keycode: Option<u8>,
+    ) {
+        self.down_keys = keys;
+        if let Some(kc) = pending_press_keycode {
+            self.down_keys[(kc / 8) as usize] &= !(1u8 << (kc % 8));
+        }
+        self.detector.last_down = any_control_down(&self.down_keys, control_codes);
+    }
+
     /// 消费一条原始按键按下或释放事件并推进双击 Ctrl 判定。
     /// 参数：`keycode` - X11 键码；`pressed` - `true` 为按下，`false` 为释放；
     ///       `is_repeat` - 是否为自动重复按下事件；`control_codes` - Control 键码列表；
@@ -411,11 +436,12 @@ fn any_non_control_down(keymap: &[u8], control_codes: &[u8]) -> bool {
     false
 }
 
-/// 探测 XInput2（>= 2.0）并在根窗口订阅 `XI_RawKeyPress`/`XI_RawKeyRelease` 事件。
+/// 探测 XInput2（请求 2.2 以在 XI >= 2.1 上允许抓键期间接收原始事件，最低接受 2.0）
+/// 并在根窗口订阅 `XI_RawKeyPress`/`XI_RawKeyRelease` 事件。
 /// 参数：`conn` - 已建立的 X11 连接；`screen` - 目标屏幕索引。
 /// 返回：订阅成功返回 `Ok(())`；扩展缺失、版本过低或服务器拒绝时返回错误原因。
 fn subscribe_xinput2_raw_keys(conn: &RustConnection, screen: usize) -> Result<(), String> {
-    let version = xinput::xi_query_version(conn, 2, 0)
+    let version = xinput::xi_query_version(conn, 2, 2)
         .map_err(|e| e.to_string())?
         .reply()
         .map_err(|e| e.to_string())?;
@@ -462,15 +488,38 @@ fn run_xinput2_loop(
                         u32::from(ev.flags) & u32::from(xinput::KeyEventFlags::KEY_REPEAT) != 0;
                     if let Ok(keycode) = u8::try_from(ev.detail)
                         && keycode != 0
-                        && tracker.on_raw_key(
+                    {
+                        // 非重复 Control 按下时若内部仍记录有非 Control 键按下，则做一次实时键位校正，
+                        // 自愈因抓键、VT 切换或热插拔丢失 XI_RawKeyRelease 造成的粘滞键位（空闲保持 0 Hz）。
+                        if !is_repeat
+                            && control_codes.contains(&keycode)
+                            && tracker.has_non_control_down(control_codes)
+                        {
+                            match conn.query_keymap() {
+                                Ok(cookie) => match cookie.reply() {
+                                    Ok(reply) => {
+                                        tracker.sync_keymap(
+                                            reply.keys,
+                                            control_codes,
+                                            Some(keycode),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        warn!("双击 Ctrl：QueryKeymap reply 校正键位失败: {e}");
+                                    }
+                                },
+                                Err(e) => warn!("双击 Ctrl：QueryKeymap 校正键位失败: {e}"),
+                            }
+                        }
+                        if tracker.on_raw_key(
                             keycode,
                             true,
                             is_repeat,
                             control_codes,
                             Instant::now(),
-                        )
-                    {
-                        invoke_event_callback(HotkeyEvent::DoubleCtrl);
+                        ) {
+                            invoke_event_callback(HotkeyEvent::DoubleCtrl);
+                        }
                     }
                 }
                 Ok(Some(Event::XinputRawKeyRelease(ev))) => {
@@ -1139,6 +1188,116 @@ mod tests {
             false,
             &ctrl_codes,
             t3 + DOUBLE_CTRL_WINDOW + Duration::from_millis(10)
+        ));
+    }
+
+    #[test]
+    fn double_ctrl_raw_key_tracker_recovers_from_dropped_release_via_sync_keymap() {
+        let ctrl_codes = [37u8, 105u8];
+        let key_a = 38u8;
+        let mut tracker = DoubleCtrlRawKeyTracker::new();
+        let t0 = Instant::now();
+
+        // 1. 模拟 Ctrl+A 后丢失 A 的 XI_RawKeyRelease：非 Control 键位粘滞导致双击被抑制。
+        assert!(!tracker.on_raw_key(37, true, false, &ctrl_codes, t0));
+        assert!(!tracker.on_raw_key(
+            key_a,
+            true,
+            false,
+            &ctrl_codes,
+            t0 + Duration::from_millis(20)
+        ));
+        assert!(!tracker.on_raw_key(
+            37,
+            false,
+            false,
+            &ctrl_codes,
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(tracker.has_non_control_down(&ctrl_codes));
+
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(!tracker.on_raw_key(37, true, false, &ctrl_codes, t1));
+        assert!(!tracker.on_raw_key(
+            37,
+            false,
+            false,
+            &ctrl_codes,
+            t1 + Duration::from_millis(30)
+        ));
+        assert!(!tracker.on_raw_key(
+            37,
+            true,
+            false,
+            &ctrl_codes,
+            t1 + Duration::from_millis(100)
+        ));
+        assert!(!tracker.on_raw_key(
+            37,
+            false,
+            false,
+            &ctrl_codes,
+            t1 + Duration::from_millis(130)
+        ));
+
+        // 2. 实时键位图中 A 已释放、且即将处理的 Control_L (37) 已置位：
+        //    sync_keymap 须清除粘滞的 A 且保留本次 Control_L 按下不被误判为重复按键。
+        let t2 = t1 + Duration::from_secs(1);
+        tracker.sync_keymap(keymap_with(&[37]), &ctrl_codes, Some(37));
+        assert!(!tracker.has_non_control_down(&ctrl_codes));
+        assert!(!tracker.on_raw_key(37, true, false, &ctrl_codes, t2));
+        assert!(!tracker.on_raw_key(
+            37,
+            false,
+            false,
+            &ctrl_codes,
+            t2 + Duration::from_millis(40)
+        ));
+        assert!(tracker.on_raw_key(
+            37,
+            true,
+            false,
+            &ctrl_codes,
+            t2 + Duration::from_millis(120)
+        ));
+        assert!(!tracker.on_raw_key(
+            37,
+            false,
+            false,
+            &ctrl_codes,
+            t2 + Duration::from_millis(160)
+        ));
+
+        // 3. 模拟 VT 切换同时丢失 Control_L (37) 与 A (38) 的释放事件，
+        //    随后新 Control_L (37) 按下触发校正后仍须恢复双击判定。
+        let t3 = t2 + Duration::from_secs(1);
+        assert!(!tracker.on_raw_key(37, true, false, &ctrl_codes, t3));
+        assert!(!tracker.on_raw_key(
+            key_a,
+            true,
+            false,
+            &ctrl_codes,
+            t3 + Duration::from_millis(20)
+        ));
+        assert!(tracker.has_non_control_down(&ctrl_codes));
+
+        let t4 = t3 + Duration::from_secs(1);
+        tracker.sync_keymap(keymap_with(&[37]), &ctrl_codes, Some(37));
+        assert!(!tracker.has_non_control_down(&ctrl_codes));
+        assert!(!tracker.on_raw_key(37, true, false, &ctrl_codes, t4));
+        assert!(!tracker.on_raw_key(
+            37,
+            false,
+            false,
+            &ctrl_codes,
+            t4 + Duration::from_millis(40)
+        ));
+        assert!(tracker.on_raw_key(
+            37,
+            true,
+            false,
+            &ctrl_codes,
+            t4 + Duration::from_millis(120)
         ));
     }
 }
