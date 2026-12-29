@@ -2942,7 +2942,7 @@ dependencies = [
 
 [[package]]
 name = "filesearch-core"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "bincode-next",
  "blake3",
@@ -2964,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "filesearch-daemon"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2986,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "filesearch-local"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -3001,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "filesearch-winfs"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "windows-sys 0.101.0",
 ]
@@ -4946,7 +4946,7 @@ dependencies = [
 
 [[package]]
 name = "hare-cli"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4963,7 +4963,7 @@ dependencies = [
 
 [[package]]
 name = "hare-core"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-openai",
@@ -5014,7 +5014,7 @@ dependencies = [
 
 [[package]]
 name = "hare-gpui"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "dirs 7.0.0",
@@ -5044,7 +5044,7 @@ dependencies = [
 
 [[package]]
 name = "hare-platform-linux"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "async-trait",
@@ -5069,7 +5069,7 @@ dependencies = [
 
 [[package]]
 name = "hare-platform-windows"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "async-trait",
