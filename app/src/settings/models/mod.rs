@@ -8,6 +8,7 @@ mod all_models;
 mod dialogs;
 mod render;
 mod sheet;
+mod vendor_icons;
 
 use std::sync::Arc;
 use std::time::Duration;

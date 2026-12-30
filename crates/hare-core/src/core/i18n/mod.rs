@@ -810,6 +810,8 @@ mod tests {
                 "settings.models.list.fetchButton",
                 "settings.models.list.manualAddButton",
                 "settings.models.dialogs.addProvider.title",
+                "settings.models.dialogs.addProvider.searchPlaceholder",
+                "settings.models.dialogs.addProvider.customEntry",
                 "settings.models.dialogs.addProvider.createOnly",
                 "settings.models.dialogs.addProvider.createAndFetch",
                 "settings.models.dialogs.fetchModels.title",

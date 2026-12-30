@@ -36,12 +36,13 @@ use hare_plugin_api::services::model::{ChatCapability, EmbeddingCapability, Mode
 use super::super::assistant::{PENCIL_SVG, TRASH_SVG};
 use super::super::chrome;
 use super::super::shell::SettingsShell;
+use super::vendor_icons::vendor_logo_icon;
 use super::{
     ConnectionTestStatus, ModelKindFilter, ModelsSelection, PROVIDER_FILTER_MIN_COUNT,
     find_plan_for_provider, find_preset_endpoint_for_provider, provider_requires_api_key,
 };
 
-/// 空配置状态页展示的高频厂商预设快捷入口顺序。
+/// 空配置状态页展示的高频厂商快捷入口顺序。
 const EMPTY_STATE_VENDORS: [&str; 6] = [
     "opencode",
     "dashscope",
@@ -201,6 +202,7 @@ impl SettingsShell {
             };
             preset_row = preset_row.child(
                 Button::new(format!("models-empty-preset-{vendor_id}"))
+                    .icon(vendor_logo_icon(vendor_id))
                     .label(self.tr(vendor.name_key))
                     .outline()
                     .small()
