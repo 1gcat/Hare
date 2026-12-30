@@ -12,7 +12,7 @@
 
 | 代码类别 | 必须放在 | 不可放在 | 依据 |
 |---------|---------|---------|------|
-| GPUI 窗口、面板、设置视图、外壳平台适配 | `app/src/`（`search/`、`settings/`、`platform/`、`host.rs`、`tray.rs`、`deeplink.rs`、`theme.rs`） | `crates/hare-core/` | AGENTS.md、`.agents/RULES.md` |
+| GPUI 窗口、面板、设置视图、外壳平台适配 | `app/src/`（`search/`、`settings/`、`platform/`、`host.rs`、`tray.rs`、`deeplink.rs`、`theme.rs`、`corner.rs`、`image_cache.rs`、`builtin_icons.rs`、`hotkey.rs`） | `crates/hare-core/` | AGENTS.md、`.agents/RULES.md` |
 | 插件 UI 脚本宿主（`gpui-shell` + `hare` HostModule） | `app/src/shell.rs` | `crates/hare-core/`、视图层分散实现 | AGENTS.md、`third-party-plugin.md` |
 | 平台 API trait 与共享类型 | `crates/plugin-api/src/services/<capability>/`、`platform/services.rs` | `crates/hare-core/`、具体平台 crate | `add-platform-capability.md` |
 | OS 平台实现（Windows / Linux） | `crates/platform-windows/`、`crates/platform-linux/`（工厂注入 `PlatformServices`） | `core/`、`builtin_plugin/`、`plugin_framework/`、`utils/` | `add-platform-capability.md` |
@@ -23,11 +23,12 @@
 | 配置三层（运行时类型 / 存储 Settings + 转换函数） | 运行时类型：`core/` 或 `plugin-api/src/services/`；存储 Settings + 转换函数：`core/config/`、`core/<domain>/settings.rs` 或 `builtin_plugin/config/` | `plugin_framework/`（框架不含配置 schema 或持久化） | `config-data-flow.md`、AGENTS.md |
 | 插件框架类型（`SessionDispatcher`、`PluginManager`、Pipeline、Registry、Inspector） | `crates/hare-core/src/plugin_framework/` | `core/`、`builtin_plugin/` | AGENTS.md |
 | 内置插件实现（DataSource/Executor/Optimizer/Injector/SearchEngine/ScoreBooster/Triggerable/Config） | `crates/hare-core/src/builtin_plugin/` | `plugin_framework/`（框架不含具体实现） | AGENTS.md |
+| 版本检查与自动更新器（`UpdateManager`、静态 `latest.json` 多源竞速、流式校验下载与 Windows 安装交接） | `crates/hare-core/src/updater/`（运行时通道枚举 `UpdateChannel` 归 `core/update_channel.rs`） | `app/` 视图层直接发更新 HTTP 或拉起安装程序 | AGENTS.md |
 | 独立轻量 CLI 工具（HTTP 客户端 + 离线 `validate/pack/new`） | `hare-cli/` | 依赖 `hare-core` 或 `plugin-host` | `third-party-plugin.md` |
 | 通用工具函数 | `crates/hare-core/src/utils/` | 业务模块重复造轮子（且 `utils/` 禁止承载平台服务实现） | AGENTS.md |
 | 构建编排与安装包 | `xtask/`、`installer/` | 根 workspace 业务 crate | AGENTS.md |
 
-**许可证边界**：SDK 四件套（`hare-plugin-api`、`hare-plugin-protocol`、`hare-plugin-host`、`hare-plugin-sdk-rust`）及 `plugin-template/`、`examples/plugins/*` 采用 **Apache-2.0**；宿主应用与回退索引（`hare-gpui`、`hare-core`、`hare-cli`、`platform-*`、`filesearch-local`）采用 **GPL-3.0-only**；`filesearch-core`/`filesearch-winfs`/`filesearch-daemon` 采用 **MIT**。禁止反向依赖破坏许可证边界。
+**许可证边界**：整仓首要基础协议为 **MITNC-1.1**（`LICENSE`）；在其排他条款下，SDK 四件套（`hare-plugin-api`、`hare-plugin-protocol`、`hare-plugin-host`、`hare-plugin-sdk-rust`）及 `plugin-template/`、`examples/plugins/*` 采用 **Apache-2.0**；宿主主程序与回退索引（`hare-gpui`、`hare-core`、`hare-cli`、`platform-*`、`filesearch-local`、`xtask`）采用 **GPL-3.0-only**（`LICENSE.txt`）；`filesearch-core`/`filesearch-winfs`/`filesearch-daemon` 采用 **MIT**。禁止反向依赖破坏许可证边界。
 
 **检查方式**：LLM 按上表逐条核对变更文件的放置；新增 crate/struct/函数必须归类到对应模块。
 
@@ -99,7 +100,7 @@
 | L2 | `hare-plugin-protocol`、`hare-platform-windows`、`hare-platform-linux` | `filesearch-local`、`filesearch-daemon` | `plugin-protocol` 禁止引入 `tokio`/图像编解码；`filesearch-local` 仅依赖 `filesearch-core` |
 | L3 | `hare-plugin-host`、`hare-plugin-sdk-rust` | — | `plugin-sdk-rust` 禁止依赖 `plugin-host`；`plugin-host` 仅允许在 `dev-dependencies` 引用 `plugin-sdk-rust`（fixture） |
 | L4 | `hare-core`、`hare-cli` | — | `hare-core` 生产依赖禁止依赖 `hare-platform-windows`/`hare-platform-linux`/Win32 crate（OS 能力经 `PlatformServices` 注入，仅 `dev-dependencies` 允许）；`hare-cli` 禁止依赖 `hare-core` / `plugin-host` |
-| L5 | `hare-gpui`（`app/`） | — | 禁止依赖 `hare-plugin-host`；仅通过后端库与平台工厂装配，不引入反向依赖 |
+| L5 | `hare-gpui`（`app/`） | — | 禁止依赖 `hare-plugin-host`；`gpui-kit`/`gpui-shell` 必须 `default-features = false` 并仅启用 `gpui-fast`（严禁回引入 `gpui-pre`）；仅通过后端库与平台工厂装配，不引入反向依赖 |
 
 > 独立排除包 `plugin-template` 与 `examples/plugins/*` 仅允许依赖公开 SDK（`hare-plugin-api`、`hare-plugin-sdk-rust`），禁止依赖 `hare-plugin-host`、`hare-core`、`hare-gpui`。
 
@@ -113,8 +114,8 @@
 | L3 | `plugin_framework` | 框架层（`SessionDispatcher`、`PluginManager`、Pipeline、Registry、HostHandler、Inspector） | → `core`、`sdk`、`runtime`、`utils` |
 | L3 | `window` | 窗口位置计算与持久化工具（经 `Host` 端口） | → `core`、`sdk`、`utils` |
 | L4 | `builtin_plugin` | 内置插件与内置配置组件实现 | → `core`、`plugin_framework`、`sdk`、`runtime`、`logging`、`utils` |
-| L4 | `state` | 组合根（聚合所有 manager 实例的 `AppState`） | → `core`、`plugin_framework`、`sdk`、`utils` |
-| L4 | `updater` | 版本更新检查（预留模块边界） | 当前零依赖 |
+| L4 | `state` | 组合根（聚合所有 manager 实例的 `AppState`） | → `core`、`plugin_framework`、`sdk`、`updater`、`utils` |
+| L4 | `updater` | 版本更新器（`UpdateManager`、静态 `latest.json` 与 CNB/GitHub 多源竞速、流式校验下载、Windows 安装交接） | → `core`、`state`（测试另引用 `sdk`、`runtime`） |
 | L4 | `plugin_market` | 插件市场（预留模块边界，按设计复用 `PluginManager`） | 当前零依赖 |
 | L5 | `cli_server` | 本地 HTTP API 入口层（axum） | → `state` + 下层 |
 | L6 | `kernel`、`lib` | 编排层（启动装配、生命周期清理、后台任务） | → 各下层 |
@@ -129,7 +130,7 @@
 
 ### 已知既有状态
 
-当前生产代码**零已知层级违规**（仅 2 处 `#[cfg(test)]` 跨层集成测试告警：`core/agent/tools/propose_settings.rs`、`core/model/mod.rs`）。若脚本在生产代码报 `[FAIL]`，均应按阻塞级新违规处理。
+当前生产代码**零已知层级违规**（仅 4 处 `#[cfg(test)]` 跨层集成测试告警：`core/agent/mod.rs`、`core/agent/service.rs`、`core/agent/tools/propose_settings.rs`、`core/model/mod.rs`）。若脚本在生产代码报 `[FAIL]`，均应按阻塞级新违规处理。
 
 **检查方式**：`scripts/check-deps-direction.sh` 确定性检查（覆盖 workspace 13 个 crate + 独立插件包 + `crates/hare-core/src/` 内部层级）。
 
@@ -199,7 +200,9 @@ PluginManager ──PluginRuntimeEvent──▶ ConfigManager ──ConfigEvent�
 | `CandidatePipeline` | `plugin_framework/candidate_pipeline.rs` | 候选采集 + 关键词优化/注入链 |
 | `SearchPipeline` / `CandidateIndex` | `plugin_framework/search_pipeline.rs`、`plugin-api` | 版本化不可变候选索引 + 搜索引擎 + ScoreBooster 链 |
 | `intent_arbiter`（`arbitrate_results`）/ `trigger_matcher`（`resolve_trigger_candidates`） | `plugin_framework/` | 通用搜索与声明式智能触发（`match_rules`）仲裁 |
-| `Configurable` / `ConfigAction` | `crates/plugin-api/src/config/`、`core/config/` | 异步配置生命周期（`strip_transient` → validate → apply → persist（失败回滚）→ `on_settings_changed` → 广播 `ConfigEvent`）与配置前测试动作 |
+| `Configurable` / `ConfigAction` | `crates/plugin-api/src/config/`、`core/config/` | 异步配置生命周期（`strip_transient` → validate → apply → persist（失败回滚）→ `on_settings_changed` → 广播 `ConfigEvent`）、提交策略 `CommitPolicy`（内置默认 `ImmediateAllowed`、远端 `Staged`）与配置前测试动作 |
+| `ModelManager` / `ModelService` | `core/model/`、`crates/plugin-api/src/services/model/` | 统一纯模型池与多协议（OpenAI 兼容 / Anthropic / Ollama）路由、流式推理与远端模型发现 |
+| `UpdateManager` | `crates/hare-core/src/updater/` | 版本检查与自动更新状态机（静态 `latest.json` 多源竞速、流式校验下载与安装交接） |
 | `inventory::submit!` / `builtin_registry` | `builtin_plugin/`、`plugin_framework/builtin_registry.rs` | 8 类内置组件编译期自动注册 |
 | `PluginApp::builder()` / `HostProxy` | `crates/plugin-sdk-rust` | 3.0 第三方插件（含纯组件插件）统一装配与强类型宿主调用 |
 | `filesearch-core::proto` / `QueryEngine` | `crates/filesearch-core` | 文件搜索索引查询引擎与守护进程二进制线协议契约 |

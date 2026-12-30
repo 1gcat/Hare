@@ -44,7 +44,7 @@ scope:
 ## 架构与许可证边界
 
 第三方插件以**独立操作系统子进程 + stdio JSON-RPC 2.0（`PROTOCOL_VERSION = "3.0"`）**运行：
-- **许可证边界**：SDK 四件套（`hare-plugin-api`、`hare-plugin-protocol`、`hare-plugin-host`、`hare-plugin-sdk-rust`）及官方向导模板 `plugin-template/`、示例 `examples/plugins/*` 均采用 **Apache-2.0**；宿主应用（`hare-gpui` / `crates/hare-core`）采用 **GPL-3.0-only**。独立子进程 + 文档化 JSON-RPC 协议隔离两者的链接与发布边界。
+- **许可证边界**：整仓首要基础协议为 **MITNC-1.1**（`LICENSE`）；在其排他条款下，SDK 四件套（`hare-plugin-api`、`hare-plugin-protocol`、`hare-plugin-host`、`hare-plugin-sdk-rust`）及官方向导模板 `plugin-template/`、示例 `examples/plugins/*` 采用 **Apache-2.0**；宿主应用（`hare-gpui` / `crates/hare-core`）采用 **GPL-3.0-only**（`LICENSE.txt`）。独立子进程 + 文档化 JSON-RPC 协议隔离两者的链接与发布边界。
 - **宿主侧入口**集中在 `crates/hare-core/src/plugin_framework/`：
   - `plugin_manager.rs` — 第三方插件生命周期管理（加载、禁用跳过/按需启停、覆盖升级回滚、卸载、发现、崩溃恢复、触发 `Inspector::invalidate_cache()`）
   - `host_handler.rs` — 反向 RPC 路由：校验 `[permissions].allow` 权限与配额后分发到 `PluginHandle`
@@ -70,7 +70,7 @@ scope:
 
 ## 权限模型与配额（Default-Deny）
 
-- **默认拒绝高危权限**：`[permissions].allow` 仅允许 8 个 `PluginPermission` 键：`shell`、`elevation`、`model`、`clipboard`、`window`、`apps`、`events`、`path_external`。`host_handler.rs` 所有 51 个 `host/*` 方法必须显式归类至“22 个高危权限方法（归属 8 类 `PluginPermission`）”或“29 个默认开放基础能力白名单”，由 `crates/hare-core/tests/host_api_exposure.rs` 静态回归门禁审计。
+- **默认拒绝高危权限**：`[permissions].allow` 仅允许 8 个 `PluginPermission` 键：`shell`、`elevation`、`model`、`clipboard`、`window`、`apps`、`events`、`path_external`。`host_handler.rs` 所有 53 个 `host/*` 方法必须显式归类至“24 个高危权限方法（归属 8 类 `PluginPermission`）”或“29 个默认开放基础能力白名单”（含 `host/model.stream_chat` 归 `Model`、`host/model.stream_cancel` 归默认开放白名单，且流式推理经 `PluginEventSink::notify_reliable` 可靠事件通道推送 `plugin/model.stream_chunk`），由 `crates/hare-core/tests/host_api_exposure.rs` 静态回归门禁审计。
 - **`icon.override_cache`**：仅内置组件可用，禁止暴露到 `methods::host`。
 - **配额限制**：单插件活跃定时器 ≤ 32（最小间隔 ≥ 100ms）、每事件族订阅 ≤ 16、通知令牌桶突发 3 条 / 5 秒回充 1 条、磁盘配额 256 MiB、并发模型调用 ≤ 4。
 
@@ -78,13 +78,13 @@ scope:
 
 - **启动与事务屏障**：`spawn` → 握手 → 组件发现 → `PluginLoaded` 携带确认回执注入 `PM → CM → SD` → `plugin/init`。`init()` 失败/超时标记 `Error`（不进崩溃重启循环）。
 - **禁用与唤醒**：配置 `plugins.<id>.enabled = false` 时冷启动直接跳过并呈 `Disabled` 态；运行中停用优雅停机，重开按需拉起；离线卸载同步清理 `component_ids` 配置。
-- **健康与进程树清理**：崩溃即先解注册旧组件；指数退避重拉（1s → 2s → 4s → 8s，上限 30s），连续健康运行 5 分钟清零重启计数；Windows Job Object / Unix setsid 进程组确保宿主退出/强杀不留孤儿进程。
+- **健康与进程树清理**：崩溃即先解注册旧组件；指数退避重拉（1s → 2s → 4s → 8s，上限 30s），连续健康运行 5 分钟清零重启计数；Windows Job Object / Unix `setsid` 进程组（子进程退出瞬间级联清理孤儿孙进程组）确保宿主退出/强杀不留孤儿进程。
 - **优雅关闭**：发送 `plugin/shutdown`（触发组件 `Configurable::shutdown()` 与 `PluginAppBuilder::on_shutdown` 钩子）→ 关闭 stdin EOF → 超时后 Job/句柄强杀兜底。
 - **日志与追踪**：SDK 启动期重定向 fd 1 保护协议帧；`tracing` 写 stderr（宿主收集到 `plugin-logs/<plugin-id>.log`），WARN/ERROR 经有界 256 通道转发为 `host/log`；可通过 `HARE_PLUGIN_LOG` / `RUST_LOG` 控制级别。
 
 ## `Configurable` 与 `RemoteComponent`
 
-- `Configurable` 全面异步（`#[async_trait]`）：`apply_settings`、`validate_settings`、`execute_config_action`、`on_enabled_changed`、`shutdown` 统一 `.await` 调用对应 `plugin/*` RPC。
+- `Configurable` 全面异步（`#[async_trait]`）：`apply_settings`、`validate_settings`、`execute_config_action`、`on_enabled_changed`、`shutdown` 统一 `.await` 调用对应 `plugin/*` RPC；`RemoteComponent` 覆写 `commit_policy()` 为 `CommitPolicy::Staged`（内置组件默认 `CommitPolicy::ImmediateAllowed`）。
 
 ## SDK 与可测性（`hare-plugin-sdk-rust`）
 
@@ -95,7 +95,7 @@ scope:
 ## CLI 与插件 UI（`gpui-shell`）
 
 - `hare-cli`：HTTP 接口保持常规查询/配置契约，`--tail N` 上限 500；纯离线子命令 `hare plugins validate/pack/new`（`pack --build` 支持先构建再打包）在不启动宿主时独立校验/打包/生成 3.0 脚手架（目录校验与打包跳过根级 `target/` 与 `.git/`）。
-- `app/src/shell.rs`：按 `(plugin_id, Surface)` 创建完全隔离的 `ShellRuntime`；`gpui-shell.json` 禁止非空 `dependencies`；`hare` HostModule 严格按 `Panel`/`Settings` 界面与自身 `plugin_id` 鉴权（资源读取上限 1 MiB，`toast` 上限 512 字符，JSON 整数精度保真）；数据变更须调用 `ScriptView::refresh`。
+- `app/src/shell.rs`：按 `(plugin_id, Surface)` 创建完全隔离的 `ShellRuntime`；双窗**不挂载** `gpui_shell::ShellRoot`（`hare.toast` 经宿主路由至 `gpui-kit` 通知层），关闭设置窗时同步回收插件 UI 脚本运行时；`gpui-shell.json` 禁止非空 `dependencies`；`hare` HostModule 严格按 `Panel`/`Settings` 界面与自身 `plugin_id` 鉴权（资源读取上限 1 MiB，`toast` 上限 512 字符，JSON 整数精度保真）；数据变更须调用 `ScriptView::refresh`。
 
 ## Crate 依赖约束
 

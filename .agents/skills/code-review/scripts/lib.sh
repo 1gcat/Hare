@@ -112,6 +112,7 @@ classify_subsystem() {
         crates/hare-core/src/runtime.rs)          CLASSIFY_SUB="runtime" ;;
         crates/hare-core/src/lib.rs)              CLASSIFY_SUB="backend-entry" ;;
         crates/hare-core/tests/*)                 CLASSIFY_SUB="hare-core-tests" ;;
+        crates/hare-core/benches/*)               CLASSIFY_SUB="hare-core-benches" ;;
         crates/hare-core/locales/*)               CLASSIFY_SUB="locales" ;;
         crates/hare-core/assets/wiki/*)           CLASSIFY_SUB="wiki" ;;
         # --- GPUI host --------------------------------------------------------
@@ -124,7 +125,7 @@ classify_subsystem() {
         app/src/shell.rs)                         CLASSIFY_SUB="app-shell" ;;
         app/src/theme.rs)                         CLASSIFY_SUB="app-theme" ;;
         app/src/*)                                CLASSIFY_SUB="app" ;;
-        app/Cargo.toml)                           CLASSIFY_SUB="app" ;;
+        app/build.rs|app/Cargo.toml)              CLASSIFY_SUB="app" ;;
         installer/*)                              CLASSIFY_SUB="installer" ;;
         # --- config / meta ----------------------------------------------------
         crates/hare-core/Cargo.toml|Cargo.toml|Cargo.lock) CLASSIFY_SUB="workspace-config" ;;

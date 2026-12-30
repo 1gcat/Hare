@@ -13,7 +13,7 @@ scope: "tool:read(crates/hare-core/src/builtin_plugin/**), tool:edit(crates/hare
 - 8 种 Entry 类型对应 8 种组件类别：`ExecutorEntry`、`DataSourceEntry`、`KeywordOptimizerEntry`、`KeywordInjectorEntry`、`SearchEngineEntry`、`ScoreBoosterEntry`、`PluginEntry`、`ConfigEntry`
 - `InventoryContext` 负责懒创建并缓存 `PluginHandle`，相同 `handle_key` 的组件共享同一个 handle
 - `ConfigEntry` 配合 `ConfigComponentFactory` 用于纯配置组件（仅实现 `Configurable`，无其他领域 trait）
-- 新增组件的步骤：在对应目录创建 .rs 文件 → 实现 trait → 添加 `inventory::submit!` 块 → `cargo build` 即自动生效
+- 新增组件的步骤：在对应目录创建 `.rs` 文件（并在目录 `mod.rs` 声明）→ 实现 trait → 添加 `inventory::submit!` 块 → `cargo build` 即自动生效
 
 ## Plugin Inspector
 
@@ -24,7 +24,7 @@ scope: "tool:read(crates/hare-core/src/builtin_plugin/**), tool:edit(crates/hare
 
 ## Configurable 生命周期
 
-配置变更遵循 6 步流水线（`core/config/manager.rs`）：剥离 transient 字段（`strip_transient`）→ 校验（`validate_settings`）→ 写入内存（`apply_settings`）→ 原子持久化（`save_to_storage_async`，失败则回滚内存）→ 副作用（`on_settings_changed`）→ 广播 `ConfigEvent`。
+配置变更遵循 6 步流水线（`core/config/manager.rs`）：剥离 transient 字段（`strip_transient`）→ 校验（`validate_settings`）→ 写入内存（`apply_settings`）→ 原子持久化（`save_to_storage_async`，失败则回滚内存）→ 副作用（`on_settings_changed`）→ 广播 `ConfigEvent`。内置 `Configurable` 默认 `CommitPolicy::ImmediateAllowed`（即时提交），远端插件 `RemoteComponent` 覆写为 `CommitPolicy::Staged`；组件 `runtime_state` 走独立文件 5s 防抖紧凑落盘。
 
 ## 候选项管道（CandidatePipeline）
 
@@ -34,8 +34,8 @@ scope: "tool:read(crates/hare-core/src/builtin_plugin/**), tool:edit(crates/hare
 
 ## SearchPipeline
 
-- `SearchPipeline::search()` 接收查询和缓存候选项，返回排序后的 top_k 结果
-- 当前搜索引擎严格通过 `ComponentType::SearchEngine` 组件的启用状态（`enabled`）切换。**仅** 允许一个搜索引擎同时启用
+- `SearchPipeline::search()` 接收查询、缓存候选项与协作取消门（`QueryRevisionGate`），返回排序后的 top_k 结果，并在 Phase-2 Top-K 投影阶段经 `plugin_framework/highlight.rs` 统一计算匹配高亮区间（`HighlightSpan`）
+- 当前搜索引擎严格通过 `ComponentType::SearchEngine` 组件的启用状态（`enabled`）切换（内置 `standard` / `nucleo` / `launchy` 三引擎）。**仅** 允许一个搜索引擎同时启用
 - ScoreBooster 在搜索引擎打分后追加分数修正（历史频率、查询亲和度）
 
 ## 事件驱动解耦

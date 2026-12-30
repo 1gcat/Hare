@@ -156,7 +156,7 @@ SUB_LIST=""                   # unique subsystems, newline-separated (section 3)
 declare -A _RULE_SEEN=()
 RULE_LIST=""                  # unique rule files, newline-separated (section 4)
 # Boolean flags (sections 5-6)
-HAS_RUST=0; NEEDS_CARGO=0; NEEDS_XTASK=0; NEEDS_EXPOSURE=0; NEEDS_PLUGIN_PKGS=""
+HAS_RUST=0; NEEDS_CARGO=0; NEEDS_XTASK=0; NEEDS_EXPOSURE=0; NEEDS_GPUI_TREE=0; NEEDS_PLUGIN_PKGS=""
 
 while IFS= read -r f; do
     f="${f%$'\r'}"
@@ -186,8 +186,12 @@ while IFS= read -r f; do
         *.rs|*.toml) HAS_RUST=1 ;;
     esac
     case "$f" in
-        *.rs|Cargo.toml|Cargo.lock|*/Cargo.toml|*/build.rs|crates/hare-core/locales/*|crates/hare-core/assets/wiki/*)
+        *.rs|Cargo.toml|Cargo.lock|*/Cargo.toml|*/build.rs|crates/hare-core/locales/*|crates/hare-core/assets/wiki/*|app/icons/*)
             NEEDS_CARGO=1 ;;
+    esac
+    case "$f" in
+        app/Cargo.toml|Cargo.lock)
+            NEEDS_GPUI_TREE=1 ;;
     esac
     case "$f" in
         xtask/*|installer/*)
@@ -261,7 +265,7 @@ if [ "$HAS_RUST" -gt 0 ]; then
 fi
 
 # --- 6. Build & verification suggestions ------------------------------------
-if [ "$NEEDS_CARGO" -gt 0 ] || [ "$NEEDS_XTASK" -gt 0 ] || [ "$NEEDS_EXPOSURE" -gt 0 ] || [ -n "$NEEDS_PLUGIN_PKGS" ]; then
+if [ "$NEEDS_CARGO" -gt 0 ] || [ "$NEEDS_XTASK" -gt 0 ] || [ "$NEEDS_EXPOSURE" -gt 0 ] || [ "$NEEDS_GPUI_TREE" -gt 0 ] || [ -n "$NEEDS_PLUGIN_PKGS" ]; then
     echo "## 6. Build & Verification Suggestions"
     if [ "$NEEDS_CARGO" -gt 0 ]; then
         echo "[WARN] Rust sources / embedded assets changed - align with AGENTS.md & CI:"
@@ -271,6 +275,10 @@ if [ "$NEEDS_CARGO" -gt 0 ] || [ "$NEEDS_XTASK" -gt 0 ] || [ "$NEEDS_EXPOSURE" -
         echo "               (clippy::await_holding_lock deterministically flags sync guards held across .await;"
         echo "                note split-lock TOCTOU still requires manual review per no-sync-lock-across-await.md)"
         echo "       Tests : cargo test --workspace --all-features"
+    fi
+    if [ "$NEEDS_GPUI_TREE" -gt 0 ]; then
+        echo "[WARN] app/Cargo.toml or Cargo.lock changed - verify pure gpui-fast single backend:"
+        echo "       GPUI  : cargo tree -p hare-gpui -i gpui  (must output empty)"
     fi
     if [ "$NEEDS_EXPOSURE" -gt 0 ]; then
         echo "[WARN] Host API / plugin protocol / SDK changed - run exposure audit:"

@@ -51,6 +51,7 @@ bash .agents/skills/code-review/scripts/collect-context.sh <mode> [range_or_n]
    - `cargo check --workspace --all-targets --all-features`
    - `cargo clippy --workspace --all-targets --all-features -- -D warnings`（`clippy::await_holding_lock` 可**确定性**检出同步锁守卫跨 `.await`；注意分离式加锁 TOCTOU 仍需人工审查）
 3. 命中专项场景时同步运行对应校验：
+   - 改动 `app/Cargo.toml` 或 GPUI 依赖 → `cargo tree -p hare-gpui -i gpui` 确认输出为空（防止 `gpui-pre` 被回引入破坏纯 `gpui-fast` 单后端约束）
    - 改动宿主能力、插件协议、SDK 或 `host_handler` → `cargo test -p hare-core --test host_api_exposure`
    - 改动 `xtask/` 或 `installer/` → `cargo fmt --manifest-path xtask/Cargo.toml -- --check` 与 `cargo check/clippy/test --manifest-path xtask/Cargo.toml`
    - 改动 `plugin-template/` 或 `examples/plugins/*` → 对应独立包的 `cargo fmt --manifest-path "$pkg/Cargo.toml" -- --check`、`clippy`/`test` 与 `cargo run -p hare-cli -- plugins validate "$pkg"`
@@ -137,7 +138,7 @@ Agent 5 的核心区分：不一致发现分为 **A 类**（代码违反规则�
 - GPUI 只负责显示与交互；权威业务逻辑、文件/进程/网络/平台操作必须留在后端库与平台 crate（`platform-windows`/`platform-linux`/`filesearch-winfs`）
 - 跨进程契约涵盖插件 JSON-RPC 3.0、CLI HTTP 与 `filesearch-core::proto` 硬化命名管道；插件 UI 经隔离 `gpui-shell` + `hare` `HostModule` 桥接
 - 后端入口（`kernel`、CLI HTTP、插件 `host_handler` dispatch）只做装配/校验/转发，业务逻辑留在 `core`/`plugin_framework`/`builtin_plugin`
-- 插件系统优先沿用既有抽象：`PluginHandle`、`PlatformServices`、`Host`、`ExecutorRegistry`、`CandidatePipeline`、`SearchPipeline`/`CandidateIndex`、`intent_arbiter`（`arbitrate_results`）、`Configurable`/`ConfigAction`、`PluginApp::builder()`、`filesearch-core::proto`
+- 插件系统与核心服务优先沿用既有抽象：`PluginHandle`、`PlatformServices`、`Host`、`ExecutorRegistry`、`CandidatePipeline`、`SearchPipeline`/`CandidateIndex`、`intent_arbiter`（`arbitrate_results`）、`Configurable`/`ConfigAction`、`ModelManager`/`ModelService`、`UpdateManager`、`PluginApp::builder()`、`filesearch-core::proto`
 - 过度设计检测（Agent 4b）：为「可能到来的未来」提前支付的抽象成本——零调用者接口、可推导冗余字段、恒值预留字段、状态空间虚胖、单实现者抽象。此类定级「中/低」（设计债），不得因"为未来好"升为阻塞；若抽象实际破坏了现有功能，归 Agent 2/3 的阻塞/高问题
 - `PluginManager`、`ConfigManager`、`SessionDispatcher` 三大职责域通过事件通道解耦，禁止互持引用做跨域写操作
 - 并发与运行时纪律：同步锁守卫不得跨 `await`（`clippy::await_holding_lock`）；关联字段禁止分离式加锁 TOCTOU；`crates/hare-core/src/` 与 `app/src/` 统一走 `runtime::spawn`

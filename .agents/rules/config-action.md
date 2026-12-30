@@ -36,5 +36,5 @@ GPUI 设置页 **必须** 将 `execute_config_action` 作为单独的用户触�
 - 动作返回值格式：
   - 填充某个字段 → 返回 `{ "fieldKey": [...] }` 或 `{ "fieldKey": value }`
   - 返回预览数据 → 返回数组 `[{ ... }, { ... }]`
-  - select 字段的字段级动作（组件 schema 里绑定了 `DataActionBinding`，如 `list_chat_models`、`search_candidates`）→ 返回**对象数组** `[{ label, value }, ...]`，字段名由 binding 的 `labelField`/`valueField` 指定，**不** 需要 `{ fieldKey: [...] }` 包装
+  - select 字段的字段级动作（组件 schema 里绑定了 `DataActionBinding`，如 `search_candidates`、`detect_browsers`）→ 返回**对象数组** `[{ label, value }, ...]`，字段名由 binding 的 `labelField`/`valueField` 指定，**不** 需要 `{ fieldKey: [...] }` 包装（注：模型选择统一使用原生 `WidgetHint::Model`，不再通过 `DataActionBinding` 拉取模型列表）
   - **禁止** 返回需要调用方特殊解析的非 JSON 数据

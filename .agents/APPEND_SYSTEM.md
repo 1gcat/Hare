@@ -65,7 +65,7 @@ These instructions supplement the OMP base harness. The default OMP tool policy,
 
 ### 4. Project Awareness
 
-**This is a GPUI desktop application (Hare) for Windows and Linux, with a UI-independent backend library.**
+**This is a GPUI (`gpui-fast`) desktop application (Hare) for Windows and Linux, with a UI-independent backend library.**
 
 **Cargo workspace — cross-crate impact is the rule, not the exception:**
 - `app/` + `crates/`（11 个 workspace crate）+ `hare-cli`（共 13 个 workspace 成员）. A `pub` change in any crate can ripple through dependents.

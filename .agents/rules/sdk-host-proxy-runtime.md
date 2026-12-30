@@ -10,7 +10,7 @@ scope: "tool:read(crates/plugin-sdk-rust/**), tool:edit(crates/plugin-sdk-rust/*
 
 - **生产态**（`#[cfg(not(test))]`，`crates/plugin-sdk-rust/src/runtime.rs`）：SDK 用 `HOST_PROXY: OnceLock<Arc<HostProxy>>` 存宿主代理，`host()` 返回其 `Arc`；在 `run()` / `run_with_io()` 握手初始化之前（且无局部作用域注入时）调用 `host()` **panic**
 - **局部作用域注入与测试态**：`with_host(proxy, fut)` 仅在 `#[cfg(any(test, feature = "mock"))]` 下提供，而 `PluginAppBuilder::with_host_proxy(proxy)`（即 `PluginApp::builder().with_host_proxy(proxy)`）无条件公开；二者均基于 `tokio::task_local! SCOPED_HOST_PROXY` 在异步/请求派发作用域内覆盖 `host()`，支持并行 `#[tokio::test]` 无全局状态冲突；`host()` 优先读取 `SCOPED_HOST_PROXY`，未命中再回退全局 `HOST_PROXY`（SDK crate 内部 `#[cfg(test)]` 下全局 `HOST_PROXY` 使用 `RwLock<Option<Arc<HostProxy>>>` 配合 `TestHostProxyGuard` 复位）
-- `HostProxy`（`crates/plugin-sdk-rust/src/host_proxy.rs`）暴露强类型宿主能力方法：`model_list`/`model_chat`/`model_embedding`/`model_similarity`/`get_theme`/`get_locale` 等，内部走 JSON-RPC 到宿主 `host/*` 端点
+- `HostProxy`（`crates/plugin-sdk-rust/src/host_proxy.rs`）暴露强类型宿主能力方法：`model_list`/`model_info`/`model_chat`/`model_stream_chat`（返回 `ModelChatStream`）/`model_embedding`/`model_similarity`/`get_theme`/`get_locale` 等，内部走 JSON-RPC 到宿主 `host/*` 端点
 
 ## 关键陷阱
 

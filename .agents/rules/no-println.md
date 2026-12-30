@@ -13,7 +13,7 @@ scope: "tool:edit(crates/**), tool:write(crates/**), tool:edit(app/src/**), tool
 **豁免场景**（stdout/stderr 是产品接口而非日志通道，不适用本规则）：
 - `hare-cli`：`stdout` 输出查询结果（如 `hare query --json` 的 JSON）、`stderr` 输出错误提示——这是 CLI 的功能输出；内部诊断才用 tracing
 - `crates/hare-core/src/logging.rs`：tracing 初始化之前的兜底 `eprintln!`（tracing 未就绪时的唯一错误通道）
-- `crates/**/build.rs`：`println!("cargo:...")` 是 Cargo 构建脚本协议，不是日志
+- `build.rs`（`app/build.rs`、`crates/**/build.rs`）：`println!("cargo:...")` 是 Cargo 构建脚本协议，不是日志
 - `xtask/`：构建编排 CLI（`xtask/src/main.rs`），`println!` 是面向用户的功能输出（构建目标列表、目录切换提示等）——本规则 scope 不含 `xtask/`，这些调用不是违规
 
 注意：NEVER 在日志中输出用户敏感信息（密码、完整路径中的用户名等）。

@@ -28,7 +28,7 @@
 
 任务：
 - 用文件路径、模块名、关键符号、调用链说明本次变更实际影响了哪些子系统（含 13 个 workspace crate 与独立插件包）
-- 标出需要重点审查的契约：插件 JSON-RPC 3.0 协议与权限配额、gpui-shell HostModule 桥接、CLI HTTP payload、filesearch 命名管道线协议、事件通道、缓存、配置生命周期、执行器路由、宿主与视图同步点
+- 标出需要重点审查的契约：插件 JSON-RPC 3.0 协议与权限配额、gpui-shell HostModule 桥接、CLI HTTP payload、filesearch 命名管道线协议、更新器（`latest.json` 多源竞速/代理回退/安装交接）、`gpui-fast` 单后端约束、事件通道、缓存、配置生命周期、执行器路由、宿主与视图同步点
 - 标出高风险扩散面：调用方、被调用方、共享状态、跨 crate 边界、跨平台（Windows/Linux）分支、跨窗口状态同步
 - 不判断风格，不泛泛而谈；只建立后续审查的"风险地图"
 
@@ -58,7 +58,7 @@
 2. collect-context.sh 的输出
 3. git diff --stat 与 git diff
 4. 与变更直接相关的实现文件、调用方、被调用方
-5. 必要时读取 .agents/RULES.md、no-sync-lock-across-await.md、no-tokio-spawn-in-core.md、plugin-system.md、third-party-plugin.md、config-data-flow.md
+5. 必要时读取 .agents/RULES.md、no-sync-lock-across-await.md、no-tokio-spawn-in-core.md、plugin-system.md、third-party-plugin.md、config-data-flow.md、host-model-service.md、gpui-fast-conventions.md
 
 重点检查：
 - 控制流是否完整：新增分支、早返回、fallback、异常分支、跨平台 #[cfg(...)] 分支是否都成立
@@ -156,7 +156,7 @@ workspace 层级表、内部模块层级表、类型使用范围表。
 
 ■ P3 编译期层级与依赖方向（阻塞·确定性脚本）
 - 以 check-deps-direction.sh 输出为准：
-  - workspace 13 个 crate + 独立插件包（含 filesearch-* 独立子域、platform-windows/linux、plugin-sdk-rust/plugin-host/plugin-protocol 跨领域禁止边与 Apache-2.0/GPL-3.0 许可证边界）
+  - workspace 13 个 crate + 独立插件包（含 filesearch-* 独立子域、platform-windows/linux、plugin-sdk-rust/plugin-host/plugin-protocol 跨领域禁止边、`app/Cargo.toml` 纯 `gpui-fast` 单后端约束与 MITNC-1.1 / Apache-2.0 / GPL-3.0-only / MIT 许可证边界）
   - 后端内部模块层：L0(utils/logging/runtime) → L1(sdk) → L2(core) → L3(plugin_framework/window) → L4(builtin_plugin/state/updater/plugin_market) → L5(cli_server) → L6(kernel/lib)
 - 规则：依赖方层级不得低于被依赖方，且不得触犯跨子域禁止边
 - 验证脚本报告的生产 `[FAIL]` 与测试 `[WARN]` 是否与实际 diff 一致；脚本未覆盖的新增顶层模块/crate 需人工补查
@@ -225,7 +225,7 @@ workspace 层级表、内部模块层级表、类型使用范围表。
 - 检查方法：检索变更文件中是否新增或扩大跨职责域的引用持有与直接方法调用，区分"类型导入/入口编排"与"职责域运行时直连"
 
 ■ P6 接口复用优先于新增（高·人工）
-- 变更是否新增了与既有抽象（PluginHandle/PlatformServices/Host/ExecutorRegistry/CandidatePipeline/SearchPipeline/CandidateIndex/intent_arbiter(arbitrate_results)/Configurable/ConfigAction/inventory/PluginApp::builder()/filesearch-core::proto/事件通道）平行的机制？
+- 变更是否新增了与既有抽象（PluginHandle/PlatformServices/Host/ExecutorRegistry/CandidatePipeline/SearchPipeline/CandidateIndex/intent_arbiter(arbitrate_results)/Configurable/ConfigAction/ModelManager/ModelService/UpdateManager/inventory/PluginApp::builder()/filesearch-core::proto/事件通道）平行的机制？
 - 现有抽象是否能容纳该需求？若能，平行造轮子即为违规
 - 新增 trait 仅有一个实现者且无明确扩展计划 = 违规信号
 
@@ -296,9 +296,9 @@ B. **规则需要更新** — 代码的偏离是有意的设计演进，规则�
 
 重点检查项（按规则文件分组，以 collect-context.sh 命中的规则清单为准）：
 - `.agents/RULES.md`：死代码纪律（禁副本/临时标记）、数据流纪律（单一写者、每跳买能力、声明即传输、派生不复制、8 大反模式）、错误处理边界（程序员错 panic / 入口边界防御 / `debug_assert!`）、UI 与后端职责边界、新函数中文注释、验证纪律
-- `AGENTS.md`：目录结构与文件放置、crate 依赖方向、Cargo 全量校验与专项校验（`xtask`、`host_api_exposure`）
+- `AGENTS.md`：目录结构与文件放置、crate 依赖方向、Cargo 全量校验与专项校验（`xtask`、`host_api_exposure`、`cargo tree -p hare-gpui -i gpui`）
 - 并发与运行时：`no-sync-lock-across-await.md`（分离式加锁 TOCTOU + 守卫跨 await）、`no-tokio-spawn-in-core.md`（统一 `runtime::spawn`）
-- 插件与平台：`plugin-system.md`、`third-party-plugin.md`（3.0 协议/权限配额/Manifest/gpui-shell/crate 依赖约束）、`plugin-handle-usage.md`、`add-platform-capability.md`（含 mock 同步）、`builtin-plugin-boot-order.md`、`action-id-constants.md`、`executor-registry.md`
+- 插件、模型与平台：`plugin-system.md`、`third-party-plugin.md`（3.0 协议/权限配额/Manifest/gpui-shell/crate 依赖约束）、`host-model-service.md`（纯模型池/流式 RPC/`WidgetHint::Model`）、`plugin-handle-usage.md`、`add-platform-capability.md`（含 mock 同步）、`builtin-plugin-boot-order.md`、`action-id-constants.md`、`executor-registry.md`
 - 配置与契约：`config-data-flow.md`（三层分离 + 禁单字段 `get_component_setting`）、`core-config-component.md`、`schema-driven-ui.md`、`projection-single-source.md`、`serde-defaults.md`、`serde-rename.md`、`sdk-wire-compat.md`
 - GPUI 视图与后端：`gpui-fast-conventions.md`（单 `gpui-fast` 后端、保留子树依赖追踪、稳定域 `ElementId`、滚动容器/滚动层约束）、`corner-radius-system.md`（G1 圆角标尺、同心派生与内壁圆角闭环）
 - 基础代码红线：`no-appstate-global.md`、`no-as-i64.md`、`no-box-leak.md`、`no-println.md`、`no-callsite-crate-path.md`、`no-skip-serializing-if.md`、`struct-doc-comment.md`、`trace-id.md`、`i18n.md`

@@ -24,7 +24,7 @@ scope: "tool:edit(crates/plugin-api/src/**), tool:write(crates/plugin-api/src/**
 
 ## 新增方法决策
 
-- **特权方法（仅宿主/核心调用，不暴露给插件）** → 只在 `HostApi` 上实现 inherent 方法或内部校验（不进 `PluginHost`/`PluginHandle` 契约），如 `SystemInfoProvider` 的 `HostApi::list_system_fonts()`、`HostApi::os_version()` 与 `resource_upload` 内部 `is_regular_disk_file` 校验
+- **特权方法（仅宿主/核心调用，不暴露给插件）** → 只在 `HostApi` 上实现 inherent 方法或内部校验（不进 `PluginHost`/`PluginHandle` 契约），如 `SystemInfoProvider` 的 `HostApi::list_system_fonts()`、`HostApi::os_version()`、`HostApi::launch_installer()`（更新器专用）与 `resource_upload` 内部 `is_regular_disk_file` 校验
 - **通用方法（插件也需要）** → 加 `PluginHost` 契约 + `HostApi` impl（转发 `self.platform` 或直接处理宿主字段）+ `PluginHandle` 委托方法
 
 ## Mock 同步
