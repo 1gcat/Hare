@@ -33,6 +33,29 @@ impl SearchView {
         self.host.show_settings_window();
     }
 
+    /// 隐藏搜索主窗（按拖拽策略持久化坐标并立即 `blur`）并打开设置窗口直达「关于」页。
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn open_settings_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_and_blur(window, cx);
+        self.cancel_drag_state();
+        self.host.show_settings_about();
+    }
+
+    /// 在本次运行会话中忽略指定版本的搜索框更新提示，并保持输入框焦点不中断键入。
+    /// 参数：`version` - 要忽略的规范化版本号（不含 `v` 前缀）；`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn dismiss_update_prompt(
+        &mut self,
+        version: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismissed_update_version = Some(version);
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
     /// 键盘入口：搜索/参数/面板/排除面板共用。
     /// 参数：event - 键盘按下事件；window/cx - GPUI 窗口与视图上下文。
     /// 返回：无。

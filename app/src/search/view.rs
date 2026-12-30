@@ -21,6 +21,7 @@ use hare_core::core::host::Host as _;
 use hare_core::kernel;
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
+use hare_core::updater::UpdateState;
 use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::{PanelInteraction, PanelQueryTrigger, PluginRuntimeState};
 use tokio::sync::broadcast;
@@ -105,6 +106,8 @@ pub struct SearchView {
     pub(super) confirm_in_flight: bool,
     /// 最近错误提示。
     pub(super) status: Option<String>,
+    /// 用户在本次运行会话中点击忽略的新版本号（不含 `v` 前缀）；`None` 表示未忽略，检测到更高版本时自动失效。
+    pub(super) dismissed_update_version: Option<String>,
     /// 空查询是否加载主页。
     pub(super) home_enabled: bool,
     /// 空格是否等同 Enter。
@@ -290,6 +293,7 @@ impl SearchView {
             wake_seq: 0,
             confirm_in_flight: false,
             status: None,
+            dismissed_update_version: None,
             home_enabled: false,
             space_is_enter: false,
             esc_hide_priority: false,
@@ -812,9 +816,11 @@ impl SearchView {
                 }
             }
             HostEvent::PluginToast { .. } => {}
-            HostEvent::InspectorStateUpdated
-            | HostEvent::UpdateStateChanged
-            | HostEvent::NavigateSettingsAbout => {}
+            HostEvent::UpdateStateChanged => {
+                self.reconcile_dismissed_update_version();
+                cx.notify();
+            }
+            HostEvent::InspectorStateUpdated | HostEvent::NavigateSettingsAbout => {}
             HostEvent::SystemThemeChanged => {
                 self.sync_appearance(window, cx);
             }
@@ -829,6 +835,7 @@ impl SearchView {
     fn resync_after_lag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_settings();
         self.sync_appearance(window, cx);
+        self.reconcile_dismissed_update_version();
         let snapshot = self
             .state
             .get_session_dispatcher()
@@ -922,6 +929,28 @@ impl SearchView {
             });
         })
         .detach();
+    }
+
+    /// 同步清理已过期的会话忽略版本号（当后端清空可用更新、进入下载/安装态或出现更高版本时失效）。
+    ///
+    /// 参数：无。
+    /// 返回：无。
+    pub(super) fn reconcile_dismissed_update_version(&mut self) {
+        let Some(dismissed) = self.dismissed_update_version.as_deref() else {
+            return;
+        };
+        let snapshot = self.state.updater().snapshot();
+        let still_same_release = match &snapshot {
+            UpdateState::Available(release)
+            | UpdateState::Failed {
+                release: Some(release),
+                ..
+            } => release.version == dismissed,
+            _ => false,
+        };
+        if !still_same_release {
+            self.dismissed_update_version = None;
+        }
     }
 
     /// 返回当前选中的可执行候选项；无选中项、下标越界或对应条目无动作时返回 `None`。

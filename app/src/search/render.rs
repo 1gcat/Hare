@@ -4,18 +4,22 @@ use std::ops::Range;
 
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, ThemeStyled as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, DispatchPhase, ElementId, FontWeight, HighlightStyle, Hsla, ImageSource,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ObjectFit, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _,
     Styled, StyledImage as _, StyledText, Window, WindowControlArea, canvas, div, img, px,
-    uniform_list,
+    relative, uniform_list,
 };
 
 use hare_core::core::config::exclusion_settings::ExclusionKind;
 use hare_core::state::app_state::AppState;
+use hare_core::updater::UpdateState;
 
 use crate::builtin_icons::{BuiltinPluginIcon, FILE_SEARCH_SVG, tinted_badge_alphas};
 use crate::corner::{LauncherFrameGeometry, launcher_frame_for_window, launcher_row_radius};
@@ -33,6 +37,131 @@ use super::view::{SearchView, tr};
 
 /// 窗口外沿到候选列表行边界的物理间距（1px 外框 + 6px 列表内边距），用于同心圆角派生。
 const RESULTS_ROW_OUTER_INSET: Pixels = px(7.0);
+
+/// 搜索栏更新胶囊的向上箭头矢量 SVG（24×24 Lucide `arrow-up` 风格，`currentColor` 自动适配主题）。
+const UPDATE_ARROW_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>"#;
+
+/// 搜索栏与底栏版本更新提示的纯展示投影（由后端 `UpdateState` 与会话忽略版本号实时派生）。
+///
+/// 仅限 `app/src/search/render.rs` 渲染与单元测试使用，不持久化且不复制后端状态机权威。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SearchUpdateBadge {
+    /// 检测到可升级的新稳定版，支持点击直达关于页或会话级忽略。
+    Available {
+        /// 规范化语义版本号（不含 `v` 前缀，如 `0.2.1`）。
+        version: String,
+    },
+    /// 正在后台流式下载安装包（活跃任务态不可忽略，实时反映百分比进度）。
+    Downloading {
+        /// 目标版本号（不含 `v` 前缀）。
+        version: String,
+        /// 已下载百分比（`0..=100`；总字节未知时为 `None`）。
+        percent: Option<u8>,
+    },
+    /// 安装包已就绪并正在等待系统权限确认或交接安装程序（活跃任务态不可忽略）。
+    Installing {
+        /// 目标版本号（不含 `v` 前缀）。
+        version: String,
+    },
+    /// 下载或启动安装失败，仍保留已知发布信息供用户点击前往关于页重试，支持会话级忽略。
+    Failed {
+        /// 目标版本号（不含 `v` 前缀）。
+        version: String,
+    },
+}
+
+impl SearchUpdateBadge {
+    /// 读取当前投影对应的版本号（不含 `v` 前缀）。
+    fn version(&self) -> &str {
+        match self {
+            Self::Available { version }
+            | Self::Downloading { version, .. }
+            | Self::Installing { version }
+            | Self::Failed { version } => version,
+        }
+    }
+
+    /// 判断当前投影是否允许显示会话级「×」忽略按钮（仅静息提示态可忽略，下载/安装进行中不可忽略）。
+    const fn is_dismissible(&self) -> bool {
+        matches!(self, Self::Available { .. } | Self::Failed { .. })
+    }
+}
+
+/// 根据后端 `UpdateState` 单一权威快照与当前会话忽略版本号，派生搜索窗应展示的更新提示投影。
+///
+/// 参数：`state` - 后端 `UpdateManager::snapshot()` 状态快照；`dismissed_version` - 本次会话已忽略的版本号。
+/// 返回：需要提示时返回 `Some(SearchUpdateBadge)`，无可用更新或已被同版本忽略时返回 `None`。
+fn project_search_update_badge(
+    state: &UpdateState,
+    dismissed_version: Option<&str>,
+) -> Option<SearchUpdateBadge> {
+    match state {
+        UpdateState::Idle
+        | UpdateState::Checking
+        | UpdateState::UpToDate { .. }
+        | UpdateState::Failed { release: None, .. } => None,
+        UpdateState::Available(release) => {
+            if dismissed_version == Some(release.version.as_str()) {
+                None
+            } else {
+                Some(SearchUpdateBadge::Available {
+                    version: release.version.clone(),
+                })
+            }
+        }
+        UpdateState::Downloading {
+            release,
+            downloaded_bytes,
+            total_bytes,
+            ..
+        } => {
+            let percent = total_bytes
+                .filter(|&total| total > 0)
+                .map(|total| (downloaded_bytes.saturating_mul(100) / total).min(100) as u8);
+            Some(SearchUpdateBadge::Downloading {
+                version: release.version.clone(),
+                percent,
+            })
+        }
+        UpdateState::Installing { release } => Some(SearchUpdateBadge::Installing {
+            version: release.version.clone(),
+        }),
+        UpdateState::Failed {
+            release: Some(release),
+            ..
+        } => {
+            if dismissed_version == Some(release.version.as_str()) {
+                None
+            } else {
+                Some(SearchUpdateBadge::Failed {
+                    version: release.version.clone(),
+                })
+            }
+        }
+    }
+}
+
+/// 计算搜索栏右端与底栏设置入口的更新提示呈现位（两者互斥，保证单一视觉焦点且不干扰输入）。
+///
+/// 参数：`has_badge` - 当前是否存在有效更新投影；`mode` - 搜索窗当前模式；`has_exclude` - 是否打开排除面板；
+///       `has_status` - 是否正在展示错误状态文本；`query_empty` - 搜索框输入是否为空。
+/// 返回：`(是否展示搜索栏胶囊, 是否展示底栏设置提示圆点)`。
+fn resolve_update_prompt_slots(
+    has_badge: bool,
+    mode: Mode,
+    has_exclude: bool,
+    has_status: bool,
+    query_empty: bool,
+) -> (bool, bool) {
+    if !has_badge || mode != Mode::Search || has_exclude {
+        return (false, false);
+    }
+    if query_empty && !has_status {
+        (true, false)
+    } else {
+        (false, true)
+    }
+}
 
 impl Render for SearchView {
     fn render(
@@ -193,12 +322,21 @@ impl SearchView {
             })
             .flatten();
         let active_capsule = inline_capsule.or(locked_capsule);
+        let update_badge = self.current_update_badge();
+        let (show_update_pill, _) = resolve_update_prompt_slots(
+            update_badge.is_some(),
+            self.mode,
+            self.exclude.is_some(),
+            self.status.is_some(),
+            self.query.is_empty(),
+        );
         let actionable_count = actionable_result_count(&self.results);
         let count_text = (self.mode == Mode::Search
             && self.exclude.is_none()
             && actionable_count > 0
-            && self.status.is_none())
-        .then(|| actionable_count.to_string());
+            && self.status.is_none()
+            && !show_update_pill)
+            .then(|| actionable_count.to_string());
 
         let search_input = gpui_kit::Styled::h(
             Input::new(&self.input)
@@ -377,6 +515,18 @@ impl SearchView {
                     )
                 },
             )
+            .when_some(
+                show_update_pill.then_some(update_badge).flatten(),
+                |this, badge| {
+                    this.child(self.render_search_bar_update_pill(
+                        badge,
+                        drag_enabled,
+                        hit_test_drag,
+                        non_hit_test_drag,
+                        cx,
+                    ))
+                },
+            )
             .when_some(count_text, |this, count| {
                 this.child(
                     div()
@@ -396,6 +546,244 @@ impl SearchView {
                             )
                         })
                         .child(count),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// 读取当前后端更新快照并派生搜索窗展示投影（单一权威直读，不复制状态）。
+    fn current_update_badge(&self) -> Option<SearchUpdateBadge> {
+        let snapshot = self.state.updater().snapshot();
+        project_search_update_badge(&snapshot, self.dismissed_update_version.as_deref())
+    }
+
+    /// 格式化更新提示的本地化悬浮说明（供搜索栏胶囊与底栏提示圆点共用）。
+    fn update_badge_tooltip(&self, badge: &SearchUpdateBadge) -> String {
+        let key = match badge {
+            SearchUpdateBadge::Available { .. } => "updater.searchBadgeTooltip",
+            SearchUpdateBadge::Downloading { .. } => "updater.searchBadgeDownloadingTooltip",
+            SearchUpdateBadge::Installing { .. } => "updater.searchBadgeInstallingTooltip",
+            SearchUpdateBadge::Failed { .. } => "updater.searchBadgeFailedTooltip",
+        };
+        tr(&self.state, key).replace("{version}", badge.version())
+    }
+
+    /// 渲染搜索栏右端「朱砂微光」版本更新胶囊：
+    /// - 自适应浅/深色主题、自定义 `SearchPalette` 与背景图片；
+    /// - 使用 `.rounded_full_style(cx)` 跟随主题方化系统；
+    /// - 静息态（Available / Failed）内置轻分割线与会话级「×」忽略按钮，下载态附带柔和进度底纹与底沿进度细线；
+    /// - 显式排除拖窗热区，确保开启拖窗时点击直达关于页或忽略按钮均可靠响应。
+    fn render_search_bar_update_pill(
+        &self,
+        badge: SearchUpdateBadge,
+        drag_enabled: bool,
+        hit_test_drag: bool,
+        non_hit_test_drag: bool,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let mono_font = cx.theme().mono_font_family.clone();
+        let (bg_alpha, border_alpha) = tinted_badge_alphas(self.is_dark);
+        let hover_bg_alpha = if self.is_dark { 0.27 } else { 0.18 };
+        let is_failed = matches!(badge, SearchUpdateBadge::Failed { .. });
+        let tone = if is_failed {
+            palette.danger
+        } else {
+            palette.accent
+        };
+        let fg = if is_failed {
+            palette.danger
+        } else {
+            palette.match_highlight
+        };
+        let base_bg = tone.opacity(bg_alpha);
+        let base_border = tone.opacity(border_alpha);
+        let divider_color = tone.opacity(border_alpha * 0.85);
+        let hover_fill = tone.opacity(hover_bg_alpha);
+        let dismissible = badge.is_dismissible();
+        let progress_fraction = match &badge {
+            SearchUpdateBadge::Downloading {
+                percent: Some(pct), ..
+            } => Some((*pct as f32 / 100.0).clamp(0.0, 1.0)),
+            _ => None,
+        };
+        let action_tooltip = self.update_badge_tooltip(&badge);
+        let dismiss_tooltip = tr(&self.state, "updater.searchBadgeDismissTooltip");
+        let dismiss_version = badge.version().to_string();
+
+        let action_content = match &badge {
+            SearchUpdateBadge::Available { version } => h_flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    Icon::empty()
+                        .data(UPDATE_ARROW_UP_SVG)
+                        .size(px(12.0))
+                        .text_color(fg),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(tr(&self.state, "updater.searchBadgeLabel")),
+                )
+                .child(
+                    div()
+                        .font_family(mono_font)
+                        .text_size(px(11.0))
+                        .text_color(fg.opacity(0.88))
+                        .child(format!("v{version}")),
+                )
+                .into_any_element(),
+            SearchUpdateBadge::Downloading { version, percent } => {
+                let status_text = match percent {
+                    Some(pct) => format!("v{version} · {pct}%"),
+                    None => format!(
+                        "{} v{version}",
+                        tr(&self.state, "updater.searchBadgeDownloading")
+                    ),
+                };
+                h_flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(Spinner::new().xsmall().color(fg))
+                    .child(
+                        div()
+                            .font_family(mono_font)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(status_text),
+                    )
+                    .into_any_element()
+            }
+            SearchUpdateBadge::Installing { .. } => h_flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(Spinner::new().xsmall().color(fg))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(tr(&self.state, "updater.searchBadgeInstalling")),
+                )
+                .into_any_element(),
+            SearchUpdateBadge::Failed { .. } => h_flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .size(px(12.0))
+                        .text_color(fg),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(tr(&self.state, "updater.searchBadgeFailed")),
+                )
+                .into_any_element(),
+        };
+
+        let progress_wash_alpha = if self.is_dark { 0.16 } else { 0.10 };
+        let action_right_pad = if dismissible { px(7.5) } else { px(9.5) };
+
+        h_flex()
+            .id("search-bar-update-pill")
+            .relative()
+            .flex_shrink_0()
+            .h(px(26.0))
+            .items_center()
+            .overflow_hidden()
+            .rounded_full_style(cx)
+            .bg(base_bg)
+            .border_1()
+            .border_color(base_border)
+            .when(hit_test_drag, |this| this.occlude())
+            .when_some(progress_fraction, |this, fraction| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(relative(fraction))
+                        .bg(tone.opacity(progress_wash_alpha)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .h(px(2.0))
+                        .w(relative(fraction))
+                        .bg(tone),
+                )
+            })
+            .child(
+                h_flex()
+                    .id("search-bar-update-action")
+                    .relative()
+                    .h_full()
+                    .pl(px(9.0))
+                    .pr(action_right_pad)
+                    .items_center()
+                    .hover(move |style| style.bg(hover_fill))
+                    .map(|this| {
+                        exclude_clickable_from_drag(
+                            this,
+                            drag_enabled,
+                            hit_test_drag,
+                            non_hit_test_drag,
+                        )
+                    })
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(action_tooltip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings_about(window, cx);
+                    }))
+                    .child(action_content),
+            )
+            .when(dismissible, |this| {
+                this.child(
+                    div()
+                        .relative()
+                        .w(px(1.0))
+                        .h(px(12.0))
+                        .flex_shrink_0()
+                        .bg(divider_color),
+                )
+                .child(
+                    div()
+                        .id("search-bar-update-dismiss")
+                        .relative()
+                        .h_full()
+                        .pl(px(5.5))
+                        .pr(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(fg.opacity(0.68))
+                        .hover(move |style| style.bg(hover_fill).text_color(fg))
+                        .map(|this| {
+                            exclude_clickable_from_drag(
+                                this,
+                                drag_enabled,
+                                hit_test_drag,
+                                non_hit_test_drag,
+                            )
+                        })
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(dismiss_tooltip.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.dismiss_update_prompt(dismiss_version.clone(), window, cx);
+                        }))
+                        .child(Icon::new(IconName::Close).size(px(10.5))),
                 )
             })
             .into_any_element()
@@ -1276,6 +1664,17 @@ impl SearchView {
             .selected_item()
             .map(|item| item.actions.clone())
             .unwrap_or_default();
+        let update_badge = self.current_update_badge();
+        let (_, show_footer_update_dot) = resolve_update_prompt_slots(
+            update_badge.is_some(),
+            self.mode,
+            self.exclude.is_some(),
+            self.status.is_some(),
+            self.query.is_empty(),
+        );
+        let footer_update_tooltip = show_footer_update_dot
+            .then(|| update_badge.as_ref().map(|b| self.update_badge_tooltip(b)))
+            .flatten();
 
         h_flex()
             .h(px(self.metrics.footer_height))
@@ -1361,11 +1760,24 @@ impl SearchView {
                             non_hit_test_drag,
                         )
                     })
+                    .when_some(footer_update_tooltip, |this, tip| {
+                        this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
                     .text_color(palette.text_secondary)
                     .hover(move |style| style.text_color(palette.text_primary))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_settings(window, cx);
                     }))
+                    .when(show_footer_update_dot, |this| {
+                        this.child(
+                            div()
+                                .id("footer-settings-update-dot")
+                                .flex_shrink_0()
+                                .size_1p5()
+                                .rounded_full_style(cx)
+                                .bg(palette.accent),
+                        )
+                    })
                     .child(tr(&self.state, "footer.settings"))
                     .child(
                         div()
@@ -1525,8 +1937,11 @@ mod tests {
 
     use gpui_kit::{ElementId, SharedString};
 
-    use super::{footer_action_element_id, search_result_element_ids};
-    use crate::search::model::{ActionInfo, SearchItem};
+    use super::{
+        SearchUpdateBadge, UPDATE_ARROW_UP_SVG, footer_action_element_id,
+        project_search_update_badge, resolve_update_prompt_slots, search_result_element_ids,
+    };
+    use crate::search::model::{ActionInfo, Mode, SearchItem};
 
     /// 构造仅携带指定领域 `id` 的最小 `SearchItem` 测试夹具。
     fn make_item(id: u64) -> SearchItem {
@@ -1858,6 +2273,401 @@ mod tests {
             );
         })
         .expect("render highlighted result rows without panic");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_search_update_badge_covers_all_states_and_session_dismissal() {
+        use hare_core::updater::{ReleaseInfo, UpdateFailureStage, UpdateSource, UpdateState};
+
+        let sample_release = |version: &str| ReleaseInfo {
+            version: version.to_string(),
+            tag_name: format!("v{version}"),
+            source: UpdateSource::Cnb,
+            release_url: format!("https://cnb.cool/0o00o0/Hare/-/releases/tag/v{version}"),
+            published_at: None,
+            notes: String::new(),
+            installer_asset: None,
+        };
+
+        assert_eq!(project_search_update_badge(&UpdateState::Idle, None), None);
+        assert_eq!(
+            project_search_update_badge(&UpdateState::Checking, None),
+            None
+        );
+        assert_eq!(
+            project_search_update_badge(
+                &UpdateState::UpToDate {
+                    checked_at_ms: 1,
+                    source: UpdateSource::Cnb,
+                },
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            project_search_update_badge(
+                &UpdateState::Failed {
+                    stage: UpdateFailureStage::Check,
+                    message: "err".to_string(),
+                    release: None,
+                },
+                None,
+            ),
+            None
+        );
+
+        let avail = UpdateState::Available(sample_release("0.2.1"));
+        assert_eq!(
+            project_search_update_badge(&avail, None),
+            Some(SearchUpdateBadge::Available {
+                version: "0.2.1".to_string()
+            })
+        );
+        assert_eq!(
+            project_search_update_badge(&avail, Some("0.2.1")),
+            None,
+            "同版本忽略后应隐藏提示"
+        );
+        assert_eq!(
+            project_search_update_badge(
+                &UpdateState::Available(sample_release("0.2.2")),
+                Some("0.2.1")
+            ),
+            Some(SearchUpdateBadge::Available {
+                version: "0.2.2".to_string()
+            }),
+            "更高版本到达时应自动重新提示"
+        );
+
+        let downloading = UpdateState::Downloading {
+            release: sample_release("0.2.1"),
+            active_source: UpdateSource::Cnb,
+            downloaded_bytes: 64,
+            total_bytes: Some(100),
+        };
+        assert_eq!(
+            project_search_update_badge(&downloading, Some("0.2.1")),
+            Some(SearchUpdateBadge::Downloading {
+                version: "0.2.1".to_string(),
+                percent: Some(64),
+            }),
+            "活跃下载态不受旧版本忽略标记屏蔽"
+        );
+        assert!(
+            !project_search_update_badge(&downloading, None)
+                .unwrap()
+                .is_dismissible()
+        );
+
+        let downloading_unknown = UpdateState::Downloading {
+            release: sample_release("0.2.1"),
+            active_source: UpdateSource::Github,
+            downloaded_bytes: 512,
+            total_bytes: None,
+        };
+        assert_eq!(
+            project_search_update_badge(&downloading_unknown, None),
+            Some(SearchUpdateBadge::Downloading {
+                version: "0.2.1".to_string(),
+                percent: None,
+            })
+        );
+
+        let installing = UpdateState::Installing {
+            release: sample_release("0.2.1"),
+        };
+        assert_eq!(
+            project_search_update_badge(&installing, Some("0.2.1")),
+            Some(SearchUpdateBadge::Installing {
+                version: "0.2.1".to_string()
+            })
+        );
+        assert!(
+            !project_search_update_badge(&installing, None)
+                .unwrap()
+                .is_dismissible()
+        );
+
+        let failed_download = UpdateState::Failed {
+            stage: UpdateFailureStage::Download,
+            message: "timeout".to_string(),
+            release: Some(sample_release("0.2.1")),
+        };
+        assert_eq!(
+            project_search_update_badge(&failed_download, None),
+            Some(SearchUpdateBadge::Failed {
+                version: "0.2.1".to_string()
+            })
+        );
+        assert!(
+            project_search_update_badge(&failed_download, None)
+                .unwrap()
+                .is_dismissible()
+        );
+        assert_eq!(
+            project_search_update_badge(&failed_download, Some("0.2.1")),
+            None
+        );
+
+        let svg = std::str::from_utf8(UPDATE_ARROW_UP_SVG).expect("SVG 须为合法 UTF-8");
+        assert!(svg.contains("currentColor") && !svg.contains('#'));
+    }
+
+    #[test]
+    fn resolve_update_prompt_slots_hands_off_cleanly_between_search_bar_and_footer() {
+        assert_eq!(
+            resolve_update_prompt_slots(false, Mode::Search, false, false, true),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_update_prompt_slots(true, Mode::Search, false, false, true),
+            (true, false),
+            "空输入且无错误时由搜索栏胶囊承担单一视觉焦点"
+        );
+        assert_eq!(
+            resolve_update_prompt_slots(true, Mode::Search, false, false, false),
+            (false, true),
+            "开始输入后搜索栏胶囊退让，由底栏设置圆点承接余光提示"
+        );
+        assert_eq!(
+            resolve_update_prompt_slots(true, Mode::Search, false, true, true),
+            (false, true),
+            "存在错误状态文本时搜索栏优先让位给错误提示，底栏圆点兜底"
+        );
+        assert_eq!(
+            resolve_update_prompt_slots(true, Mode::Search, true, false, true),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_update_prompt_slots(true, Mode::PluginPanel, false, false, true),
+            (false, false)
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn update_prompt_renders_across_states_dismisses_and_opens_about(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_core::updater::{
+            InstallKind, ReleaseInfo, UpdateFailureStage, UpdateManager, UpdateSource, UpdateState,
+        };
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::storage::storage_service::StorageService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::host::{GpuiHost, HostEvent};
+        use crate::search::view::SearchView;
+        use crate::theme::apply_global_theme;
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hare-search-update-pill-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let make_release = |version: &str| ReleaseInfo {
+            version: version.to_string(),
+            tag_name: format!("v{version}"),
+            source: UpdateSource::Cnb,
+            release_url: format!("https://cnb.cool/0o00o0/Hare/-/releases/tag/v{version}"),
+            published_at: None,
+            notes: "## 更新记录\n- 优化体验".to_string(),
+            installer_asset: None,
+        };
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService) as Arc<dyn StorageService>)
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build HostApi"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+        state.set_updater(Arc::new(UpdateManager::with_initial_state(
+            InstallKind::WindowsInstaller,
+            UpdateState::Available(make_release("0.2.1")),
+        )));
+
+        cx.executor().allow_parking();
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let state_for_window = state.clone();
+        let host_for_window = host.clone();
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(680.), px(420.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        SearchView::new(state_for_window, host_for_window, None, window, cx)
+                    })
+                },
+            )
+        });
+        let (window, view) = open_task.await.expect("open search window");
+
+        cx.update_window(window, |_, window, cx| {
+            // 1. 折叠单栏态 + Available 渲染
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).current_update_badge(),
+                Some(SearchUpdateBadge::Available {
+                    version: "0.2.1".to_string()
+                })
+            );
+
+            // 2. 展开主页态 + Downloading（含底部进度条）渲染
+            state.set_updater(Arc::new(UpdateManager::with_initial_state(
+                InstallKind::WindowsInstaller,
+                UpdateState::Downloading {
+                    release: make_release("0.2.1"),
+                    active_source: UpdateSource::Cnb,
+                    downloaded_bytes: 640,
+                    total_bytes: Some(1000),
+                },
+            )));
+            view.update(cx, |search, cx| {
+                search.home_enabled = true;
+                search.on_host_event(HostEvent::UpdateStateChanged, window, cx);
+            });
+            window.render_frame(cx);
+
+            // 3. Installing 与 Failed(Some(release)) 渲染
+            state.set_updater(Arc::new(UpdateManager::with_initial_state(
+                InstallKind::WindowsInstaller,
+                UpdateState::Installing {
+                    release: make_release("0.2.1"),
+                },
+            )));
+            view.update(cx, |search, cx| {
+                search.on_host_event(HostEvent::UpdateStateChanged, window, cx);
+            });
+            window.render_frame(cx);
+
+            state.set_updater(Arc::new(UpdateManager::with_initial_state(
+                InstallKind::WindowsInstaller,
+                UpdateState::Failed {
+                    stage: UpdateFailureStage::Download,
+                    message: "network error".to_string(),
+                    release: Some(make_release("0.2.1")),
+                },
+            )));
+            view.update(cx, |search, cx| {
+                search.on_host_event(HostEvent::UpdateStateChanged, window, cx);
+            });
+            window.render_frame(cx);
+
+            // 4. 输入查询词时退让到底栏圆点渲染
+            view.update(cx, |search, cx| {
+                search.query = "hare".to_string();
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            // 5. 会话级忽略 0.2.1 后胶囊与圆点均隐藏；升至 0.2.2 时自动重新出现
+            state.set_updater(Arc::new(UpdateManager::with_initial_state(
+                InstallKind::WindowsInstaller,
+                UpdateState::Available(make_release("0.2.1")),
+            )));
+            view.update(cx, |search, cx| {
+                search.query.clear();
+                search.dismiss_update_prompt("0.2.1".to_string(), window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).current_update_badge(), None);
+
+            state.set_updater(Arc::new(UpdateManager::with_initial_state(
+                InstallKind::WindowsInstaller,
+                UpdateState::Available(make_release("0.2.2")),
+            )));
+            view.update(cx, |search, cx| {
+                search.on_host_event(HostEvent::UpdateStateChanged, window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).current_update_badge(),
+                Some(SearchUpdateBadge::Available {
+                    version: "0.2.2".to_string()
+                })
+            );
+
+            // 6. 点击更新入口直达设置「关于」页
+            view.update(cx, |search, cx| {
+                search.open_settings_about(window, cx);
+            });
+            assert!(
+                host.take_pending_settings_about(),
+                "点击搜索栏更新胶囊应置位直达设置「关于」页标志"
+            );
+        })
+        .expect("render and verify search update prompt lifecycle");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

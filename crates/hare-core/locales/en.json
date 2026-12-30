@@ -1087,7 +1087,16 @@
   },
   "updater": {
     "notifyTitle": "Hare v{version} is available",
-    "notifyBody": "Open Settings → About or use the tray menu to review and update."
+    "notifyBody": "Open Settings → About or use the tray menu to review and update.",
+    "searchBadgeLabel": "Update",
+    "searchBadgeDownloading": "Downloading",
+    "searchBadgeInstalling": "Installing…",
+    "searchBadgeFailed": "Update failed",
+    "searchBadgeTooltip": "Hare v{version} is available — click to review and update",
+    "searchBadgeDownloadingTooltip": "Downloading v{version} — click to view progress",
+    "searchBadgeInstallingTooltip": "Launching v{version} installer — click for details",
+    "searchBadgeFailedTooltip": "Update to v{version} failed — click to retry",
+    "searchBadgeDismissTooltip": "Dismiss for this session"
   },
   "components": {
     "appearance-config": {

@@ -1087,7 +1087,16 @@
   },
   "updater": {
     "notifyTitle": "發現 Hare 新版本 v{version}",
-    "notifyBody": "可從托盤選單或設定「關於」頁檢視更新說明並升級。"
+    "notifyBody": "可從托盤選單或設定「關於」頁檢視更新說明並升級。",
+    "searchBadgeLabel": "更新",
+    "searchBadgeDownloading": "下載中",
+    "searchBadgeInstalling": "安裝中…",
+    "searchBadgeFailed": "更新失敗",
+    "searchBadgeTooltip": "發現新版本 v{version}，點擊前往「關於」頁檢視並升級",
+    "searchBadgeDownloadingTooltip": "正在下載 v{version}，點擊前往「關於」頁檢視進度",
+    "searchBadgeInstallingTooltip": "正在啟動 v{version} 安裝程式，點擊檢視詳情",
+    "searchBadgeFailedTooltip": "v{version} 更新失敗，點擊前往「關於」頁重試",
+    "searchBadgeDismissTooltip": "本次執行暫不提醒"
   },
   "components": {
     "appearance-config": {
