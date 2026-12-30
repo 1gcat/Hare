@@ -1935,12 +1935,22 @@ mod tests {
         use hare_plugin_protocol::methods::event;
         use std::sync::Mutex;
 
+        /// 流式对话单测传输桩：模拟 `model.info` / `model.stream_chat` / `model.stream_cancel`，
+        /// 仅限本单测函数内使用。
         struct StreamTestTransport {
+            /// 下一次 `model.stream_chat` 是否立即返回配额超限错误。
             fail_next_stream: AtomicBool,
+            /// 下一次 `model.stream_chat` 是否在通知后永久挂起，用于测试中途取消。
             stall_next_stream: AtomicBool,
+            /// 挂起分支已进入时发出通知，供测试唤醒并 drop 在途 Future。
             stalled_started: Arc<tokio::sync::Notify>,
+            /// 最近一次发起 `model.stream_chat` 时宿主侧收到的 `stream_id`（`Mutex` 供并发任务写入，None 表示尚未发起）。
+            last_stream_id: Mutex<Option<String>>,
+            /// 已收到 `model.stream_cancel` 的 `stream_id` 列表（`Mutex` 供异步取消任务追加）。
             cancelled: Mutex<Vec<String>>,
+            /// 收到 `model.stream_cancel` 后唤醒等待方。
             cancel_notify: Arc<tokio::sync::Notify>,
+            /// 下一次 `model.stream_chat` 是否在返回 RPC 响应前抢先推送首片 Delta。
             emit_early_delta: AtomicBool,
         }
 
@@ -1975,6 +1985,11 @@ mod tests {
                     }
                     host::MODEL_STREAM_CHAT => {
                         let p: ModelStreamChatParams = parse_raw(params.as_deref()).unwrap();
+                        assert!(
+                            events::has_model_stream(&p.stream_id),
+                            "发起 host/model.stream_chat RPC 前必须已登记本地流表"
+                        );
+                        *self.last_stream_id.lock().unwrap() = Some(p.stream_id.clone());
                         if self.fail_next_stream.swap(false, Ordering::SeqCst) {
                             return Err(HostError::QuotaExceeded("too many streams".into()));
                         }
@@ -2011,6 +2026,7 @@ mod tests {
             fail_next_stream: AtomicBool::new(false),
             stall_next_stream: AtomicBool::new(false),
             stalled_started: Arc::new(tokio::sync::Notify::new()),
+            last_stream_id: Mutex::new(None),
             cancelled: Mutex::new(Vec::new()),
             cancel_notify: Arc::new(tokio::sync::Notify::new()),
             emit_early_delta: AtomicBool::new(true),
@@ -2104,10 +2120,18 @@ mod tests {
         // 5. RPC 启动失败自动回滚本地注册表且不发多余 stream_cancel
         let cancels_before_fail = transport.cancelled.lock().unwrap().len();
         transport.fail_next_stream.store(true, Ordering::SeqCst);
-        let before_count = events::model_stream_count();
         let err = proxy.model_stream_chat(make_req()).await.unwrap_err();
         assert!(matches!(err, HostError::QuotaExceeded(_)));
-        assert_eq!(events::model_stream_count(), before_count);
+        let failed_sid = transport
+            .last_stream_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("RPC 发起时应记录 stream_id");
+        assert!(
+            !events::has_model_stream(&failed_sid),
+            "RPC 启动失败后必须从本地注册表回滚该流"
+        );
         assert_eq!(
             transport.cancelled.lock().unwrap().len(),
             cancels_before_fail
@@ -2129,7 +2153,6 @@ mod tests {
 
         // 7. model_stream_chat Future 在等待 RPC 返回途中被取消时，应注销本地表并尽力发送 stream_cancel
         let cancels_before_abort = transport.cancelled.lock().unwrap().len();
-        let count_before_abort = events::model_stream_count();
         transport.stall_next_stream.store(true, Ordering::SeqCst);
         let wait_started = transport.stalled_started.notified();
         let wait_abort_cancel = transport.cancel_notify.notified();
@@ -2138,8 +2161,21 @@ mod tests {
             _ = &mut inflight => panic!("stalled stream should not resolve"),
             _ = wait_started => {}
         }
+        let aborted_sid = transport
+            .last_stream_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("卡住的 RPC 应已记录 stream_id");
+        assert!(
+            events::has_model_stream(&aborted_sid),
+            "Future 取消前该流应仍登记在本地注册表"
+        );
         drop(inflight);
-        assert_eq!(events::model_stream_count(), count_before_abort);
+        assert!(
+            !events::has_model_stream(&aborted_sid),
+            "Future 中途取消后必须从本地注册表注销该流"
+        );
         tokio::time::timeout(Duration::from_secs(2), wait_abort_cancel)
             .await
             .expect("Future 中途取消应尽力发送 host/model.stream_cancel");
@@ -2147,6 +2183,7 @@ mod tests {
             transport.cancelled.lock().unwrap().len(),
             cancels_before_abort + 1
         );
+        assert!(transport.cancelled.lock().unwrap().contains(&aborted_sid));
 
         // 8. 消费滞后导致 256 槽有界缓冲满时，自动注销流、向宿主发送 stream_cancel，且消费完 256 条后自然结束
         let mut s_overflow = proxy

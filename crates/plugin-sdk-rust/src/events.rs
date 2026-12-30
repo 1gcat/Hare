@@ -268,12 +268,6 @@ pub(crate) fn has_model_stream(stream_id: &str) -> bool {
     MODEL_STREAMS.contains_key(stream_id)
 }
 
-/// 返回当前登记的活跃模型流数量（测试断言启动失败回滚无泄漏）。
-#[cfg(test)]
-pub(crate) fn model_stream_count() -> usize {
-    MODEL_STREAMS.len()
-}
-
 /// 调用插件注册的处理函数，隔离 panic：单个坏回调记 error 日志，不得杀死 SDK 读任务。
 /// 参数：kind - 事件族（日志用）；id - 定时器 ID / 订阅 ID（日志用）；f - 处理函数调用。
 fn guard_call(kind: &str, id: impl std::fmt::Display, f: impl FnOnce()) {
