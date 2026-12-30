@@ -53,40 +53,54 @@
 
 ## Why Hare
 
-- **Native speed (`gpui-fast` + Rust)**: Pure Rust GPU-accelerated UI with incremental layout and zero WebView or Electron overhead. Search hot paths avoid per-hit heap allocations and support cooperative cancellation while typing.
-- **Minimal resource footprint**: Bounded image and icon caches, capped thread pools, streaming v2 index snapshots, and a hybrid `mimalloc` + OS-page allocator in the file search daemon keep RAM flat. Closing the settings window destroys its GPU surface and plugin JS runtimes immediately, and background polling stays near zero when idle.
-- **Multi-engine fuzzy & Pinyin search**: Launch desktop apps, Microsoft Store (UWP) apps, browser bookmarks, custom commands, URLs, and system actions from one bar. Handles full Chinese Pinyin, initials, camel-case abbreviations, typos, diacritic folding, and Top-K match highlighting. Switch between the default BM25 + edit-distance engine, `nucleo-matcher`, or Launchy scoring, ranked with your usage history and query affinity.
-- **Built-in fast file search**: Works out of the box with no external tools like Everything. Defaults to an unprivileged cross-platform directory index (`crossbeam-deque` parallel walker, `notify` watcher, `globset` excludes). On Windows, an optional NTFS MFT/USN service (`hare-fs-daemon.exe`) indexes fixed drives in milliseconds with single-pass Aho-Corasick multi-pattern scans, cross-thread WAND pruning, Everything-style filters (`ext:`, `path:`, `regex:`, `file:`, `folder:`, `size:`, `dm:`, `attrib:`), Pinyin matching, and `~` compact fuzzy fallback. Only metadata is indexed; file contents are never read.
-- **Local-first privacy**: Configs, caches, indexes, and logs stay on disk with zero telemetry or cloud sync. Both UI and CLI sanitize Unicode Bidi spoofing characters. Network calls happen only when you query a remote AI model, fetch website favicons, or check for updates. See [PRIVACY.md](PRIVACY.md).
-- **Extensible platform with shared AI**: Process-isolated v3.0 plugins run over JSON-RPC 2.0 with default-deny permissions, custom `gpui-shell` UI panels, zero-IPC smart triggers, and a shared host AI model pool.
+- **Native speed (`gpui-fast` + Rust)**: Pure Rust GPU-accelerated UI with incremental layout and zero WebView or Electron overhead. Cooperative cancellation keeps fast typing responsive.
+- **Minimal resource footprint**: Bounded caches, capped thread pools, and low-peak allocators keep memory flat. Closing Settings releases its GPU surface and script runtimes immediately, with near-zero idle wakeups.
+- **Multi-engine fuzzy & Pinyin search**: Search desktop apps, UWP apps, bookmarks, custom commands, and built-in actions from one bar. Supports Pinyin, initials, typos, and match highlighting across three switchable engines (BM25, `nucleo-matcher`, Launchy) ranked by usage history.
+- **Built-in fast file search**: Works out of the box without Everything via an unprivileged local index, plus an optional Windows NTFS MFT/USN service for millisecond full-disk queries. Supports Everything-style filters, Pinyin, and fuzzy fallback—metadata only, never file contents.
+- **Local-first privacy**: Configs, indexes, and logs stay on disk with zero telemetry, no cloud sync, and Unicode Bidi sanitization. Network calls happen only for remote AI models, favicons, or update checks ([PRIVACY.md](PRIVACY.md)).
+- **Extensible platform with shared AI**: Process-isolated v3.0 plugins run over JSON-RPC 2.0 with default-deny permissions, smart triggers, custom `gpui-shell` panels, pipeline hooks, and a shared host AI model pool.
 
 ## Built-in Plugins
 
-Plugins in Hare can wake up in several ways: **smart triggers**, **short keywords**, or **dedicated hotkeys**. Most of the time you don't need to memorize prefixes. Just type a math expression, URL, local path, or phrase and smart trigger (⚡) recognizes it on the spot. Focused tools like disk-wide file search and shell commands stay one short keyword (⌨️) away.
+Built-in plugins support **smart triggers**, **short keywords**, and **custom hotkeys**. Expressions, phrases, URLs, and local paths are recognized as you type with no prefix required; focused tools like file search and console commands stay one keyword + space away. Every plugin can be toggled or bound to a hotkey under **Settings → Plugins**.
 
-| Plugin | Trigger | What it does |
-| :--- | :--- | :--- |
-| **Calculator** (`calculator`) | ⚡ Type an expression / `= <expr>` | Evaluates math live (`Enter` copies result; `=` or `Ctrl+Enter` opens the panel) |
-| **Translator** (`translator`) | ⚡ Type any text / `fy` `tr` `翻译` + space | Translates via Hare's AI model pool with `@lang` targets and dictionary layout |
-| **URL Detection** (`url-detect`) | ⚡ Type a URL or domain | Recognizes full URLs and bare domains; `Enter` opens in your default browser |
-| **Path Detection** (`path-detect`) | ⚡ Type a local path | Expands drive paths, `~`, `%VAR%`, and `$VAR`; `Enter` opens, `Ctrl+Enter` reveals folder |
-| **File Search** (`file-search`) | ⌨️ `f <query>` | Everything-style filters, Pinyin matching, and `~` fuzzy fallback; local index by default, optional NTFS service on Windows |
-| **Run in cmd** (`cmd-run`) | ⌨️ `> <command>` | Runs a command in a visible Windows console window (auto-close configurable) |
+| Plugin | Mode | Usage | What it does |
+| :--- | :--- | :--- | :--- |
+| **Calculator** | Smart / Keyword | `(12 + 8) * 3`, `= <expr>` | Evaluates math live; `Enter` copies result, `Ctrl+Enter` opens the calculator panel |
+| **Translator** | Smart / Keyword | Any phrase, or `fy` / `tr` / `翻译` + space | Uses the shared AI model pool with `@en` / `@ja` target languages and dictionary layout |
+| **URL Detection** | Smart | `github.com`, `https://...` | Recognizes full URLs and bare domains; `Enter` opens in your default browser |
+| **Path Detection** | Smart | `C:\...`, `~/...`, `%VAR%`, `$VAR` | Expands environment variables; `Enter` opens, `Ctrl+Enter` reveals folder |
+| **File Search** | Keyword | `f <query>` | Everything-style filters (`ext:`, `path:`, `regex:`, `size:`), Pinyin, and `~` fuzzy fallback; local index by default, optional Windows NTFS service |
+| **Run in cmd** | Keyword | `> <command>` | Windows only; runs a command in a visible console window (auto-close configurable) |
 
-The core search pipeline is modular too: 6 data sources, 3 search engines (Standard, Nucleo, Launchy), 7 keyword optimizers (Pinyin, initials, case/symbol/version cleanup), and 2 score boosters can each be toggled or tuned under **Settings → Search Pipeline**.
+### Modular Search Pipeline
+
+The core search bar is also composed of interchangeable components, each configurable under **Settings → Search Pipeline**:
+
+- **Data sources (6)**: System apps (Start Menu / UWP), path programs, browser bookmarks, custom commands, custom URLs, and built-in actions
+- **Search engines (3)**: Standard (BM25 + edit distance), `nucleo-matcher`, and Launchy
+- **Keywords & ranking (7 + 2)**: 7 keyword optimizers (Pinyin, initials, case/space/symbol/version cleanup) and 2 score boosters (usage history, query affinity)
 
 ## Installation
 
-Grab the latest build for your architecture from [GitHub Releases](https://github.com/1gcat/Hare/releases/latest). **The installer is recommended on Windows** for daily use: it sets up shortcuts, the `hare://` deep link, the `hare` CLI (`PATH` optional), and the optional NTFS indexing service cleanly. Use the portable build only if you need a self-contained folder.
+Download the latest release for your OS and architecture (`x64` or `arm64`) from [GitHub Releases](https://github.com/1gcat/Hare/releases/latest).
 
-| Platform | Arch | Status | Packages |
-| :--- | :--- | :--- | :--- |
-| **Windows 10 / 11** | `x64`, `arm64` | ✅ Supported | ⭐ **Recommended**: `Hare-<ver>-windows-<arch>-setup.exe` (installer, `hare://` deep link, `hare` CLI, optional NTFS service)<br>Portable: `Hare-<ver>-windows-<arch>-portable.zip` (self-contained archive) |
-| **Linux (X11 / Wayland)** | `x64`, `arm64` | 🚧 Initial | ⭐ **Recommended**: `Hare-<ver>-linux-<arch>.tar.gz` (standard build)<br>Portable: `Hare-<ver>-linux-<arch>-portable.tar.gz` (data beside binary) |
-| **macOS** | — | ⏳ Not yet | Not supported yet |
+### Windows 10 / 11
+
+| Variant | Package | Details |
+| :--- | :--- | :--- |
+| **Installer (Recommended)** | `Hare-<ver>-windows-<arch>-setup.exe` | Best for daily use; supports in-app auto-updates and sets up shortcuts, `hare://` deep links, `hare` CLI (optional `PATH`), and the optional NTFS indexing service |
+| **Portable** | `Hare-<ver>-windows-<arch>-portable.zip` | Extract and run with no installer; bundles `hare` CLI and `hare-fs-daemon.exe`; update manually by replacing files |
+
+### Linux (X11 / Wayland · Initial Support)
+
+| Variant | Package | Details |
+| :--- | :--- | :--- |
+| **Standard (Recommended)** | `Hare-<ver>-linux-<arch>.tar.gz` | Standard desktop build containing `hare-gpui`, `hare` CLI, icons, and locales; stores data in `~/.hare/` |
+| **Portable** | `Hare-<ver>-linux-<arch>-portable.tar.gz` | Extract and run; keeps all data beside the executable |
 
 > [!TIP]
-> Standard builds store user data in `~/.hare/` (`%USERPROFILE%\.hare\` on Windows). Portable builds keep all data beside the executable.
+> **Data directory & platform status**: Windows Installer and Linux Standard builds store configs, indexes, and caches in `~/.hare/` (`%USERPROFILE%\.hare\` on Windows); Portable builds keep everything beside the binary. macOS is not supported yet.
 
 ## Quick Start
 
