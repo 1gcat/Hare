@@ -35,6 +35,9 @@ pub(crate) const MANIFEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// 兼顾抗滞后镜像（宽限窗内更高版本胜出、同版本沉淀备用下载源）与弱网/被墙截断（最多多等 800ms）。
 pub(crate) const RACE_GRACE_WINDOW: Duration = Duration::from_millis(800);
 
+/// 单个清单端点的 TCP 建连超时时间（在总超时内为死代理直连回退预留时间窗）。
+const MANIFEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// 允许的最大 HTTP 重定向跳数。
 const MAX_REDIRECT_HOPS: usize = 10;
 
@@ -247,11 +250,71 @@ pub(crate) fn is_allowed_url(raw: &str, allow_loopback_http: bool) -> bool {
     }
 }
 
-/// 构造带严格重定向白名单策略的更新器 HTTP 客户端。
+/// 更新器成对 HTTP 客户端（主客户端 + 可选直连回退客户端）。
 ///
-/// 参数：`allow_loopback_http` - 生产恒为 `false`（启用 `https_only(true)`）；测试环境允许本地回环 HTTP 桩服务。
-/// 返回：配置完成且可复用的 `reqwest::Client`。
-pub(crate) fn build_update_http_client(allow_loopback_http: bool) -> reqwest::Client {
+/// 仅在 `updater` 模块内部按次构造与传递：每次检查更新或下载安装包时实时构建，
+/// 确保动态感知系统代理变更且不复用陈旧连接池；当系统代理不可达（如代理已退出但注册表残留）时，
+/// 经 `direct_fallback` 回退直连。
+#[derive(Clone)]
+pub(crate) struct UpdateHttpClients {
+    /// 主 HTTP 客户端（生产环境跟随当前系统代理与环境变量）。
+    pub(crate) primary: reqwest::Client,
+    /// 可选直连回退客户端（禁用系统代理，仍强制 HTTPS 与严格重定向白名单；仅主客户端建连失败时使用）。
+    pub(crate) direct_fallback: Option<reqwest::Client>,
+}
+
+impl UpdateHttpClients {
+    /// 按运行模式实时构造一对更新器 HTTP 客户端。
+    ///
+    /// 参数：`allow_loopback_http` - 生产恒为 `false`（主客户端跟随系统代理并附带 `no_proxy` 直连回退）；
+    ///       测试桩为 `true`（关闭系统代理避免开发机本机代理劫持回环地址）。
+    /// 返回：带严格重定向白名单与安全策略的 `UpdateHttpClients`。
+    pub(crate) fn build(allow_loopback_http: bool) -> Self {
+        if allow_loopback_http {
+            Self {
+                primary: build_update_http_client_with_options(true, false, None),
+                direct_fallback: None,
+            }
+        } else {
+            Self {
+                primary: build_update_http_client_with_options(
+                    false,
+                    true,
+                    Some(MANIFEST_CONNECT_TIMEOUT),
+                ),
+                direct_fallback: Some(build_update_http_client_with_options(
+                    false,
+                    false,
+                    Some(MANIFEST_CONNECT_TIMEOUT),
+                )),
+            }
+        }
+    }
+
+    /// 构造无直连回退的单客户端包装（仅供测试覆盖或自定义客户端场景使用）。
+    ///
+    /// 参数：`primary` - 主 `reqwest::Client`。
+    /// 返回：仅含主客户端的 `UpdateHttpClients`。
+    #[cfg(test)]
+    pub(crate) fn single(primary: reqwest::Client) -> Self {
+        Self {
+            primary,
+            direct_fallback: None,
+        }
+    }
+}
+
+/// 构造更新器 HTTP 客户端的统一内部工厂（支持按需开关系统代理与建连超时）。
+///
+/// 参数：`allow_loopback_http` - 是否允许本地回环明文 HTTP 测试桩；
+///       `use_system_proxy` - 为 `true` 时实时读取当前系统代理/环境变量，为 `false` 时显式 `no_proxy()` 直连；
+///       `connect_timeout` - 可选 TCP 建连超时。
+/// 返回：配置完成的 `reqwest::Client`。
+pub(crate) fn build_update_http_client_with_options(
+    allow_loopback_http: bool,
+    use_system_proxy: bool,
+    connect_timeout: Option<Duration>,
+) -> reqwest::Client {
     crate::ensure_rustls_ring_provider();
     let policy = redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECT_HOPS {
@@ -267,22 +330,47 @@ pub(crate) fn build_update_http_client(allow_loopback_http: bool) -> reqwest::Cl
     if !allow_loopback_http {
         builder = builder.https_only(true);
     }
+    if !use_system_proxy {
+        builder = builder.no_proxy();
+    }
+    if let Some(timeout) = connect_timeout {
+        builder = builder.connect_timeout(timeout);
+    }
     builder
         .build()
         .expect("build update reqwest client with strict redirect policy")
 }
 
-/// 格式化 `reqwest::Error` 供日志与界面提示使用；若为重定向拦截则保留底层自定义原因。
+/// 判断主客户端失败是否应触发直连（`no_proxy`）回退。
+///
+/// 仅针对非 DNS 的连接阶段失败（如已关闭的本机代理端口拒绝连接或代理节点建连超时）触发回退；
+/// 重定向安全拦截、协议策略拒绝、HTTP 状态码与响应体错误绝不触发回退。
+/// 参数：`err` - 主客户端返回的 `reqwest::Error`。
+/// 返回：满足直连回退条件返回 `true`，否则返回 `false`。
+pub(crate) fn should_retry_direct_without_proxy(err: &reqwest::Error) -> bool {
+    err.is_connect() && !err.is_dns()
+}
+
+/// 格式化 `reqwest::Error` 供日志与界面提示使用：展开底层 `source()` 链以保留真实网络/代理/重定向原因。
 ///
 /// 参数：`err` - `reqwest` 返回的网络或重定向错误。
-/// 返回：面向诊断的可读错误描述。
+/// 返回：包含完整根因链的可读错误描述（最多展开 8 层并去重）。
 pub(crate) fn format_reqwest_error(err: &reqwest::Error) -> String {
-    if err.is_redirect()
-        && let Some(source) = std::error::Error::source(err)
+    let mut parts = vec![err.to_string()];
+    let mut current = std::error::Error::source(err);
+    let mut depth = 0_usize;
+    while let Some(source) = current
+        && depth < 8
     {
-        return format!("{err}: {source}");
+        let text = source.to_string();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && !parts.iter().any(|existing| existing.contains(trimmed)) {
+            parts.push(trimmed.to_string());
+        }
+        current = source.source();
+        depth += 1;
     }
-    err.to_string()
+    parts.join(": ")
 }
 
 /// 校验字符串是否为合法的 64 位十六进制 SHA-256 摘要。
@@ -531,20 +619,22 @@ async fn read_bounded_manifest_bytes(
     Ok(body)
 }
 
-/// 向单个清单端点发起带超时与取消保护的 HTTP GET 并解析 `UpdateManifest`。
+/// 向单个清单端点发起带超时、取消保护与死代理直连回退的 HTTP GET 并解析 `UpdateManifest`。
 ///
-/// 参数：`client` - 复用 HTTP 客户端；`endpoint` - 目标端点；`current_version` - 当前版本（写入 User-Agent）；
+/// 参数：`clients` - 当次检查构建的 HTTP 客户端对；`endpoint` - 目标端点；`current_version` - 当前版本（写入 User-Agent）；
 ///       `request_timeout` - 单端点总超时；`cancel` - 取消令牌。
 /// 返回：反序列化成功的 `UpdateManifest`；取消、超时、非 2xx、超限或解析失败时返回中文错误。
 async fn fetch_single_manifest(
-    client: &reqwest::Client,
+    clients: &UpdateHttpClients,
     endpoint: &ManifestEndpoint,
     current_version: &str,
     request_timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<UpdateManifest, String> {
     let user_agent = format!("Hare/{current_version}");
-    let request_fut = client
+    let started = Instant::now();
+    let request_fut = clients
+        .primary
         .get(&endpoint.url)
         .header(reqwest::header::USER_AGENT, &user_agent)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -558,8 +648,51 @@ async fn fetch_single_manifest(
                 Ok(Ok(resp)) => resp,
                 Ok(Err(err)) => {
                     let detail = format_reqwest_error(&err);
-                    warn!(source = endpoint.source.display_name(), endpoint = %endpoint.url, error = %detail, "请求更新清单失败");
-                    return Err(format!("网络请求失败: {detail}"));
+                    if let Some(direct) = clients.direct_fallback.as_ref()
+                        && should_retry_direct_without_proxy(&err)
+                        && let Some(remaining) = request_timeout.checked_sub(started.elapsed())
+                        && !remaining.is_zero()
+                    {
+                        warn!(
+                            source = endpoint.source.display_name(),
+                            endpoint = %endpoint.url,
+                            error = %detail,
+                            "主客户端连接更新清单失败，尝试绕过系统代理直连回退"
+                        );
+                        let direct_fut = direct
+                            .get(&endpoint.url)
+                            .header(reqwest::header::USER_AGENT, &user_agent)
+                            .header(reqwest::header::ACCEPT, "application/json")
+                            .timeout(remaining)
+                            .send();
+                        match tokio::select! {
+                            _ = cancel.cancelled() => return Err("请求已取消".to_string()),
+                            direct_res = tokio::time::timeout(remaining, direct_fut) => direct_res,
+                        } {
+                            Ok(Ok(resp)) => resp,
+                            Ok(Err(direct_err)) => {
+                                let direct_detail = format_reqwest_error(&direct_err);
+                                warn!(
+                                    source = endpoint.source.display_name(),
+                                    endpoint = %endpoint.url,
+                                    error = %direct_detail,
+                                    "直连回退请求更新清单仍失败"
+                                );
+                                return Err(format!("网络请求失败: {direct_detail}"));
+                            }
+                            Err(_) => {
+                                warn!(
+                                    source = endpoint.source.display_name(),
+                                    endpoint = %endpoint.url,
+                                    "直连回退请求更新清单超时"
+                                );
+                                return Err("网络请求超时".to_string());
+                            }
+                        }
+                    } else {
+                        warn!(source = endpoint.source.display_name(), endpoint = %endpoint.url, error = %detail, "请求更新清单失败");
+                        return Err(format!("网络请求失败: {detail}"));
+                    }
                 }
                 Err(_) => {
                     warn!(source = endpoint.source.display_name(), endpoint = %endpoint.url, "请求更新清单超时");
@@ -625,10 +758,10 @@ pub(crate) struct RaceConfig<'a> {
 ///    所有端点提前全部落定则立刻结束，窗满则取消剩余滞后/被墙请求。
 /// 3. 收集到的有效候选交由 `select_best_candidate` 裁决：高版本优先、同版本延迟优先、跨源 SHA-256 互验并沉淀备用源。
 ///
-/// 参数：`client` - HTTP 客户端；`endpoints` - 候选端点列表；`config` - 竞速评估上下文；`cancel` - 外部取消令牌。
+/// 参数：`clients` - 当次检查构建的 HTTP 客户端对；`endpoints` - 候选端点列表；`config` - 竞速评估上下文；`cancel` - 外部取消令牌。
 /// 返回：最优 `ManifestCheckOutcome`；取消返回 `RaceError::Cancelled`，全部失败返回聚合错误 `RaceError::AllFailed`。
 pub(crate) async fn race_and_evaluate_manifests(
-    client: &reqwest::Client,
+    clients: &UpdateHttpClients,
     endpoints: &[ManifestEndpoint],
     config: &RaceConfig<'_>,
     cancel: &CancellationToken,
@@ -644,7 +777,7 @@ pub(crate) async fn race_and_evaluate_manifests(
     let (tx, mut rx) = mpsc::unbounded_channel::<RaceWorkerMessage>();
 
     for endpoint in endpoints {
-        let client = client.clone();
+        let clients = clients.clone();
         let endpoint = endpoint.clone();
         let current_version = config.current_version.to_string();
         let install_kind = config.install_kind;
@@ -657,7 +790,7 @@ pub(crate) async fn race_and_evaluate_manifests(
         crate::runtime::spawn(async move {
             let started = Instant::now();
             let result = match fetch_single_manifest(
-                &client,
+                &clients,
                 &endpoint,
                 &current_version,
                 request_timeout,
@@ -1304,7 +1437,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = build_update_http_client(true);
+        let clients = UpdateHttpClients::build(true);
         let endpoints = vec![
             ManifestEndpoint {
                 source: UpdateSource::Cnb,
@@ -1317,7 +1450,7 @@ mod tests {
         ];
         let started = Instant::now();
         let outcome = race_and_evaluate_manifests(
-            &client,
+            &clients,
             &endpoints,
             &RaceConfig {
                 current_version: "0.1.3",
@@ -1383,7 +1516,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = build_update_http_client(true);
+        let clients = UpdateHttpClients::build(true);
         let endpoints = vec![
             ManifestEndpoint {
                 source: UpdateSource::Cnb,
@@ -1395,7 +1528,7 @@ mod tests {
             },
         ];
         let outcome = race_and_evaluate_manifests(
-            &client,
+            &clients,
             &endpoints,
             &RaceConfig {
                 current_version: "0.1.9",
@@ -1451,7 +1584,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = build_update_http_client(true);
+        let clients = UpdateHttpClients::build(true);
         let endpoints = vec![
             ManifestEndpoint {
                 source: UpdateSource::Cnb,
@@ -1464,7 +1597,7 @@ mod tests {
         ];
         let started = Instant::now();
         let outcome = race_and_evaluate_manifests(
-            &client,
+            &clients,
             &endpoints,
             &RaceConfig {
                 current_version: "0.1.3",
@@ -1528,7 +1661,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = build_update_http_client(true);
+        let clients = UpdateHttpClients::build(true);
         let endpoints = vec![
             ManifestEndpoint {
                 source: UpdateSource::Cnb,
@@ -1540,7 +1673,7 @@ mod tests {
             },
         ];
         let outcome = race_and_evaluate_manifests(
-            &client,
+            &clients,
             &endpoints,
             &RaceConfig {
                 current_version: "0.1.3",
@@ -1590,7 +1723,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = build_update_http_client(true);
+        let clients = UpdateHttpClients::build(true);
         let endpoints = vec![
             ManifestEndpoint {
                 source: UpdateSource::Cnb,
@@ -1602,7 +1735,7 @@ mod tests {
             },
         ];
         let outcome = race_and_evaluate_manifests(
-            &client,
+            &clients,
             &endpoints,
             &RaceConfig {
                 current_version: "0.1.3",
@@ -1626,7 +1759,7 @@ mod tests {
             url: format!("http://{addr}/notfound"),
         }];
         let err = race_and_evaluate_manifests(
-            &client,
+            &clients,
             &only_404,
             &RaceConfig {
                 current_version: "0.1.3",
@@ -1660,7 +1793,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = build_update_http_client(true);
+        let client = build_update_http_client_with_options(true, false, None);
         let err = client
             .get(format!("http://{addr}/redirect-evil"))
             .send()
@@ -1692,9 +1825,9 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = build_update_http_client(true);
+        let clients = UpdateHttpClients::build(true);
         let err = race_and_evaluate_manifests(
-            &client,
+            &clients,
             &[ManifestEndpoint {
                 source: UpdateSource::Github,
                 url: format!("http://{addr}/huge"),
@@ -1715,6 +1848,112 @@ mod tests {
             matches!(err, RaceError::AllFailed(ref msg) if msg.contains("超过大小上限")),
             "预期体积超限错误，实际: {err:?}"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn format_reqwest_error_preserves_connect_root_cause_chain() {
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let client = build_update_http_client_with_options(true, false, None);
+        let err = client
+            .get(format!("http://{dead_addr}/latest.json"))
+            .send()
+            .await
+            .expect_err("已关闭本地端口应返回连接错误");
+        assert!(
+            should_retry_direct_without_proxy(&err),
+            "本地端口拒绝连接应触发直连回退判定，实际: {err:?}"
+        );
+        let formatted = format_reqwest_error(&err);
+        assert!(
+            formatted.len() > err.to_string().len() + 5,
+            "格式化错误应展开底层 source 链而不是仅停留在 error sending request: {formatted}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_proxy_connect_error_falls_back_to_direct_client_and_succeeds() {
+        let dead_proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_proxy_addr = dead_proxy_listener.local_addr().unwrap();
+        drop(dead_proxy_listener);
+
+        let manifest_json = serde_json::to_string(&sample_manifest("0.2.0", false)).unwrap();
+        let app = Router::new().route(
+            "/latest.json",
+            get({
+                let body = manifest_json.clone();
+                move || async move { body }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        crate::ensure_rustls_ring_provider();
+        let dead_proxy_client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{dead_proxy_addr}")).unwrap())
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let direct_client = build_update_http_client_with_options(true, false, None);
+
+        // 1. 仅用死代理客户端时应失败，且错误信息包含底层连接原因。
+        let no_fallback_err = race_and_evaluate_manifests(
+            &UpdateHttpClients::single(dead_proxy_client.clone()),
+            &[ManifestEndpoint {
+                source: UpdateSource::Cnb,
+                url: format!("http://{addr}/latest.json"),
+            }],
+            &RaceConfig {
+                current_version: "0.1.3",
+                install_kind: InstallKind::WindowsInstaller,
+                arch_label: Some("x64"),
+                allow_loopback_http: true,
+                request_timeout: Duration::from_secs(5),
+                grace_window: Duration::from_millis(200),
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("无回退时经由死代理请求必须失败");
+        assert!(
+            matches!(no_fallback_err, RaceError::AllFailed(ref msg) if msg.contains("Connect") || msg.contains("connect")),
+            "错误信息应包含底层连接根因: {no_fallback_err:?}"
+        );
+
+        // 2. 携带直连回退客户端时，应自动绕过死代理并成功拉取清单。
+        let clients = UpdateHttpClients {
+            primary: dead_proxy_client,
+            direct_fallback: Some(direct_client),
+        };
+        let outcome = race_and_evaluate_manifests(
+            &clients,
+            &[ManifestEndpoint {
+                source: UpdateSource::Cnb,
+                url: format!("http://{addr}/latest.json"),
+            }],
+            &RaceConfig {
+                current_version: "0.1.3",
+                install_kind: InstallKind::WindowsInstaller,
+                arch_label: Some("x64"),
+                allow_loopback_http: true,
+                request_timeout: Duration::from_secs(5),
+                grace_window: Duration::from_millis(200),
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("死代理失败时应自动回退直连成功");
+        assert!(matches!(
+            outcome,
+            ManifestCheckOutcome::Available(info) if info.version == "0.2.0" && info.source == UpdateSource::Cnb
+        ));
 
         server.abort();
     }

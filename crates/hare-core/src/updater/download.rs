@@ -12,7 +12,9 @@ use tokio::io::AsyncWriteExt as _;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use super::manifest::{UpdateSource, format_reqwest_error};
+use super::manifest::{
+    UpdateHttpClients, UpdateSource, format_reqwest_error, should_retry_direct_without_proxy,
+};
 use super::{DownloadMirror, InstallerAsset};
 
 /// 建立连接与接收响应头的超时时间。
@@ -183,11 +185,12 @@ async fn remove_part_best_effort(part_path: &Path) {
 
 /// 向单个镜像地址发起流式下载并执行精确字节数与 SHA-256 校验，通过后原子重命名落盘。
 ///
-/// 参数：`client` - HTTP 客户端；`mirror` - 当前尝试的镜像地址；`asset` - 安装包元数据；
+/// 参数：`clients` - 当次下载构建的 HTTP 客户端对（主客户端跟随系统代理，建连失败时按需直连回退）；
+///       `mirror` - 当前尝试的镜像地址；`asset` - 安装包元数据；
 ///       `final_path` - 目标最终路径；`part_path` - 临时分片路径；`cancel` - 取消令牌；`on_progress` - 进度回调。
 /// 返回：成功返回 `final_path`；失败时保证清理 `.part` 后返回 `DownloadError`。
 async fn download_from_single_mirror<F>(
-    client: &reqwest::Client,
+    clients: &UpdateHttpClients,
     mirror: &DownloadMirror,
     asset: &InstallerAsset,
     final_path: &Path,
@@ -199,9 +202,11 @@ where
     F: FnMut(DownloadProgress),
 {
     let user_agent = format!("Hare/{}", env!("CARGO_PKG_VERSION"));
-    let request_fut = client
+    let started = Instant::now();
+    let request_fut = clients
+        .primary
         .get(&mirror.url)
-        .header(reqwest::header::USER_AGENT, user_agent)
+        .header(reqwest::header::USER_AGENT, &user_agent)
         .send();
 
     let response = tokio::select! {
@@ -209,7 +214,36 @@ where
         result = tokio::time::timeout(DOWNLOAD_CONNECT_TIMEOUT, request_fut) => {
             match result {
                 Ok(Ok(resp)) => resp,
-                Ok(Err(err)) => return Err(DownloadError::Network(format_reqwest_error(&err))),
+                Ok(Err(err)) => {
+                    if let Some(direct) = clients.direct_fallback.as_ref()
+                        && should_retry_direct_without_proxy(&err)
+                        && let Some(remaining) = DOWNLOAD_CONNECT_TIMEOUT.checked_sub(started.elapsed())
+                        && !remaining.is_zero()
+                    {
+                        warn!(
+                            source = mirror.source.display_name(),
+                            url = %mirror.url,
+                            error = %format_reqwest_error(&err),
+                            "主客户端连接更新镜像失败，尝试绕过系统代理直连回退"
+                        );
+                        let direct_fut = direct
+                            .get(&mirror.url)
+                            .header(reqwest::header::USER_AGENT, &user_agent)
+                            .send();
+                        match tokio::select! {
+                            _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+                            direct_res = tokio::time::timeout(remaining, direct_fut) => direct_res,
+                        } {
+                            Ok(Ok(resp)) => resp,
+                            Ok(Err(direct_err)) => {
+                                return Err(DownloadError::Network(format_reqwest_error(&direct_err)));
+                            }
+                            Err(_) => return Err(DownloadError::Network("连接超时".to_string())),
+                        }
+                    } else {
+                        return Err(DownloadError::Network(format_reqwest_error(&err)));
+                    }
+                }
                 Err(_) => return Err(DownloadError::Network("连接超时".to_string())),
             }
         }
@@ -334,11 +368,11 @@ where
 
 /// 流式下载并强校验安装包（精确字节数 + SHA-256），支持安全缓存复用、多镜像自动故障转移、进度节流与取消清理。
 ///
-/// 参数：`client` - 复用 HTTP 客户端；`asset` - 经清单校验的安装包元数据（含按竞速排序的候选镜像列表）；
+/// 参数：`clients` - 当次下载构建的 HTTP 客户端对；`asset` - 经清单校验的安装包元数据（含按竞速排序的候选镜像列表）；
 ///       `update_dir` - 落盘目录；`cancel` - 取消令牌；`on_progress` - 节流后的进度回调。
 /// 返回：校验通过后的最终安装包路径；取消、本地 I/O 失败或全部候选镜像均失败时返回 `DownloadError`。
-pub async fn download_verified_installer<F>(
-    client: &reqwest::Client,
+pub(crate) async fn download_verified_installer<F>(
+    clients: &UpdateHttpClients,
     asset: &InstallerAsset,
     update_dir: &Path,
     cancel: CancellationToken,
@@ -403,7 +437,7 @@ where
             });
         }
         match download_from_single_mirror(
-            client,
+            clients,
             mirror,
             asset,
             &final_path,
@@ -461,10 +495,9 @@ mod tests {
         }
     }
 
-    /// 构造已安装 `ring` 后端的测试用 HTTP 客户端。
-    fn test_http_client() -> reqwest::Client {
-        crate::ensure_rustls_ring_provider();
-        reqwest::Client::new()
+    /// 构造已安装 `ring` 后端的测试用 HTTP 客户端对（禁用系统代理）。
+    fn test_http_client() -> UpdateHttpClients {
+        UpdateHttpClients::build(true)
     }
 
     #[tokio::test]
@@ -858,5 +891,58 @@ mod tests {
                 .await
                 .expect_err("取消令牌已触发时命中缓存也必须返回 Cancelled");
         assert!(matches!(err, DownloadError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn download_verified_installer_falls_back_to_direct_client_when_proxy_is_dead() {
+        let dead_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_proxy_addr = dead_proxy.local_addr().unwrap();
+        drop(dead_proxy);
+
+        let payload = vec![0x7B_u8; 16 * 1024];
+        let payload_clone = payload.clone();
+        let app = Router::new().route(
+            "/setup.exe",
+            get(move || {
+                let data = payload_clone.clone();
+                async move { data }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        crate::ensure_rustls_ring_provider();
+        let dead_proxy_client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{dead_proxy_addr}")).unwrap())
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let direct_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let clients = UpdateHttpClients {
+            primary: dead_proxy_client,
+            direct_fallback: Some(direct_client),
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let asset = single_mirror_asset(
+            "Hare-0.2.0-windows-x64-setup.exe",
+            format!("http://{addr}/setup.exe"),
+            payload.len() as u64,
+            sha256_hex(&payload),
+        );
+        let path = download_verified_installer(
+            &clients,
+            &asset,
+            dir.path(),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("死代理连接失败时应自动直连回退完成下载");
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        server.abort();
     }
 }

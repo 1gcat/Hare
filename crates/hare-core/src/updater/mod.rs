@@ -23,7 +23,7 @@ use crate::state::app_state::AppState;
 
 use self::download::{DownloadError, default_update_dir, download_verified_installer};
 use self::manifest::{
-    MANIFEST_REQUEST_TIMEOUT, RACE_GRACE_WINDOW, RaceConfig, RaceError, build_update_http_client,
+    MANIFEST_REQUEST_TIMEOUT, RACE_GRACE_WINDOW, RaceConfig, RaceError, UpdateHttpClients,
     race_and_evaluate_manifests,
 };
 
@@ -236,8 +236,6 @@ pub struct UpdateManager {
     update_dir: PathBuf,
     /// 仅测试环境允许本地回环 `http://127.0.0.1` 清单与下载地址，生产恒为 `false`。
     allow_loopback_http: bool,
-    /// 复用 HTTP 客户端（启用严格重定向域名白名单）。
-    client: reqwest::Client,
     /// 当前更新状态（短持锁读写，严禁跨 `.await` 持锁）。
     state: RwLock<UpdateState>,
     /// 单调递增的检查世代号，用于丢弃已被通道切换取消或过期的异步检查结果。
@@ -268,7 +266,6 @@ impl UpdateManager {
             grace_window: RACE_GRACE_WINDOW,
             update_dir: default_update_dir(),
             allow_loopback_http: false,
-            client: build_update_http_client(false),
             state: RwLock::new(UpdateState::Idle),
             check_generation: AtomicU64::new(0),
             last_applied_channel: Mutex::new(None),
@@ -307,13 +304,21 @@ impl UpdateManager {
             grace_window: Duration::from_millis(120),
             update_dir,
             allow_loopback_http: true,
-            client: build_update_http_client(true),
             state: RwLock::new(UpdateState::Idle),
             check_generation: AtomicU64::new(0),
             last_applied_channel: Mutex::new(None),
             check_cancel: Mutex::new(None),
             download_cancel: Mutex::new(None),
         }
+    }
+
+    /// 按当前系统代理状态实时构建本次更新请求使用的 HTTP 客户端对。
+    ///
+    /// 每次检查或下载按需构造，避免启动时冻结系统代理快照导致代理开关后行为异常，
+    /// 同时提供死代理自动直连回退。
+    /// 返回：带严格重定向白名单与 HTTPS 策略的 `UpdateHttpClients`。
+    fn build_http_clients(&self) -> UpdateHttpClients {
+        UpdateHttpClients::build(self.allow_loopback_http)
     }
 
     /// 读取当前更新状态快照。
@@ -438,6 +443,7 @@ impl UpdateManager {
         let app_state = state.clone();
 
         crate::runtime::spawn(async move {
+            let clients = manager.build_http_clients();
             let race_config = RaceConfig {
                 current_version: &manager.current_version,
                 install_kind: manager.install_kind,
@@ -447,8 +453,7 @@ impl UpdateManager {
                 grace_window: manager.grace_window,
             };
             let race_result =
-                race_and_evaluate_manifests(&manager.client, &endpoints, &race_config, &cancel)
-                    .await;
+                race_and_evaluate_manifests(&clients, &endpoints, &race_config, &cancel).await;
 
             let host = app_state.get_host();
             let post_action = {
@@ -588,8 +593,9 @@ impl UpdateManager {
             let progress_release = release.clone();
             let progress_host = host.clone();
 
+            let clients = manager.build_http_clients();
             let download_result = download_verified_installer(
-                &manager.client,
+                &clients,
                 &asset,
                 &manager.update_dir,
                 cancel,
@@ -1505,22 +1511,28 @@ mod tests {
     fn ring_provider_install_is_idempotent_and_builds_https_client() {
         crate::ensure_rustls_ring_provider();
         crate::ensure_rustls_ring_provider();
-        let _client = build_update_http_client(false);
+        let _clients = UpdateHttpClients::build(false);
     }
 
     #[tokio::test]
     async fn production_update_manager_client_rejects_http_urls() {
         let updater = UpdateManager::new();
-        let err = updater
-            .client
-            .get("http://127.0.0.1:1/latest.json")
-            .send()
-            .await
-            .expect_err("生产 HTTP 客户端必须开启 https_only 拒绝明文 HTTP 请求与降级重定向");
-        let msg = err.to_string().to_lowercase();
+        let clients = updater.build_http_clients();
+        for client in std::iter::once(&clients.primary).chain(clients.direct_fallback.as_ref()) {
+            let err = client
+                .get("http://127.0.0.1:1/latest.json")
+                .send()
+                .await
+                .expect_err("生产 HTTP 客户端必须开启 https_only 拒绝明文 HTTP 请求与降级重定向");
+            let msg = err.to_string().to_lowercase();
+            assert!(
+                msg.contains("https") || err.is_builder(),
+                "应因非 HTTPS 策略直接拒绝，而非尝试发起明文 TCP 连接: {err}"
+            );
+        }
         assert!(
-            msg.contains("https") || err.is_builder(),
-            "应因非 HTTPS 策略直接拒绝，而非尝试发起明文 TCP 连接: {err}"
+            clients.direct_fallback.is_some(),
+            "生产更新器必须配置直连回退客户端以应对残留失效的系统代理"
         );
     }
 
@@ -1540,6 +1552,15 @@ mod tests {
             "tray.updateAvailable",
             "updater.notifyTitle",
             "updater.notifyBody",
+            "updater.searchBadgeLabel",
+            "updater.searchBadgeDownloading",
+            "updater.searchBadgeInstalling",
+            "updater.searchBadgeFailed",
+            "updater.searchBadgeTooltip",
+            "updater.searchBadgeDownloadingTooltip",
+            "updater.searchBadgeInstallingTooltip",
+            "updater.searchBadgeFailedTooltip",
+            "updater.searchBadgeDismissTooltip",
             "settings.aboutPage.editionInstaller",
             "settings.aboutPage.editionPortable",
             "settings.aboutPage.editionStandard",
