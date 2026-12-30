@@ -572,28 +572,124 @@ pub(crate) fn install(owner: ServiceOwner, silent: bool, force: bool) -> Result<
     Ok(())
 }
 
-/// 将 `from` 原子复制覆盖至 `to`：先写同目录 `.exe.new` 再带瞬时锁退避重试替换，保证失败不损毁旧二进制。
+/// 将同目录暂存的 `.exe.new` 原子替换至 `to`：优先带瞬时锁退避重试直接改名覆盖，
+/// 若重试耗尽仍遇文件锁，则尝试将占用中的旧 `to` 退避改名为 `.exe.old` 并登记重启删除，再将 `.exe.new` 迁入 `to`。
+///
+/// 若退避后迁入新文件仍失败，会尽量把 `.exe.old` 改回 `to` 恢复现场，保证原可执行文件不被破坏。
+/// 参数：`to` 为目标二进制路径；`max_retries` / `retry_delay` 为直接覆盖的瞬时锁重试预算；
+/// `remove_fn` / `rename_fn` / `defer_fn` 为底层删除、改名与重启延迟清理回调。
+/// 返回：替换成功返回 `Ok(())`；失败返回携带上下文的错误。
+fn replace_staged_binary_with<R, M, D>(
+    to: &Path,
+    max_retries: usize,
+    retry_delay: Duration,
+    mut remove_fn: R,
+    mut rename_fn: M,
+    mut defer_fn: D,
+) -> Result<()>
+where
+    R: FnMut(&Path) -> std::io::Result<()>,
+    M: FnMut(&Path, &Path) -> std::io::Result<()>,
+    D: FnMut(&Path) -> Result<()>,
+{
+    let staged = staged_path(to);
+    let retired = retired_path(to);
+    let direct_err = match rename_with_transient_retry_with(
+        &staged,
+        to,
+        max_retries,
+        retry_delay,
+        &mut rename_fn,
+    ) {
+        Ok(()) => return Ok(()),
+        Err(e) if is_transient_lock_error(&e) => e,
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "replacing {} (is an existing hare-fs-daemon.exe still running?)",
+                    to.display()
+                )
+            });
+        }
+    };
+
+    tracing::warn!(
+        path = %to.display(),
+        retired = %retired.display(),
+        error = %direct_err,
+        "direct binary replace remained locked after retries; retiring old binary aside"
+    );
+
+    let _ = remove_fn(&retired);
+    match rename_fn(to, &retired) {
+        Ok(()) => {
+            if let Err(move_err) = rename_fn(&staged, to) {
+                if let Err(restore_err) = rename_fn(&retired, to) {
+                    tracing::error!(
+                        retired = %retired.display(),
+                        target = %to.display(),
+                        error = %restore_err,
+                        "failed to restore retired binary after staged move failed"
+                    );
+                }
+                return Err(move_err).with_context(|| {
+                    format!(
+                        "moving staged binary {} into {} after retiring previous binary",
+                        staged.display(),
+                        to.display()
+                    )
+                });
+            }
+            if let Err(defer_err) = defer_fn(&retired) {
+                tracing::warn!(
+                    retired = %retired.display(),
+                    error = %defer_err,
+                    "failed to schedule retired daemon binary for removal at reboot"
+                );
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => rename_fn(&staged, to).with_context(
+            || {
+                format!(
+                    "moving staged binary {} into {}",
+                    staged.display(),
+                    to.display()
+                )
+            },
+        ),
+        Err(retire_err) => Err(retire_err).with_context(|| {
+            format!(
+                "replacing {} failed ({direct_err}); moving existing binary aside to {} also failed",
+                to.display(),
+                retired.display()
+            )
+        }),
+    }
+}
+
+/// 将 `from` 原子复制覆盖至 `to`：先清理历史退避残留并写入同目录 `.exe.new`，
+/// 再带瞬时锁退避重试替换；若旧文件持续被占用则改名为 `.exe.old` 并登记重启清理，保证失败不损毁旧二进制。
 fn copy_binary(from: &Path, to: &Path) -> Result<()> {
     let dir = to
         .parent()
         .context("install path has no parent directory")?;
     ensure_directory_tree_no_reparse(dir)?;
+    let _ = std::fs::remove_file(retired_path(to));
     let staged = staged_path(to);
     std::fs::copy(from, &staged)
         .with_context(|| format!("staging hare-fs-daemon.exe at {}", staged.display()))?;
-    rename_with_transient_retry_with(
-        &staged,
+    replace_staged_binary_with(
         to,
         REMOVE_MAX_RETRIES,
         REMOVE_RETRY_DELAY,
+        |p| std::fs::remove_file(p),
         |src, dst| std::fs::rename(src, dst),
+        |p| {
+            filesearch_winfs::remove_at_reboot(p)
+                .with_context(|| format!("scheduling reboot removal of {}", p.display()))
+        },
     )
-    .with_context(|| {
-        format!(
-            "replacing {} (is an existing hare-fs-daemon.exe still running?)",
-            to.display()
-        )
-    })
     .inspect_err(|_| {
         let _ = std::fs::remove_file(&staged);
     })
@@ -1340,8 +1436,8 @@ mod tests {
         ensure_ancestors_no_reparse_if_exists, load_trusted_service_meta_for_install,
         remove_file_with_retry_or_defer, remove_file_with_retry_or_defer_with,
         remove_installed_files, remove_privileged_data_dir_under, rename_with_transient_retry_with,
-        retired_path, same_file, service_exit_code, signal_stopping, staged_path, stop_pending,
-        wait_for_engine,
+        replace_staged_binary_with, retired_path, same_file, service_exit_code, signal_stopping,
+        staged_path, stop_pending, wait_for_engine,
     };
     use parking_lot::{Condvar, Mutex};
     use std::os::windows::fs::OpenOptionsExt;
@@ -1822,5 +1918,85 @@ mod tests {
             b"new-binary"
         );
         assert!(!staged_path(&to_live).exists());
+    }
+
+    #[test]
+    fn replace_staged_binary_retires_persistently_locked_old_binary_and_defers_cleanup() {
+        let scratch = Scratch::new("replace-retire-fallback");
+        let dst = scratch.0.join("hare-fs-daemon.exe");
+        let staged = staged_path(&dst);
+        let retired = retired_path(&dst);
+        std::fs::write(&dst, b"old-v1").expect("write old binary");
+        std::fs::write(&staged, b"new-v2").expect("write staged binary");
+
+        // 直接覆盖 dst 时持续模拟 ERROR_ACCESS_DENIED (5)，但允许先将 dst 退避改名为 .exe.old 再迁入 staged。
+        let mut direct_attempts = 0usize;
+        let mut deferred_paths = Vec::new();
+        replace_staged_binary_with(
+            &dst,
+            3,
+            Duration::from_millis(1),
+            |p| std::fs::remove_file(p),
+            |src, target| {
+                if src == staged && target == dst && dst.exists() {
+                    direct_attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    std::fs::rename(src, target)
+                }
+            },
+            |p| {
+                deferred_paths.push(p.to_path_buf());
+                Ok(())
+            },
+        )
+        .expect("retire fallback should move old binary aside and install staged binary");
+
+        assert_eq!(direct_attempts, 4);
+        assert_eq!(std::fs::read(&dst).expect("read new dst"), b"new-v2");
+        assert_eq!(
+            std::fs::read(&retired).expect("read retired old binary"),
+            b"old-v1"
+        );
+        assert!(!staged.exists());
+        assert_eq!(deferred_paths, vec![retired]);
+    }
+
+    #[test]
+    fn replace_staged_binary_restores_retired_binary_when_staged_move_fails() {
+        let scratch = Scratch::new("replace-retire-rollback");
+        let dst = scratch.0.join("hare-fs-daemon.exe");
+        let staged = staged_path(&dst);
+        let retired = retired_path(&dst);
+        std::fs::write(&dst, b"old-v1").expect("write old binary");
+        std::fs::write(&staged, b"new-v2").expect("write staged binary");
+
+        let mut deferred = false;
+        let err = replace_staged_binary_with(
+            &dst,
+            2,
+            Duration::from_millis(1),
+            |p| std::fs::remove_file(p),
+            |src, target| {
+                if src == staged && target == dst {
+                    Err(std::io::Error::from_raw_os_error(32))
+                } else {
+                    std::fs::rename(src, target)
+                }
+            },
+            |_| {
+                deferred = true;
+                Ok(())
+            },
+        )
+        .expect_err("staged move failure after retire must fail and roll back");
+
+        assert!(err.to_string().contains("after retiring previous binary"));
+        assert!(!deferred, "回滚后不得对未留存的 retired 登记重启删除");
+        assert_eq!(
+            std::fs::read(&dst).expect("old binary must be restored"),
+            b"old-v1"
+        );
+        assert!(!retired.exists());
     }
 }

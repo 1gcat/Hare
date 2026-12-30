@@ -999,4 +999,51 @@ mod tests {
             "Hare-0.1.2-windows-arm64-portable.zip"
         );
     }
+
+    #[test]
+    fn installer_script_guards_optional_tasks_against_silent_upgrade_uninstall() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask parent should be repo root");
+        let iss = fs::read_to_string(repo_root.join("installer").join("hare.iss"))
+            .expect("read installer/hare.iss");
+
+        let filesearch_task = iss
+            .lines()
+            .find(|line| {
+                line.trim_start()
+                    .starts_with(r#"Name: "filesearchservice""#)
+            })
+            .expect("filesearchservice task entry must exist");
+        assert!(
+            !filesearch_task.to_ascii_lowercase().contains("checkedonce"),
+            "filesearchservice 不得携带 checkedonce，否则静默升级会自动反选并卸载服务"
+        );
+
+        let path_task = iss
+            .lines()
+            .find(|line| line.trim_start().starts_with(r#"Name: "addtopath""#))
+            .expect("addtopath task entry must exist");
+        assert!(
+            !path_task.to_ascii_lowercase().contains("checkedonce"),
+            "addtopath 不得携带 checkedonce，否则静默升级会自动反选并移除系统 PATH"
+        );
+
+        let uninstall_run = iss
+            .lines()
+            .find(|line| {
+                line.contains("uninstall --only-if-owner=installer --silent")
+                    && line.contains("Tasks: not filesearchservice")
+            })
+            .expect("installer conditional uninstall entry must exist");
+        assert!(
+            uninstall_run.contains("Check: CanDisableOptionalFeatures"),
+            "安装阶段条件卸载服务必须受 CanDisableOptionalFeatures 守卫保护，避免静默自动更新误卸载"
+        );
+
+        assert!(
+            !iss.contains("StopFileSearchService"),
+            "PrepareToInstall 不应无条件停服，服务停启与原地替换应由 hare-fs-daemon install 单一权威处理"
+        );
+    }
 }
