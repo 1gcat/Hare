@@ -287,7 +287,7 @@ impl Configurable for HotkeyConfigComponent {
             SchemaBuilder::boolean(
                 "double_click_ctrl",
                 t_key!("hotkey-config", "fields.double_click_ctrl.label"),
-                t_key!("hotkey-config", "fields.double_click_ctrl.desc"),
+                "",
             )
             .note(t_key!("hotkey-config", "fields.double_click_ctrl.note"))
             .group(t_key!("hotkey-config", "groups.globalHotkeys"))
@@ -297,8 +297,9 @@ impl Configurable for HotkeyConfigComponent {
             SchemaBuilder::hotkey(
                 "move_up_key",
                 t_key!("hotkey-config", "fields.move_up_key.label"),
-                t_key!("hotkey-config", "fields.move_up_key.desc"),
+                "",
             )
+            .note(t_key!("hotkey-config", "fields.move_up_key.note"))
             .group(t_key!("hotkey-config", "groups.navigationHotkeys"))
             .order(10)
             .require_modifier()
@@ -307,8 +308,9 @@ impl Configurable for HotkeyConfigComponent {
             SchemaBuilder::hotkey(
                 "move_down_key",
                 t_key!("hotkey-config", "fields.move_down_key.label"),
-                t_key!("hotkey-config", "fields.move_down_key.desc"),
+                "",
             )
+            .note(t_key!("hotkey-config", "fields.move_down_key.note"))
             .group(t_key!("hotkey-config", "groups.navigationHotkeys"))
             .order(11)
             .require_modifier()
@@ -317,7 +319,7 @@ impl Configurable for HotkeyConfigComponent {
             SchemaBuilder::hotkey(
                 "open_folder_key",
                 t_key!("hotkey-config", "fields.open_folder_key.label"),
-                t_key!("hotkey-config", "fields.open_folder_key.desc"),
+                "",
             )
             .note(t_key!("hotkey-config", "fields.open_folder_key.note"))
             .group(t_key!("hotkey-config", "groups.actionHotkeys"))
@@ -328,7 +330,7 @@ impl Configurable for HotkeyConfigComponent {
             SchemaBuilder::hotkey(
                 "activate_window_key",
                 t_key!("hotkey-config", "fields.activate_window_key.label"),
-                t_key!("hotkey-config", "fields.activate_window_key.desc"),
+                "",
             )
             .note(t_key!("hotkey-config", "fields.activate_window_key.note"))
             .group(t_key!("hotkey-config", "groups.actionHotkeys"))
@@ -339,7 +341,7 @@ impl Configurable for HotkeyConfigComponent {
             SchemaBuilder::hotkey(
                 "run_as_admin_key",
                 t_key!("hotkey-config", "fields.run_as_admin_key.label"),
-                t_key!("hotkey-config", "fields.run_as_admin_key.desc"),
+                "",
             )
             .note(t_key!("hotkey-config", "fields.run_as_admin_key.note"))
             .group(t_key!("hotkey-config", "groups.actionHotkeys"))
@@ -350,7 +352,7 @@ impl Configurable for HotkeyConfigComponent {
             SchemaBuilder::hotkey(
                 "copy_path_key",
                 t_key!("hotkey-config", "fields.copy_path_key.label"),
-                t_key!("hotkey-config", "fields.copy_path_key.desc"),
+                "",
             )
             .note(t_key!("hotkey-config", "fields.copy_path_key.note"))
             .group(t_key!("hotkey-config", "groups.actionHotkeys"))

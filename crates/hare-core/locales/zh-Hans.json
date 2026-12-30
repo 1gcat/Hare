@@ -179,8 +179,7 @@
     "title": "设置",
     "assistant": {
       "title": "问 AI",
-      "subtitle": "可咨询设置与用法、直接跳转到指定页面，或在经你弹窗确认后代为修改配置与控制开关",
-      "empty": "问点什么？比如某个功能在哪开、带我去外观设置，或帮我关闭结果副标题。",
+      "subtitle": "咨询设置用法、直达页面，或经你确认后代为调整配置。",
       "sample1": "怎么关闭副标题？",
       "sample2": "怎么改唤出快捷键？",
       "sample3": "标准搜索模型的 BM25 参数在哪调？",
@@ -705,7 +704,6 @@
     "enableComponent": "启用 {name}",
     "enableComponentHint": "关闭后将暂停此组件，已保存的设置会保留",
     "resetSectionTitle": "恢复默认设置",
-    "resetSectionDesc": "将「{name}」的所有设置恢复为初始默认值",
     "unsavedTitle": "有未保存的修改",
     "unsavedContent": "当前配置尚未保存，是否丢弃？",
     "unsavedDiscard": "丢弃",
@@ -728,12 +726,8 @@
     "detailExcluded": "排除",
     "appearancePreview": {
       "title": "实时预览",
-      "light": "浅色预览",
-      "dark": "深色预览",
-      "collapse": "收起",
-      "expand": "展开",
-      "followsLightMode": "跟随浅色预览",
-      "followsDarkMode": "跟随深色预览",
+      "light": "浅色",
+      "dark": "深色",
       "sampleTitlePrimary": "Hare 设置",
       "sampleSubtitlePrimary": "调整外观、快捷键与搜索管道",
       "sampleTitleSecondary": "文档",
@@ -741,6 +735,10 @@
       "footerOpen": "打开",
       "footerActions": "更多操作",
       "footerSettings": "设置"
+    },
+    "appearanceAdvanced": {
+      "title": "尺寸与字体",
+      "summary": "搜索栏、结果列表与底栏"
     },
     "thirdPartyPlugins": {
       "title": "插件管理",
@@ -793,7 +791,7 @@
       "upgradeConfirmAction": "覆盖升级 ({old} → {new})",
       "fieldPluginId": "插件 ID",
       "fieldAuthor": "作者",
-      "fieldHomepage": "项目主页",
+      "fieldHomepage": "主页",
       "fieldComponents": "提供组件",
       "permissionsTitle": "申请的宿主权限",
       "noHighRiskPermissions": "未申请高危宿主权限（仅使用基础隔离能力）",
@@ -879,10 +877,8 @@
       "noTriggerKeywords": "无触发词",
       "fieldTriggerDescription": "触发条件",
       "fieldDescription": "描述",
-      "fieldPluginId": "插件 ID",
       "fieldLicense": "许可证",
       "fieldSupportedOs": "支持平台",
-      "fieldHomepage": "主页",
       "fieldProvides": "能力",
       "fieldPriority": "优先级",
       "fieldRuntimeState": "运行状态",
@@ -898,7 +894,6 @@
       "stateStarting": "启动中",
       "stateStopped": "已停止",
       "stateCrashed": "已崩溃",
-      "stateDisabled": "已禁用",
       "stateError": "启动错误",
       "stateUnknown": "状态未知",
       "invalidHomepageUrl": "主页地址无效：仅支持 http/https 链接",
@@ -1086,10 +1081,11 @@
       "description": "自定义外观主题、配色、背景图片与搜索窗口各部分的尺寸字体（界面语言在通用设置里）",
       "groups": {
         "theme": "主题",
+        "colors": "配色",
         "searchBar": "搜索栏",
         "resultList": "结果列表",
         "footer": "底栏",
-        "window": "窗口",
+        "window": "窗口与布局",
         "colorsLight": "浅色配色",
         "colorsDark": "深色配色",
         "background": "背景图片"
@@ -1108,167 +1104,141 @@
       },
       "fields": {
         "theme": {
-          "label": "主题",
-          "desc": "选择浅色、深色或跟随系统主题"
+          "label": "主题"
         },
         "search_bar_height": {
           "label": "搜索栏高度",
-          "desc": "搜索栏的高度(px)",
-          "note": "搜索栏字体大小按这个高度乘比例算"
+          "note": "单位 px；搜索栏字体大小按此高度乘比例计算。"
         },
         "search_bar_font_ratio": {
           "label": "搜索栏字体比例",
-          "desc": "字体大小 = 搜索栏高度 × 此比例"
+          "note": "字体大小 = 搜索栏高度 × 此比例。"
         },
         "search_bar_font_family": {
           "label": "搜索栏字体",
-          "desc": "从系统已安装字体中选择，留空则跟随系统",
-          "note": "先在字段右侧点「列出系统字体」再选"
+          "note": "留空跟随系统字体；可从系统已安装字体中选择。"
         },
         "search_bar_placeholder": {
           "label": "搜索栏占位符",
-          "desc": "搜索栏空着时显示的灰色提示文字",
-          "note": "只在普通搜索下显示；进入参数模式后会换成固定的参数提示"
+          "note": "搜索栏为空时的提示文字；进入参数模式后自动换为参数提示。"
         },
         "result_item_height": {
           "label": "结果项高度",
-          "desc": "单条结果的高度(px)",
-          "note": "标题、副标题与图标的字号都按这个高度乘比例算"
+          "note": "单位 px；标题、副标题与图标尺寸均按此高度乘比例计算。"
         },
         "result_item_font_ratio": {
           "label": "结果标题字体比例",
-          "desc": "标题字体大小 = 结果项高度 × 此比例",
-          "note": "这个字号也用于参数面板的候选项名和设置页的分组标题"
+          "note": "标题字号 = 结果项高度 × 此比例；同时用于参数面板候选项名。"
         },
         "result_item_subtitle_font_ratio": {
           "label": "结果副标题字体比例",
-          "desc": "副标题字体大小 = 结果项高度 × 此比例",
-          "note": "搜索栏里的触发词小标签也用这个字号"
+          "note": "副标题字号 = 结果项高度 × 此比例；搜索栏触发词标签也使用此字号。"
         },
         "result_item_icon_ratio": {
           "label": "图标大小比例",
-          "desc": "图标大小 = 结果项高度 × 此比例",
-          "note": "改完对已显示的结果不生效，重新搜索一次才更新"
+          "note": "图标边长 = 结果项高度 × 此比例；重新搜索后生效。"
         },
         "result_item_font_family": {
           "label": "结果栏字体",
-          "desc": "从系统已安装字体中选择，留空则跟随系统",
-          "note": "先在字段右侧点「列出系统字体」再选"
+          "note": "留空跟随系统字体；可从系统已安装字体中选择。"
         },
         "max_visible_results": {
-          "label": "最大可见结果数",
-          "desc": "不滚动时最多显示的结果条数"
+          "label": "最大可见结果数"
         },
         "show_subtitle": {
           "label": "显示副标题",
-          "desc": "在结果项里显示副标题（程序路径、网址或命令原文）",
-          "note": "关掉后长路径就没有悬停看完整值的提示了；改完要重新搜索才生效"
+          "desc": "展示程序路径、网址或命令原文",
+          "note": "关闭后长路径不再提供悬停完整值提示；重新搜索后生效。"
         },
         "footer_height": {
           "label": "底栏高度",
-          "desc": "底栏高度(px)",
-          "note": "调得很小时底栏那行仍占一点高度、设置按钮还在；底栏高度同时是全局小号字的基准，设成 0 会让右键菜单、参数面板、插件面板和设置页里的小字都看不见"
+          "desc": "设为 0 隐藏底栏",
+          "note": "单位 px；同时作为搜索窗底栏与小号字体的基准尺寸。"
         },
         "footer_font_ratio": {
           "label": "底栏字体比例",
-          "desc": "全局小号字的比例（小号字 = 底栏高度 × 此比例）",
-          "note": "右键菜单、结果动作按钮、参数面板提示、插件面板与设置页说明都用这个字号"
+          "note": "小号字 = 底栏高度 × 此比例；用于底栏动作、菜单与提示文字。"
         },
         "footer_font_family": {
           "label": "底栏字体",
-          "desc": "从系统已安装字体中选择，留空则跟随系统",
-          "note": "先在字段右侧点「列出系统字体」再选"
+          "note": "留空跟随系统字体；可从系统已安装字体中选择。"
         },
         "window_width": {
           "label": "窗口宽度",
-          "desc": "搜索窗口的宽度(px)",
-          "note": "单位是逻辑像素，会按系统缩放折算；窗口比屏幕还宽时会超出屏幕两侧"
+          "note": "单位为逻辑像素（px），随系统缩放折算；超过屏幕宽度时会溢出两侧。"
         },
         "window_corner_radius": {
-          "label": "窗口圆角",
-          "desc": "窗口圆角大小(px)"
+          "label": "窗口圆角"
         },
         "vertical_position_ratio": {
           "label": "垂直位置比例",
-          "desc": "窗口顶边在屏幕上的垂直比例（0 贴顶部，1 会掉出屏幕）",
-          "note": "开了窗口拖动并记住过位置时，这个比例不生效"
+          "desc": "窗口顶边距屏幕顶部的比例",
+          "note": "0 贴近顶部，1 会掉出屏幕；开启窗口拖动并记住位置后此项不生效。"
         },
         "bg_primary": {
-          "label": "主背景色",
-          "desc": "浅色模式下的主背景颜色"
+          "label": "主背景色"
         },
         "bg_secondary": {
-          "label": "副背景色",
-          "desc": "浅色模式下的次要背景颜色"
+          "label": "副背景色"
         },
         "text_primary": {
-          "label": "主文字色",
-          "desc": "浅色模式下的主要文字颜色"
+          "label": "主文字色"
         },
         "text_secondary": {
-          "label": "副文字色",
-          "desc": "浅色模式下的次要文字颜色"
+          "label": "副文字色"
         },
         "border_color": {
-          "label": "边框色",
-          "desc": "浅色模式下的边框颜色"
+          "label": "边框色"
         },
         "accent_color": {
           "label": "强调色",
-          "desc": "浅色模式下的强调色（按钮、链接、选中高亮）",
-          "note": "写 #RRGGBB 或 rgb()/rgba()；写成颜色名（如 red）时选中与高亮底色会回落成默认蓝"
+          "desc": "按钮、链接与选中高亮",
+          "note": "支持 #RRGGBB 或 rgb()/rgba()；颜色名将回退为默认色。"
         },
         "hover_color": {
           "label": "悬停色",
-          "desc": "结果列表选中项与鼠标悬停的底色",
-          "note": "底栏、插件面板等处的悬停底色也用这个色"
+          "desc": "结果选中与悬停底色",
+          "note": "底栏与插件面板的悬停高亮同样使用此颜色。"
         },
         "dark_bg_primary": {
-          "label": "主背景色",
-          "desc": "深色模式下的主背景颜色"
+          "label": "主背景色"
         },
         "dark_bg_secondary": {
-          "label": "副背景色",
-          "desc": "深色模式下的次要背景颜色"
+          "label": "副背景色"
         },
         "dark_text_primary": {
-          "label": "主文字色",
-          "desc": "深色模式下的主要文字颜色"
+          "label": "主文字色"
         },
         "dark_text_secondary": {
-          "label": "副文字色",
-          "desc": "深色模式下的次要文字颜色"
+          "label": "副文字色"
         },
         "dark_border_color": {
-          "label": "边框色",
-          "desc": "深色模式下的边框颜色"
+          "label": "边框色"
         },
         "dark_accent_color": {
           "label": "强调色",
-          "desc": "深色模式下的强调/链接颜色",
-          "note": "写 #RRGGBB 或 rgb()/rgba()；写成颜色名（如 red）时选中与高亮底色会回落成默认蓝"
+          "desc": "按钮、链接与选中高亮",
+          "note": "支持 #RRGGBB 或 rgb()/rgba()；颜色名将回退为默认色。"
         },
         "dark_hover_color": {
           "label": "悬停色",
-          "desc": "深色模式下结果选中项与鼠标悬停的底色"
+          "desc": "结果选中与悬停底色"
         },
         "bg_image": {
           "label": "背景图片",
-          "desc": "搜索窗口的背景图，从本地选图后会被复制进应用数据，留空不用图",
-          "note": "原图删掉不影响；支持 png/jpg/jpeg/webp/ico，单张最大 20MB"
+          "desc": "留空不使用背景图",
+          "note": "选图后会复制到应用数据目录，删除原图不影响；支持 png/jpg/jpeg/webp/ico，最大 20MB。"
         },
         "bg_image_dark": {
           "label": "深色背景图片",
-          "desc": "深色模式下的背景图片，留空则回退到浅色背景图"
+          "desc": "留空沿用浅色背景图"
         },
         "bg_size": {
           "label": "背景尺寸",
-          "desc": "背景图的缩放方式",
-          "note": "覆盖会裁掉边缘、完整显示可能留白；没设背景图时不生效"
+          "note": "覆盖会裁切边缘，完整显示可能留白；未设置背景图时不生效。"
         },
         "bg_opacity": {
-          "label": "背景不透明度",
-          "desc": "背景图的不透明度（0 全透明 ~ 1 不透明）"
+          "label": "背景不透明度"
         }
       },
       "actions": {
@@ -1287,8 +1257,8 @@
       "fields": {
         "auto_refresh_interval_mins": {
           "label": "自动刷新间隔（分钟）",
-          "desc": "按固定间隔自动刷新搜索索引，0 表示禁用定时刷新",
-          "note": "安装监控或手动刷新之后会重新计时"
+          "desc": "设为 0 禁用定时刷新",
+          "note": "安装监控触发或手动刷新索引后会重新计时。"
         }
       }
     },
@@ -1377,46 +1347,42 @@
       "fields": {
         "language": {
           "label": "界面语言",
-          "desc": "界面显示语言",
-          "note": "切换后界面、托盘菜单与设置窗口标题立刻变，不用重启"
+          "note": "切换后界面、托盘菜单与设置窗口标题立即生效，无需重启。"
         },
         "is_auto_start": {
           "label": "开机自启动",
-          "desc": "登录当前用户时自动启动 Hare",
-          "note": "写的是计划任务（最低权限）；任务里记着当前程序路径，挪动程序目录后关开一次才会指向新位置"
+          "note": "以当前用户最低权限写入计划任务；移动程序目录后需重新开关一次以更新路径。"
         },
         "is_debug_mode": {
           "label": "调试模式",
-          "desc": "启用后设置页多出「调试」页，可查看耗时与分数明细",
-          "note": "调试页还能看关键词生成结果与 AI 助手的提问轨迹；关闭后这些入口全部消失，不影响正常搜索"
+          "desc": "在侧栏显示「调试」工具页",
+          "note": "可查看耗时、分数明细、关键词拆解与 AI 助手轨迹；关闭不影响正常搜索。"
         },
         "log_level": {
           "label": "日志级别",
-          "desc": "控制日志输出的详细程度",
-          "note": "改完立刻生效，不用重启；只影响本程序自己的日志文件，不含第三方插件进程"
+          "note": "修改后立即生效，无需重启；仅作用于主程序日志，不含第三方插件进程。"
         },
         "reset_session_on_wake": {
           "label": "唤醒时重置会话",
-          "desc": "启用后，每次显示启动器时恢复初始搜索界面（参数面板和行内参数模式始终恢复）。关闭后，插件面板状态可在隐藏/显示间保持。"
+          "desc": "唤出时恢复初始搜索页，关闭则保留插件面板",
+          "note": "参数面板与行内参数模式在下次唤出时始终恢复初始状态。"
         },
         "is_show_tray_icon": {
           "label": "显示系统托盘图标",
-          "desc": "启用后在系统托盘显示图标；关闭后托盘不再显示图标（仍可通过搜索栏窗口的右键菜单打开设置窗口）"
+          "note": "关闭后仍可通过搜索栏右键菜单打开设置窗口。"
         },
         "enable_cli_server": {
           "label": "本机 CLI 服务",
-          "desc": "允许 hare 命令行工具通过本机只读 HTTP 接口查询搜索会话、插件与配置（只监听 127.0.0.1，端口随机）",
-          "note": "只读接口，连接 token 写入数据目录的 cli-token.json；改完立刻生效，不用重启"
+          "desc": "允许 hare 命令行查询搜索状态与配置",
+          "note": "仅监听 127.0.0.1 随机端口的只读 HTTP 接口，鉴权 token 写入数据目录的 cli-token.json；立即生效。"
         },
         "check_update_on_startup": {
           "label": "启动时检查更新",
-          "desc": "程序启动后在后台检查是否有新的稳定版本",
-          "note": "仅拉取只读版本清单，不上传个人数据；关闭后仍可在「关于」页或托盘菜单手动检查"
+          "note": "仅拉取只读版本清单，不上传个人数据；关闭后仍可在「关于」页或托盘手动检查。"
         },
         "update_channel": {
           "label": "更新通道",
-          "desc": "选择检查与下载稳定版本时使用的分发源，默认自动并发竞速择优",
-          "note": "自动模式会并发检测 CNB 与 GitHub，优先取最新版本中响应更快的源，下载失败时自动回退备用源"
+          "note": "自动模式会并发检测 CNB 与 GitHub，优先选用最新版本中更快的源，下载失败自动切换备用源。"
         }
       }
     },
@@ -1594,41 +1560,36 @@
       "fields": {
         "open_search_bar": {
           "label": "打开搜索栏",
-          "desc": "点击后按下组合键完成录制，留空则不设置全局快捷键",
-          "note": "建议用带 Ctrl/Alt 的组合；单键（如 A、空格）会抢走日常打字，被别的程序占用的组合也可能注册不上。纯 Wayland 下当前依赖的 global-hotkey 仅支持 X11，全局热键不可用（可改用 XWayland，或等待 XDG GlobalShortcuts portal）"
+          "desc": "点击录制全局唤醒组合键，留空禁用",
+          "note": "建议使用带 Ctrl/Alt 的组合，避开已被其他程序占用的快捷键；纯 Wayland 下受平台限制暂不支持全局热键。"
         },
         "double_click_ctrl": {
           "label": "双击 Ctrl 打开搜索栏",
-          "desc": "启用后快速双击 Ctrl 可打开搜索栏",
-          "note": "与「打开搜索栏」的快捷键并存；Linux 上仅 X11（含 XWayland）可用。纯 Wayland 因安全模型禁止普通客户端全局听键，XDG GlobalShortcuts / libei 也不覆盖「双击修饰键」，故保持降级"
+          "note": "与全局唤醒热键并存；Linux 下仅支持 X11（含 XWayland），纯 Wayland 受安全模型限制不可用。"
         },
         "move_up_key": {
           "label": "向上选择键",
-          "desc": "将选中项移动到上一项（默认 Ctrl+K，搜索与参数面板均生效）；清空后仅保留方向键"
+          "note": "默认 Ctrl+K（搜索与参数面板均生效）；清空后仅保留方向键。"
         },
         "move_down_key": {
           "label": "向下选择键",
-          "desc": "将选中项移动到下一项（默认 Ctrl+J，搜索与参数面板均生效）；清空后仅保留方向键"
+          "note": "默认 Ctrl+J（搜索与参数面板均生效）；清空后仅保留方向键。"
         },
         "open_folder_key": {
           "label": "打开所在文件夹",
-          "desc": "在文件管理器中定位或打开选中项目所在目录（默认 Ctrl+Enter，清空可禁用该快捷键）",
-          "note": "仅在搜索窗口内生效；禁用快捷键后仍可通过 Tab 或 Ctrl+1..9 触发该动作"
+          "note": "默认 Ctrl+Enter，清空可禁用；禁用后仍可通过 Tab 或 Ctrl+1..9 触发。"
         },
         "activate_window_key": {
           "label": "唤醒已打开窗口",
-          "desc": "切换到目标程序已打开的窗口（默认 Shift+Enter，清空可禁用该快捷键）",
-          "note": "仅在搜索窗口内生效；Linux Wayland 下受合成器安全模型限制无法跨应用激活窗口，将按策略回退"
+          "note": "默认 Shift+Enter，清空可禁用；Linux Wayland 受合成器限制将按窗口行为策略回退。"
         },
         "run_as_admin_key": {
           "label": "以管理员身份运行",
-          "desc": "以提权身份启动选中的可执行程序（默认 Alt+Enter，清空可禁用该快捷键）",
-          "note": "仅在搜索窗口内生效；Windows 触发 UAC，Linux 通过 pkexec 或图形 sudo -A 提权"
+          "note": "默认 Alt+Enter，清空可禁用；Windows 触发 UAC，Linux 经 pkexec 或图形 sudo -A 提权。"
         },
         "copy_path_key": {
           "label": "复制完整路径",
-          "desc": "在文件搜索（f）结果中复制选中条目的完整路径（默认 Ctrl+Shift+C，清空可禁用该快捷键）",
-          "note": "仅作用于内置文件搜索插件的列表结果；禁用快捷键后仍可通过 Tab 或 Ctrl+1..9 触发"
+          "note": "默认 Ctrl+Shift+C，仅作用于文件搜索（f）结果；清空后仍可通过 Tab 或 Ctrl+1..9 触发。"
         }
       }
     },
@@ -1681,18 +1642,18 @@
       "fields": {
         "enable_installation_monitor": {
           "label": "启用安装监控",
-          "desc": "启用后，自动监控文件系统变化（如开始菜单），检测程序的安装和卸载",
-          "note": "默认开启；开关即时生效，不用重启"
+          "desc": "自动监听软件安装与卸载并更新索引",
+          "note": "默认开启；开关立即生效，无需重启。"
         },
         "monitor_debounce_secs": {
           "label": "去抖等待时间（秒）",
-          "desc": "变化停下并安静满这么久才重扫一次索引",
-          "note": "期间再有变化就重新计时；只在启用安装监控时有效"
+          "desc": "文件变化静默满此时长后再重扫",
+          "note": "等待期间若有新变化会重新计时；仅在启用安装监控时生效。"
         },
         "monitor_watch_paths": {
           "label": "监控路径",
-          "desc": "要监控的目录，每行一个；留空用系统开始菜单",
-          "note": "留空时用公共开始菜单与当前用户开始菜单；路径不存在会被跳过；只在启用安装监控时有效"
+          "desc": "每行一个目录，留空使用系统开始菜单",
+          "note": "留空时监控公共与当前用户开始菜单；不存在的路径会被跳过。"
         }
       }
     },
@@ -1706,49 +1667,49 @@
       "fields": {
         "is_esc_hide_window_priority": {
           "label": "ESC 优先隐藏",
-          "desc": "启用后，按下 ESC 键直接隐藏窗口，不再先清空输入内容",
-          "note": "只作用于搜索列表；行内参数与参数面板的 ESC 仍是退出该面板"
+          "desc": "按 ESC 直接隐藏窗口，不再先清空输入",
+          "note": "仅作用于搜索列表；行内参数与参数面板中按 ESC 仍优先退出面板。"
         },
         "space_is_enter": {
           "label": "空格键确认",
-          "desc": "启用后空格直接启动选中项（只在搜索列表生效）",
-          "note": "代价是搜索框里打不出空格，多词搜索与「触发词加空格」进参数模式都会失效"
+          "desc": "按空格直接启动选中项（将无法输入空格）",
+          "note": "仅在搜索列表生效；开启后无法键入空格，多词搜索与「触发词 + 空格」参数模式将失效。"
         },
         "is_wake_on_fullscreen": {
           "label": "全屏时允许弹出",
-          "desc": "启用后，前台程序全屏时仍可弹出搜索栏（会打断全屏体验）"
+          "desc": "前台全屏时仍可唤出搜索栏"
         },
         "launch_new_on_failure": {
           "label": "激活失败时启动新实例",
-          "desc": "启用后，唤醒失败时自动启动程序新实例（回车与 Shift+Enter 共用此策略）"
+          "desc": "唤醒已有窗口失败时改为启动新实例"
         },
         "wake_existing_first": {
           "label": "回车等同 Shift+Enter",
-          "desc": "启用后，回车与 Shift+Enter 行为一致：先唤醒已运行实例，唤醒失败时按上一项决定是否启动。关闭时回车直接启动新实例"
+          "desc": "按 Enter 优先唤醒已运行实例",
+          "note": "开启后 Enter 与 Shift+Enter 行为一致；唤醒失败时按「激活失败时启动新实例」决定是否启动。"
         },
         "is_show_home_on_empty_query": {
           "label": "空查询时显示常用候选项",
-          "desc": "启用后，搜索框为空（唤出窗口或清空输入）时显示按启动历史排序的常用候选项，可直接回车或点击启动"
+          "desc": "空搜索框时展示按历史排序的常用项",
+          "note": "唤出窗口或清空输入后立即显示，可直接回车或点击启动。"
         },
         "is_enable_drag_window": {
           "label": "启用窗口拖动",
-          "desc": "启用后，可拖动搜索栏窗口并记住位置。下次唤醒时恢复到上次拖动的位置",
-          "note": "Windows 与 Linux X11 会跨次唤醒恢复位置；Linux Wayland 仅支持当次显示期间拖动，受协议限制无法记忆并恢复窗口坐标"
+          "desc": "允许拖动搜索窗并记忆位置",
+          "note": "Windows 与 Linux X11 会跨次唤醒恢复位置；Linux Wayland 仅支持当次显示期间拖动。"
         },
         "show_pos_follow_mouse": {
           "label": "跟随鼠标显示器",
-          "desc": "启用后，唤醒搜索栏时自动定位到鼠标所在的显示器（多显示器环境有效）。优先级低于「启用窗口拖动」",
-          "note": "开了窗口拖动但还没拖过位置时，窗口会回到主显示器居中"
+          "desc": "多屏下在鼠标所在显示器唤出（低于拖动记忆）",
+          "note": "开启窗口拖动但尚未拖动过位置时，窗口会居中显示在主显示器。"
         },
         "window_position_x": {
           "label": "窗口位置 X",
-          "desc": "拖动记住的窗口横坐标（只读，由拖动写入）",
-          "note": "只在「启用窗口拖动」打开时用作窗口位置"
+          "note": "拖动记住的横坐标（只读），仅在启用窗口拖动时生效。"
         },
         "window_position_y": {
           "label": "窗口位置 Y",
-          "desc": "拖动记住的窗口纵坐标（只读，由拖动写入）",
-          "note": "只在「启用窗口拖动」打开时用作窗口位置"
+          "note": "拖动记住的纵坐标（只读），仅在启用窗口拖动时生效。"
         }
       }
     },
@@ -2206,11 +2167,12 @@
       "fields": {
         "bm25_k1": {
           "label": "词频饱和系数 k1",
-          "desc": "越大则词频收益越晚饱和；经典值 1.2"
+          "desc": "越大词频收益越晚饱和（默认 1.2）"
         },
         "bm25_b": {
           "label": "长度归一化系数 b",
-          "desc": "0 表示关闭长度归一化，越大越惩罚长关键词；默认 0.3（低于经典 0.75，因为关键词都很短且长度已被长度比率与溢出惩罚连罚两轮）"
+          "desc": "0 关闭长度归一化，越大越惩罚长词（默认 0.3）",
+          "note": "低于经典值 0.75，因为启动器关键词较短且长度已受比率与溢出规则约束。"
         }
       }
     },
@@ -2224,23 +2186,21 @@
       "fields": {
         "translate_mode": {
           "label": "翻译触发",
-          "desc": "即时：输入即翻译；按 Enter：确认后才请求，节省 token"
+          "desc": "即时输入即译，按 Enter 确认后请求"
         },
         "default_target": {
           "label": "默认目标语言",
-          "desc": "未写语言码时的目标语（源语自动检测；若与源语相同则回退到另一常用语）"
+          "desc": "未指定语言码时的目标语言"
         },
         "request_timeout_ms": {
-          "label": "超时（毫秒）",
-          "desc": "单次翻译请求的超时上限"
+          "label": "超时（毫秒）"
         },
         "live_debounce_secs": {
           "label": "即时翻译防抖（秒）",
-          "desc": "即时模式下输入后的防抖等待时间，减少冗余请求"
+          "desc": "输入停顿等待时间"
         },
         "model_id": {
-          "label": "翻译模型",
-          "desc": "从模型池选择用于翻译的对话模型"
+          "label": "翻译模型"
         }
       },
       "options": {
@@ -2276,7 +2236,7 @@
       "fields": {
         "close_after_run": {
           "label": "运行结束后关闭窗口",
-          "desc": "开启后命令执行完立即自动关窗；关闭则保留窗口，便于查看输出或继续输入命令"
+          "desc": "关闭则保留命令行窗口查看输出"
         }
       },
       "row": {
@@ -2336,42 +2296,41 @@
       },
       "fields": {
         "max_results": {
-          "label": "最大返回结果数",
-          "desc": "单次文件搜索在候选列表中最多展示的结果条数（10 – 200）"
+          "label": "最大返回结果数"
         },
         "debounce_ms": {
-          "label": "输入防抖延迟（毫秒）",
-          "desc": "连续键入停顿多少毫秒后向引擎发起一次检索（0 – 300 ms）"
+          "label": "输入防抖延迟（毫秒）"
         },
         "enable_pinyin": {
           "label": "启用中文拼音匹配",
-          "desc": "允许使用全拼（如 baogao）或首字母（如 bg）检索含中文文件名，纯英文名称零额外内存开销；使用 case:、diacritics: 或 regex: 时自动跳过拼音匹配"
+          "desc": "支持全拼与首字母检索中文文件名",
+          "note": "纯英文名称零额外内存开销；使用 case:、diacritics: 或 regex: 语法时自动跳过拼音匹配。"
         },
         "action_check_status": {
           "label": "检查索引状态",
-          "desc": "检查 Windows 服务状态、命名管道连通性与各卷已索引条目总数"
+          "desc": "查看服务状态、管道连通性与各卷条目数"
         },
         "action_install_service": {
           "label": "安装或升级 NTFS 索引服务",
-          "desc": "请求管理员 UAC 授权，安装并启动本地特权索引服务以实现全盘 NTFS 毫秒级检索",
-          "note": "该可选服务仅在本地为桌面交互用户提供文件名、路径、大小与修改时间检索，绝不读取文件内容；共用电脑用户可保持未安装以仅使用按用户的本地目录回退"
+          "desc": "需管理员授权，启用全盘毫秒级 NTFS 检索",
+          "note": "该可选服务仅在本地为桌面交互用户提供文件名、路径、大小与修改时间检索，绝不读取文件内容；共用电脑可保持未安装以仅使用本地目录回退。"
         },
         "action_uninstall_service": {
           "label": "卸载 NTFS 索引服务",
-          "desc": "请求管理员 UAC 授权，停止并移除 Windows 后台索引服务及相关受保护程序与数据目录"
+          "desc": "需管理员授权，停止并移除后台索引服务"
         },
         "action_rebuild_index": {
           "label": "立即重建索引",
-          "desc": "通知正在运行的 NTFS 守护进程或本地回退引擎重新扫描并刷新文件索引"
+          "desc": "触发当前检索后端全量重扫"
         },
         "fallback_directories": {
           "label": "回退索引目录",
-          "desc": "当未安装 NTFS 索引服务或运行于非 NTFS 路径时扫描并监听的个人目录",
-          "note": "默认包含当前用户的桌面、文档与下载目录；修改后对按用户的回退模式生效"
+          "desc": "未安装 NTFS 服务时扫描的个人目录",
+          "note": "默认包含当前用户的桌面、文档与下载目录；修改后对本地目录回退模式生效。"
         },
         "fallback_exclude_dirs": {
           "label": "排除目录名",
-          "desc": "在本地目录回退扫描与监听时自动跳过的文件夹名或 glob 通配模式（如 build/cache、**/dist、*.tmp）"
+          "desc": "回退扫描时跳过的目录名或通配模式"
         }
       },
       "actions": {

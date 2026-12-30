@@ -400,7 +400,7 @@ impl Configurable for TranslatorPlugin {
             SchemaBuilder::model(
                 "model_id",
                 t_key!("translator", "fields.model_id.label"),
-                t_key!("translator", "fields.model_id.desc"),
+                "",
                 ModelPickerFilter::chat(),
             )
             .group(t_key!("translator", "groups.engine"))
@@ -410,7 +410,7 @@ impl Configurable for TranslatorPlugin {
             SchemaBuilder::number(
                 "request_timeout_ms",
                 t_key!("translator", "fields.request_timeout_ms.label"),
-                t_key!("translator", "fields.request_timeout_ms.desc"),
+                "",
             )
             .min(1000.0)
             .max(60000.0)

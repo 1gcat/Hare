@@ -73,12 +73,12 @@ pub const DEFAULT_WINDOW_WIDTH: f64 = 680.0;
 pub const WINDOW_WIDTH_RANGE: (f64, f64) = (400.0, 1200.0);
 
 /// 搜索窗口默认圆角半径（px）。
-pub const DEFAULT_WINDOW_CORNER_RADIUS: f64 = 12.0;
+pub const DEFAULT_WINDOW_CORNER_RADIUS: f64 = 8.0;
 /// 搜索窗口圆角半径允许范围（px）。
 pub const WINDOW_CORNER_RADIUS_RANGE: (f64, f64) = (0.0, 24.0);
 
 /// 搜索窗口垂直定位默认比例（距屏幕顶部比例）。
-pub const DEFAULT_VERTICAL_POSITION_RATIO: f64 = 0.28;
+pub const DEFAULT_VERTICAL_POSITION_RATIO: f64 = 0.30;
 /// 搜索窗口垂直定位比例允许范围。
 pub const VERTICAL_POSITION_RATIO_RANGE: (f64, f64) = (0.0, 1.0);
 

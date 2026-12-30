@@ -160,10 +160,12 @@ pub(super) fn render_page_header_with(
 
 /// 渲染浅底细线设置分组容器，内部行以弱化 1px 细线分隔，并在首尾行施加同心内壁圆角。
 ///
-/// 参数：`title` - 可选分组小标题；`rows` - 分组内的子行元素列表；`cx` - GPUI 应用上下文。
+/// 参数：`title` - 可选分组小标题；`trailing` - 可选标题行右侧附属控件（如浅/深配色切换）；
+/// `rows` - 分组内的子行元素列表；`cx` - GPUI 应用上下文。
 /// 返回：分组容器元素；`rows` 为空时返回空占位元素。
 pub(super) fn render_setting_group(
     title: Option<SharedString>,
+    trailing: Option<AnyElement>,
     rows: Vec<AnyElement>,
     cx: &App,
 ) -> AnyElement {
@@ -198,17 +200,28 @@ pub(super) fn render_setting_group(
         );
     }
 
+    let has_header = title.is_some() || trailing.is_some();
     v_flex()
         .w_full()
-        .when_some(title, |this, label| {
+        .when(has_header, |this| {
             this.child(
-                div()
+                h_flex()
+                    .w_full()
+                    .min_w_0()
                     .px_1()
                     .pb_1p5()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label),
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().min_w_0().when_some(title, |this, label| {
+                        this.text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(label)
+                    }))
+                    .when_some(trailing, |this, el| {
+                        this.child(div().flex_shrink_0().child(el))
+                    }),
             )
         })
         .child(container)

@@ -521,7 +521,7 @@ pub fn show_window(hwnd: isize) {
         }
 
         if GetForegroundWindow() != window {
-            tracing::debug!(hwnd, "show_window: 前台窗口仍未切换至目标句柄");
+            tracing::warn!(hwnd, "show_window: 前台窗口仍未切换至目标句柄");
         }
     }
 }

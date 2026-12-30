@@ -65,11 +65,11 @@ impl Configurable for AppearanceConfigComponent {
 
     fn setting_schema(&self) -> Vec<SettingDefinition> {
         vec![
-            // ---- 主题 & 语言 ----
+            // ---- 主题 ----
             SchemaBuilder::select(
                 "theme",
                 t_key!("appearance-config", "fields.theme.label"),
-                t_key!("appearance-config", "fields.theme.desc"),
+                "",
             )
             .group(t_key!("appearance-config", "groups.theme"))
             .order(0)
@@ -84,213 +84,146 @@ impl Configurable for AppearanceConfigComponent {
             ])
             .default(DEFAULT_THEME)
             .build(),
-            // ---- 搜索栏 ----
-            SchemaBuilder::number(
-                "search_bar_height",
-                t_key!("appearance-config", "fields.search_bar_height.label"),
-                t_key!("appearance-config", "fields.search_bar_height.desc"),
+            // ---- 浅色配色 ----
+            SchemaBuilder::color(
+                "bg_primary",
+                t_key!("appearance-config", "fields.bg_primary.label"),
+                "",
             )
-            .note(t_key!("appearance-config", "fields.search_bar_height.note"))
-            .group(t_key!("appearance-config", "groups.searchBar"))
+            .group(t_key!("appearance-config", "groups.colorsLight"))
             .order(10)
-            .default(DEFAULT_SEARCH_BAR_HEIGHT)
-            .min(SEARCH_BAR_HEIGHT_RANGE.0)
-            .max(SEARCH_BAR_HEIGHT_RANGE.1)
-            .step(1.0)
+            .default(DEFAULT_BG_PRIMARY)
             .build(),
-            SchemaBuilder::number(
-                "search_bar_font_ratio",
-                t_key!("appearance-config", "fields.search_bar_font_ratio.label"),
-                t_key!("appearance-config", "fields.search_bar_font_ratio.desc"),
+            SchemaBuilder::color(
+                "bg_secondary",
+                t_key!("appearance-config", "fields.bg_secondary.label"),
+                "",
             )
-            .group(t_key!("appearance-config", "groups.searchBar"))
+            .group(t_key!("appearance-config", "groups.colorsLight"))
             .order(11)
-            .default(DEFAULT_SEARCH_BAR_FONT_RATIO)
-            .min(SEARCH_BAR_FONT_RATIO_RANGE.0)
-            .max(SEARCH_BAR_FONT_RATIO_RANGE.1)
-            .step(0.01)
+            .default(DEFAULT_BG_SECONDARY)
             .build(),
-            SchemaBuilder::font(
-                "search_bar_font_family",
-                t_key!("appearance-config", "fields.search_bar_font_family.label"),
-                t_key!("appearance-config", "fields.search_bar_font_family.desc"),
+            SchemaBuilder::color(
+                "text_primary",
+                t_key!("appearance-config", "fields.text_primary.label"),
+                "",
             )
-            .note(t_key!(
-                "appearance-config",
-                "fields.search_bar_font_family.note"
-            ))
-            .group(t_key!("appearance-config", "groups.searchBar"))
+            .group(t_key!("appearance-config", "groups.colorsLight"))
             .order(12)
-            .default("")
+            .default(DEFAULT_TEXT_PRIMARY)
             .build(),
-            SchemaBuilder::text(
-                "search_bar_placeholder",
-                t_key!("appearance-config", "fields.search_bar_placeholder.label"),
-                t_key!("appearance-config", "fields.search_bar_placeholder.desc"),
+            SchemaBuilder::color(
+                "text_secondary",
+                t_key!("appearance-config", "fields.text_secondary.label"),
+                "",
             )
-            .note(t_key!(
-                "appearance-config",
-                "fields.search_bar_placeholder.note"
-            ))
-            .group(t_key!("appearance-config", "groups.searchBar"))
+            .group(t_key!("appearance-config", "groups.colorsLight"))
             .order(13)
-            .default(DEFAULT_SEARCH_BAR_PLACEHOLDER)
+            .default(DEFAULT_TEXT_SECONDARY)
             .build(),
-            // ---- 结果栏 ----
-            SchemaBuilder::number(
-                "result_item_height",
-                t_key!("appearance-config", "fields.result_item_height.label"),
-                t_key!("appearance-config", "fields.result_item_height.desc"),
+            SchemaBuilder::color(
+                "border_color",
+                t_key!("appearance-config", "fields.border_color.label"),
+                "",
             )
-            .note(t_key!(
-                "appearance-config",
-                "fields.result_item_height.note"
-            ))
-            .group(t_key!("appearance-config", "groups.resultList"))
+            .group(t_key!("appearance-config", "groups.colorsLight"))
+            .order(14)
+            .default(DEFAULT_BORDER_COLOR)
+            .build(),
+            SchemaBuilder::color(
+                "accent_color",
+                t_key!("appearance-config", "fields.accent_color.label"),
+                t_key!("appearance-config", "fields.accent_color.desc"),
+            )
+            .note(t_key!("appearance-config", "fields.accent_color.note"))
+            .group(t_key!("appearance-config", "groups.colorsLight"))
+            .order(15)
+            .default(DEFAULT_ACCENT_COLOR)
+            .build(),
+            SchemaBuilder::color(
+                "hover_color",
+                t_key!("appearance-config", "fields.hover_color.label"),
+                t_key!("appearance-config", "fields.hover_color.desc"),
+            )
+            .note(t_key!("appearance-config", "fields.hover_color.note"))
+            .group(t_key!("appearance-config", "groups.colorsLight"))
+            .order(16)
+            .default(DEFAULT_HOVER_COLOR)
+            .build(),
+            // ---- 深色配色 ----
+            SchemaBuilder::color(
+                "dark_bg_primary",
+                t_key!("appearance-config", "fields.dark_bg_primary.label"),
+                "",
+            )
+            .group(t_key!("appearance-config", "groups.colorsDark"))
             .order(20)
-            .default(DEFAULT_RESULT_ITEM_HEIGHT)
-            .min(RESULT_ITEM_HEIGHT_RANGE.0)
-            .max(RESULT_ITEM_HEIGHT_RANGE.1)
-            .step(1.0)
+            .default(DEFAULT_DARK_BG_PRIMARY)
             .build(),
-            SchemaBuilder::number(
-                "result_item_font_ratio",
-                t_key!("appearance-config", "fields.result_item_font_ratio.label"),
-                t_key!("appearance-config", "fields.result_item_font_ratio.desc"),
+            SchemaBuilder::color(
+                "dark_bg_secondary",
+                t_key!("appearance-config", "fields.dark_bg_secondary.label"),
+                "",
             )
-            .note(t_key!(
-                "appearance-config",
-                "fields.result_item_font_ratio.note"
-            ))
-            .group(t_key!("appearance-config", "groups.resultList"))
+            .group(t_key!("appearance-config", "groups.colorsDark"))
             .order(21)
-            .default(DEFAULT_RESULT_ITEM_FONT_RATIO)
-            .min(RESULT_ITEM_FONT_RATIO_RANGE.0)
-            .max(RESULT_ITEM_FONT_RATIO_RANGE.1)
-            .step(0.01)
+            .default(DEFAULT_DARK_BG_SECONDARY)
             .build(),
-            SchemaBuilder::number(
-                "result_item_subtitle_font_ratio",
-                t_key!(
-                    "appearance-config",
-                    "fields.result_item_subtitle_font_ratio.label"
-                ),
-                t_key!(
-                    "appearance-config",
-                    "fields.result_item_subtitle_font_ratio.desc"
-                ),
+            SchemaBuilder::color(
+                "dark_text_primary",
+                t_key!("appearance-config", "fields.dark_text_primary.label"),
+                "",
             )
-            .note(t_key!(
-                "appearance-config",
-                "fields.result_item_subtitle_font_ratio.note"
-            ))
-            .group(t_key!("appearance-config", "groups.resultList"))
+            .group(t_key!("appearance-config", "groups.colorsDark"))
             .order(22)
-            .default(DEFAULT_RESULT_ITEM_SUBTITLE_FONT_RATIO)
-            .min(RESULT_ITEM_SUBTITLE_FONT_RATIO_RANGE.0)
-            .max(RESULT_ITEM_SUBTITLE_FONT_RATIO_RANGE.1)
-            .step(0.01)
+            .default(DEFAULT_DARK_TEXT_PRIMARY)
             .build(),
-            SchemaBuilder::number(
-                "result_item_icon_ratio",
-                t_key!("appearance-config", "fields.result_item_icon_ratio.label"),
-                t_key!("appearance-config", "fields.result_item_icon_ratio.desc"),
+            SchemaBuilder::color(
+                "dark_text_secondary",
+                t_key!("appearance-config", "fields.dark_text_secondary.label"),
+                "",
             )
-            .note(t_key!(
-                "appearance-config",
-                "fields.result_item_icon_ratio.note"
-            ))
-            .group(t_key!("appearance-config", "groups.resultList"))
+            .group(t_key!("appearance-config", "groups.colorsDark"))
             .order(23)
-            .default(DEFAULT_RESULT_ITEM_ICON_RATIO)
-            .min(RESULT_ITEM_ICON_RATIO_RANGE.0)
-            .max(RESULT_ITEM_ICON_RATIO_RANGE.1)
-            .step(0.01)
+            .default(DEFAULT_DARK_TEXT_SECONDARY)
             .build(),
-            SchemaBuilder::font(
-                "result_item_font_family",
-                t_key!("appearance-config", "fields.result_item_font_family.label"),
-                t_key!("appearance-config", "fields.result_item_font_family.desc"),
+            SchemaBuilder::color(
+                "dark_border_color",
+                t_key!("appearance-config", "fields.dark_border_color.label"),
+                "",
             )
-            .note(t_key!(
-                "appearance-config",
-                "fields.result_item_font_family.note"
-            ))
-            .group(t_key!("appearance-config", "groups.resultList"))
+            .group(t_key!("appearance-config", "groups.colorsDark"))
             .order(24)
-            .default("")
+            .default(DEFAULT_DARK_BORDER_COLOR)
             .build(),
-            SchemaBuilder::number(
-                "max_visible_results",
-                t_key!("appearance-config", "fields.max_visible_results.label"),
-                t_key!("appearance-config", "fields.max_visible_results.desc"),
+            SchemaBuilder::color(
+                "dark_accent_color",
+                t_key!("appearance-config", "fields.dark_accent_color.label"),
+                t_key!("appearance-config", "fields.dark_accent_color.desc"),
             )
-            .group(t_key!("appearance-config", "groups.resultList"))
+            .note(t_key!("appearance-config", "fields.dark_accent_color.note"))
+            .group(t_key!("appearance-config", "groups.colorsDark"))
             .order(25)
-            .default(DEFAULT_MAX_VISIBLE_RESULTS)
-            .min(MAX_VISIBLE_RESULTS_RANGE.0)
-            .max(MAX_VISIBLE_RESULTS_RANGE.1)
-            .step(1.0)
+            .default(DEFAULT_DARK_ACCENT_COLOR)
             .build(),
-            SchemaBuilder::boolean(
-                "show_subtitle",
-                t_key!("appearance-config", "fields.show_subtitle.label"),
-                t_key!("appearance-config", "fields.show_subtitle.desc"),
+            SchemaBuilder::color(
+                "dark_hover_color",
+                t_key!("appearance-config", "fields.dark_hover_color.label"),
+                t_key!("appearance-config", "fields.dark_hover_color.desc"),
             )
-            .note(t_key!("appearance-config", "fields.show_subtitle.note"))
-            .group(t_key!("appearance-config", "groups.resultList"))
-            .order(27)
-            .default(DEFAULT_SHOW_SUBTITLE)
+            .group(t_key!("appearance-config", "groups.colorsDark"))
+            .order(26)
+            .default(DEFAULT_DARK_HOVER_COLOR)
             .build(),
-            // ---- 底栏 ----
-            SchemaBuilder::number(
-                "footer_height",
-                t_key!("appearance-config", "fields.footer_height.label"),
-                t_key!("appearance-config", "fields.footer_height.desc"),
-            )
-            .note(t_key!("appearance-config", "fields.footer_height.note"))
-            .group(t_key!("appearance-config", "groups.footer"))
-            .order(30)
-            .default(DEFAULT_FOOTER_HEIGHT)
-            .min(FOOTER_HEIGHT_RANGE.0)
-            .max(FOOTER_HEIGHT_RANGE.1)
-            .step(1.0)
-            .build(),
-            SchemaBuilder::number(
-                "footer_font_ratio",
-                t_key!("appearance-config", "fields.footer_font_ratio.label"),
-                t_key!("appearance-config", "fields.footer_font_ratio.desc"),
-            )
-            .note(t_key!("appearance-config", "fields.footer_font_ratio.note"))
-            .group(t_key!("appearance-config", "groups.footer"))
-            .order(31)
-            .default(DEFAULT_FOOTER_FONT_RATIO)
-            .min(FOOTER_FONT_RATIO_RANGE.0)
-            .max(FOOTER_FONT_RATIO_RANGE.1)
-            .step(0.01)
-            .build(),
-            SchemaBuilder::font(
-                "footer_font_family",
-                t_key!("appearance-config", "fields.footer_font_family.label"),
-                t_key!("appearance-config", "fields.footer_font_family.desc"),
-            )
-            .note(t_key!(
-                "appearance-config",
-                "fields.footer_font_family.note"
-            ))
-            .group(t_key!("appearance-config", "groups.footer"))
-            .order(32)
-            .default("")
-            .build(),
-            // ---- 窗口 ----
+            // ---- 窗口与布局 ----
             SchemaBuilder::number(
                 "window_width",
                 t_key!("appearance-config", "fields.window_width.label"),
-                t_key!("appearance-config", "fields.window_width.desc"),
+                "",
             )
             .note(t_key!("appearance-config", "fields.window_width.note"))
             .group(t_key!("appearance-config", "groups.window"))
-            .order(40)
+            .order(30)
             .default(DEFAULT_WINDOW_WIDTH)
             .min(WINDOW_WIDTH_RANGE.0)
             .max(WINDOW_WIDTH_RANGE.1)
@@ -299,10 +232,10 @@ impl Configurable for AppearanceConfigComponent {
             SchemaBuilder::number(
                 "window_corner_radius",
                 t_key!("appearance-config", "fields.window_corner_radius.label"),
-                t_key!("appearance-config", "fields.window_corner_radius.desc"),
+                "",
             )
             .group(t_key!("appearance-config", "groups.window"))
-            .order(41)
+            .order(31)
             .default(DEFAULT_WINDOW_CORNER_RADIUS)
             .min(WINDOW_CORNER_RADIUS_RANGE.0)
             .max(WINDOW_CORNER_RADIUS_RANGE.1)
@@ -318,142 +251,33 @@ impl Configurable for AppearanceConfigComponent {
                 "fields.vertical_position_ratio.note"
             ))
             .group(t_key!("appearance-config", "groups.window"))
-            .order(42)
+            .order(32)
             .default(DEFAULT_VERTICAL_POSITION_RATIO)
             .min(VERTICAL_POSITION_RATIO_RANGE.0)
             .max(VERTICAL_POSITION_RATIO_RANGE.1)
             .step(0.01)
             .build(),
-            // ---- 浅色配色 ----
-            SchemaBuilder::color(
-                "bg_primary",
-                t_key!("appearance-config", "fields.bg_primary.label"),
-                t_key!("appearance-config", "fields.bg_primary.desc"),
+            SchemaBuilder::number(
+                "max_visible_results",
+                t_key!("appearance-config", "fields.max_visible_results.label"),
+                "",
             )
-            .group(t_key!("appearance-config", "groups.colorsLight"))
-            .order(50)
-            .default(DEFAULT_BG_PRIMARY)
+            .group(t_key!("appearance-config", "groups.window"))
+            .order(33)
+            .default(DEFAULT_MAX_VISIBLE_RESULTS)
+            .min(MAX_VISIBLE_RESULTS_RANGE.0)
+            .max(MAX_VISIBLE_RESULTS_RANGE.1)
+            .step(1.0)
             .build(),
-            SchemaBuilder::color(
-                "bg_secondary",
-                t_key!("appearance-config", "fields.bg_secondary.label"),
-                t_key!("appearance-config", "fields.bg_secondary.desc"),
+            SchemaBuilder::boolean(
+                "show_subtitle",
+                t_key!("appearance-config", "fields.show_subtitle.label"),
+                t_key!("appearance-config", "fields.show_subtitle.desc"),
             )
-            .group(t_key!("appearance-config", "groups.colorsLight"))
-            .order(51)
-            .default(DEFAULT_BG_SECONDARY)
-            .build(),
-            SchemaBuilder::color(
-                "text_primary",
-                t_key!("appearance-config", "fields.text_primary.label"),
-                t_key!("appearance-config", "fields.text_primary.desc"),
-            )
-            .group(t_key!("appearance-config", "groups.colorsLight"))
-            .order(52)
-            .default(DEFAULT_TEXT_PRIMARY)
-            .build(),
-            SchemaBuilder::color(
-                "text_secondary",
-                t_key!("appearance-config", "fields.text_secondary.label"),
-                t_key!("appearance-config", "fields.text_secondary.desc"),
-            )
-            .group(t_key!("appearance-config", "groups.colorsLight"))
-            .order(53)
-            .default(DEFAULT_TEXT_SECONDARY)
-            .build(),
-            SchemaBuilder::color(
-                "border_color",
-                t_key!("appearance-config", "fields.border_color.label"),
-                t_key!("appearance-config", "fields.border_color.desc"),
-            )
-            .group(t_key!("appearance-config", "groups.colorsLight"))
-            .order(54)
-            .default(DEFAULT_BORDER_COLOR)
-            .build(),
-            SchemaBuilder::color(
-                "accent_color",
-                t_key!("appearance-config", "fields.accent_color.label"),
-                t_key!("appearance-config", "fields.accent_color.desc"),
-            )
-            .note(t_key!("appearance-config", "fields.accent_color.note"))
-            .group(t_key!("appearance-config", "groups.colorsLight"))
-            .order(55)
-            .default(DEFAULT_ACCENT_COLOR)
-            .build(),
-            SchemaBuilder::color(
-                "hover_color",
-                t_key!("appearance-config", "fields.hover_color.label"),
-                t_key!("appearance-config", "fields.hover_color.desc"),
-            )
-            .note(t_key!("appearance-config", "fields.hover_color.note"))
-            .group(t_key!("appearance-config", "groups.colorsLight"))
-            .order(56)
-            .default(DEFAULT_HOVER_COLOR)
-            .build(),
-            // ---- 深色配色 ----
-            SchemaBuilder::color(
-                "dark_bg_primary",
-                t_key!("appearance-config", "fields.dark_bg_primary.label"),
-                t_key!("appearance-config", "fields.dark_bg_primary.desc"),
-            )
-            .group(t_key!("appearance-config", "groups.colorsDark"))
-            .order(60)
-            .default(DEFAULT_DARK_BG_PRIMARY)
-            .build(),
-            SchemaBuilder::color(
-                "dark_bg_secondary",
-                t_key!("appearance-config", "fields.dark_bg_secondary.label"),
-                t_key!("appearance-config", "fields.dark_bg_secondary.desc"),
-            )
-            .group(t_key!("appearance-config", "groups.colorsDark"))
-            .order(61)
-            .default(DEFAULT_DARK_BG_SECONDARY)
-            .build(),
-            SchemaBuilder::color(
-                "dark_text_primary",
-                t_key!("appearance-config", "fields.dark_text_primary.label"),
-                t_key!("appearance-config", "fields.dark_text_primary.desc"),
-            )
-            .group(t_key!("appearance-config", "groups.colorsDark"))
-            .order(62)
-            .default(DEFAULT_DARK_TEXT_PRIMARY)
-            .build(),
-            SchemaBuilder::color(
-                "dark_text_secondary",
-                t_key!("appearance-config", "fields.dark_text_secondary.label"),
-                t_key!("appearance-config", "fields.dark_text_secondary.desc"),
-            )
-            .group(t_key!("appearance-config", "groups.colorsDark"))
-            .order(63)
-            .default(DEFAULT_DARK_TEXT_SECONDARY)
-            .build(),
-            SchemaBuilder::color(
-                "dark_border_color",
-                t_key!("appearance-config", "fields.dark_border_color.label"),
-                t_key!("appearance-config", "fields.dark_border_color.desc"),
-            )
-            .group(t_key!("appearance-config", "groups.colorsDark"))
-            .order(64)
-            .default(DEFAULT_DARK_BORDER_COLOR)
-            .build(),
-            SchemaBuilder::color(
-                "dark_accent_color",
-                t_key!("appearance-config", "fields.dark_accent_color.label"),
-                t_key!("appearance-config", "fields.dark_accent_color.desc"),
-            )
-            .note(t_key!("appearance-config", "fields.dark_accent_color.note"))
-            .group(t_key!("appearance-config", "groups.colorsDark"))
-            .order(65)
-            .default(DEFAULT_DARK_ACCENT_COLOR)
-            .build(),
-            SchemaBuilder::color(
-                "dark_hover_color",
-                t_key!("appearance-config", "fields.dark_hover_color.label"),
-                t_key!("appearance-config", "fields.dark_hover_color.desc"),
-            )
-            .group(t_key!("appearance-config", "groups.colorsDark"))
-            .order(66)
-            .default(DEFAULT_DARK_HOVER_COLOR)
+            .note(t_key!("appearance-config", "fields.show_subtitle.note"))
+            .group(t_key!("appearance-config", "groups.window"))
+            .order(34)
+            .default(DEFAULT_SHOW_SUBTITLE)
             .build(),
             // ---- 背景图片 ----
             SchemaBuilder::image(
@@ -463,7 +287,7 @@ impl Configurable for AppearanceConfigComponent {
             )
             .note(t_key!("appearance-config", "fields.bg_image.note"))
             .group(t_key!("appearance-config", "groups.background"))
-            .order(70)
+            .order(40)
             .default("")
             .max_image_size(20 * 1024 * 1024) // 限制最大图片大小为 20MB
             .build(),
@@ -473,18 +297,18 @@ impl Configurable for AppearanceConfigComponent {
                 t_key!("appearance-config", "fields.bg_image_dark.desc"),
             )
             .group(t_key!("appearance-config", "groups.background"))
-            .order(71)
+            .order(41)
             .default("")
             .max_image_size(20 * 1024 * 1024) // 限制最大图片大小为 20MB
             .build(),
             SchemaBuilder::select(
                 "bg_size",
                 t_key!("appearance-config", "fields.bg_size.label"),
-                t_key!("appearance-config", "fields.bg_size.desc"),
+                "",
             )
             .note(t_key!("appearance-config", "fields.bg_size.note"))
             .group(t_key!("appearance-config", "groups.background"))
-            .order(72)
+            .order(42)
             .options_with_labels(&[
                 (
                     "cover",
@@ -501,14 +325,191 @@ impl Configurable for AppearanceConfigComponent {
             SchemaBuilder::number(
                 "bg_opacity",
                 t_key!("appearance-config", "fields.bg_opacity.label"),
-                t_key!("appearance-config", "fields.bg_opacity.desc"),
+                "",
             )
             .group(t_key!("appearance-config", "groups.background"))
-            .order(73)
+            .order(43)
             .default(DEFAULT_BG_OPACITY)
             .min(BG_OPACITY_RANGE.0)
             .max(BG_OPACITY_RANGE.1)
             .step(0.01)
+            .build(),
+            // ---- 搜索栏（细粒度尺寸与字体） ----
+            SchemaBuilder::number(
+                "search_bar_height",
+                t_key!("appearance-config", "fields.search_bar_height.label"),
+                "",
+            )
+            .note(t_key!("appearance-config", "fields.search_bar_height.note"))
+            .group(t_key!("appearance-config", "groups.searchBar"))
+            .order(50)
+            .default(DEFAULT_SEARCH_BAR_HEIGHT)
+            .min(SEARCH_BAR_HEIGHT_RANGE.0)
+            .max(SEARCH_BAR_HEIGHT_RANGE.1)
+            .step(1.0)
+            .build(),
+            SchemaBuilder::number(
+                "search_bar_font_ratio",
+                t_key!("appearance-config", "fields.search_bar_font_ratio.label"),
+                "",
+            )
+            .note(t_key!(
+                "appearance-config",
+                "fields.search_bar_font_ratio.note"
+            ))
+            .group(t_key!("appearance-config", "groups.searchBar"))
+            .order(51)
+            .default(DEFAULT_SEARCH_BAR_FONT_RATIO)
+            .min(SEARCH_BAR_FONT_RATIO_RANGE.0)
+            .max(SEARCH_BAR_FONT_RATIO_RANGE.1)
+            .step(0.01)
+            .build(),
+            SchemaBuilder::font(
+                "search_bar_font_family",
+                t_key!("appearance-config", "fields.search_bar_font_family.label"),
+                "",
+            )
+            .note(t_key!(
+                "appearance-config",
+                "fields.search_bar_font_family.note"
+            ))
+            .group(t_key!("appearance-config", "groups.searchBar"))
+            .order(52)
+            .default("")
+            .build(),
+            SchemaBuilder::text(
+                "search_bar_placeholder",
+                t_key!("appearance-config", "fields.search_bar_placeholder.label"),
+                "",
+            )
+            .note(t_key!(
+                "appearance-config",
+                "fields.search_bar_placeholder.note"
+            ))
+            .group(t_key!("appearance-config", "groups.searchBar"))
+            .order(53)
+            .default(DEFAULT_SEARCH_BAR_PLACEHOLDER)
+            .build(),
+            // ---- 结果列表（细粒度尺寸与字体） ----
+            SchemaBuilder::number(
+                "result_item_height",
+                t_key!("appearance-config", "fields.result_item_height.label"),
+                "",
+            )
+            .note(t_key!(
+                "appearance-config",
+                "fields.result_item_height.note"
+            ))
+            .group(t_key!("appearance-config", "groups.resultList"))
+            .order(60)
+            .default(DEFAULT_RESULT_ITEM_HEIGHT)
+            .min(RESULT_ITEM_HEIGHT_RANGE.0)
+            .max(RESULT_ITEM_HEIGHT_RANGE.1)
+            .step(1.0)
+            .build(),
+            SchemaBuilder::number(
+                "result_item_font_ratio",
+                t_key!("appearance-config", "fields.result_item_font_ratio.label"),
+                "",
+            )
+            .note(t_key!(
+                "appearance-config",
+                "fields.result_item_font_ratio.note"
+            ))
+            .group(t_key!("appearance-config", "groups.resultList"))
+            .order(61)
+            .default(DEFAULT_RESULT_ITEM_FONT_RATIO)
+            .min(RESULT_ITEM_FONT_RATIO_RANGE.0)
+            .max(RESULT_ITEM_FONT_RATIO_RANGE.1)
+            .step(0.01)
+            .build(),
+            SchemaBuilder::number(
+                "result_item_subtitle_font_ratio",
+                t_key!(
+                    "appearance-config",
+                    "fields.result_item_subtitle_font_ratio.label"
+                ),
+                "",
+            )
+            .note(t_key!(
+                "appearance-config",
+                "fields.result_item_subtitle_font_ratio.note"
+            ))
+            .group(t_key!("appearance-config", "groups.resultList"))
+            .order(62)
+            .default(DEFAULT_RESULT_ITEM_SUBTITLE_FONT_RATIO)
+            .min(RESULT_ITEM_SUBTITLE_FONT_RATIO_RANGE.0)
+            .max(RESULT_ITEM_SUBTITLE_FONT_RATIO_RANGE.1)
+            .step(0.01)
+            .build(),
+            SchemaBuilder::number(
+                "result_item_icon_ratio",
+                t_key!("appearance-config", "fields.result_item_icon_ratio.label"),
+                "",
+            )
+            .note(t_key!(
+                "appearance-config",
+                "fields.result_item_icon_ratio.note"
+            ))
+            .group(t_key!("appearance-config", "groups.resultList"))
+            .order(63)
+            .default(DEFAULT_RESULT_ITEM_ICON_RATIO)
+            .min(RESULT_ITEM_ICON_RATIO_RANGE.0)
+            .max(RESULT_ITEM_ICON_RATIO_RANGE.1)
+            .step(0.01)
+            .build(),
+            SchemaBuilder::font(
+                "result_item_font_family",
+                t_key!("appearance-config", "fields.result_item_font_family.label"),
+                "",
+            )
+            .note(t_key!(
+                "appearance-config",
+                "fields.result_item_font_family.note"
+            ))
+            .group(t_key!("appearance-config", "groups.resultList"))
+            .order(64)
+            .default("")
+            .build(),
+            // ---- 底栏（细粒度尺寸与字体） ----
+            SchemaBuilder::number(
+                "footer_height",
+                t_key!("appearance-config", "fields.footer_height.label"),
+                t_key!("appearance-config", "fields.footer_height.desc"),
+            )
+            .note(t_key!("appearance-config", "fields.footer_height.note"))
+            .group(t_key!("appearance-config", "groups.footer"))
+            .order(70)
+            .default(DEFAULT_FOOTER_HEIGHT)
+            .min(FOOTER_HEIGHT_RANGE.0)
+            .max(FOOTER_HEIGHT_RANGE.1)
+            .step(1.0)
+            .build(),
+            SchemaBuilder::number(
+                "footer_font_ratio",
+                t_key!("appearance-config", "fields.footer_font_ratio.label"),
+                "",
+            )
+            .note(t_key!("appearance-config", "fields.footer_font_ratio.note"))
+            .group(t_key!("appearance-config", "groups.footer"))
+            .order(71)
+            .default(DEFAULT_FOOTER_FONT_RATIO)
+            .min(FOOTER_FONT_RATIO_RANGE.0)
+            .max(FOOTER_FONT_RATIO_RANGE.1)
+            .step(0.01)
+            .build(),
+            SchemaBuilder::font(
+                "footer_font_family",
+                t_key!("appearance-config", "fields.footer_font_family.label"),
+                "",
+            )
+            .note(t_key!(
+                "appearance-config",
+                "fields.footer_font_family.note"
+            ))
+            .group(t_key!("appearance-config", "groups.footer"))
+            .order(72)
+            .default("")
             .build(),
         ]
     }
@@ -744,7 +745,8 @@ mod tests {
     fn defaults_use_monochrome_ink_and_vermilion_palette() {
         let s = AppearanceSettings::default();
         assert_eq!(s.window_width, 680.0);
-        assert_eq!(s.window_corner_radius, 12.0);
+        assert_eq!(s.window_corner_radius, 8.0);
+        assert_eq!(s.vertical_position_ratio, 0.30);
         assert_eq!(s.search_bar_height, 58.0);
         assert_eq!(s.result_item_height, 48.0);
         assert_eq!(s.footer_height, 36.0);
@@ -838,8 +840,17 @@ mod tests {
             &["settings", "sidebar", "groupCore"],
             &["settings", "sidebar", "groupExtensions"],
             &["settings", "sidebar", "groupSystem"],
+            &["settings", "appearanceAdvanced", "title"],
+            &["settings", "appearanceAdvanced", "summary"],
+            &["components", "appearance-config", "groups", "colors"],
         ];
         let removed_paths: &[&[&str]] = &[
+            &["settings", "appearancePreview", "collapse"],
+            &["settings", "appearancePreview", "expand"],
+            &["settings", "appearancePreview", "followsLightMode"],
+            &["settings", "appearancePreview", "followsDarkMode"],
+            &["settings", "resetSectionDesc"],
+            &["settings", "assistant", "empty"],
             &[
                 "components",
                 "appearance-config",

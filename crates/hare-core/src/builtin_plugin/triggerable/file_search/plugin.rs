@@ -964,7 +964,7 @@ impl Configurable for FileSearchPlugin {
             SchemaBuilder::integer(
                 "max_results",
                 t_key!("file-search", "fields.max_results.label"),
-                t_key!("file-search", "fields.max_results.desc"),
+                "",
             )
             .group(t_key!("file-search", "groups.search"))
             .order(0)
@@ -976,7 +976,7 @@ impl Configurable for FileSearchPlugin {
             SchemaBuilder::integer(
                 "debounce_ms",
                 t_key!("file-search", "fields.debounce_ms.label"),
-                t_key!("file-search", "fields.debounce_ms.desc"),
+                "",
             )
             .group(t_key!("file-search", "groups.search"))
             .order(1)
@@ -990,6 +990,7 @@ impl Configurable for FileSearchPlugin {
                 t_key!("file-search", "fields.enable_pinyin.label"),
                 t_key!("file-search", "fields.enable_pinyin.desc"),
             )
+            .note(t_key!("file-search", "fields.enable_pinyin.note"))
             .group(t_key!("file-search", "groups.search"))
             .order(2)
             .default(default_enable_pinyin())

@@ -52,7 +52,7 @@ impl Configurable for GeneralConfigComponent {
             SchemaBuilder::select(
                 "language",
                 t_key!("general-config", "fields.language.label"),
-                t_key!("general-config", "fields.language.desc"),
+                "",
             )
             .note(t_key!("general-config", "fields.language.note"))
             .group(t_key!("general-config", "groups.general"))
@@ -68,7 +68,7 @@ impl Configurable for GeneralConfigComponent {
             SchemaBuilder::boolean(
                 "is_auto_start",
                 t_key!("general-config", "fields.is_auto_start.label"),
-                t_key!("general-config", "fields.is_auto_start.desc"),
+                "",
             )
             .note(t_key!("general-config", "fields.is_auto_start.note"))
             .group(t_key!("general-config", "groups.general"))
@@ -88,7 +88,7 @@ impl Configurable for GeneralConfigComponent {
             SchemaBuilder::select(
                 "log_level",
                 t_key!("general-config", "fields.log_level.label"),
-                t_key!("general-config", "fields.log_level.desc"),
+                "",
             )
             .note(t_key!("general-config", "fields.log_level.note"))
             .group(t_key!("general-config", "groups.general"))
@@ -101,6 +101,10 @@ impl Configurable for GeneralConfigComponent {
                 t_key!("general-config", "fields.reset_session_on_wake.label"),
                 t_key!("general-config", "fields.reset_session_on_wake.desc"),
             )
+            .note(t_key!(
+                "general-config",
+                "fields.reset_session_on_wake.note"
+            ))
             .group(t_key!("general-config", "groups.general"))
             .order(4)
             .default(true)
@@ -108,8 +112,9 @@ impl Configurable for GeneralConfigComponent {
             SchemaBuilder::boolean(
                 "is_show_tray_icon",
                 t_key!("general-config", "fields.is_show_tray_icon.label"),
-                t_key!("general-config", "fields.is_show_tray_icon.desc"),
+                "",
             )
+            .note(t_key!("general-config", "fields.is_show_tray_icon.note"))
             .group(t_key!("general-config", "groups.general"))
             .order(5)
             .default(true)
@@ -127,7 +132,7 @@ impl Configurable for GeneralConfigComponent {
             SchemaBuilder::boolean(
                 "check_update_on_startup",
                 t_key!("general-config", "fields.check_update_on_startup.label"),
-                t_key!("general-config", "fields.check_update_on_startup.desc"),
+                "",
             )
             .note(t_key!(
                 "general-config",
@@ -140,7 +145,7 @@ impl Configurable for GeneralConfigComponent {
             SchemaBuilder::select(
                 "update_channel",
                 t_key!("general-config", "fields.update_channel.label"),
-                t_key!("general-config", "fields.update_channel.desc"),
+                "",
             )
             .note(t_key!("general-config", "fields.update_channel.note"))
             .group(t_key!("general-config", "groups.general"))

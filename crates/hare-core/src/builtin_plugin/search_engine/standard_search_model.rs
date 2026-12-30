@@ -151,6 +151,7 @@ impl Configurable for StandardSearchModel {
                 t_key!("standard-search-model", "fields.bm25_b.label"),
                 t_key!("standard-search-model", "fields.bm25_b.desc"),
             )
+            .note(t_key!("standard-search-model", "fields.bm25_b.note"))
             .group(t_key!("standard-search-model", "groups.bm25"))
             .order(1)
             .default(0.3)

@@ -224,6 +224,7 @@ impl SearchView {
         });
 
         let event_receiver = host.subscribe();
+        host.set_main_view_ready(true);
         let task = cx.spawn_in(window, async move |this, cx| {
             let mut receiver = event_receiver;
             loop {
@@ -617,6 +618,17 @@ impl SearchView {
                     self.submit_query(self.query.clone(), false, false, window, cx);
                 }
             }
+            HostEvent::PrepareMainWindowShow { expected_gen } => {
+                if !self.host.is_main_visibility_gen(expected_gen) {
+                    return;
+                }
+                if self.x11_drag.is_none() {
+                    self.dragging = false;
+                    self.os_drag_task = None;
+                }
+                self.ensure_valid_focus(window, cx);
+                self.host.complete_show_main_window(expected_gen);
+            }
             HostEvent::MainWindowShown => {
                 if self.x11_drag.is_none() {
                     self.dragging = false;
@@ -825,6 +837,11 @@ impl SearchView {
         if self.host.is_main_window_visible() && window.is_window_active() {
             self.active = true;
             self.ensure_valid_focus(window, cx);
+        } else if self.host.is_main_window_visible_flag() && !self.host.is_wayland_main() {
+            // 若广播积压丢失了 `PrepareMainWindowShow`，补执行预聚焦与系统显示以免窗口滞留隐藏态。
+            let expected_gen = self.host.current_main_visibility_gen();
+            self.ensure_valid_focus(window, cx);
+            self.host.complete_show_main_window(expected_gen);
         }
         if should_resubmit_query_after_lag(
             self.mode,
@@ -977,6 +994,7 @@ pub(super) fn should_resize_window(last: Option<(f32, f32, f32)>, next: (f32, f3
 
 impl Drop for SearchView {
     fn drop(&mut self) {
+        self.host.set_main_view_ready(false);
         self.release_panel_script_view();
     }
 }
@@ -1110,6 +1128,7 @@ fn should_submit_empty_query_on_wake(
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::Focusable;
     use hare_core::core::config::setting_builders::SchemaBuilder;
     use hare_plugin_api::config::{ComponentCore, ComponentType, Configurable, SettingDefinition};
 
@@ -1483,6 +1502,36 @@ mod tests {
                 assert!(
                     window.focused(cx).is_none(),
                     "隐藏后 restore_lost_focus 不得重新聚焦输入框"
+                );
+
+                // 3. 收到过时代际的 PrepareMainWindowShow 时不得提前聚焦输入框。
+                let stale_gen = search.host.current_main_visibility_gen().saturating_sub(1);
+                search.on_host_event(
+                    HostEvent::PrepareMainWindowShow {
+                        expected_gen: stale_gen,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(
+                    window.focused(cx).is_none(),
+                    "过时代际的 PrepareMainWindowShow 不得恢复输入框焦点"
+                );
+
+                // 4. 收到当前代际的 PrepareMainWindowShow 时应在 ShowWindow 前立即恢复主输入框焦点。
+                let current_gen = search.host.current_main_visibility_gen();
+                let expected_input_focus = search.input.read(cx).focus_handle(cx);
+                search.on_host_event(
+                    HostEvent::PrepareMainWindowShow {
+                        expected_gen: current_gen,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    window.focused(cx),
+                    Some(expected_input_focus),
+                    "PrepareMainWindowShow 必须立即聚焦主输入框以便 ShowWindow 首帧装回 input_handler 与 IME"
                 );
             });
         })

@@ -2070,6 +2070,9 @@ impl SettingsShell {
                 &mut self.form.appearance_preview_dark,
                 &target_key,
             );
+            if appearance_preview::is_advanced_typography_field(&target_key) {
+                self.form.appearance_advanced_expanded = true;
+            }
         }
         self.form.revealed_field = Some(target_key);
         self.form.pending_reveal_scroll = true;
@@ -2459,7 +2462,9 @@ impl SettingsShell {
                     }
                 }
             }
-            HostEvent::ApplyMainWindowVisibility(_) | HostEvent::MainWindowShown => {}
+            HostEvent::ApplyMainWindowVisibility(_)
+            | HostEvent::PrepareMainWindowShow { .. }
+            | HostEvent::MainWindowShown => {}
             HostEvent::PluginInstalled { plugin_id, .. } => {
                 self.components = self.state.get_config_manager().get_all_components();
                 self.form.apply_optimistic_enabled(&mut self.components);
@@ -5575,6 +5580,20 @@ mod tests {
                     cx,
                 );
                 assert!(!shell.form.appearance_preview_dark);
+                assert!(!shell.form.appearance_advanced_expanded);
+
+                // 跳转到底部细粒度尺寸/字体字段时应自动展开折叠区。
+                shell.reveal_component_field(
+                    APPEARANCE_CONFIG_ID,
+                    Some("search_bar_height".to_string()),
+                    window,
+                    cx,
+                );
+                assert!(shell.form.appearance_advanced_expanded);
+                assert_eq!(
+                    shell.form.revealed_field.as_deref(),
+                    Some("search_bar_height")
+                );
             });
         })
         .expect("verify appearance preview mode sync on reveal_component_field");
@@ -5605,7 +5624,11 @@ mod tests {
                 initial_input_id,
                 "80ms 延迟启动定时器不得在 schema 已加载后重复重建输入实体"
             );
-            assert_eq!(shell.form.revealed_field.as_deref(), Some("bg_primary"));
+            assert_eq!(
+                shell.form.revealed_field.as_deref(),
+                Some("search_bar_height")
+            );
+            assert!(shell.form.appearance_advanced_expanded);
         })
         .expect("verify deferred timer skips duplicate load_component");
 

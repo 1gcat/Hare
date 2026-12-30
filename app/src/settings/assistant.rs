@@ -2515,13 +2515,6 @@ impl SettingsShell {
                     .text_color(muted)
                     .child(self.tr("settings.assistant.subtitle")),
             )
-            .child(
-                div()
-                    .pt_1()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(self.tr("settings.assistant.empty")),
-            )
             .child(samples)
             .into_any_element()
     }

@@ -179,8 +179,7 @@
     "title": "Settings",
     "assistant": {
       "title": "Ask AI",
-      "subtitle": "Ask about settings, jump directly to pages, or apply setting changes and controls after your confirmation",
-      "empty": "Ask anything: where a setting lives, take me to Appearance, or help me turn off result subtitles.",
+      "subtitle": "Ask about settings, jump to pages, or apply confirmed changes.",
       "sample1": "How do I turn off the subtitle?",
       "sample2": "How do I change the summon shortcut?",
       "sample3": "Where do I tune the BM25 parameters?",
@@ -705,7 +704,6 @@
     "enableComponent": "Enable {name}",
     "enableComponentHint": "Pauses this component without losing saved settings",
     "resetSectionTitle": "Reset to defaults",
-    "resetSectionDesc": "Restore all settings for {name} to their defaults",
     "unsavedTitle": "Unsaved changes",
     "unsavedContent": "Current settings have not been saved. Discard them?",
     "unsavedDiscard": "Discard",
@@ -727,13 +725,9 @@
     "detailCustomTitlePlaceholder": "Leave blank to use the original title",
     "detailExcluded": "Exclude",
     "appearancePreview": {
-      "title": "Live Preview",
-      "light": "Light Preview",
-      "dark": "Dark Preview",
-      "collapse": "Collapse",
-      "expand": "Expand",
-      "followsLightMode": "Following light preview",
-      "followsDarkMode": "Following dark preview",
+      "title": "Live preview",
+      "light": "Light",
+      "dark": "Dark",
       "sampleTitlePrimary": "Hare Settings",
       "sampleSubtitlePrimary": "Tune appearance, hotkeys, and search pipeline",
       "sampleTitleSecondary": "Documents",
@@ -741,6 +735,10 @@
       "footerOpen": "Open",
       "footerActions": "Actions",
       "footerSettings": "Settings"
+    },
+    "appearanceAdvanced": {
+      "title": "Sizing & typography",
+      "summary": "Search bar, results, and footer"
     },
     "thirdPartyPlugins": {
       "title": "Plugins",
@@ -879,10 +877,8 @@
       "noTriggerKeywords": "No trigger keywords",
       "fieldTriggerDescription": "Trigger condition",
       "fieldDescription": "Description",
-      "fieldPluginId": "Plugin ID",
       "fieldLicense": "License",
       "fieldSupportedOs": "Supported OS",
-      "fieldHomepage": "Homepage",
       "fieldProvides": "Capabilities",
       "fieldPriority": "Priority",
       "fieldRuntimeState": "Runtime State",
@@ -898,7 +894,6 @@
       "stateStarting": "Starting",
       "stateStopped": "Stopped",
       "stateCrashed": "Crashed",
-      "stateDisabled": "Disabled",
       "stateError": "Startup Error",
       "stateUnknown": "Unknown",
       "invalidHomepageUrl": "Invalid homepage URL: only http/https links are allowed",
@@ -1086,13 +1081,14 @@
       "description": "Customize the theme, colors, background image and the sizes and fonts of each part of the search window (the UI language is under General)",
       "groups": {
         "theme": "Theme",
-        "searchBar": "Search Bar",
-        "resultList": "Result List",
+        "colors": "Colors",
+        "searchBar": "Search bar",
+        "resultList": "Result list",
         "footer": "Footer",
-        "window": "Window",
-        "colorsLight": "Light Colors",
-        "colorsDark": "Dark Colors",
-        "background": "Background Image"
+        "window": "Window & layout",
+        "colorsLight": "Light colors",
+        "colorsDark": "Dark colors",
+        "background": "Background image"
       },
       "options": {
         "theme": {
@@ -1108,167 +1104,141 @@
       },
       "fields": {
         "theme": {
-          "label": "Theme",
-          "desc": "Choose light, dark or follow system theme"
+          "label": "Theme"
         },
         "search_bar_height": {
           "label": "Search bar height",
-          "desc": "Height of the search bar (px)",
-          "note": "The search bar font size is this height × the ratio"
+          "note": "In px. The search bar font size scales from this height × ratio."
         },
         "search_bar_font_ratio": {
           "label": "Search bar font ratio",
-          "desc": "Font size = search bar height × this ratio"
+          "note": "Font size = search bar height × this ratio."
         },
         "search_bar_font_family": {
           "label": "Search bar font",
-          "desc": "Select from installed system fonts; empty follows system",
-          "note": "Click \"List system fonts\" to the right of the field first, then pick one"
+          "note": "Leave empty to follow the system font."
         },
         "search_bar_placeholder": {
           "label": "Search bar placeholder",
-          "desc": "The grey hint text shown while the search bar is empty",
-          "note": "Only shown for normal search; entering parameter mode replaces it with a fixed parameter hint"
+          "note": "Hint text shown when the search bar is empty; replaced by parameter hints in parameter mode."
         },
         "result_item_height": {
           "label": "Result item height",
-          "desc": "Height of a single result (px)",
-          "note": "The title, subtitle and icon sizes are all this height × their ratios"
+          "note": "In px. Title, subtitle, and icon sizes all scale from this height."
         },
         "result_item_font_ratio": {
           "label": "Title font ratio",
-          "desc": "Title font size = result item height × this ratio",
-          "note": "This font size is also used for candidate names in the parameter panel and section headings on the settings page"
+          "note": "Title font size = result item height × this ratio; also used for candidate names in parameter panels."
         },
         "result_item_subtitle_font_ratio": {
           "label": "Subtitle font ratio",
-          "desc": "Subtitle font size = result item height × this ratio",
-          "note": "The trigger keyword chips in the search bar use this size too"
+          "note": "Subtitle font size = result item height × this ratio; also used by trigger chips."
         },
         "result_item_icon_ratio": {
           "label": "Icon size ratio",
-          "desc": "Icon size = result item height × this ratio",
-          "note": "Changes do not apply to already shown results; search again to see them"
+          "note": "Icon size = result item height × this ratio; applies on the next search."
         },
         "result_item_font_family": {
           "label": "Result list font",
-          "desc": "Select from installed system fonts; empty follows system",
-          "note": "Click \"List system fonts\" to the right of the field first, then pick one"
+          "note": "Leave empty to follow the system font."
         },
         "max_visible_results": {
-          "label": "Max visible results",
-          "desc": "Maximum results shown without scrolling"
+          "label": "Max visible results"
         },
         "show_subtitle": {
           "label": "Show subtitle",
-          "desc": "Show the subtitle in result items (program path, URL or the raw command)",
-          "note": "Once off, long paths no longer show a hover tooltip with the full value; search again for the change to take effect"
+          "desc": "Show program path, URL, or raw command",
+          "note": "When off, long paths no longer show hover tooltips; applies on the next search."
         },
         "footer_height": {
           "label": "Footer height",
-          "desc": "Footer height (px)",
-          "note": "Even when very small, the footer row still keeps a bit of height and the settings button; the footer height is also the base for global small text, so setting it to 0 makes the small text in the context menu, parameter panel, plugin panel and settings page invisible"
+          "desc": "Set to 0 to hide the footer",
+          "note": "In px. Also acts as the base size for small text in the launcher footer and menus."
         },
         "footer_font_ratio": {
           "label": "Footer font ratio",
-          "desc": "Global small-text ratio (small text = footer height × this ratio)",
-          "note": "The context menu, result action buttons, parameter panel hints, plugin panel and settings page descriptions all use this size"
+          "note": "Small text size = footer height × this ratio; used for footer actions and menus."
         },
         "footer_font_family": {
           "label": "Footer font",
-          "desc": "Select from installed system fonts; empty follows system",
-          "note": "Click \"List system fonts\" to the right of the field first, then pick one"
+          "note": "Leave empty to follow the system font."
         },
         "window_width": {
           "label": "Window width",
-          "desc": "Width of the search window (px)",
-          "note": "In logical pixels, scaled by the system DPI; a window wider than the screen overflows both sides"
+          "note": "In logical pixels (px), scaled by system DPI; wider than the display overflows both edges."
         },
         "window_corner_radius": {
-          "label": "Window corner radius",
-          "desc": "Window corner radius (px)"
+          "label": "Window corner radius"
         },
         "vertical_position_ratio": {
           "label": "Vertical position ratio",
-          "desc": "Vertical ratio of the window's top edge on the screen (0 hugs the top, 1 falls off the screen)",
-          "note": "Has no effect when window dragging is on and a position has already been remembered"
+          "desc": "Distance from the top of the screen",
+          "note": "0 hugs the top edge, 1 drops off screen; ignored when window dragging has a saved position."
         },
         "bg_primary": {
-          "label": "Primary background",
-          "desc": "Primary background color in light mode"
+          "label": "Primary background"
         },
         "bg_secondary": {
-          "label": "Secondary background",
-          "desc": "Secondary background color in light mode"
+          "label": "Secondary background"
         },
         "text_primary": {
-          "label": "Primary text",
-          "desc": "Primary text color in light mode"
+          "label": "Primary text"
         },
         "text_secondary": {
-          "label": "Secondary text",
-          "desc": "Secondary text color in light mode"
+          "label": "Secondary text"
         },
         "border_color": {
-          "label": "Border",
-          "desc": "Border color in light mode"
+          "label": "Border"
         },
         "accent_color": {
           "label": "Accent",
-          "desc": "Accent color in light mode (buttons, links, selection highlight)",
-          "note": "Use #RRGGBB or rgb()/rgba(); a color name (e.g. red) makes the selection and highlight backgrounds fall back to the default blue"
+          "desc": "Buttons, links, and selection highlight",
+          "note": "Use #RRGGBB or rgb()/rgba(); named colors fall back to the default accent."
         },
         "hover_color": {
           "label": "Hover",
-          "desc": "Background of the selected item and mouse hover in the result list",
-          "note": "The footer, plugin panel and other hover backgrounds use this color too"
+          "desc": "Selected row and hover background",
+          "note": "Also used for footer and plugin panel hover backgrounds."
         },
         "dark_bg_primary": {
-          "label": "Primary background",
-          "desc": "Primary background color in dark mode"
+          "label": "Primary background"
         },
         "dark_bg_secondary": {
-          "label": "Secondary background",
-          "desc": "Secondary background color in dark mode"
+          "label": "Secondary background"
         },
         "dark_text_primary": {
-          "label": "Primary text",
-          "desc": "Primary text color in dark mode"
+          "label": "Primary text"
         },
         "dark_text_secondary": {
-          "label": "Secondary text",
-          "desc": "Secondary text color in dark mode"
+          "label": "Secondary text"
         },
         "dark_border_color": {
-          "label": "Border",
-          "desc": "Border color in dark mode"
+          "label": "Border"
         },
         "dark_accent_color": {
           "label": "Accent",
-          "desc": "Accent/link color in dark mode",
-          "note": "Use #RRGGBB or rgb()/rgba(); a color name (e.g. red) makes the selection and highlight backgrounds fall back to the default blue"
+          "desc": "Buttons, links, and selection highlight",
+          "note": "Use #RRGGBB or rgb()/rgba(); named colors fall back to the default accent."
         },
         "dark_hover_color": {
           "label": "Hover",
-          "desc": "Background of the selected item and mouse hover in dark mode"
+          "desc": "Selected row and hover background"
         },
         "bg_image": {
           "label": "Background image",
-          "desc": "Background image of the search window; a locally picked image is copied into app data, empty disables it",
-          "note": "Deleting the original file has no effect; supports png/jpg/jpeg/webp/ico, up to 20MB each"
+          "desc": "Leave empty to disable",
+          "note": "Copied into app data on upload so deleting the source file has no effect; png/jpg/jpeg/webp/ico up to 20 MB."
         },
         "bg_image_dark": {
           "label": "Dark background image",
-          "desc": "Background image in dark mode; empty falls back to the light one"
+          "desc": "Leave empty to reuse the light image"
         },
         "bg_size": {
           "label": "Background size",
-          "desc": "How the background image is scaled",
-          "note": "Cover crops the edges, contain may leave blank space; has no effect without a background image"
+          "note": "Cover crops edges and contain may leave margins; ignored without a background image."
         },
         "bg_opacity": {
-          "label": "Background opacity",
-          "desc": "Background image opacity (0 fully transparent ~ 1 opaque)"
+          "label": "Background opacity"
         }
       },
       "actions": {
@@ -1287,8 +1257,8 @@
       "fields": {
         "auto_refresh_interval_mins": {
           "label": "Auto refresh interval (min)",
-          "desc": "Refresh the search index at a fixed interval; 0 disables scheduled refresh",
-          "note": "The timer restarts after the install monitor fires or a manual refresh"
+          "desc": "Set to 0 to disable scheduled refresh",
+          "note": "The timer restarts after the install monitor fires or a manual refresh."
         }
       }
     },
@@ -1376,47 +1346,43 @@
       },
       "fields": {
         "language": {
-          "label": "UI Language",
-          "desc": "UI display language",
-          "note": "The UI, tray menu and settings window title change immediately, no restart needed"
+          "label": "UI language",
+          "note": "Updates the UI, tray menu, and settings window title immediately without restarting."
         },
         "is_auto_start": {
           "label": "Start on boot",
-          "desc": "Start Hare automatically when the current user logs in",
-          "note": "Implemented as a scheduled task (lowest privileges); the task records the current program path, so after moving the program folder, toggle it off and on once to point at the new location"
+          "note": "Creates a least-privilege scheduled task; toggle off and on after moving the app folder."
         },
         "is_debug_mode": {
           "label": "Debug mode",
-          "desc": "When enabled, a Debug page appears in settings for durations and score details",
-          "note": "The Debug page also shows keyword generation results and AI assistant traces; turning it off removes all these entries and does not affect normal search"
+          "desc": "Show the Debug page in the sidebar",
+          "note": "Exposes timing benchmarks, score breakdowns, keyword output, and AI assistant traces."
         },
         "log_level": {
           "label": "Log level",
-          "desc": "Controls the verbosity of log output",
-          "note": "Applies immediately, no restart needed; only affects this app's own log file, not third-party plugin processes"
+          "note": "Applies immediately without restarting; affects only Hare's own log file, not third-party plugins."
         },
         "reset_session_on_wake": {
           "label": "Reset session on wake",
-          "desc": "When enabled, each launcher show restores the initial search UI (parameter panel and inline parameter mode always reset). When disabled, plugin panel state persists across hide/show."
+          "desc": "Return to search on wake; turn off to keep plugin panels",
+          "note": "Parameter panels and inline parameter mode always reset on wake."
         },
         "is_show_tray_icon": {
           "label": "Show tray icon",
-          "desc": "When enabled, show the Hare icon in the system tray. When disabled, the icon is hidden (settings can still be opened from the search bar's right-click menu)."
+          "note": "When hidden, Settings remains reachable from the search bar's context menu."
         },
         "enable_cli_server": {
           "label": "Local CLI service",
-          "desc": "Let the hare command-line tool query search sessions, plugins and settings over a read-only HTTP interface on 127.0.0.1 (random port only)",
-          "note": "Read-only interface; the connection token is written to cli-token.json in the data directory. Changes apply immediately, no restart needed."
+          "desc": "Allow the hare CLI to query sessions and settings",
+          "note": "Read-only HTTP API on 127.0.0.1 with a random port; token is saved to cli-token.json and applies immediately."
         },
         "check_update_on_startup": {
           "label": "Check for updates on startup",
-          "desc": "Check in the background for a newer stable release when Hare starts",
-          "note": "Fetches a read-only release manifest with no personal data. When disabled, you can still check manually from About or the tray menu."
+          "note": "Fetches a read-only release manifest with no personal data; manual checks remain available in About and the tray menu."
         },
         "update_channel": {
           "label": "Update channel",
-          "desc": "Choose the release mirror used to check and download stable updates; Auto races all mirrors for the fastest newest release",
-          "note": "Auto checks CNB and GitHub concurrently, picks the fastest mirror serving the newest version, and falls back automatically if a download fails."
+          "note": "Auto races CNB and GitHub concurrently, picks the fastest newest mirror, and falls back on download errors."
         }
       }
     },
@@ -1594,41 +1560,36 @@
       "fields": {
         "open_search_bar": {
           "label": "Open search bar",
-          "desc": "Click then press a key combination to record it; leave empty to set no global hotkey",
-          "note": "Prefer combinations with Ctrl/Alt; a single key (e.g. A or Space) steals everyday typing, and combinations taken by other apps may fail to register. On pure Wayland, global-hotkey is X11-only so global hotkeys are unavailable (use XWayland, or wait for the XDG GlobalShortcuts portal)"
+          "desc": "Click to record a global shortcut; clear to disable",
+          "note": "Use a Ctrl/Alt combination that does not conflict with other apps. Unavailable on pure Wayland."
         },
         "double_click_ctrl": {
-          "label": "Double-click Ctrl to open",
-          "desc": "When enabled, quickly double-pressing Ctrl opens the search bar",
-          "note": "Coexists with the \"Open search bar\" hotkey; on Linux it works only under X11 (including XWayland). Pure Wayland forbids global key listening for normal clients; XDG GlobalShortcuts / libei also do not cover double-tap modifiers, so this stays degraded"
+          "label": "Double-press Ctrl to open",
+          "note": "Coexists with the global shortcut. On Linux, works on X11/XWayland only."
         },
         "move_up_key": {
-          "label": "Move selection up key",
-          "desc": "Moves the selection up (default Ctrl+K, works in search and param panels); clear to keep arrow keys only"
+          "label": "Move selection up",
+          "note": "Default Ctrl+K (search and parameter panels); clear to use arrow keys only."
         },
         "move_down_key": {
-          "label": "Move selection down key",
-          "desc": "Moves the selection down (default Ctrl+J, works in search and param panels); clear to keep arrow keys only"
+          "label": "Move selection down",
+          "note": "Default Ctrl+J (search and parameter panels); clear to use arrow keys only."
         },
         "open_folder_key": {
           "label": "Open containing folder",
-          "desc": "Reveal or open the containing folder for the selected item (default Ctrl+Enter; clear to disable)",
-          "note": "Applies only inside the search window; clearing the shortcut keeps the action available via Tab or Ctrl+1..9"
+          "note": "Default Ctrl+Enter; clear to disable. Still reachable via Tab or Ctrl+1..9."
         },
         "activate_window_key": {
           "label": "Activate existing window",
-          "desc": "Switch to an already-open window of the target app (default Shift+Enter; clear to disable)",
-          "note": "Applies only inside the search window; on Linux Wayland, compositors restrict cross-app window activation so it falls back per Window Behavior settings"
+          "note": "Default Shift+Enter; clear to disable. Falls back per Window Behavior on Linux Wayland."
         },
         "run_as_admin_key": {
           "label": "Run as administrator",
-          "desc": "Launch the selected executable with elevated privileges (default Alt+Enter; clear to disable)",
-          "note": "Applies only inside the search window; triggers UAC on Windows and pkexec or graphical sudo -A on Linux"
+          "note": "Default Alt+Enter; clear to disable. Triggers UAC on Windows and pkexec or sudo -A on Linux."
         },
         "copy_path_key": {
           "label": "Copy full path",
-          "desc": "Copy the full path of the selected item in file search (f) results (default Ctrl+Shift+C; clear to disable)",
-          "note": "Applies to built-in file search (f) results; clearing the shortcut keeps the action available via Tab or Ctrl+1..9"
+          "note": "Default Ctrl+Shift+C in file search (f) results; clear to disable (still available via Tab or Ctrl+1..9)."
         }
       }
     },
@@ -1681,18 +1642,18 @@
       "fields": {
         "enable_installation_monitor": {
           "label": "Enable install monitor",
-          "desc": "When enabled, watch filesystem changes (e.g. Start Menu) to detect program installs and uninstalls",
-          "note": "On by default; the toggle takes effect immediately, no restart needed"
+          "desc": "Watch for app installs and uninstalls to update the index",
+          "note": "Enabled by default; applies immediately without restarting."
         },
         "monitor_debounce_secs": {
           "label": "Debounce wait (seconds)",
-          "desc": "Rescan the index only after changes stop and stay quiet for this long",
-          "note": "Any further change restarts the timer; only effective when the install monitor is enabled"
+          "desc": "Wait for file changes to settle before rescanning",
+          "note": "Further changes restart the timer; applies only when the install monitor is enabled."
         },
         "monitor_watch_paths": {
           "label": "Watch paths",
-          "desc": "Directories to watch, one per line; empty uses the system Start Menu",
-          "note": "When empty, the common and current-user Start Menus are used; missing paths are skipped; only effective when the install monitor is enabled"
+          "desc": "One directory per line; leave empty for the Start Menu",
+          "note": "Uses common and current-user Start Menus when empty; missing paths are skipped."
         }
       }
     },
@@ -1705,50 +1666,50 @@
       },
       "fields": {
         "is_esc_hide_window_priority": {
-          "label": "ESC hides window first",
-          "desc": "When enabled, pressing ESC hides the window directly instead of clearing input first",
-          "note": "Only applies to the search list; ESC in inline parameters and the parameter panel still exits that panel"
+          "label": "Esc hides window first",
+          "desc": "Hide immediately on Esc instead of clearing input first",
+          "note": "Applies to the search list; Esc still exits inline and parameter panels first."
         },
         "space_is_enter": {
           "label": "Space acts as Enter",
-          "desc": "When enabled, Space launches the selected item directly (only effective in the search list)",
-          "note": "The trade-off is that you cannot type spaces in the search box, so multi-word search and entering parameter mode with \"trigger + space\" both stop working"
+          "desc": "Launch the selected item on Space (disables typing spaces)",
+          "note": "Applies to the search list; multi-word queries and \"trigger + space\" parameter entry will not work."
         },
         "is_wake_on_fullscreen": {
           "label": "Allow popup in fullscreen",
-          "desc": "When enabled, the search bar can still pop up over a fullscreen foreground app"
+          "desc": "Allow summoning over fullscreen foreground apps"
         },
         "launch_new_on_failure": {
           "label": "Launch new instance on activation failure",
-          "desc": "When enabled, launch a new program instance if the wake attempt fails (shared by Enter and Shift+Enter)"
+          "desc": "Start a new instance when waking an existing window fails"
         },
         "wake_existing_first": {
           "label": "Enter behaves like Shift+Enter",
-          "desc": "When enabled, Enter wakes the running instance first and falls back exactly like Shift+Enter. When disabled, Enter launches a new instance directly"
+          "desc": "Wake a running instance on Enter before launching",
+          "note": "Matches Shift+Enter behavior; falls back according to \"Launch new instance on activation failure\"."
         },
         "is_show_home_on_empty_query": {
           "label": "Show frequent items on empty query",
-          "desc": "When enabled, an empty search box (window wake or cleared input) shows frequently used candidates ranked by launch history; Enter or click launches directly"
+          "desc": "Show frequently launched items when the search box is empty",
+          "note": "Appears on wake or when clearing input so you can launch with Enter or a click."
         },
         "is_enable_drag_window": {
           "label": "Enable window dragging",
-          "desc": "When enabled, the search bar window can be dragged and its position remembered for next wake",
-          "note": "Restores position across wakes on Windows and Linux X11; on Linux Wayland, dragging works only during the current session because the protocol does not expose or restore global window coordinates"
+          "desc": "Allow dragging the search window and remember its position",
+          "note": "Restores coordinates on Windows and Linux X11; Linux Wayland only supports dragging within the current session."
         },
         "show_pos_follow_mouse": {
           "label": "Follow mouse display",
-          "desc": "When enabled, the search bar appears on the display under the mouse on wake (multi-display). Lower priority than window dragging.",
-          "note": "When window dragging is on but no position has been dragged yet, the window returns to the center of the primary display"
+          "desc": "Open on the display under the pointer (lower priority than drag memory)",
+          "note": "Falls back to the primary display center if window dragging is enabled before any drag."
         },
         "window_position_x": {
           "label": "Window position X",
-          "desc": "Horizontal window position remembered from dragging (read-only, written by dragging)",
-          "note": "Only used as the window position when \"Enable window dragging\" is on"
+          "note": "Saved horizontal position (read-only); used when window dragging is enabled."
         },
         "window_position_y": {
           "label": "Window position Y",
-          "desc": "Vertical window position remembered from dragging (read-only, written by dragging)",
-          "note": "Only used as the window position when \"Enable window dragging\" is on"
+          "note": "Saved vertical position (read-only); used when window dragging is enabled."
         }
       }
     },
@@ -2206,11 +2167,12 @@
       "fields": {
         "bm25_k1": {
           "label": "Term frequency saturation k1",
-          "desc": "Higher values saturate term frequency later; classic value is 1.2"
+          "desc": "Higher values saturate term frequency later (default 1.2)"
         },
         "bm25_b": {
           "label": "Length normalization b",
-          "desc": "0 disables length normalization, higher values penalize long keywords more; default 0.3 (below the classic 0.75 because keywords are short and length is already penalized twice)"
+          "desc": "0 disables length normalization; higher penalizes long terms (default 0.3)",
+          "note": "Lower than the classic 0.75 because launcher keywords are short and length is already bounded by ratio and overflow penalties."
         }
       }
     },
@@ -2224,23 +2186,21 @@
       "fields": {
         "translate_mode": {
           "label": "Trigger mode",
-          "desc": "Instant: translate on input; Enter: request only after confirm to save tokens"
+          "desc": "Instant translates on input; Enter requests after confirmation"
         },
         "default_target": {
           "label": "Default target language",
-          "desc": "Target language when no code is given (source auto-detected; falls back to another common language if equal to source)"
+          "desc": "Target language when no language code is specified"
         },
         "request_timeout_ms": {
-          "label": "Timeout (ms)",
-          "desc": "Timeout limit for a single translation request"
+          "label": "Timeout (ms)"
         },
         "live_debounce_secs": {
           "label": "Live debounce (s)",
-          "desc": "Debounce wait after input in instant mode to reduce redundant requests"
+          "desc": "Wait time after typing in instant mode"
         },
         "model_id": {
-          "label": "Translation model",
-          "desc": "Select a chat model from the model pool for translation"
+          "label": "Translation model"
         }
       },
       "options": {
@@ -2276,7 +2236,7 @@
       "fields": {
         "close_after_run": {
           "label": "Close window after run",
-          "desc": "When on, the window closes as soon as the command finishes; when off it stays open so you can read the output and keep typing"
+          "desc": "Turn off to keep the cmd window open for output"
         }
       },
       "row": {
@@ -2336,42 +2296,41 @@
       },
       "fields": {
         "max_results": {
-          "label": "Max results",
-          "desc": "Maximum number of file hits shown in the result list per query (10 - 200)"
+          "label": "Max results"
         },
         "debounce_ms": {
-          "label": "Input debounce (ms)",
-          "desc": "Delay after typing stops before sending a file search query (0 - 300 ms)"
+          "label": "Input debounce (ms)"
         },
         "enable_pinyin": {
           "label": "Enable Chinese pinyin matching",
-          "desc": "Match Chinese filenames by full pinyin (e.g. baogao) or initials (e.g. bg) with zero memory overhead for ASCII-only names; automatically bypassed for case:, diacritics:, and regex: queries"
+          "desc": "Match Chinese filenames by full pinyin or initials",
+          "note": "Zero extra memory for ASCII-only names; automatically bypassed for case:, diacritics:, and regex: queries."
         },
         "action_check_status": {
           "label": "Check index status",
-          "desc": "Inspect Windows SCM service state, named-pipe connectivity, and indexed volume entry counts"
+          "desc": "Inspect service state, pipe health, and indexed volume counts"
         },
         "action_install_service": {
           "label": "Install or upgrade NTFS service",
-          "desc": "Request administrator UAC elevation to install and start the NTFS full-disk indexing daemon",
-          "note": "This optional service indexes fixed NTFS metadata (names, paths, sizes, timestamps — never file contents) locally for interactive desktop users; on shared machines you can leave it uninstalled to use per-user fallback directories only"
+          "desc": "Requires administrator UAC for instant full-disk NTFS search",
+          "note": "Indexes local NTFS metadata only (names, paths, sizes, timestamps — never file contents). On shared machines you can skip installation and use per-user fallback folders."
         },
         "action_uninstall_service": {
           "label": "Uninstall NTFS service",
-          "desc": "Request administrator UAC elevation to stop and remove the background NTFS indexing service and protected data directories"
+          "desc": "Requires administrator UAC to stop and remove the background service"
         },
         "action_rebuild_index": {
           "label": "Rebuild index now",
-          "desc": "Trigger a rescan on the active NTFS indexing daemon or local fallback engine"
+          "desc": "Trigger a full rescan on the active file search backend"
         },
         "fallback_directories": {
           "label": "Fallback directories",
-          "desc": "Personal folders indexed per user when the NTFS indexing service is not installed or unavailable",
-          "note": "Defaults to Desktop, Documents, and Downloads for the signed-in user"
+          "desc": "Per-user folders scanned when the NTFS service is not installed",
+          "note": "Defaults to Desktop, Documents, and Downloads for the signed-in user."
         },
         "fallback_exclude_dirs": {
           "label": "Excluded folder names",
-          "desc": "Directory names or glob patterns skipped automatically during local fallback scanning and watching (e.g. build/cache, **/dist, *.tmp)"
+          "desc": "Directory names or glob patterns skipped during fallback scanning"
         }
       },
       "actions": {

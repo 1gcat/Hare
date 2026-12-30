@@ -40,6 +40,11 @@ pub enum HostEvent {
     SessionState(SessionStateEvent),
     /// 候选项缓存预热完成。
     CandidatesReady,
+    /// 搜索主窗口即将显示：通知视图先在 `ShowWindow` 前恢复输入框焦点与光标，再完成系统窗口显示。
+    PrepareMainWindowShow {
+        /// 本次显示请求的显隐代际号（用于丢弃已被后续隐藏取消的过时请求）。
+        expected_gen: u64,
+    },
     /// 搜索主窗口已显示，视图应恢复输入焦点。
     MainWindowShown,
     /// 配置组件变更。
@@ -162,6 +167,8 @@ pub struct GpuiHost {
     wayland_main: AtomicBool,
     /// 搜索主窗口的 GPUI 窗口是否仍存在（Wayland 隐藏会 remove_window）。
     main_alive: AtomicBool,
+    /// 搜索主视图是否已订阅宿主事件（为 `true` 时显示窗口前先经视图预聚焦输入框）。
+    main_view_ready: AtomicBool,
     /// 当前是否处于深色模式（新窗口绑定时自动同步 DWM 深色属性）。
     dark_mode: Arc<AtomicBool>,
     /// 系统托盘；初始化前或图标创建失败时为 None。
@@ -201,6 +208,7 @@ impl GpuiHost {
             ignore_deactivate_until_ms: AtomicU64::new(0),
             wayland_main: AtomicBool::new(false),
             main_alive: AtomicBool::new(false),
+            main_view_ready: AtomicBool::new(false),
             dark_mode: Arc::new(AtomicBool::new(false)),
             tray: Mutex::new(None),
             tray_icon: Mutex::new(String::new()),
@@ -225,6 +233,55 @@ impl GpuiHost {
     /// 搜索主窗口 GPUI 实体是否仍存活。
     pub fn is_main_window_alive(&self) -> bool {
         self.main_alive.load(Ordering::Acquire)
+    }
+
+    /// 标记搜索主视图是否已挂载并订阅宿主事件。
+    ///
+    /// 参数：`ready` - `SearchView::new` 订阅完成后传 `true`，析构时传 `false`。
+    /// 返回：无。
+    pub fn set_main_view_ready(&self, ready: bool) {
+        self.main_view_ready.store(ready, Ordering::Release);
+    }
+
+    /// 读取当前搜索主窗口的显隐切换代际号。
+    /// 返回：单调递增的显隐代际号。
+    pub fn current_main_visibility_gen(&self) -> u64 {
+        self.main_visibility_gen.load(Ordering::Acquire)
+    }
+
+    /// 检查给定显隐代际号是否仍与当前搜索主窗口最新代际一致。
+    ///
+    /// 参数：`expected_gen` - 待校验的显隐代际号。
+    /// 返回：尚未被后续显隐切换覆盖时返回 `true`。
+    pub fn is_main_visibility_gen(&self, expected_gen: u64) -> bool {
+        self.main_visibility_gen.load(Ordering::Acquire) == expected_gen
+    }
+
+    /// 在视图完成预聚焦后，经前景队列执行非 Wayland 搜索主窗口的实际系统显示与激活。
+    ///
+    /// 参数：`expected_gen` - 本次显示请求绑定的显隐代际号；若期间已被隐藏则自动跳过。
+    /// 返回：无。
+    pub fn complete_show_main_window(&self, expected_gen: u64) {
+        let hwnd = self.hwnd.clone();
+        let visibility_gen = self.main_visibility_gen.clone();
+        let events = self.events.clone();
+        self.run_on_foreground(move || {
+            if visibility_gen.load(Ordering::Acquire) == expected_gen {
+                let h = hwnd.load(Ordering::Acquire);
+                tracing::info!(h, "show_main_window(X11)");
+                platform::show_window(h);
+                let _ = events.send(HostEvent::MainWindowShown);
+            }
+        });
+        // PopUp 可能被失焦回调立刻 Unmap；短时间异步补 Map+Focus。
+        #[cfg(target_os = "linux")]
+        self.spawn_linux_visibility_retries(
+            self.hwnd.clone(),
+            self.main_visibility_gen.clone(),
+            expected_gen,
+            &[30, 80, 200, 500],
+            true,
+        );
     }
 
     /// 设置窗口 GPUI 实体是否仍存活。
@@ -786,26 +843,11 @@ impl Host for GpuiHost {
             }
             return;
         }
-        let hwnd = self.hwnd.clone();
-        let visibility_gen = self.main_visibility_gen.clone();
-        let events = self.events.clone();
-        self.run_on_foreground(move || {
-            if visibility_gen.load(Ordering::Acquire) == expected_gen {
-                let h = hwnd.load(Ordering::Acquire);
-                tracing::info!(h, "show_main_window(X11)");
-                platform::show_window(h);
-                let _ = events.send(HostEvent::MainWindowShown);
-            }
-        });
-        // PopUp 可能被失焦回调立刻 Unmap；短时间异步补 Map+Focus。
-        #[cfg(target_os = "linux")]
-        self.spawn_linux_visibility_retries(
-            self.hwnd.clone(),
-            self.main_visibility_gen.clone(),
-            expected_gen,
-            &[30, 80, 200, 500],
-            true,
-        );
+        if self.main_view_ready.load(Ordering::Acquire) {
+            self.publish(HostEvent::PrepareMainWindowShow { expected_gen });
+            return;
+        }
+        self.complete_show_main_window(expected_gen);
     }
 
     fn is_main_window_visible(&self) -> bool {
@@ -1278,6 +1320,52 @@ mod tests {
         assert!(
             !matches!(events.try_recv(), Ok(HostEvent::MainWindowShown)),
             "已被后续 hide 取消的 show 不应再广播 MainWindowShown"
+        );
+    }
+
+    /// 视图已挂载时 `show_main_window` 先广播 `PrepareMainWindowShow`，由视图预聚焦后再完成系统显示，
+    /// 且期间收到 `hide_main_window` 时过时代际的 `complete_show_main_window` 必须被跳过。
+    #[test]
+    fn show_main_window_prepares_focus_before_completing_and_honors_cancel() {
+        let dispatcher = QueueDispatcher::new();
+        let foreground = ForegroundExecutor::new(dispatcher.clone()).to_send();
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let host = GpuiHost::new(command_tx, foreground);
+        let mut events = host.subscribe();
+        host.set_main_view_ready(true);
+
+        host.show_main_window();
+        assert_eq!(
+            dispatcher.pending_count(),
+            0,
+            "视图已挂载时应先等视图预聚焦，再入队系统 show_window"
+        );
+        let expected_gen = match events.try_recv() {
+            Ok(HostEvent::PrepareMainWindowShow { expected_gen }) => expected_gen,
+            other => panic!("应收到 PrepareMainWindowShow，实际为 {other:?}"),
+        };
+        assert!(host.is_main_visibility_gen(expected_gen));
+
+        host.complete_show_main_window(expected_gen);
+        dispatcher.drain_main_thread();
+        assert!(
+            matches!(events.try_recv(), Ok(HostEvent::MainWindowShown)),
+            "完成显示后应广播 MainWindowShown"
+        );
+
+        // 再次唤起但在完成显示前被 hide 取消：旧代际完成请求应被跳过。
+        host.show_main_window();
+        let cancelled_gen = match events.try_recv() {
+            Ok(HostEvent::PrepareMainWindowShow { expected_gen }) => expected_gen,
+            other => panic!("应收到第二次 PrepareMainWindowShow，实际为 {other:?}"),
+        };
+        host.hide_main_window();
+        assert!(!host.is_main_visibility_gen(cancelled_gen));
+        host.complete_show_main_window(cancelled_gen);
+        dispatcher.drain_main_thread();
+        assert!(
+            !matches!(events.try_recv(), Ok(HostEvent::MainWindowShown)),
+            "已被后续 hide 取消的旧代际不应广播 MainWindowShown"
         );
     }
 

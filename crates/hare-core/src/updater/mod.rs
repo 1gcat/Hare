@@ -1530,10 +1530,8 @@ mod tests {
         let i18n = I18nManager::load(locales_dir);
         let keys = [
             "components.general-config.fields.check_update_on_startup.label",
-            "components.general-config.fields.check_update_on_startup.desc",
             "components.general-config.fields.check_update_on_startup.note",
             "components.general-config.fields.update_channel.label",
-            "components.general-config.fields.update_channel.desc",
             "components.general-config.fields.update_channel.note",
             "components.general-config.options.update_channel.auto",
             "components.general-config.options.update_channel.cnb",

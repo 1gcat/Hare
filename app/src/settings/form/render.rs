@@ -51,7 +51,7 @@ use super::{
     NumericControlKind, SearchTarget, array_item_path_mode, build_detail_override_index,
     classify_numeric_control, format_slider_readout, is_inline_row_widget,
     is_transient_effect_button_only, normalize_detail_match_key, path_id, pipeline_type_key,
-    split_hotkey_tokens, text_kind, value_text,
+    slider_unit_suffix, split_hotkey_tokens, text_kind, value_text,
 };
 
 /// 模型选择器在水平行中的下拉框宽度（`rem`），相对常规 `w_64`（16rem）更宽以容纳「提供商 · 模型名」。
@@ -446,6 +446,61 @@ impl SettingsShell {
             .into_any_element()
     }
 
+    /// 渲染外观设置页「主题」卡片内嵌的实时搜索窗预览舞台。
+    fn render_appearance_preview_row(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let compact = appearance_preview::should_use_compact_preview(
+            window.viewport_size().height,
+            window.rem_size(),
+        );
+        let has_dark_bg_image = self
+            .form
+            .draft
+            .get("bg_image_dark")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let bg_image = if self.form.appearance_preview_dark && has_dark_bg_image {
+            self.form.images.get("bg_image_dark").cloned()
+        } else {
+            self.form.images.get("bg_image").cloned()
+        };
+        let props = appearance_preview::AppearancePreviewProps {
+            draft: &self.form.draft,
+            preview_dark: self.form.appearance_preview_dark,
+            compact,
+            bg_image,
+            labels: appearance_preview::AppearancePreviewLabels {
+                title: self.tr("settings.appearancePreview.title").into(),
+                light: self.tr("settings.appearancePreview.light").into(),
+                dark: self.tr("settings.appearancePreview.dark").into(),
+                sample_title_primary: self
+                    .tr("settings.appearancePreview.sampleTitlePrimary")
+                    .into(),
+                sample_subtitle_primary: self
+                    .tr("settings.appearancePreview.sampleSubtitlePrimary")
+                    .into(),
+                sample_title_secondary: self
+                    .tr("settings.appearancePreview.sampleTitleSecondary")
+                    .into(),
+                sample_subtitle_secondary: self
+                    .tr("settings.appearancePreview.sampleSubtitleSecondary")
+                    .into(),
+                sample_footer_open: self.tr("settings.appearancePreview.footerOpen").into(),
+                sample_footer_actions: self.tr("settings.appearancePreview.footerActions").into(),
+                sample_footer_settings: self.tr("settings.appearancePreview.footerSettings").into(),
+            },
+        };
+        appearance_preview::render_appearance_preview_stage(
+            props,
+            cx.listener(|this, is_dark: &bool, _window, cx| {
+                if this.form.appearance_preview_dark != *is_dark {
+                    this.form.appearance_preview_dark = *is_dark;
+                    cx.notify();
+                }
+            }),
+            cx,
+        )
+    }
+
     /// 组件设置页（带页签、插件返回栏与启用开关外壳）。
     pub(in crate::settings) fn render_component_page(
         &mut self,
@@ -469,78 +524,12 @@ impl SettingsShell {
                 .into_any_element();
         }
         let (plugin_back_bar, header) = self.render_component_page_header(cx, true);
-        let sticky_preview = (component.component_id == APPEARANCE_CONFIG_ID).then(|| {
-            let compact = appearance_preview::should_use_compact_preview(
-                window.viewport_size().height,
-                window.rem_size(),
-            );
-            let has_dark_bg_image = self
-                .form
-                .draft
-                .get("bg_image_dark")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            let bg_image = if self.form.appearance_preview_dark && has_dark_bg_image {
-                self.form.images.get("bg_image_dark").cloned()
-            } else {
-                self.form.images.get("bg_image").cloned()
-            };
-            let props = appearance_preview::AppearancePreviewProps {
-                draft: &self.form.draft,
-                preview_dark: self.form.appearance_preview_dark,
-                collapsed: self.form.appearance_preview_collapsed,
-                compact,
-                bg_image,
-                labels: appearance_preview::AppearancePreviewLabels {
-                    title: self.tr("settings.appearancePreview.title").into(),
-                    light: self.tr("settings.appearancePreview.light").into(),
-                    dark: self.tr("settings.appearancePreview.dark").into(),
-                    collapse: self.tr("settings.appearancePreview.collapse").into(),
-                    expand: self.tr("settings.appearancePreview.expand").into(),
-                    sample_title_primary: self
-                        .tr("settings.appearancePreview.sampleTitlePrimary")
-                        .into(),
-                    sample_subtitle_primary: self
-                        .tr("settings.appearancePreview.sampleSubtitlePrimary")
-                        .into(),
-                    sample_title_secondary: self
-                        .tr("settings.appearancePreview.sampleTitleSecondary")
-                        .into(),
-                    sample_subtitle_secondary: self
-                        .tr("settings.appearancePreview.sampleSubtitleSecondary")
-                        .into(),
-                    sample_footer_open: self.tr("settings.appearancePreview.footerOpen").into(),
-                    sample_footer_actions: self
-                        .tr("settings.appearancePreview.footerActions")
-                        .into(),
-                    sample_footer_settings: self
-                        .tr("settings.appearancePreview.footerSettings")
-                        .into(),
-                },
-            };
-            appearance_preview::render_appearance_preview(
-                props,
-                cx.listener(|this, is_dark: &bool, _window, cx| {
-                    if this.form.appearance_preview_dark != *is_dark {
-                        this.form.appearance_preview_dark = *is_dark;
-                        cx.notify();
-                    }
-                }),
-                cx.listener(|this, _, _window, cx| {
-                    this.form.appearance_preview_collapsed =
-                        !this.form.appearance_preview_collapsed;
-                    cx.notify();
-                }),
-                cx,
-            )
-        });
         let scroll_children = self.render_component_scroll_children(window, cx, true);
         v_flex()
             .size_full()
             .min_h_0()
             .when_some(plugin_back_bar, |this, bar| this.child(bar))
             .child(header)
-            .when_some(sticky_preview, |this, preview| this.child(preview))
             .child(
                 v_flex()
                     .flex_1()
@@ -839,21 +828,12 @@ impl SettingsShell {
                 div().w_full().pb_3().child(bar).into_any_element(),
                 children.is_empty(),
             ));
-        } else if !description.is_empty() {
-            let desc_el = div()
-                .w_full()
-                .when(!with_chrome, |this| this.pt_4())
-                .pb_2()
-                .text_sm()
-                .text_color(muted)
-                .child(description)
-                .into_any_element();
-            children.push(wrap_row(desc_el, children.is_empty()));
         }
 
         let is_appearance = component.component_id == APPEARANCE_CONFIG_ID;
         let preview_dark = self.form.appearance_preview_dark;
-        let mut groups: Vec<(String, Vec<OwnedField>)> = Vec::new();
+        let mut primary_groups: Vec<(String, Vec<OwnedField>)> = Vec::new();
+        let mut advanced_groups: Vec<(String, Vec<OwnedField>)> = Vec::new();
         for field in fields {
             if !self.field_visible(&field.ui, &[]) {
                 continue;
@@ -867,10 +847,16 @@ impl SettingsShell {
                     continue;
                 }
             }
-            if let Some((_, items)) = groups.iter_mut().find(|(name, _)| *name == group) {
+            let target_groups =
+                if is_appearance && appearance_preview::is_advanced_typography_group(&group) {
+                    &mut advanced_groups
+                } else {
+                    &mut primary_groups
+                };
+            if let Some((_, items)) = target_groups.iter_mut().find(|(name, _)| *name == group) {
                 items.push(field);
             } else {
-                groups.push((group, vec![field]));
+                target_groups.push((group, vec![field]));
             }
         }
 
@@ -881,7 +867,7 @@ impl SettingsShell {
             .map(|target| target.split('.').next().unwrap_or(target).to_string());
         let mut reveal_scroll_index: Option<usize> = None;
 
-        if groups.is_empty() {
+        if primary_groups.is_empty() && advanced_groups.is_empty() {
             let empty_el = div()
                 .py_6()
                 .text_sm()
@@ -890,153 +876,287 @@ impl SettingsShell {
                 .into_any_element();
             children.push(wrap_row(empty_el, children.is_empty()));
         } else {
-            for (group_index, (group, group_fields)) in groups.into_iter().enumerate() {
-                let group_title = (!group.is_empty()).then(|| {
-                    let base = self.tr(&group);
-                    if is_appearance && group == appearance_preview::LIGHT_COLORS_GROUP_KEY {
-                        format!(
-                            "{base} · {}",
-                            self.tr("settings.appearancePreview.followsLightMode")
-                        )
-                    } else if is_appearance && group == appearance_preview::DARK_COLORS_GROUP_KEY {
-                        format!(
-                            "{base} · {}",
-                            self.tr("settings.appearancePreview.followsDarkMode")
-                        )
+            let render_group_list = |this: &mut Self,
+                                     group_list: Vec<(String, Vec<OwnedField>)>,
+                                     start_index: usize,
+                                     tight_first_gap: bool,
+                                     children: &mut Vec<AnyElement>,
+                                     reveal_ix: &mut Option<usize>,
+                                     window: &mut Window,
+                                     cx: &mut Context<Self>| {
+                for (offset, (group, group_fields)) in group_list.into_iter().enumerate() {
+                    let group_index = start_index + offset;
+                    let is_theme_group =
+                        is_appearance && group == appearance_preview::THEME_GROUP_KEY;
+                    let is_palette_group = is_appearance
+                        && (group == appearance_preview::LIGHT_COLORS_GROUP_KEY
+                            || group == appearance_preview::DARK_COLORS_GROUP_KEY);
+                    let group_title = if is_palette_group {
+                        Some(this.tr(appearance_preview::COLORS_GROUP_TITLE_KEY))
                     } else {
-                        base
-                    }
-                });
-                let mut group_title_emitted = false;
-                let mut is_first_block_in_group = true;
-                let mut scalar_buf: Vec<OwnedField> = Vec::new();
+                        (!group.is_empty()).then(|| this.tr(&group))
+                    };
+                    let mut group_title_emitted = false;
+                    let mut is_first_block_in_group = true;
+                    let mut scalar_buf: Vec<OwnedField> = Vec::new();
 
-                let flush_scalar_buf =
-                    |this: &mut Self,
-                     buf: &mut Vec<OwnedField>,
-                     children: &mut Vec<AnyElement>,
-                     title_emitted: &mut bool,
-                     first_block: &mut bool,
-                     reveal_ix: &mut Option<usize>,
-                     window: &mut Window,
-                     cx: &mut Context<Self>| {
-                        if buf.is_empty() {
-                            return;
-                        }
-                        let drained = std::mem::take(buf);
-                        let total = drained.len();
-                        let mut rows = Vec::with_capacity(total);
-                        let mut contains_reveal = false;
-                        for (ix, field) in drained.into_iter().enumerate() {
-                            if reveal_top_key.as_deref() == Some(field.key.as_str()) {
-                                contains_reveal = true;
+                    let flush_scalar_buf =
+                        |this: &mut Self,
+                         buf: &mut Vec<OwnedField>,
+                         children: &mut Vec<AnyElement>,
+                         title_emitted: &mut bool,
+                         first_block: &mut bool,
+                         reveal_ix: &mut Option<usize>,
+                         append_preview: bool,
+                         window: &mut Window,
+                         cx: &mut Context<Self>| {
+                            if buf.is_empty() {
+                                return;
                             }
+                            let drained = std::mem::take(buf);
+                            let total = drained.len() + usize::from(append_preview);
+                            let mut rows = Vec::with_capacity(total);
+                            let mut contains_reveal = false;
+                            for (ix, field) in drained.into_iter().enumerate() {
+                                if reveal_top_key.as_deref() == Some(field.key.as_str()) {
+                                    contains_reveal = true;
+                                }
+                                let path = vec![Segment::Key(field.key.clone())];
+                                let corners = Some((ix == 0, ix + 1 == total));
+                                rows.push(this.render_field(
+                                    &field,
+                                    &path,
+                                    &[],
+                                    true,
+                                    false,
+                                    corners,
+                                    window,
+                                    cx,
+                                ));
+                            }
+                            if append_preview {
+                                rows.push(this.render_appearance_preview_row(window, cx));
+                            }
+                            let (heading, trailing) = if !*title_emitted {
+                                *title_emitted = true;
+                                let trailing = is_palette_group.then(|| {
+                                    appearance_preview::render_palette_mode_tabs(
+                                        "appearance-palette-mode",
+                                        preview_dark,
+                                        this.tr("settings.appearancePreview.light").into(),
+                                        this.tr("settings.appearancePreview.dark").into(),
+                                        cx.listener(|this, is_dark: &bool, _window, cx| {
+                                            if this.form.appearance_preview_dark != *is_dark {
+                                                this.form.appearance_preview_dark = *is_dark;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                });
+                                (group_title.clone().map(Into::into), trailing)
+                            } else {
+                                (None, None)
+                            };
+                            let block = chrome::render_setting_group(heading, trailing, rows, cx);
+                            let is_top =
+                                children.is_empty() || (!with_chrome && children.len() == 1);
+                            let spaced = div()
+                                .w_full()
+                                .when(!is_top && *first_block && group_index == 0, |this| {
+                                    this.pt_2()
+                                })
+                                .when(
+                                    !is_top && *first_block && offset == 0 && tight_first_gap,
+                                    |this| this.pt_3(),
+                                )
+                                .when(
+                                    !is_top
+                                        && *first_block
+                                        && group_index > 0
+                                        && !(offset == 0 && tight_first_gap),
+                                    |this| this.pt_5(),
+                                )
+                                .when(!is_top && !*first_block, |this| this.pt_3())
+                                .child(block)
+                                .into_any_element();
+                            if contains_reveal {
+                                *reveal_ix = Some(children.len());
+                            }
+                            children.push(wrap_row(spaced, is_top));
+                            *first_block = false;
+                        };
+
+                    for field in group_fields {
+                        let widget = schema::widget_of(&field.schema, &field.ui);
+                        if chrome::is_composite_self_framed_widget(&widget) {
+                            flush_scalar_buf(
+                                this,
+                                &mut scalar_buf,
+                                children,
+                                &mut group_title_emitted,
+                                &mut is_first_block_in_group,
+                                reveal_ix,
+                                false,
+                                window,
+                                cx,
+                            );
+                            let heading = if !group_title_emitted {
+                                group_title_emitted = true;
+                                group_title.clone()
+                            } else {
+                                None
+                            };
                             let path = vec![Segment::Key(field.key.clone())];
-                            let corners = Some((ix == 0, ix + 1 == total));
-                            rows.push(this.render_field(
+                            let row = this.render_field(
                                 &field,
                                 &path,
                                 &[],
                                 true,
                                 false,
-                                corners,
+                                None,
                                 window,
                                 cx,
-                            ));
-                        }
-                        let heading = if !*title_emitted {
-                            *title_emitted = true;
-                            group_title.clone().map(Into::into)
-                        } else {
-                            None
-                        };
-                        let block = chrome::render_setting_group(heading, rows, cx);
-                        let is_top = children.is_empty() || (!with_chrome && children.len() == 1);
-                        let spaced = div()
-                            .w_full()
-                            .when(!is_top && *first_block && group_index == 0, |this| {
-                                this.pt_2()
-                            })
-                            .when(!is_top && *first_block && group_index > 0, |this| {
-                                this.pt_5()
-                            })
-                            .when(!is_top && !*first_block, |this| this.pt_3())
-                            .child(block)
-                            .into_any_element();
-                        if contains_reveal {
-                            *reveal_ix = Some(children.len());
-                        }
-                        children.push(wrap_row(spaced, is_top));
-                        *first_block = false;
-                    };
-
-                for field in group_fields {
-                    let widget = schema::widget_of(&field.schema, &field.ui);
-                    if chrome::is_composite_self_framed_widget(&widget) {
-                        flush_scalar_buf(
-                            self,
-                            &mut scalar_buf,
-                            &mut children,
-                            &mut group_title_emitted,
-                            &mut is_first_block_in_group,
-                            &mut reveal_scroll_index,
-                            window,
-                            cx,
-                        );
-                        let heading = if !group_title_emitted {
-                            group_title_emitted = true;
-                            group_title.clone()
-                        } else {
-                            None
-                        };
-                        let path = vec![Segment::Key(field.key.clone())];
-                        let row =
-                            self.render_field(&field, &path, &[], true, false, None, window, cx);
-                        let is_top = children.is_empty() || (!with_chrome && children.len() == 1);
-                        let composite_block = v_flex()
-                            .w_full()
-                            .when(
-                                !is_top && is_first_block_in_group && group_index == 0,
-                                |this| this.pt_2(),
-                            )
-                            .when(
-                                !is_top && is_first_block_in_group && group_index > 0,
-                                |this| this.pt_5(),
-                            )
-                            .when(!is_top && !is_first_block_in_group, |this| this.pt_3())
-                            .when_some(heading, |this, label| {
-                                this.child(
-                                    div()
-                                        .px_1()
-                                        .pb_1p5()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(muted)
-                                        .child(label),
+                            );
+                            let is_top =
+                                children.is_empty() || (!with_chrome && children.len() == 1);
+                            let composite_block = v_flex()
+                                .w_full()
+                                .when(
+                                    !is_top && is_first_block_in_group && group_index == 0,
+                                    |this| this.pt_2(),
                                 )
-                            })
-                            .child(row)
-                            .into_any_element();
-                        if reveal_top_key.as_deref() == Some(field.key.as_str()) {
-                            reveal_scroll_index = Some(children.len());
+                                .when(
+                                    !is_top && is_first_block_in_group && group_index > 0,
+                                    |this| this.pt_5(),
+                                )
+                                .when(!is_top && !is_first_block_in_group, |this| this.pt_3())
+                                .when_some(heading, |this, label| {
+                                    this.child(
+                                        div()
+                                            .px_1()
+                                            .pb_1p5()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(muted)
+                                            .child(label),
+                                    )
+                                })
+                                .child(row)
+                                .into_any_element();
+                            if reveal_top_key.as_deref() == Some(field.key.as_str()) {
+                                *reveal_ix = Some(children.len());
+                            }
+                            children.push(wrap_row(composite_block, is_top));
+                            is_first_block_in_group = false;
+                        } else {
+                            scalar_buf.push(field);
                         }
-                        children.push(wrap_row(composite_block, is_top));
-                        is_first_block_in_group = false;
-                    } else {
-                        scalar_buf.push(field);
                     }
-                }
 
-                flush_scalar_buf(
-                    self,
-                    &mut scalar_buf,
-                    &mut children,
-                    &mut group_title_emitted,
-                    &mut is_first_block_in_group,
-                    &mut reveal_scroll_index,
-                    window,
-                    cx,
-                );
+                    flush_scalar_buf(
+                        this,
+                        &mut scalar_buf,
+                        children,
+                        &mut group_title_emitted,
+                        &mut is_first_block_in_group,
+                        reveal_ix,
+                        is_theme_group,
+                        window,
+                        cx,
+                    );
+                }
+            };
+
+            let primary_count = primary_groups.len();
+            render_group_list(
+                self,
+                primary_groups,
+                0,
+                false,
+                &mut children,
+                &mut reveal_scroll_index,
+                window,
+                cx,
+            );
+
+            if is_appearance && !advanced_groups.is_empty() {
+                let expanded = self.form.appearance_advanced_expanded;
+                let fg = cx.theme().foreground;
+                let list_hover = cx.theme().list_hover;
+                let group_box = cx.theme().group_box;
+                let radius_lg = cx.theme().radius_lg;
+                let disclosure_title = self.tr("settings.appearanceAdvanced.title");
+                let disclosure_summary = self.tr("settings.appearanceAdvanced.summary");
+                let toggle_bar = div()
+                    .w_full()
+                    .pt_5()
+                    .child(
+                        h_flex()
+                            .id("appearance-advanced-typography-toggle")
+                            .aria_label(disclosure_title.clone())
+                            .cursor_pointer()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .rounded(radius_lg)
+                            .border_1()
+                            .border_color(border)
+                            .bg(group_box)
+                            .hover(move |style| style.bg(list_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.form.appearance_advanced_expanded =
+                                    !this.form.appearance_advanced_expanded;
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(if expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .small()
+                                        .text_color(muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(fg)
+                                            .child(disclosure_title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(disclosure_summary),
+                            )
+                            .test_support(),
+                    )
+                    .into_any_element();
+                children.push(wrap_row(toggle_bar, children.is_empty()));
+
+                if expanded {
+                    render_group_list(
+                        self,
+                        advanced_groups,
+                        primary_count + 1,
+                        true,
+                        &mut children,
+                        &mut reveal_scroll_index,
+                        window,
+                        cx,
+                    );
+                }
             }
         }
 
@@ -1050,7 +1170,7 @@ impl SettingsShell {
         if has_configurable_fields {
             let footer = h_flex()
                 .w_full()
-                .mt_4()
+                .mt_5()
                 .pt_4()
                 .border_t_1()
                 .border_color(border)
@@ -1058,22 +1178,11 @@ impl SettingsShell {
                 .justify_between()
                 .gap_4()
                 .child(
-                    v_flex()
-                        .flex_1()
+                    div()
                         .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .child(self.tr("settings.resetSectionTitle")),
-                        )
-                        .child(
-                            div().text_xs().text_color(muted).child(
-                                self.tr("settings.resetSectionDesc")
-                                    .replace("{name}", &title),
-                            ),
-                        ),
+                        .text_xs()
+                        .text_color(muted)
+                        .child(self.tr("settings.resetSectionTitle")),
                 )
                 .child(
                     Button::new("settings-reset")
@@ -1394,12 +1503,16 @@ impl SettingsShell {
                             is_integer,
                         } => {
                             let display_val = current.as_f64().unwrap_or(min).clamp(min, max);
-                            let readout = format_slider_readout(display_val, step, is_integer);
+                            let unit = slider_unit_suffix(self.selected_component(), &field.key);
+                            let readout = format!(
+                                "{}{unit}",
+                                format_slider_readout(display_val, step, is_integer)
+                            );
                             if let Some(slider) = self.slider(&path) {
                                 h_flex()
                                     .items_center()
                                     .gap_3()
-                                    .when(inline_row, |this| this.w(rems(15.)))
+                                    .when(inline_row, |this| this.w(rems(15.5)))
                                     .when(!inline_row, |this| this.w_full())
                                     .child(
                                         div().flex_1().min_w_0().child(
@@ -1411,7 +1524,7 @@ impl SettingsShell {
                                     )
                                     .child(
                                         div()
-                                            .w(rems(3.5))
+                                            .w(rems(4.25))
                                             .flex_shrink_0()
                                             .text_right()
                                             .text_xs()
@@ -1555,12 +1668,10 @@ impl SettingsShell {
                     && self.hotkey_need_modifier_hint(path))
                 .then(|| (self.tr("settings.hotkeyNeedModifier"), cx.theme().warning))
             });
-        let has_description = !description.is_empty();
-        let (inline_note, tooltip_note) = if has_description {
-            (None, note)
-        } else {
-            (note, None)
-        };
+        // 三层渐进披露：desc 为空时呈单行自解释态，desc 非空时仅展示一行高信号决策提示，
+        // 边界条件/公式/平台差异等补充 note 统一收敛在标签旁的 ⓘ 换行提示泡中，不平铺正文。
+        let has_description = !description.trim().is_empty();
+        let tooltip_note = note;
         let build_label_block = || {
             let label_row = h_flex()
                 .items_center()
@@ -1577,22 +1688,21 @@ impl SettingsShell {
                             .items_center()
                             .p_0p5()
                             .rounded(radius)
-                            .text_color(muted)
+                            .text_color(muted.opacity(0.75))
                             .hover(move |style| style.text_color(fg))
                             .tooltip(move |window, cx| {
-                                Tooltip::new(note_text.clone()).build(window, cx)
+                                Tooltip::new(note_text.clone())
+                                    .max_w(rems(22.))
+                                    .build(window, cx)
                             })
                             .child(Icon::new(IconName::Info).xsmall()),
                     )
                 });
             v_flex()
-                .gap_1()
+                .when(has_description, |this| this.gap_0p5())
                 .child(label_row)
                 .when(has_description, |this| {
                     this.child(div().text_xs().text_color(muted).child(description.clone()))
-                })
-                .when_some(inline_note.clone(), |this, note_text| {
-                    this.child(div().text_xs().text_color(muted).child(note_text))
                 })
         };
 
@@ -1609,7 +1719,8 @@ impl SettingsShell {
                 });
             let inner = v_flex()
                 .w_full()
-                .py_3()
+                .when(has_description, |this| this.py_3())
+                .when(!has_description, |this| this.py_2p5())
                 .when(in_group, |this| this.px_4())
                 .when(!in_group, |this| this.pl_2().pr_2())
                 .gap_1p5()

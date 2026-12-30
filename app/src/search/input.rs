@@ -515,10 +515,9 @@ impl SearchView {
             .update(cx, |state, cx| state.set_value(value, window, cx));
     }
 
-    /// 聚焦主输入框。
+    /// 聚焦主输入框并同步启动光标闪烁（避免首帧绘制时尚未启动 `BlinkCursor` 导致光标延迟出现）。
     pub(super) fn focus_input(&self, window: &mut Window, cx: &mut App) {
-        let handle = self.input.read(cx).focus_handle(cx).clone();
-        window.focus(&handle, cx);
+        self.input.update(cx, |state, cx| state.focus(window, cx));
     }
 
     /// 根据当前搜索窗形态将焦点落到唯一有效的交互控件上，避免悬空 `FocusId` 导致无法输入或按键失灵。
@@ -529,8 +528,9 @@ impl SearchView {
         if let Some(exclude) = &self.exclude {
             if exclude.kind == hare_core::core::config::exclusion_settings::ExclusionKind::Contains
             {
-                let handle = exclude.keyword.read(cx).focus_handle(cx).clone();
-                window.focus(&handle, cx);
+                exclude
+                    .keyword
+                    .update(cx, |state, cx| state.focus(window, cx));
             } else {
                 window.focus(&self.focus_handle, cx);
             }
@@ -577,13 +577,12 @@ impl SearchView {
         self.ensure_valid_focus(window, cx);
     }
 
-    /// 聚焦参数面板当前字段。
+    /// 聚焦参数面板当前字段并同步启动光标闪烁。
     pub(super) fn focus_param_field(&self, window: &mut Window, cx: &mut App) {
         if let Some(params) = &self.params
             && let Some(field) = params.fields.get(params.focused)
         {
-            let handle = field.input.read(cx).focus_handle(cx).clone();
-            window.focus(&handle, cx);
+            field.input.update(cx, |state, cx| state.focus(window, cx));
         }
     }
 

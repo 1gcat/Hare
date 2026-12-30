@@ -115,6 +115,10 @@ impl Configurable for WindowBehaviorConfigComponent {
                 t_key!("window-behavior-config", "fields.wake_existing_first.label"),
                 t_key!("window-behavior-config", "fields.wake_existing_first.desc"),
             )
+            .note(t_key!(
+                "window-behavior-config",
+                "fields.wake_existing_first.note"
+            ))
             .group(t_key!("window-behavior-config", "groups.windowBehavior"))
             .order(4)
             .default(false)
@@ -130,6 +134,10 @@ impl Configurable for WindowBehaviorConfigComponent {
                     "fields.is_show_home_on_empty_query.desc"
                 ),
             )
+            .note(t_key!(
+                "window-behavior-config",
+                "fields.is_show_home_on_empty_query.note"
+            ))
             .group(t_key!("window-behavior-config", "groups.windowBehavior"))
             .order(5)
             .default(false)
@@ -175,7 +183,7 @@ impl Configurable for WindowBehaviorConfigComponent {
             SchemaBuilder::integer(
                 "window_position_x",
                 t_key!("window-behavior-config", "fields.window_position_x.label"),
-                t_key!("window-behavior-config", "fields.window_position_x.desc"),
+                "",
             )
             .note(t_key!(
                 "window-behavior-config",
@@ -189,7 +197,7 @@ impl Configurable for WindowBehaviorConfigComponent {
             SchemaBuilder::integer(
                 "window_position_y",
                 t_key!("window-behavior-config", "fields.window_position_y.label"),
-                t_key!("window-behavior-config", "fields.window_position_y.desc"),
+                "",
             )
             .note(t_key!(
                 "window-behavior-config",

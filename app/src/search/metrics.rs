@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(metrics.icon_size, 28.0);
         assert_eq!(metrics.footer_height, 36.0);
         assert!(metrics.show_subtitle);
-        assert_eq!(metrics.corner_radius, 12.0);
+        assert_eq!(metrics.corner_radius, 8.0);
         assert!(matches!(parse_bg_fit("cover"), ObjectFit::Cover));
         assert!(matches!(parse_bg_fit("contain"), ObjectFit::Contain));
         assert!(matches!(parse_bg_fit("auto"), ObjectFit::None));

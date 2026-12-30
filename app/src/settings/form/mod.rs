@@ -689,8 +689,8 @@ pub(in crate::settings) struct ComponentForm {
     enabled_queue: ComponentEnabledQueue,
     /// 外观设置页实时预览当前是否处于深色模式（与配色分组可见性联动）。
     pub(in crate::settings) appearance_preview_dark: bool,
-    /// 外观设置页实时预览区是否已折叠。
-    pub(in crate::settings) appearance_preview_collapsed: bool,
+    /// 外观设置页底部「尺寸与字体」细粒度分组是否处于展开态（默认折叠，搜索跳转自动展开）。
+    pub(in crate::settings) appearance_advanced_expanded: bool,
 }
 
 impl ComponentForm {
@@ -754,7 +754,7 @@ impl ComponentForm {
             persist_queue: FormPersistQueue::default(),
             enabled_queue: ComponentEnabledQueue::default(),
             appearance_preview_dark: false,
-            appearance_preview_collapsed: false,
+            appearance_advanced_expanded: false,
         }
     }
 
@@ -902,6 +902,7 @@ impl ComponentForm {
                 .is_some_and(|schema| schema.component_id == APPEARANCE_CONFIG_ID);
             if !reloading_same_appearance {
                 self.appearance_preview_dark = cx.theme().mode.is_dark();
+                self.appearance_advanced_expanded = false;
             }
         }
         self.clear_editor_state(cx);
@@ -5453,6 +5454,27 @@ pub(super) fn format_slider_readout(value: f64, step: f64, is_integer: bool) -> 
     }
 }
 
+/// 返回滑块右侧等宽读数的展示单位后缀（仅对标签未自带单位的像素尺寸字段追加 ` px`）。
+///
+/// 参数：`component_id` - 当前选中组件 ID；`field_key` - 字段键名。
+/// 返回：需要展示的单位后缀字符串；无需追加时返回空串。
+pub(super) fn slider_unit_suffix(component_id: Option<&str>, field_key: &str) -> &'static str {
+    if component_id == Some(APPEARANCE_CONFIG_ID)
+        && matches!(
+            field_key,
+            "window_width"
+                | "window_corner_radius"
+                | "search_bar_height"
+                | "result_item_height"
+                | "footer_height"
+        )
+    {
+        " px"
+    } else {
+        ""
+    }
+}
+
 /// 将快捷键规格串拆分为键帽 token 列表，正确保留 `Ctrl++` 与 `+` 等含加号主键的组合。
 ///
 /// 参数：`combo` - 形如 `"Alt+Space"` 或 `"Ctrl++"` 的快捷键字符串。
@@ -5782,6 +5804,18 @@ mod tests {
         assert_eq!(format_slider_readout(0.5, 0.1, false), "0.5");
         assert_eq!(format_slider_readout(1.5, 1.0, false), "1.5");
         assert_eq!(format_slider_readout(-0.0, 1.0, false), "0");
+        assert_eq!(
+            super::slider_unit_suffix(Some("appearance-config"), "window_corner_radius"),
+            " px"
+        );
+        assert_eq!(
+            super::slider_unit_suffix(Some("appearance-config"), "vertical_position_ratio"),
+            ""
+        );
+        assert_eq!(
+            super::slider_unit_suffix(Some("general-config"), "window_width"),
+            ""
+        );
     }
 
     #[test]

@@ -179,8 +179,7 @@
     "title": "設定",
     "assistant": {
       "title": "問 AI",
-      "subtitle": "可諮詢設定與用法、直接跳轉到指定頁面，或在經你彈窗確認後代為修改設定與控制開關",
-      "empty": "想問什麼？例如某個功能在哪開、帶我去外觀設定，或幫我關閉結果副標題。",
+      "subtitle": "諮詢設定用法、直達頁面，或經你確認後代為調整設定。",
       "sample1": "怎麼關閉副標題？",
       "sample2": "怎麼改喚出快速鍵？",
       "sample3": "標準搜尋模型的 BM25 參數在哪調？",
@@ -705,7 +704,6 @@
     "enableComponent": "啟用 {name}",
     "enableComponentHint": "關閉後將暫停此元件，已儲存的設定會保留",
     "resetSectionTitle": "恢復預設設定",
-    "resetSectionDesc": "將「{name}」的所有設定恢復為初始預設值",
     "unsavedTitle": "有未儲存的修改",
     "unsavedContent": "目前設定尚未儲存，是否捨棄？",
     "unsavedDiscard": "捨棄",
@@ -728,12 +726,8 @@
     "detailExcluded": "排除",
     "appearancePreview": {
       "title": "即時預覽",
-      "light": "淺色預覽",
-      "dark": "深色預覽",
-      "collapse": "收起",
-      "expand": "展開",
-      "followsLightMode": "跟隨淺色預覽",
-      "followsDarkMode": "跟隨深色預覽",
+      "light": "淺色",
+      "dark": "深色",
       "sampleTitlePrimary": "Hare 設定",
       "sampleSubtitlePrimary": "調整外觀、快速鍵與搜尋管線",
       "sampleTitleSecondary": "文件",
@@ -741,6 +735,10 @@
       "footerOpen": "開啟",
       "footerActions": "更多操作",
       "footerSettings": "設定"
+    },
+    "appearanceAdvanced": {
+      "title": "尺寸與字型",
+      "summary": "搜尋欄、結果列表與底欄"
     },
     "thirdPartyPlugins": {
       "title": "插件管理",
@@ -793,7 +791,7 @@
       "upgradeConfirmAction": "覆蓋升級 ({old} → {new})",
       "fieldPluginId": "插件 ID",
       "fieldAuthor": "作者",
-      "fieldHomepage": "專案首頁",
+      "fieldHomepage": "主頁",
       "fieldComponents": "提供元件",
       "permissionsTitle": "申請的宿主權限",
       "noHighRiskPermissions": "未申請高危宿主權限（僅使用基礎隔離能力）",
@@ -879,10 +877,8 @@
       "noTriggerKeywords": "無觸發詞",
       "fieldTriggerDescription": "觸發條件",
       "fieldDescription": "描述",
-      "fieldPluginId": "插件 ID",
       "fieldLicense": "授權",
       "fieldSupportedOs": "支援平台",
-      "fieldHomepage": "主頁",
       "fieldProvides": "能力",
       "fieldPriority": "優先級",
       "fieldRuntimeState": "執行狀態",
@@ -898,7 +894,6 @@
       "stateStarting": "啟動中",
       "stateStopped": "已停止",
       "stateCrashed": "已崩潰",
-      "stateDisabled": "已停用",
       "stateError": "啟動錯誤",
       "stateUnknown": "狀態未知",
       "invalidHomepageUrl": "主頁位址無效：僅支援 http/https 連結",
@@ -1086,10 +1081,11 @@
       "description": "自定義外觀主題、配色、背景圖片與搜尋視窗各部分的尺寸字型（介面語言在通用設定裡）",
       "groups": {
         "theme": "主題",
+        "colors": "配色",
         "searchBar": "搜尋欄",
         "resultList": "結果列表",
         "footer": "底欄",
-        "window": "視窗",
+        "window": "視窗與版面",
         "colorsLight": "淺色配色",
         "colorsDark": "深色配色",
         "background": "背景圖片"
@@ -1108,167 +1104,141 @@
       },
       "fields": {
         "theme": {
-          "label": "主題",
-          "desc": "選擇淺色、深色或跟隨系統主題"
+          "label": "主題"
         },
         "search_bar_height": {
           "label": "搜尋欄高度",
-          "desc": "搜尋欄的高度(px)",
-          "note": "搜尋欄字型大小按這個高度乘比例計算"
+          "note": "單位 px；搜尋欄字型大小按此高度乘比例計算。"
         },
         "search_bar_font_ratio": {
           "label": "搜尋欄字型比例",
-          "desc": "字型大小 = 搜尋欄高度 × 此比例"
+          "note": "字型大小 = 搜尋欄高度 × 此比例。"
         },
         "search_bar_font_family": {
           "label": "搜尋欄字型",
-          "desc": "從系統已安裝字型中選擇，留空則跟隨系統",
-          "note": "先在欄位右側點「列出系統字型」再選擇"
+          "note": "留空跟隨系統字型；可從系統已安裝字型中選擇。"
         },
         "search_bar_placeholder": {
           "label": "搜尋欄佔位符",
-          "desc": "搜尋欄留空時顯示的灰色提示文字",
-          "note": "只在一般搜尋下顯示；進入參數模式後會換成固定的參數提示"
+          "note": "搜尋欄留空時的提示文字；進入參數模式後自動換為參數提示。"
         },
         "result_item_height": {
           "label": "結果項高度",
-          "desc": "單條結果的高度(px)",
-          "note": "標題、副標題與圖示的字型大小都按這個高度乘比例計算"
+          "note": "單位 px；標題、副標題與圖示尺寸皆按此高度乘比例計算。"
         },
         "result_item_font_ratio": {
           "label": "結果標題字型比例",
-          "desc": "標題字型大小 = 結果項高度 × 此比例",
-          "note": "這個字型大小也用於參數面板的候選項名稱和設定頁的分組標題"
+          "note": "標題字號 = 結果項高度 × 此比例；同時用於參數面板候選項名稱。"
         },
         "result_item_subtitle_font_ratio": {
           "label": "結果副標題字型比例",
-          "desc": "副標題字型大小 = 結果項高度 × 此比例",
-          "note": "搜尋欄裡的觸發詞小標籤也用這個字型大小"
+          "note": "副標題字號 = 結果項高度 × 此比例；搜尋欄觸發詞標籤也使用此字號。"
         },
         "result_item_icon_ratio": {
           "label": "圖示大小比例",
-          "desc": "圖示大小 = 結果項高度 × 此比例",
-          "note": "改完對已顯示的結果不生效，重新搜尋一次才更新"
+          "note": "圖示邊長 = 結果項高度 × 此比例；重新搜尋後生效。"
         },
         "result_item_font_family": {
           "label": "結果欄字型",
-          "desc": "從系統已安裝字型中選擇，留空則跟隨系統",
-          "note": "先在欄位右側點「列出系統字型」再選擇"
+          "note": "留空跟隨系統字型；可從系統已安裝字型中選擇。"
         },
         "max_visible_results": {
-          "label": "最大可見結果數",
-          "desc": "不滾動時最多顯示的結果條數"
+          "label": "最大可見結果數"
         },
         "show_subtitle": {
           "label": "顯示副標題",
-          "desc": "在結果項裡顯示副標題（程式路徑、網址或命令原文）",
-          "note": "關掉後長路徑就沒有懸停看完整值的提示了；改完要重新搜尋才生效"
+          "desc": "顯示程式路徑、網址或命令原文",
+          "note": "關閉後長路徑不再提供懸停完整值提示；重新搜尋後生效。"
         },
         "footer_height": {
           "label": "底欄高度",
-          "desc": "底欄高度(px)",
-          "note": "調得很小時底欄那行仍佔一點高度、設定按鈕還在；底欄高度同時是全域小號字的基準，設成 0 會讓右鍵選單、參數面板、插件面板和設定頁裡的小字都看不見"
+          "desc": "設為 0 隱藏底欄",
+          "note": "單位 px；同時作為搜尋視窗底欄與小號字體的基準尺寸。"
         },
         "footer_font_ratio": {
           "label": "底欄字型比例",
-          "desc": "全域小號字的比例（小號字 = 底欄高度 × 此比例）",
-          "note": "右鍵選單、結果動作按鈕、參數面板提示、插件面板與設定頁說明都用這個字型大小"
+          "note": "小號字 = 底欄高度 × 此比例；用於底欄動作、選單與提示文字。"
         },
         "footer_font_family": {
           "label": "底欄字型",
-          "desc": "從系統已安裝字型中選擇，留空則跟隨系統",
-          "note": "先在欄位右側點「列出系統字型」再選擇"
+          "note": "留空跟隨系統字型；可從系統已安裝字型中選擇。"
         },
         "window_width": {
           "label": "視窗寬度",
-          "desc": "搜尋視窗的寬度(px)",
-          "note": "單位是邏輯像素，會按系統縮放折算；視窗比螢幕還寬時會超出螢幕兩側"
+          "note": "單位為邏輯像素（px），隨系統縮放折算；超過螢幕寬度時會溢出兩側。"
         },
         "window_corner_radius": {
-          "label": "視窗圓角",
-          "desc": "視窗圓角大小(px)"
+          "label": "視窗圓角"
         },
         "vertical_position_ratio": {
           "label": "垂直位置比例",
-          "desc": "視窗頂邊在螢幕上的垂直比例（0 貼頂部，1 會掉出螢幕）",
-          "note": "開了視窗拖動並記住過位置時，這個比例不生效"
+          "desc": "視窗頂邊距螢幕頂部的比例",
+          "note": "0 貼近頂部，1 會掉出螢幕；開啟視窗拖動並記住位置後此項不生效。"
         },
         "bg_primary": {
-          "label": "主背景色",
-          "desc": "淺色模式下的主背景顏色"
+          "label": "主背景色"
         },
         "bg_secondary": {
-          "label": "副背景色",
-          "desc": "淺色模式下的次要背景顏色"
+          "label": "副背景色"
         },
         "text_primary": {
-          "label": "主文字色",
-          "desc": "淺色模式下的主要文字顏色"
+          "label": "主文字色"
         },
         "text_secondary": {
-          "label": "副文字色",
-          "desc": "淺色模式下的次要文字顏色"
+          "label": "副文字色"
         },
         "border_color": {
-          "label": "邊框色",
-          "desc": "淺色模式下的邊框顏色"
+          "label": "邊框色"
         },
         "accent_color": {
           "label": "強調色",
-          "desc": "淺色模式下的強調色（按鈕、連結、選取高亮）",
-          "note": "寫 #RRGGBB 或 rgb()/rgba()；寫成顏色名（如 red）時選取與高亮底色會回落成預設藍"
+          "desc": "按鈕、連結與選取高亮",
+          "note": "支援 #RRGGBB 或 rgb()/rgba()；顏色名將回退為預設色。"
         },
         "hover_color": {
           "label": "懸停色",
-          "desc": "結果列表選取項與滑鼠懸停的底色",
-          "note": "底欄、插件面板等處的懸停底色也用這個顏色"
+          "desc": "結果選取與懸停底色",
+          "note": "底欄與插件面板的懸停高亮同樣使用此顏色。"
         },
         "dark_bg_primary": {
-          "label": "主背景色",
-          "desc": "深色模式下的主背景顏色"
+          "label": "主背景色"
         },
         "dark_bg_secondary": {
-          "label": "副背景色",
-          "desc": "深色模式下的次要背景顏色"
+          "label": "副背景色"
         },
         "dark_text_primary": {
-          "label": "主文字色",
-          "desc": "深色模式下的主要文字顏色"
+          "label": "主文字色"
         },
         "dark_text_secondary": {
-          "label": "副文字色",
-          "desc": "深色模式下的次要文字顏色"
+          "label": "副文字色"
         },
         "dark_border_color": {
-          "label": "邊框色",
-          "desc": "深色模式下的邊框顏色"
+          "label": "邊框色"
         },
         "dark_accent_color": {
           "label": "強調色",
-          "desc": "深色模式下的強調/連結顏色",
-          "note": "寫 #RRGGBB 或 rgb()/rgba()；寫成顏色名（如 red）時選取與高亮底色會回落成預設藍"
+          "desc": "按鈕、連結與選取高亮",
+          "note": "支援 #RRGGBB 或 rgb()/rgba()；顏色名將回退為預設色。"
         },
         "dark_hover_color": {
           "label": "懸停色",
-          "desc": "深色模式下結果選取項與滑鼠懸停的底色"
+          "desc": "結果選取與懸停底色"
         },
         "bg_image": {
           "label": "背景圖片",
-          "desc": "搜尋視窗的背景圖片，從本機選圖後會被複製進應用資料，留空則不使用",
-          "note": "原圖刪掉不影響；支援 png/jpg/jpeg/webp/ico，單張最大 20MB"
+          "desc": "留空不使用背景圖片",
+          "note": "選圖後會複製到應用資料目錄，刪除原圖不影響；支援 png/jpg/jpeg/webp/ico，最大 20MB。"
         },
         "bg_image_dark": {
           "label": "深色背景圖片",
-          "desc": "深色模式下的背景圖片，留空則回退到淺色背景圖"
+          "desc": "留空沿用淺色背景圖"
         },
         "bg_size": {
           "label": "背景尺寸",
-          "desc": "背景圖片的縮放方式",
-          "note": "覆蓋會裁掉邊緣、完整顯示可能留白；沒設背景圖片時不生效"
+          "note": "覆蓋會裁切邊緣，完整顯示可能留白；未設定背景圖片時不生效。"
         },
         "bg_opacity": {
-          "label": "背景不透明度",
-          "desc": "背景圖片的不透明度（0 全透明 ~ 1 不透明）"
+          "label": "背景不透明度"
         }
       },
       "actions": {
@@ -1287,8 +1257,8 @@
       "fields": {
         "auto_refresh_interval_mins": {
           "label": "自動重新整理間隔（分鐘）",
-          "desc": "按固定間隔自動重新整理搜尋索引，0 表示停用定時重新整理",
-          "note": "安裝監控或手動重新整理之後會重新計時"
+          "desc": "設為 0 停用定時重新整理",
+          "note": "安裝監控觸發或手動重新整理索引後會重新計時。"
         }
       }
     },
@@ -1377,46 +1347,42 @@
       "fields": {
         "language": {
           "label": "介面語言",
-          "desc": "介面顯示語言",
-          "note": "切換後介面、托盤選單與設定視窗標題立刻變更，不用重新啟動"
+          "note": "切換後介面、托盤選單與設定視窗標題立即生效，無需重新啟動。"
         },
         "is_auto_start": {
           "label": "開機自啟動",
-          "desc": "登入目前使用者時自動啟動 Hare",
-          "note": "實際寫入的是工作排程器的工作（最低權限）；工作裡記著目前的程式路徑，挪動程式目錄後關閉再開啟一次才會指向新位置"
+          "note": "以目前使用者最低權限寫入工作排程；移動程式目錄後需重新開關一次以更新路徑。"
         },
         "is_debug_mode": {
           "label": "除錯模式",
-          "desc": "啟用後設定頁多出「除錯」頁，可查看耗時與分數明細",
-          "note": "除錯頁還能看關鍵詞生成結果與 AI 助理的提問軌跡；關閉後這些入口全部消失，不影響正常搜尋"
+          "desc": "在側欄顯示「除錯」工具頁",
+          "note": "可檢視耗時、分數明細、關鍵詞拆解與 AI 助理軌跡；關閉不影響正常搜尋。"
         },
         "log_level": {
           "label": "日誌級別",
-          "desc": "控制日誌輸出的詳細程度",
-          "note": "改完立刻生效，不用重新啟動；只影響本程式自己的日誌檔，不含第三方插件處理程序"
+          "note": "修改後立即生效，無需重新啟動；僅作用於主程式日誌，不含第三方插件程序。"
         },
         "reset_session_on_wake": {
           "label": "喚醒時重置會話",
-          "desc": "啟用後，每次顯示啟動器時恢復初始搜尋介面（引數面板和行內參數模式始終恢復）。關閉後，插件面板狀態可在隱藏/顯示間保持。"
+          "desc": "喚出時恢復初始搜尋頁，關閉則保留插件面板",
+          "note": "參數面板與行內參數模式在下次喚出時始終恢復初始狀態。"
         },
         "is_show_tray_icon": {
           "label": "顯示系統托盤圖示",
-          "desc": "啟用後在系統托盤顯示圖示；關閉後托盤不再顯示圖示（仍可透過搜尋欄視窗的右鍵選單開啟設定視窗）"
+          "note": "關閉後仍可透過搜尋欄右鍵選單開啟設定視窗。"
         },
         "enable_cli_server": {
           "label": "本機 CLI 服務",
-          "desc": "允許 hare 命令列工具透過本機唯讀 HTTP 介面查詢搜尋工作階段、插件與設定（只監聽 127.0.0.1，連接埠隨機）",
-          "note": "唯讀介面，連線 token 寫入資料目錄的 cli-token.json；改完立刻生效，不用重新啟動"
+          "desc": "允許 hare 命令列查詢搜尋狀態與設定",
+          "note": "僅監聽 127.0.0.1 隨機連接埠的唯讀 HTTP 介面，連線 token 寫入資料目錄的 cli-token.json；立即生效。"
         },
         "check_update_on_startup": {
           "label": "啟動時檢查更新",
-          "desc": "程式啟動後在背景檢查是否有新的穩定版本",
-          "note": "僅抓取唯讀版本清單，不上傳個人資料；關閉後仍可在「關於」頁或托盤選單手動檢查"
+          "note": "僅抓取唯讀版本清單，不上傳個人資料；關閉後仍可在「關於」頁或托盤手動檢查。"
         },
         "update_channel": {
           "label": "更新通道",
-          "desc": "選擇檢查與下載穩定版本時使用的發佈來源，預設自動並行競速擇優",
-          "note": "自動模式會並行檢測 CNB 與 GitHub，優先取最新版本中回應更快的來源，下載失敗時自動回退備用來源"
+          "note": "自動模式會並行檢測 CNB 與 GitHub，優先選用最新版本中更快的來源，下載失敗自動切換備用來源。"
         }
       }
     },
@@ -1594,41 +1560,36 @@
       "fields": {
         "open_search_bar": {
           "label": "開啟搜尋欄",
-          "desc": "點擊後按下組合鍵完成錄製，留空則不設定全域快速鍵",
-          "note": "建議用帶 Ctrl/Alt 的組合；單鍵（如 A、空格）會搶走日常打字，被別的程式佔用的組合也可能註冊不上。純 Wayland 下目前依賴的 global-hotkey 僅支援 X11，全域快速鍵不可用（可改用 XWayland，或等待 XDG GlobalShortcuts portal）"
+          "desc": "點擊錄製全域喚醒組合鍵，留空停用",
+          "note": "建議使用帶 Ctrl/Alt 的組合，避開已被其他程式佔用的快速鍵；純 Wayland 下受平台限制暫不支援全域快速鍵。"
         },
         "double_click_ctrl": {
           "label": "雙擊 Ctrl 開啟搜尋欄",
-          "desc": "啟用後快速雙擊 Ctrl 可開啟搜尋欄",
-          "note": "與「開啟搜尋欄」的快速鍵並存；Linux 上僅 X11（含 XWayland）可用。純 Wayland 因安全模型禁止普通客戶端全域聽鍵，XDG GlobalShortcuts / libei 也不覆蓋「雙擊修飾鍵」，故保持降級"
+          "note": "與全域喚醒快速鍵並存；Linux 下僅支援 X11（含 XWayland），純 Wayland 受安全模型限制不可用。"
         },
         "move_up_key": {
           "label": "向上選擇鍵",
-          "desc": "將選中項移動到上一項（預設 Ctrl+K，搜尋與參數面板均生效）；清空後僅保留方向鍵"
+          "note": "預設 Ctrl+K（搜尋與參數面板皆生效）；清空後僅保留方向鍵。"
         },
         "move_down_key": {
           "label": "向下選擇鍵",
-          "desc": "將選中項移動到下一項（預設 Ctrl+J，搜尋與參數面板均生效）；清空後僅保留方向鍵"
+          "note": "預設 Ctrl+J（搜尋與參數面板皆生效）；清空後僅保留方向鍵。"
         },
         "open_folder_key": {
           "label": "開啟所在資料夾",
-          "desc": "在檔案管理員中定位或開啟選取項目所在目錄（預設 Ctrl+Enter，清空可停用此快速鍵）",
-          "note": "僅在搜尋視窗內生效；停用快速鍵後仍可透過 Tab 或 Ctrl+1..9 觸發該動作"
+          "note": "預設 Ctrl+Enter，清空可停用；停用後仍可透過 Tab 或 Ctrl+1..9 觸發。"
         },
         "activate_window_key": {
           "label": "喚醒已開啟視窗",
-          "desc": "切換至目標程式已開啟的視窗（預設 Shift+Enter，清空可停用此快速鍵）",
-          "note": "僅在搜尋視窗內生效；Linux Wayland 下受合成器安全模型限制無法跨應用啟用視窗，將依策略回退"
+          "note": "預設 Shift+Enter，清空可停用；Linux Wayland 受合成器限制將依視窗行為策略回退。"
         },
         "run_as_admin_key": {
           "label": "以系統管理員身分執行",
-          "desc": "以提權身分啟動選取的可執行程式（預設 Alt+Enter，清空可停用此快速鍵）",
-          "note": "僅在搜尋視窗內生效；Windows 觸發 UAC，Linux 透過 pkexec 或圖形 sudo -A 提權"
+          "note": "預設 Alt+Enter，清空可停用；Windows 觸發 UAC，Linux 經 pkexec 或圖形 sudo -A 提權。"
         },
         "copy_path_key": {
           "label": "複製完整路徑",
-          "desc": "在檔案搜尋（f）結果中複製選取項目的完整路徑（預設 Ctrl+Shift+C，清空可停用此快速鍵）",
-          "note": "僅作用於內建檔案搜尋插件的清單結果；停用快速鍵後仍可透過 Tab 或 Ctrl+1..9 觸發"
+          "note": "預設 Ctrl+Shift+C，僅作用於檔案搜尋（f）結果；清空後仍可透過 Tab 或 Ctrl+1..9 觸發。"
         }
       }
     },
@@ -1681,18 +1642,18 @@
       "fields": {
         "enable_installation_monitor": {
           "label": "啟用安裝監控",
-          "desc": "啟用後，自動監控檔案系統變化（如開始選單），檢測程式的安裝和解除安裝",
-          "note": "預設開啟；開關即時生效，不用重新啟動"
+          "desc": "自動監聽軟體安裝與解除安裝並更新索引",
+          "note": "預設開啟；開關立即生效，無需重新啟動。"
         },
         "monitor_debounce_secs": {
           "label": "去抖等待時間（秒）",
-          "desc": "變化停下並安靜滿這麼久才重掃一次索引",
-          "note": "期間再有變化就重新計時；只在啟用安裝監控時有效"
+          "desc": "檔案變化靜默滿此時長後再重掃",
+          "note": "等待期間若有新變化會重新計時；僅在啟用安裝監控時生效。"
         },
         "monitor_watch_paths": {
           "label": "監控路徑",
-          "desc": "要監控的目錄，每行一個；留空用系統開始選單",
-          "note": "留空時用公共開始選單與目前使用者開始選單；路徑不存在會被跳過；只在啟用安裝監控時有效"
+          "desc": "每行一個目錄，留空使用系統開始選單",
+          "note": "留空時監控公共與目前使用者開始選單；不存在的路徑會被跳過。"
         }
       }
     },
@@ -1706,49 +1667,49 @@
       "fields": {
         "is_esc_hide_window_priority": {
           "label": "ESC 優先隱藏",
-          "desc": "啟用後，按下 ESC 鍵直接隱藏視窗，不再先清空輸入內容",
-          "note": "只作用於搜尋列表；行內參數與參數面板的 ESC 仍是退出該面板"
+          "desc": "按 ESC 直接隱藏視窗，不再先清空輸入",
+          "note": "僅作用於搜尋列表；行內參數與參數面板中按 ESC 仍優先退出面板。"
         },
         "space_is_enter": {
           "label": "空格鍵確認",
-          "desc": "啟用後空格直接啟動選取項（只在搜尋列表生效）",
-          "note": "代價是搜尋框裡打不出空格，多詞搜尋與「觸發詞加空格」進參數模式都會失效"
+          "desc": "按空格直接啟動選取項（將無法輸入空格）",
+          "note": "僅在搜尋列表生效；開啟後無法鍵入空格，多詞搜尋與「觸發詞 + 空格」參數模式將失效。"
         },
         "is_wake_on_fullscreen": {
           "label": "全屏時允許彈出",
-          "desc": "啟用後，前臺程式全屏時仍可彈出搜尋欄（會打斷全屏體驗）"
+          "desc": "前臺全屏時仍可喚出搜尋欄"
         },
         "launch_new_on_failure": {
           "label": "啟用失敗時啟動新例項",
-          "desc": "啟用後，喚醒失敗時自動啟動程式新例項（回車與 Shift+Enter 共用此策略）"
+          "desc": "喚醒已有視窗失敗時改為啟動新例項"
         },
         "wake_existing_first": {
           "label": "回車等同 Shift+Enter",
-          "desc": "啟用後，回車與 Shift+Enter 行為一致：先喚醒已執行例項，喚醒失敗時按上一項決定是否啟動。關閉時回車直接啟動新例項"
+          "desc": "按 Enter 優先喚醒已執行例項",
+          "note": "開啟後 Enter 與 Shift+Enter 行為一致；喚醒失敗時依「啟用失敗時啟動新例項」決定是否啟動。"
         },
         "is_show_home_on_empty_query": {
           "label": "空查詢時顯示常用候選項",
-          "desc": "啟用後，搜尋框為空（喚出視窗或清空輸入）時顯示按啟動歷史排序的常用候選項，可直接回車或點擊啟動"
+          "desc": "空搜尋框時顯示依歷史排序的常用項",
+          "note": "喚出視窗或清空輸入後立即顯示，可直接回車或點擊啟動。"
         },
         "is_enable_drag_window": {
           "label": "啟用視窗拖動",
-          "desc": "啟用後，可拖動搜尋欄視窗並記住位置。下次喚醒時恢復到上次拖動的位置",
-          "note": "Windows 與 Linux X11 會跨次喚醒恢復位置；Linux Wayland 僅支援當次顯示期間拖動，受協定限制無法記憶並恢復視窗座標"
+          "desc": "允許拖動搜尋視窗並記憶位置",
+          "note": "Windows 與 Linux X11 會跨次喚醒恢復位置；Linux Wayland 僅支援當次顯示期間拖動。"
         },
         "show_pos_follow_mouse": {
           "label": "跟隨滑鼠顯示器",
-          "desc": "啟用後，喚醒搜尋欄時自動定位到滑鼠所在的顯示器（多顯示器環境有效）。優先順序低於「啟用視窗拖動」",
-          "note": "開了視窗拖動但還沒拖過位置時，視窗會回到主顯示器置中"
+          "desc": "多螢幕下在滑鼠所在顯示器喚出（低於拖動記憶）",
+          "note": "開啟視窗拖動但尚未拖動過位置時，視窗會置中顯示在主顯示器。"
         },
         "window_position_x": {
           "label": "視窗位置 X",
-          "desc": "拖動記住的視窗橫座標（唯讀，由拖動寫入）",
-          "note": "只在「啟用視窗拖動」開啟時用作視窗位置"
+          "note": "拖動記住的橫座標（唯讀），僅在啟用視窗拖動時生效。"
         },
         "window_position_y": {
           "label": "視窗位置 Y",
-          "desc": "拖動記住的視窗縱座標（唯讀，由拖動寫入）",
-          "note": "只在「啟用視窗拖動」開啟時用作視窗位置"
+          "note": "拖動記住的縱座標（唯讀），僅在啟用視窗拖動時生效。"
         }
       }
     },
@@ -2206,11 +2167,12 @@
       "fields": {
         "bm25_k1": {
           "label": "詞頻飽和係數 k1",
-          "desc": "越大則詞頻收益越晚飽和；經典值 1.2"
+          "desc": "越大詞頻收益越晚飽和（預設 1.2）"
         },
         "bm25_b": {
           "label": "長度歸一化係數 b",
-          "desc": "0 表示關閉長度歸一化，越大越懲罰長關鍵詞；預設 0.3（低於經典 0.75，因為關鍵詞都很短且長度已被長度比率與溢出懲罰連罰兩輪）"
+          "desc": "0 關閉長度歸一化，越大越懲罰長詞（預設 0.3）",
+          "note": "低於經典值 0.75，因為啟動器關鍵詞較短且長度已受比率與溢位規則約束。"
         }
       }
     },
@@ -2224,23 +2186,21 @@
       "fields": {
         "translate_mode": {
           "label": "翻譯觸發",
-          "desc": "即時：輸入即翻譯；按 Enter：確認後才請求，節省 token"
+          "desc": "即時輸入即譯，按 Enter 確認後請求"
         },
         "default_target": {
           "label": "預設目標語言",
-          "desc": "未寫語言碼時的目標語（源語自動檢測；若與源語相同則回退到另一常用語）"
+          "desc": "未指定語言碼時的目標語言"
         },
         "request_timeout_ms": {
-          "label": "超時（毫秒）",
-          "desc": "單次翻譯請求的超時上限"
+          "label": "超時（毫秒）"
         },
         "live_debounce_secs": {
           "label": "即時翻譯防抖（秒）",
-          "desc": "即時模式下輸入後的防抖等待時間，減少冗餘請求"
+          "desc": "輸入停頓等待時間"
         },
         "model_id": {
-          "label": "翻譯模型",
-          "desc": "從模型池選擇用於翻譯的對話模型"
+          "label": "翻譯模型"
         }
       },
       "options": {
@@ -2276,7 +2236,7 @@
       "fields": {
         "close_after_run": {
           "label": "執行結束後關閉視窗",
-          "desc": "開啟後命令執行完立即自動關閉視窗；關閉則保留視窗，方便查看輸出或繼續輸入命令"
+          "desc": "關閉則保留命令列視窗檢視輸出"
         }
       },
       "row": {
@@ -2336,42 +2296,41 @@
       },
       "fields": {
         "max_results": {
-          "label": "最大傳回結果數",
-          "desc": "單次檔案搜尋在候選清單中最多顯示的結果筆數（10 – 200）"
+          "label": "最大傳回結果數"
         },
         "debounce_ms": {
-          "label": "輸入防抖延遲（毫秒）",
-          "desc": "連續鍵入停頓多少毫秒後向引擎發起一次檢索（0 – 300 ms）"
+          "label": "輸入防抖延遲（毫秒）"
         },
         "enable_pinyin": {
           "label": "啟用中文拼音比對",
-          "desc": "允許使用全拼（如 baogao）或首字母（如 bg）檢索含中文檔名，純英文名稱零額外記憶體開銷；使用 case:、diacritics: 或 regex: 時自動略過拼音比對"
+          "desc": "支援全拼與首字母檢索中文檔名",
+          "note": "純英文名稱零額外記憶體開銷；使用 case:、diacritics: 或 regex: 語法時自動略過拼音比對。"
         },
         "action_check_status": {
           "label": "檢查索引狀態",
-          "desc": "檢查 Windows 服務狀態、命名管道連線能力與各磁碟區已索引條目總數"
+          "desc": "檢視服務狀態、管道連線與各磁碟區條目數"
         },
         "action_install_service": {
           "label": "安裝或升級 NTFS 索引服務",
-          "desc": "請求管理員 UAC 授權，安裝並啟動本機特權索引服務以實現全碟 NTFS 毫秒級檢索",
-          "note": "此選用服務僅在本機為桌面互動使用者提供檔名、路徑、大小與修改時間檢索，絕不讀取檔案內容；共用電腦使用者可維持未安裝以僅使用依使用者的本機目錄回退"
+          "desc": "需系統管理員授權，啟用全碟毫秒級 NTFS 檢索",
+          "note": "此選用服務僅在本機為桌面互動使用者提供檔名、路徑、大小與修改時間檢索，絕不讀取檔案內容；共用電腦可維持未安裝以僅使用本機目錄回退。"
         },
         "action_uninstall_service": {
           "label": "解除安裝 NTFS 索引服務",
-          "desc": "請求管理員 UAC 授權，停止並移除 Windows 背景索引服務及相關受保護程式與資料目錄"
+          "desc": "需系統管理員授權，停止並移除背景索引服務"
         },
         "action_rebuild_index": {
           "label": "立即重建索引",
-          "desc": "通知正在執行的 NTFS 守護程式或本機回退引擎重新掃描並重新整理檔案索引"
+          "desc": "觸發目前檢索後端全量重掃"
         },
         "fallback_directories": {
           "label": "回退索引目錄",
-          "desc": "未安裝 NTFS 索引服務或執行於非 NTFS 路徑時掃描並監聽的個人目錄",
-          "note": "預設包含目前使用者的桌面、文件與下載目錄；修改後對依使用者的回退模式生效"
+          "desc": "未安裝 NTFS 服務時掃描的個人目錄",
+          "note": "預設包含目前使用者的桌面、文件與下載目錄；修改後對本機目錄回退模式生效。"
         },
         "fallback_exclude_dirs": {
           "label": "排除目錄名稱",
-          "desc": "在本機目錄回退掃描與監聽時自動略過的資料夾名稱或 glob 萬用字元模式（如 build/cache、**/dist、*.tmp）"
+          "desc": "回退掃描時略過的目錄名或萬用字元模式"
         }
       },
       "actions": {
