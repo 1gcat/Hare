@@ -569,6 +569,7 @@
       "updateIdleHint": "檢查是否有新的穩定版本",
       "updateChecking": "正在檢查更新…",
       "updateUpToDate": "目前已是最新版本（v{version}）",
+      "updateJustUpdated": "已更新至最新版本（v{version}）",
       "updateCheck": "檢查更新",
       "updateRecheck": "重新檢查",
       "updateInstallerHint": "點擊後將自動下載安裝包、靜默安裝並重新啟動 Hare（安裝前會彈出系統權限確認）。",
@@ -1086,17 +1087,29 @@
     "exitProgram": "結束程式"
   },
   "updater": {
-    "notifyTitle": "發現 Hare 新版本 v{version}",
-    "notifyBody": "可從托盤選單或設定「關於」頁檢視更新說明並升級。",
+    "installIncomplete": "上次更新至 v{target} 未完成（目前仍為 v{current}），請重試或手動下載安裝包。",
     "searchBadgeLabel": "更新",
     "searchBadgeDownloading": "下載中",
     "searchBadgeInstalling": "安裝中…",
-    "searchBadgeFailed": "更新失敗",
-    "searchBadgeTooltip": "發現新版本 v{version}，點擊前往「關於」頁檢視並升級",
-    "searchBadgeDownloadingTooltip": "正在下載 v{version}，點擊前往「關於」頁檢視進度",
-    "searchBadgeInstallingTooltip": "正在啟動 v{version} 安裝程式，點擊檢視詳情",
-    "searchBadgeFailedTooltip": "v{version} 更新失敗，點擊前往「關於」頁重試",
-    "searchBadgeDismissTooltip": "本次執行暫不提醒"
+    "searchBadgeDownloadFailed": "下載失敗",
+    "searchBadgeInstallFailed": "安裝失敗",
+    "searchBadgeUacCancelled": "已取消安裝 · 重試",
+    "searchBadgeJustUpdated": "已更新至 v{version}",
+    "searchBadgeInstallTooltip": "發現新版本 v{version}，點擊立即下載並安裝",
+    "searchBadgeManualTooltip": "發現新版本 v{version}，點擊檢視升級方式與下載入口",
+    "searchBadgeDownloadingTooltip": "正在從 {source} 下載 v{version}（{progress}）",
+    "searchBadgeCancelTooltip": "取消下載",
+    "searchBadgeInstallingTooltip": "正在啟動 v{version} 安裝程式，請在系統彈窗中確認權限；確認後將自動重新啟動",
+    "searchBadgeFailedTooltip": "v{version} 更新失敗，點擊展開或收合詳情",
+    "searchBadgeJustUpdatedTooltip": "已成功更新至 v{version}，點擊前往「關於」頁檢視版本資訊",
+    "searchBadgeDismissTooltip": "本次執行暫不提醒",
+    "searchStripPortableHint": "v{version} 可用 · 可攜版需手動下載壓縮檔覆蓋程式檔案",
+    "searchStripLinuxHint": "v{version} 可用 · Linux 需手動下載壓縮檔覆蓋程式檔案",
+    "searchStripAssetMissingHint": "v{version} 可用 · 未找到本機架構安裝包，請手動下載",
+    "searchStripOpenDownload": "前往下載",
+    "searchStripReleaseNotes": "更新說明",
+    "searchStripRetry": "重試",
+    "searchStripManualDownload": "手動下載"
   },
   "components": {
     "appearance-config": {
@@ -1399,9 +1412,9 @@
           "desc": "允許 hare 命令列查詢搜尋狀態與設定",
           "note": "僅監聽 127.0.0.1 隨機連接埠的唯讀 HTTP 介面，連線 token 寫入資料目錄的 cli-token.json；立即生效。"
         },
-        "check_update_on_startup": {
-          "label": "啟動時檢查更新",
-          "note": "僅抓取唯讀版本清單，不上傳個人資料；關閉後仍可在「關於」頁或托盤手動檢查。"
+        "auto_check_updates": {
+          "label": "自動檢查更新",
+          "note": "僅抓取唯讀版本清單，不上傳個人資料；啟動後與日常喚起按 12 小時週期靜默檢查且不彈系統通知，關閉後仍可手動檢查。"
         },
         "update_channel": {
           "label": "更新通道",

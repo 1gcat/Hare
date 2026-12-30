@@ -40,7 +40,7 @@ use crate::plugin_framework::plugin_wake_executor::PluginWakeExecutor;
 use crate::runtime;
 use crate::sdk::HostApi;
 use crate::state::app_state::AppState;
-use crate::updater::{CheckTrigger, handle_check_for_updates_command};
+use crate::updater::{STARTUP_AUTO_CHECK_DELAY, handle_check_for_updates_command};
 use crate::utils::trace_id::generate_trace_id;
 use crate::window::{
     prepare_window_position, save_window_position_if_drag, save_window_position_value_if_drag,
@@ -102,20 +102,18 @@ pub async fn do_cleanup_before_exit(state: Arc<AppState>) {
     info!("退出前清理工作完成");
 }
 
-/// 启动延迟后执行一次后台版本更新检查。
+/// 启动宽延迟后执行一次后台版本更新检查。
 ///
-/// 延迟 5 秒后再读取 `general-config.check_update_on_startup`，避免与冷启动候选项预热抢占资源，
-/// 同时尊重用户在启动初期关闭检查更新的配置改动。
+/// 延迟 `STARTUP_AUTO_CHECK_DELAY`（20 秒）后再由 `UpdateManager::maybe_auto_check` 统一判定
+/// 自动检查开关、游戏模式与墙钟冷却，避开冷启动网络/代理初始化与候选项预热高峰。
 fn spawn_startup_update_check_task(state: Arc<AppState>) {
     runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        if !state.is_check_update_on_startup() {
-            info!("通用设置已关闭启动检查更新，跳过启动版本检测");
+        tokio::time::sleep(STARTUP_AUTO_CHECK_DELAY).await;
+        if !state.is_auto_check_updates() {
+            info!("通用设置已关闭自动检查更新，跳过启动版本检测");
             return;
         }
-        state
-            .updater()
-            .check_for_updates(&state, CheckTrigger::Startup);
+        state.updater().maybe_auto_check(&state);
     });
 }
 
@@ -388,7 +386,12 @@ pub async fn init(
     // 将 config_manager 保存到 AppState（必须在 PluginManager 之后，因为 clone 语义）
     state.set_config_manager(config_manager);
     // 初始化内置 + 第三方插件（返回内置组件 id 集合，供 init_host_manager 注入冲突预检）
-    let builtin_component_ids = init_plugin_system(&state, Path::new(&app_data_dir)).await;
+    let builtin_component_ids = init_plugin_system(
+        &state,
+        Path::new(&app_data_dir),
+        options.start_background_tasks,
+    )
+    .await;
     info!("Phase 3 完成: 插件系统初始化就绪");
 
     info!("=== Phase 4: 第三方插件异步加载与候选项后台预热 ===");
@@ -453,6 +456,7 @@ pub async fn init(
     if options.start_background_tasks {
         spawn_auto_refresh_task(state.clone());
         info!("定时自动刷新任务已启动");
+        state.updater().reconcile_pending_update(&state);
         spawn_startup_update_check_task(state.clone());
         info!("启动版本更新检查任务已挂载");
     }
@@ -569,6 +573,7 @@ fn sync_backend_theme(host_api: &HostApi, config_manager: &ConfigManager) {
 pub(crate) async fn init_plugin_system(
     state: &Arc<AppState>,
     app_data_dir: &Path,
+    start_background_tasks: bool,
 ) -> HashSet<String> {
     let session_dispatcher = state.get_session_dispatcher();
     let config_manager = state.get_config_manager();
@@ -650,6 +655,12 @@ pub(crate) async fn init_plugin_system(
                                 &state_for_events,
                                 state_for_events.update_channel(),
                             );
+                            if start_background_tasks {
+                                state_for_events.updater().on_auto_check_setting_changed(
+                                    &state_for_events,
+                                    state_for_events.is_auto_check_updates(),
+                                );
+                            }
                             let state_for_cli = state_for_events.clone();
                             let data_dir = data_dir_for_events.clone();
                             runtime::spawn(async move {
@@ -829,8 +840,11 @@ pub(crate) async fn init_plugin_system(
     sync_backend_theme(&state.get_host_api(), &config_manager);
     // 持久化语言在配置加载后才可知：同步后端翻译服务并重建托盘菜单
     sync_backend_language(state, &config_manager);
-    // 记录持久化更新通道，避免后续修改无关通用配置项时误触发更新状态重置
+    // 记录持久化更新通道与自动检查开关，避免后续修改无关通用配置项时误触发状态重置或提前检查
     state.updater().sync_initial_channel(state.update_channel());
+    state
+        .updater()
+        .sync_initial_auto_check_enabled(state.is_auto_check_updates());
     // 同步持久化窗口行为与动作快捷键快照到 SessionDispatcher 内存缓存
     session_dispatcher.sync_cached_settings();
     // 同步持久化智能触发禁用列表到 SessionDispatcher（与 SmartTriggerConfigComponent 同源）
@@ -949,8 +963,8 @@ pub(crate) async fn init_plugin_system(
 /// 切换搜索栏显示/隐藏（全局快捷键与托盘双击共用）。
 ///
 /// 窗口可见时保存拖拽位置后隐藏；不可见时先准备窗口位置（全屏拦截 + 定位），
-/// 捕获系统参数快照，再显示窗口。
-pub async fn toggle_search_bar(state: &AppState) {
+/// 捕获系统参数快照，显示窗口后再非阻塞评估后台自动检查更新节流。
+pub async fn toggle_search_bar(state: &Arc<AppState>) {
     let host_api = state.get_host_api();
     let config_manager = state.get_config_manager();
     let host = state.get_host();
@@ -972,6 +986,7 @@ pub async fn toggle_search_bar(state: &AppState) {
             warn!("唤起前捕获系统参数快照超时（>200ms），先继续显示搜索窗");
         }
         host_api.show_window().await;
+        state.updater().maybe_auto_check(state);
     }
 }
 

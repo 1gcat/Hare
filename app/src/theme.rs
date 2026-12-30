@@ -68,6 +68,8 @@ pub struct SearchPalette {
     pub row_hover: Hsla,
     /// 告警与错误语义色。
     pub danger: Hsla,
+    /// 成功语义色（用于重启核验后的更新完成提示等）。
+    pub success: Hsla,
 }
 
 impl SearchPalette {
@@ -84,6 +86,7 @@ impl SearchPalette {
             (raw_accent, def_accent),
             (raw_hover, def_hover),
             danger,
+            success,
         ) = if is_dark {
             (
                 (&settings.dark_bg_primary, DEFAULT_DARK_BG_PRIMARY),
@@ -94,6 +97,7 @@ impl SearchPalette {
                 (&settings.dark_accent_color, DEFAULT_DARK_ACCENT_COLOR),
                 (&settings.dark_hover_color, DEFAULT_DARK_HOVER_COLOR),
                 rgb(0xe5484d).into(),
+                rgb(0x3fb950).into(),
             )
         } else {
             (
@@ -105,6 +109,7 @@ impl SearchPalette {
                 (&settings.accent_color, DEFAULT_ACCENT_COLOR),
                 (&settings.hover_color, DEFAULT_HOVER_COLOR),
                 rgb(0xc62828).into(),
+                rgb(0x1a7f37).into(),
             )
         };
         let pick = |raw: &str, default_css: &str| -> Hsla {
@@ -135,6 +140,7 @@ impl SearchPalette {
             hover_bg,
             row_hover,
             danger,
+            success,
         }
     }
 }

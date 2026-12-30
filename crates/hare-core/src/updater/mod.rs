@@ -5,11 +5,12 @@ pub mod manifest;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hare_plugin_api::services::shell::InstallerLaunchResult;
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -21,10 +22,12 @@ pub use crate::core::update_channel::UpdateChannel;
 
 use crate::state::app_state::AppState;
 
-use self::download::{DownloadError, default_update_dir, download_verified_installer};
+use self::download::{
+    DownloadError, cleanup_stale_update_files, default_update_dir, download_verified_installer,
+};
 use self::manifest::{
     MANIFEST_REQUEST_TIMEOUT, RACE_GRACE_WINDOW, RaceConfig, RaceError, UpdateHttpClients,
-    race_and_evaluate_manifests,
+    is_allowed_url, race_and_evaluate_manifests,
 };
 
 /// 当前程序的发行形态（编译期单一权威，不持久化）。
@@ -195,6 +198,15 @@ pub enum UpdateState {
         /// 目标发布信息。
         release: ReleaseInfo,
     },
+    /// 刚通过自动安装升级并重启完成（由新进程校验待核验标记确认，用户确认或自动收敛后回到 `Idle`）。
+    JustUpdated {
+        /// 升级前的旧版本号（不含 `v` 前缀）。
+        from_version: String,
+        /// 当前已生效的新版本号（不含 `v` 前缀）。
+        version: String,
+        /// 目标版本的受信任发布页链接（可选）。
+        release_url: Option<String>,
+    },
     /// 检查、下载或启动安装失败（下载/安装阶段保留 `release` 以便直接重试或手动下载）。
     Failed {
         /// 失败阶段。
@@ -206,19 +218,110 @@ pub enum UpdateState {
     },
 }
 
-/// 检查更新的触发来源（决定失败与发现新版时的通知策略）。
+/// 安装交接前写入的待核验更新标记文件名（位于 `update_dir` 下，重启后一次性消费并删除）。
+const PENDING_UPDATE_MARKER_FILE: &str = "pending-update.json";
+
+/// 待核验更新标记的最大有效时长（24 小时），超期视为陈旧记录直接丢弃。
+const PENDING_UPDATE_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// 安装程序通过权限确认前落盘的一次性升级标记（仅限本文件内使用），由重启后的进程核验真实升级结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PendingUpdateMarker {
+    /// 发起升级前的旧版本号（不含 `v` 前缀）。
+    #[serde(default)]
+    from_version: String,
+    /// 预期升级至的目标版本号（不含 `v` 前缀）。
+    #[serde(default)]
+    target_version: String,
+    /// 目标版本的发布页链接（消费时须经 `is_allowed_url` 信任域名校验）。
+    #[serde(default)]
+    release_url: String,
+    /// 命中的分发源标识（`"cnb"` 或 `"github"`）。
+    #[serde(default)]
+    source: String,
+    /// 交接落盘时刻的 Unix 毫秒时间戳。
+    #[serde(default)]
+    initiated_at_ms: u64,
+}
+
+/// 应用启动后首次自动检查更新的延迟时长（避开冷启动网络/代理未就绪与候选预热）。
+pub const STARTUP_AUTO_CHECK_DELAY: Duration = Duration::from_secs(20);
+
+/// 两次成功自动检查之间的墙钟冷却周期（12 小时）。
+pub const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// 自动检查连续失败时的短退避阶梯（5 分钟 → 30 分钟 → 2 小时，第 4 次起回落至 12 小时）。
+const AUTO_CHECK_FAILURE_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(2 * 60 * 60),
+];
+
+/// 检查更新的触发来源（决定状态切换与失败处理策略）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckTrigger {
-    /// 应用启动后自动后台检查：发现新版发系统通知；失败静默回退 `Idle`。
-    Startup,
-    /// 用户主动触发：不发系统通知；失败进入 `Failed` 展示原因与重试。
+    /// 后台自动检查（启动宽延迟 / 搜索窗唤起节流 / 重开开关）：静默执行不切 `Checking`、不发系统弹窗、失败保留原态并退避。
+    Auto,
+    /// 用户主动触发：立即切入 `Checking`、不发系统弹窗、失败进入 `Failed` 展示原因与重试。
     Manual,
+}
+
+/// 自动更新检查的墙钟节流与失败退避追踪状态（仅限本文件内使用，锁序严格位于 `state` 之后或独立获取）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AutoCheckSchedule {
+    /// 最近一次成功完成清单检查（`UpToDate` 或 `Available`）的 Unix 毫秒时间戳。
+    last_success_ms: Option<u64>,
+    /// 最近一次自动检查失败的 Unix 毫秒时间戳。
+    last_failure_ms: Option<u64>,
+    /// 连续自动检查失败次数（任一检查成功后清零）。
+    consecutive_failures: u32,
+}
+
+/// 计算指定连续失败次数对应的退避等待时长（1→5m、2→30m、3→2h、4+→12h）。
+///
+/// 参数：`consecutive_failures` - 连续自动检查失败次数。
+/// 返回：下次允许自动重试前需等待的墙钟时长。
+fn auto_check_failure_backoff(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        1 => AUTO_CHECK_FAILURE_BACKOFFS[0],
+        2 => AUTO_CHECK_FAILURE_BACKOFFS[1],
+        3 => AUTO_CHECK_FAILURE_BACKOFFS[2],
+        _ => AUTO_CHECK_INTERVAL,
+    }
+}
+
+/// 按当前墙钟时间戳与历史记录判定此时是否允许发起后台自动检查。
+///
+/// 系统时钟回拨（`now_ms < recorded_ms`）时视作历史时间戳失效并允许检查，避免永久锁死；
+/// 休眠跨时后墙钟差值自然覆盖冷却窗口。
+/// 参数：`now_ms` - 当前 Unix 毫秒时间戳；`schedule` - 历史检查节流记录。
+/// 返回：满足冷却或退避条件返回 `true`，否则返回 `false`。
+fn should_run_auto_check(now_ms: u64, schedule: &AutoCheckSchedule) -> bool {
+    if let Some(fail_ms) = schedule.last_failure_ms
+        && schedule
+            .last_success_ms
+            .is_none_or(|ok_ms| fail_ms >= ok_ms)
+    {
+        if now_ms < fail_ms {
+            return true;
+        }
+        let wait_ms = auto_check_failure_backoff(schedule.consecutive_failures).as_millis() as u64;
+        return now_ms.saturating_sub(fail_ms) >= wait_ms;
+    }
+    if let Some(ok_ms) = schedule.last_success_ms {
+        if now_ms < ok_ms {
+            return true;
+        }
+        let interval_ms = AUTO_CHECK_INTERVAL.as_millis() as u64;
+        return now_ms.saturating_sub(ok_ms) >= interval_ms;
+    }
+    true
 }
 
 /// 版本检查与安装升级状态机管理器（由 `AppState` 持有）。
 ///
-/// 内部使用 `RwLock`/`Mutex` 维护异步更新状态与取消令牌，
-/// 严格遵守 `state -> {last_applied_channel, check_cancel, download_cancel}` 锁序且绝不跨 `.await` 持锁。
+/// 内部使用 `RwLock`/`Mutex` 维护异步更新状态、节流调度与取消令牌，
+/// 严格遵守 `state -> {last_applied_channel, check_cancel, download_cancel, schedule}` 锁序且绝不跨 `.await` 持锁。
 pub struct UpdateManager {
     /// 当前运行版本（默认 `env!("CARGO_PKG_VERSION")`）。
     current_version: String,
@@ -242,10 +345,14 @@ pub struct UpdateManager {
     check_generation: AtomicU64,
     /// 最近一次已应用或已检查的通道（仅用于在 `general-config` 变更时忽略与更新通道无关的修改）。
     last_applied_channel: Mutex<Option<UpdateChannel>>,
-    /// 当前在途检查任务的取消令牌。
+    /// 当前在途检查任务的取消令牌（同时作为 `Auto` 与 `Manual` 共用的在途防重入标记）。
     check_cancel: Mutex<Option<CancellationToken>>,
     /// 当前在途下载任务的取消令牌。
     download_cancel: Mutex<Option<CancellationToken>>,
+    /// 后台自动检查的墙钟冷却与失败退避状态。
+    schedule: Mutex<AutoCheckSchedule>,
+    /// 最近一次已知的「自动检查更新」开关值（仅用于在 `general-config` 变更时精准识别 `false -> true` 边沿）。
+    last_auto_check_enabled: AtomicBool,
 }
 
 impl Default for UpdateManager {
@@ -271,6 +378,8 @@ impl UpdateManager {
             last_applied_channel: Mutex::new(None),
             check_cancel: Mutex::new(None),
             download_cancel: Mutex::new(None),
+            schedule: Mutex::new(AutoCheckSchedule::default()),
+            last_auto_check_enabled: AtomicBool::new(true),
         }
     }
 
@@ -281,6 +390,24 @@ impl UpdateManager {
     pub fn with_initial_state(install_kind: InstallKind, initial_state: UpdateState) -> Self {
         Self {
             install_kind,
+            state: RwLock::new(initial_state),
+            ..Self::new()
+        }
+    }
+
+    /// 以指定发行形态、初始状态与隔离临时目录构造更新管理器（供会触发下载/检查/标记读写的 UI 测试避免触碰本机临时目录或外网）。
+    ///
+    /// 参数：`install_kind` - 模拟的发行形态；`initial_state` - 初始状态快照；`update_dir` - 测试隔离目录。
+    /// 返回：带指定初始状态、隔离目录与离线空端点的 `UpdateManager`。
+    pub fn with_initial_state_in_dir(
+        install_kind: InstallKind,
+        initial_state: UpdateState,
+        update_dir: PathBuf,
+    ) -> Self {
+        Self {
+            install_kind,
+            update_dir,
+            endpoints_override: Some(Vec::new()),
             state: RwLock::new(initial_state),
             ..Self::new()
         }
@@ -309,6 +436,8 @@ impl UpdateManager {
             last_applied_channel: Mutex::new(None),
             check_cancel: Mutex::new(None),
             download_cancel: Mutex::new(None),
+            schedule: Mutex::new(AutoCheckSchedule::default()),
+            last_auto_check_enabled: AtomicBool::new(true),
         }
     }
 
@@ -384,6 +513,7 @@ impl UpdateManager {
                 *guard,
                 UpdateState::Downloading { .. } | UpdateState::Installing { .. }
             ) {
+                *self.schedule.lock() = AutoCheckSchedule::default();
                 return true;
             }
 
@@ -391,6 +521,7 @@ impl UpdateManager {
             if let Some(token) = self.check_cancel.lock().take() {
                 token.cancel();
             }
+            *self.schedule.lock() = AutoCheckSchedule::default();
             let was_idle = matches!(*guard, UpdateState::Idle);
             *guard = UpdateState::Idle;
             !was_idle
@@ -405,35 +536,132 @@ impl UpdateManager {
         true
     }
 
-    /// 发起一次异步版本更新检查（防重入：在 `Checking`/`Downloading`/`Installing` 态静默忽略）。
+    /// 在内核完成配置加载后记录初始「自动检查更新」开关值，避免修改无关通用项提前触发检查。
     ///
-    /// 参数：`state` - 应用状态（用于读取当前通道、推送事件、更新托盘与按需发系统通知）；`trigger` - 启动检查或手动检查。
+    /// 参数：`enabled` - 启动时从 `ConfigManager` 读取的开关值。
+    /// 返回：无。
+    pub fn sync_initial_auto_check_enabled(&self, enabled: bool) {
+        self.last_auto_check_enabled
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    /// 响应通用设置中的 `auto_check_updates` 变更：仅在由关闭切换为开启（`false -> true`）时按节流条件触发后台检查。
+    ///
+    /// 参数：`state` - 应用状态；`enabled` - 变更后的最新开关值。
+    /// 返回：若发生 `false -> true` 切换并成功拉起自动检查返回 `true`，否则返回 `false`。
+    pub fn on_auto_check_setting_changed(
+        self: &Arc<Self>,
+        state: &Arc<AppState>,
+        enabled: bool,
+    ) -> bool {
+        let prev = self.last_auto_check_enabled.swap(enabled, Ordering::SeqCst);
+        if !prev && enabled {
+            self.maybe_auto_check(state)
+        } else {
+            false
+        }
+    }
+
+    /// 在满足自动检查开关、非游戏模式与墙钟冷却/退避条件时，非阻塞发起一次静默后台检查。
+    ///
+    /// 参数：`state` - 应用状态。
+    /// 返回：本次实际拉起后台检查返回 `true`，被开关、游戏模式、在途任务或冷却期跳过返回 `false`。
+    pub fn maybe_auto_check(self: &Arc<Self>, state: &Arc<AppState>) -> bool {
+        self.maybe_auto_check_at(state, unix_now_ms())
+    }
+
+    /// 指定墙钟时间戳评估并按需发起后台自动检查（供单元测试确定性验证冷却、休眠与时钟回拨）。
+    ///
+    /// 参数：`state` - 应用状态；`now_ms` - 当前 Unix 毫秒时间戳。
+    /// 返回：本次实际拉起后台检查返回 `true`，否则返回 `false`。
+    pub(crate) fn maybe_auto_check_at(
+        self: &Arc<Self>,
+        state: &Arc<AppState>,
+        now_ms: u64,
+    ) -> bool {
+        if !state.is_auto_check_updates() || state.get_game_mode() {
+            return false;
+        }
+        self.start_check(state, CheckTrigger::Auto, Some(now_ms))
+    }
+
+    /// 发起一次异步版本更新检查。
+    ///
+    /// - `CheckTrigger::Auto`：在途静默执行、不切入 `Checking` 避免闪烁，失败保留原状态并记录退避；
+    /// - `CheckTrigger::Manual`：若存在在途 `Auto` 检查则取消并接管，立即切入 `Checking` 展示进度。
+    ///
+    /// 参数：`state` - 应用状态；`trigger` - 自动检查或手动检查。
     /// 返回：无；实际竞速检查在进程级 tokio runtime 异步执行。
     pub fn check_for_updates(self: &Arc<Self>, state: &Arc<AppState>, trigger: CheckTrigger) {
+        let _ = self.start_check(state, trigger, None);
+    }
+
+    /// 统一的检查入口：在单次持锁内完成状态门禁、墙钟节流判定与取消令牌安装（各同级互斥锁彼此不嵌套）。
+    ///
+    /// 参数：`state` - 应用状态；`trigger` - 触发来源；`auto_check_now_ms` - 为 `Some` 时对 `Auto` 执行墙钟节流门禁。
+    /// 返回：实际启动异步竞速任务返回 `true`，被门禁跳过返回 `false`。
+    fn start_check(
+        self: &Arc<Self>,
+        state: &Arc<AppState>,
+        trigger: CheckTrigger,
+        auto_check_now_ms: Option<u64>,
+    ) -> bool {
         let channel = state.update_channel();
         let cancel = CancellationToken::new();
-        let generation = {
+        let (generation, emit_on_start) = {
             let mut guard = self.state.write();
-            if trigger == CheckTrigger::Startup && !matches!(*guard, UpdateState::Idle) {
-                return;
+            match trigger {
+                CheckTrigger::Auto => {
+                    if matches!(
+                        *guard,
+                        UpdateState::Checking
+                            | UpdateState::Downloading { .. }
+                            | UpdateState::Installing { .. }
+                            | UpdateState::Failed {
+                                stage: UpdateFailureStage::Download | UpdateFailureStage::Install,
+                                ..
+                            }
+                    ) {
+                        return false;
+                    }
+                    if self.check_cancel.lock().is_some() {
+                        return false;
+                    }
+                    if let Some(now_ms) = auto_check_now_ms
+                        && !should_run_auto_check(now_ms, &self.schedule.lock())
+                    {
+                        return false;
+                    }
+                    *self.last_applied_channel.lock() = Some(channel);
+                    let generation = self.check_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                    *self.check_cancel.lock() = Some(cancel.clone());
+                    (generation, false)
+                }
+                CheckTrigger::Manual => {
+                    if matches!(
+                        *guard,
+                        UpdateState::Checking
+                            | UpdateState::Downloading { .. }
+                            | UpdateState::Installing { .. }
+                    ) {
+                        return false;
+                    }
+                    // 若后台 Auto 检查正在进行，取消其令牌并由 Manual 立即接管。
+                    if let Some(prev) = self.check_cancel.lock().take() {
+                        prev.cancel();
+                    }
+                    *self.last_applied_channel.lock() = Some(channel);
+                    let generation = self.check_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                    *self.check_cancel.lock() = Some(cancel.clone());
+                    *guard = UpdateState::Checking;
+                    (generation, true)
+                }
             }
-            if matches!(
-                *guard,
-                UpdateState::Checking
-                    | UpdateState::Downloading { .. }
-                    | UpdateState::Installing { .. }
-            ) {
-                return;
-            }
-            *self.last_applied_channel.lock() = Some(channel);
-            let generation = self.check_generation.fetch_add(1, Ordering::SeqCst) + 1;
-            *self.check_cancel.lock() = Some(cancel.clone());
-            *guard = UpdateState::Checking;
-            generation
         };
 
-        let host = state.get_host();
-        host.emit_update_state_changed();
+        if emit_on_start {
+            state.get_host().emit_update_state_changed();
+        }
 
         let endpoints = self
             .endpoints_override
@@ -458,25 +686,54 @@ impl UpdateManager {
             let host = app_state.get_host();
             let post_action = {
                 let mut guard = manager.state.write();
-                if manager.check_generation.load(Ordering::SeqCst) != generation {
+                if manager.check_generation.load(Ordering::SeqCst) != generation
+                    || matches!(
+                        *guard,
+                        UpdateState::Downloading { .. } | UpdateState::Installing { .. }
+                    )
+                {
                     return;
                 }
                 *manager.check_cancel.lock() = None;
+                let finished_ms = unix_now_ms();
 
                 match race_result {
                     Ok(ManifestCheckOutcome::UpToDate { source }) => {
-                        *guard = UpdateState::UpToDate {
-                            checked_at_ms: unix_now_ms(),
-                            source,
-                        };
-                        info!(
-                            current = %manager.current_version,
-                            source = source.display_name(),
-                            "检查更新完成：当前已是最新版本"
-                        );
-                        CheckPostAction::ClearTray
+                        {
+                            let mut sched = manager.schedule.lock();
+                            sched.last_success_ms = Some(finished_ms);
+                            sched.last_failure_ms = None;
+                            sched.consecutive_failures = 0;
+                        }
+                        if trigger == CheckTrigger::Auto
+                            && matches!(*guard, UpdateState::JustUpdated { .. })
+                        {
+                            info!(
+                                current = %manager.current_version,
+                                source = source.display_name(),
+                                "后台自动检查确认已是最新版本，保留尚未确认的升级成功提示"
+                            );
+                            CheckPostAction::None
+                        } else {
+                            *guard = UpdateState::UpToDate {
+                                checked_at_ms: finished_ms,
+                                source,
+                            };
+                            info!(
+                                current = %manager.current_version,
+                                source = source.display_name(),
+                                "检查更新完成：当前已是最新版本"
+                            );
+                            CheckPostAction::ClearTray
+                        }
                     }
                     Ok(ManifestCheckOutcome::Available(release)) => {
+                        {
+                            let mut sched = manager.schedule.lock();
+                            sched.last_success_ms = Some(finished_ms);
+                            sched.last_failure_ms = None;
+                            sched.consecutive_failures = 0;
+                        }
                         let release = *release;
                         let version = release.version.clone();
                         let source = release.source;
@@ -496,9 +753,12 @@ impl UpdateManager {
                     Err(RaceError::AllFailed(error)) => {
                         warn!(trigger = ?trigger, error = %error, "检查更新失败");
                         match trigger {
-                            CheckTrigger::Startup => {
-                                *guard = UpdateState::Idle;
-                                CheckPostAction::EmitOnly
+                            CheckTrigger::Auto => {
+                                let mut sched = manager.schedule.lock();
+                                sched.last_failure_ms = Some(finished_ms);
+                                sched.consecutive_failures =
+                                    sched.consecutive_failures.saturating_add(1);
+                                CheckPostAction::None
                             }
                             CheckTrigger::Manual => {
                                 *guard = UpdateState::Failed {
@@ -514,30 +774,18 @@ impl UpdateManager {
             };
 
             match post_action {
+                CheckPostAction::None => {}
                 CheckPostAction::ClearTray => {
                     host.tray_set_update_available(None);
-                    host.emit_update_state_changed();
-                }
-                CheckPostAction::EmitOnly => {
                     host.emit_update_state_changed();
                 }
                 CheckPostAction::Available { version } => {
                     host.tray_set_update_available(Some(&version));
                     host.emit_update_state_changed();
-                    if trigger == CheckTrigger::Startup {
-                        let i18n = app_state.get_i18n_manager();
-                        let lang = i18n.current_language();
-                        let title = i18n
-                            .t(&lang, "updater.notifyTitle")
-                            .replace("{version}", &version);
-                        let body = i18n
-                            .t(&lang, "updater.notifyBody")
-                            .replace("{version}", &version);
-                        host.notify(&title, &body);
-                    }
                 }
             }
         });
+        true
     }
 
     /// 触发 Windows 安装版的自动下载（含备用源故障转移）、SHA-256 校验、安装程序启动与优雅退出流程。
@@ -571,6 +819,11 @@ impl UpdateManager {
                 .first()
                 .map(|m| m.source)
                 .unwrap_or(release.source);
+            // 取消任何在途后台检查并递增世代号，防止过期检查结果回写覆盖下载/安装态。
+            self.check_generation.fetch_add(1, Ordering::SeqCst);
+            if let Some(prev_check) = self.check_cancel.lock().take() {
+                prev_check.cancel();
+            }
             // 在释放 state 写锁前安装取消令牌（严格遵守 state -> download_cancel 锁序），
             // 消除切换到 Downloading 态后 cancel_download 观测不到令牌的空窗。
             *self.download_cancel.lock() = Some(cancel.clone());
@@ -661,16 +914,19 @@ impl UpdateManager {
                     info!(
                         version = %release.version,
                         installer = %installer_path_str,
-                        "安装程序已通过权限确认并进入准备阶段，触发主程序优雅退出"
+                        "安装程序已通过权限确认并进入准备阶段，写入待核验标记并触发主程序优雅退出"
                     );
+                    manager.write_pending_update_marker(&release);
                     host.exit();
                 }
                 Ok(InstallerLaunchResult::Cancelled) => {
+                    manager.remove_pending_update_marker();
                     info!(version = %release.version, "用户取消了安装权限确认，恢复为有可用更新状态");
                     *manager.state.write() = UpdateState::Available(release);
                     host.emit_update_state_changed();
                 }
                 Err(err) => {
+                    manager.remove_pending_update_marker();
                     warn!(version = %release.version, error = %err, "启动更新安装程序失败");
                     *manager.state.write() = UpdateState::Failed {
                         stage: UpdateFailureStage::Install,
@@ -689,15 +945,198 @@ impl UpdateManager {
             token.cancel();
         }
     }
+
+    /// 在应用启动阶段一次性消费 `pending-update.json` 标记，按当前真实版本号核验上次静默安装结果。
+    ///
+    /// - `current >= target`（且高于合法 `from_version`）：确认升级成功，进入 `UpdateState::JustUpdated` 并清理残留安装包；
+    /// - `current < target`：安装未完成，进入 `UpdateState::Failed { stage: Install, .. }` 如实反馈；
+    /// - 标记过期/未来时间偏差超 24h 或格式损坏：直接删除丢弃，保持 `Idle`。
+    ///
+    /// 参数：`state` - 应用状态（用于读取本地化文案与广播状态变更）。
+    /// 返回：无。
+    pub fn reconcile_pending_update(&self, state: &Arc<AppState>) {
+        let marker_path = self.update_dir.join(PENDING_UPDATE_MARKER_FILE);
+        let raw = match std::fs::read_to_string(&marker_path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                warn!(path = %marker_path.display(), error = %err, "读取待核验更新标记失败");
+                let _ = std::fs::remove_file(&marker_path);
+                return;
+            }
+        };
+        // 严格一次性消费：读取后立即删除，避免未来重启重复提示。
+        let _ = std::fs::remove_file(&marker_path);
+
+        let marker: PendingUpdateMarker = match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                warn!(error = %err, "解析待核验更新标记失败，已丢弃");
+                return;
+            }
+        };
+        let now_ms = unix_now_ms();
+        if marker.initiated_at_ms == 0
+            || now_ms.abs_diff(marker.initiated_at_ms) > PENDING_UPDATE_MAX_AGE_MS
+        {
+            info!("待核验更新标记时间超出有效窗口，跳过结果提示");
+            return;
+        }
+        let Ok(current_ver) = semver::Version::parse(&self.current_version) else {
+            return;
+        };
+        let Ok(target_ver) = semver::Version::parse(marker.target_version.trim()) else {
+            return;
+        };
+        let from_ver = semver::Version::parse(marker.from_version.trim()).ok();
+        let trimmed_url = marker.release_url.trim();
+        let safe_url = (!trimmed_url.is_empty()
+            && is_allowed_url(trimmed_url, self.allow_loopback_http))
+        .then(|| trimmed_url.to_string());
+
+        let next_state = if current_ver >= target_ver
+            && from_ver.as_ref().is_some_and(|from| &current_ver > from)
+        {
+            cleanup_stale_update_files(&self.update_dir, "");
+            info!(
+                from = %marker.from_version,
+                to = %self.current_version,
+                "已核验版本升级成功"
+            );
+            Some(UpdateState::JustUpdated {
+                from_version: marker.from_version,
+                version: self.current_version.clone(),
+                release_url: safe_url,
+            })
+        } else if current_ver < target_ver {
+            let i18n = state.get_i18n_manager();
+            let lang = i18n.current_language();
+            let message = i18n
+                .t(&lang, "updater.installIncomplete")
+                .replace("{target}", marker.target_version.trim())
+                .replace("{current}", &self.current_version);
+            let source = if marker.source.eq_ignore_ascii_case("cnb") {
+                UpdateSource::Cnb
+            } else {
+                UpdateSource::Github
+            };
+            let target_version = marker.target_version.trim().to_string();
+            warn!(
+                current = %self.current_version,
+                target = %target_version,
+                "检测到上次静默安装未完成，仍运行旧版本"
+            );
+            Some(UpdateState::Failed {
+                stage: UpdateFailureStage::Install,
+                message,
+                release: Some(ReleaseInfo {
+                    tag_name: format!("v{target_version}"),
+                    version: target_version,
+                    source,
+                    release_url: safe_url.unwrap_or_default(),
+                    published_at: None,
+                    notes: String::new(),
+                    installer_asset: None,
+                }),
+            })
+        } else {
+            None
+        };
+
+        if let Some(updated) = next_state {
+            let changed = {
+                let mut guard = self.state.write();
+                if matches!(*guard, UpdateState::Idle) {
+                    *guard = updated;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                state.get_host().emit_update_state_changed();
+            }
+        }
+    }
+
+    /// 确认并收起「刚更新完成」提示态（仅当当前处于 `UpdateState::JustUpdated` 时回到 `Idle`）。
+    ///
+    /// 参数：`state` - 应用状态。
+    /// 返回：无。
+    pub fn acknowledge_just_updated(&self, state: &Arc<AppState>) {
+        let changed = {
+            let mut guard = self.state.write();
+            if matches!(*guard, UpdateState::JustUpdated { .. }) {
+                *guard = UpdateState::Idle;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            state.get_host().emit_update_state_changed();
+        }
+    }
+
+    /// 写入待核验更新标记（在安装程序通过权限确认、主程序即将退出前尽力落盘，失败仅记告警）。
+    ///
+    /// 参数：`release` - 即将安装的发布信息。
+    /// 返回：无。
+    fn write_pending_update_marker(&self, release: &ReleaseInfo) {
+        if let Err(err) = std::fs::create_dir_all(&self.update_dir) {
+            warn!(dir = %self.update_dir.display(), error = %err, "创建更新标记目录失败");
+            return;
+        }
+        let marker = PendingUpdateMarker {
+            from_version: self.current_version.clone(),
+            target_version: release.version.clone(),
+            release_url: release.release_url.clone(),
+            source: match release.source {
+                UpdateSource::Cnb => "cnb".to_string(),
+                UpdateSource::Github => "github".to_string(),
+            },
+            initiated_at_ms: unix_now_ms(),
+        };
+        let payload = match serde_json::to_string(&marker) {
+            Ok(json) => json,
+            Err(err) => {
+                warn!(error = %err, "序列化待核验更新标记失败");
+                return;
+            }
+        };
+        let marker_path = self.update_dir.join(PENDING_UPDATE_MARKER_FILE);
+        let tmp_path = self
+            .update_dir
+            .join(format!("{PENDING_UPDATE_MARKER_FILE}.tmp"));
+        if let Err(err) = std::fs::write(&tmp_path, payload.as_bytes()) {
+            warn!(path = %tmp_path.display(), error = %err, "写入临时更新标记失败");
+            return;
+        }
+        let _ = std::fs::remove_file(&marker_path);
+        if let Err(err) = std::fs::rename(&tmp_path, &marker_path) {
+            warn!(path = %marker_path.display(), error = %err, "重命名待核验更新标记失败");
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+
+    /// 尽力清理残留的待核验更新标记文件。
+    fn remove_pending_update_marker(&self) {
+        let marker_path = self.update_dir.join(PENDING_UPDATE_MARKER_FILE);
+        if let Err(err) = std::fs::remove_file(&marker_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(path = %marker_path.display(), error = %err, "清理待核验更新标记失败");
+        }
+    }
 }
 
 /// 检查结束释放锁后需执行的宿主副作用指令（仅限本文件内使用）。
 enum CheckPostAction {
+    /// 无状态变更（后台自动检查静默失败或保持原态），不广播事件。
+    None,
     /// 清空托盘新版本标记并广播状态变化。
     ClearTray,
-    /// 仅广播状态变化（不改动托盘标记）。
-    EmitOnly,
-    /// 更新托盘新版本标记、广播状态变化并按触发来源决定是否发系统通知。
+    /// 更新托盘新版本标记并广播状态变化。
     Available {
         /// 发现的最新语义版本号。
         version: String,
@@ -717,10 +1156,31 @@ pub fn handle_check_for_updates_command(state: &Arc<AppState>) {
         updater.snapshot(),
         UpdateState::Idle
             | UpdateState::UpToDate { .. }
+            | UpdateState::JustUpdated { .. }
             | UpdateState::Failed { release: None, .. }
     );
     if should_trigger {
         updater.check_for_updates(state, CheckTrigger::Manual);
+    }
+}
+
+/// 将字节数格式化为紧凑人类可读字符串（`B` / `KB` / `MB` / `GB`），供关于页与搜索框共用。
+///
+/// 参数：`bytes` - 字节总数。
+/// 返回：格式化后的紧凑文本（如 `5.5 MB`）。
+pub fn format_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.2} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -907,7 +1367,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_check_finds_update_notifies_once_and_updates_tray() {
+    async fn auto_check_finds_update_silently_updates_tray_without_toast() {
         let payload = b"setup-bytes".to_vec();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -935,10 +1395,13 @@ mod tests {
         let shell = Arc::new(StubShellExecutor::default());
         let (state, host) = build_test_state(updater.clone(), shell);
 
-        updater.check_for_updates(&state, CheckTrigger::Startup);
+        updater.check_for_updates(&state, CheckTrigger::Auto);
         wait_until(|| matches!(updater.snapshot(), UpdateState::Available(_))).await;
 
-        assert_eq!(host.notifications.lock().len(), 1);
+        assert!(
+            host.notifications.lock().is_empty(),
+            "自动检查发现新版本不应弹出系统通知"
+        );
         assert_eq!(
             host.tray_updates.lock().as_slice(),
             &[Some("0.2.0".to_string())]
@@ -948,7 +1411,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_check_error_resets_silently_to_idle_without_notification() {
+    async fn auto_check_error_preserves_idle_silently_and_records_failure_backoff() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new().route(
@@ -970,13 +1433,16 @@ mod tests {
         let shell = Arc::new(StubShellExecutor::default());
         let (state, host) = build_test_state(updater.clone(), shell);
 
-        updater.check_for_updates(&state, CheckTrigger::Startup);
-        wait_until(|| {
-            matches!(updater.snapshot(), UpdateState::Idle)
-                && host.state_events.load(Ordering::SeqCst) >= 2
-        })
-        .await;
+        let now = unix_now_ms();
+        assert!(updater.maybe_auto_check_at(&state, now));
+        wait_until(|| updater.schedule.lock().consecutive_failures == 1).await;
+        assert!(matches!(updater.snapshot(), UpdateState::Idle));
         assert!(host.notifications.lock().is_empty());
+        assert_eq!(
+            host.state_events.load(Ordering::SeqCst),
+            0,
+            "自动检查静默失败不应触发状态闪烁事件"
+        );
         server.abort();
     }
 
@@ -1315,7 +1781,7 @@ mod tests {
         let shell = Arc::new(StubShellExecutor::default());
         let (state, host) = build_test_state(updater.clone(), shell);
 
-        updater.check_for_updates(&state, CheckTrigger::Startup);
+        updater.check_for_updates(&state, CheckTrigger::Auto);
         wait_until(|| matches!(updater.snapshot(), UpdateState::Available(_))).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
@@ -1459,7 +1925,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_check_skips_when_already_checked_manually() {
+    async fn auto_check_skips_within_cooldown_after_manual_check_and_respects_game_mode_and_setting()
+     {
+        use crate::builtin_plugin::config::general_config::GeneralConfigComponent;
+        use crate::core::config::{ConfigManager, GENERAL_CONFIG_ID};
+
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = hits.clone();
         let payload = b"setup-bytes".to_vec();
@@ -1493,17 +1963,255 @@ mod tests {
         let shell = Arc::new(StubShellExecutor::default());
         let (state, host) = build_test_state(updater.clone(), shell);
 
-        // 先手动检查发现新版（不弹系统通知）
+        let cm = Arc::new(ConfigManager::new(dir.path().to_path_buf()));
+        cm.register(Arc::new(GeneralConfigComponent::new(state.get_host_api())))
+            .await
+            .unwrap();
+        state.set_config_manager(cm.clone());
+
+        // 游戏模式下直接跳过
+        state.set_game_mode(true);
+        let base_now = unix_now_ms();
+        assert!(!updater.maybe_auto_check_at(&state, base_now));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        state.set_game_mode(false);
+
+        // 关闭自动检查开关时直接跳过
+        cm.apply_settings(
+            GENERAL_CONFIG_ID,
+            serde_json::json!({ "auto_check_updates": false }),
+        )
+        .await
+        .unwrap();
+        assert!(!updater.maybe_auto_check_at(&state, base_now));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 重新开启后，先手动检查成功，12h 内自动检查应跳过
+        cm.apply_settings(
+            GENERAL_CONFIG_ID,
+            serde_json::json!({ "auto_check_updates": true }),
+        )
+        .await
+        .unwrap();
         updater.check_for_updates(&state, CheckTrigger::Manual);
         wait_until(|| matches!(updater.snapshot(), UpdateState::Available(_))).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(host.notifications.lock().is_empty());
 
-        // 随后延迟触发的启动检查应直接跳过，不重复请求也不重弹通知
-        updater.check_for_updates(&state, CheckTrigger::Startup);
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let after_manual = updater
+            .schedule
+            .lock()
+            .last_success_ms
+            .expect("手动检查成功后应记录时间戳");
+        assert!(!updater.maybe_auto_check_at(&state, after_manual + 60_000));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        assert!(host.notifications.lock().is_empty());
+
+        // 切换通道清空节流后，可立即触发检查
+        assert!(updater.on_channel_changed(&state, UpdateChannel::Cnb));
+        assert!(updater.maybe_auto_check_at(&state, after_manual + 60_000));
+        wait_until(|| hits.load(Ordering::SeqCst) == 2).await;
+        server.abort();
+    }
+
+    #[test]
+    fn auto_check_schedule_enforces_cooldown_backoff_and_clock_rollback() {
+        let mut sched = AutoCheckSchedule::default();
+        let t0: u64 = 1_700_000_000_000;
+        let min_ms = 60_000_u64;
+        let hour_ms = 60 * min_ms;
+
+        // 首次立即允许
+        assert!(should_run_auto_check(t0, &sched));
+
+        // 成功后 12h 内跳过，满 12h（含休眠跨时）触发
+        sched.last_success_ms = Some(t0);
+        assert!(!should_run_auto_check(t0 + 12 * hour_ms - 1, &sched));
+        assert!(should_run_auto_check(t0 + 12 * hour_ms, &sched));
+        assert!(should_run_auto_check(t0 + 15 * hour_ms, &sched));
+        // 系统时钟回拨自动解锁
+        assert!(should_run_auto_check(t0 - 1_000, &sched));
+
+        // 失败退避：5m → 30m → 2h → 12h
+        sched.last_failure_ms = Some(t0 + 12 * hour_ms);
+        sched.consecutive_failures = 1;
+        let f1 = sched.last_failure_ms.unwrap();
+        assert!(!should_run_auto_check(f1 + 5 * min_ms - 1, &sched));
+        assert!(should_run_auto_check(f1 + 5 * min_ms, &sched));
+
+        sched.consecutive_failures = 2;
+        assert!(!should_run_auto_check(f1 + 30 * min_ms - 1, &sched));
+        assert!(should_run_auto_check(f1 + 30 * min_ms, &sched));
+
+        sched.consecutive_failures = 3;
+        assert!(!should_run_auto_check(f1 + 2 * hour_ms - 1, &sched));
+        assert!(should_run_auto_check(f1 + 2 * hour_ms, &sched));
+
+        sched.consecutive_failures = 4;
+        assert!(!should_run_auto_check(f1 + 2 * hour_ms, &sched));
+        assert!(should_run_auto_check(f1 + 12 * hour_ms, &sched));
+
+        // 失败态遇到时钟回拨同样解锁
+        assert!(should_run_auto_check(f1 - 1, &sched));
+    }
+
+    #[tokio::test]
+    async fn auto_check_recheck_from_available_is_flicker_free_and_preserves_state_on_error() {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_clone = mode.clone();
+        let payload = b"setup-bytes".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_v1 = make_manifest_json("0.2.0", format!("http://{addr}/setup.exe"), &payload);
+        let body_v2 = make_manifest_json("0.2.1", format!("http://{addr}/setup.exe"), &payload);
+        let app = Router::new().route(
+            "/latest.json",
+            get(move || {
+                let m = mode_clone.load(Ordering::SeqCst);
+                let v1 = body_v1.clone();
+                let v2 = body_v2.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    match m {
+                        0 => (StatusCode::OK, v1),
+                        1 => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
+                        _ => (StatusCode::OK, v2),
+                    }
+                }
+            }),
+        );
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            single_endpoint(format!("http://{addr}/latest.json")),
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        let (state, host) = build_test_state(updater.clone(), shell);
+
+        // 首次发现 0.2.0
+        updater.check_for_updates(&state, CheckTrigger::Auto);
+        wait_until(
+            || matches!(updater.snapshot(), UpdateState::Available(r) if r.version == "0.2.0"),
+        )
+        .await;
+
+        // 12h 后静默重查失败：在途期间不切入 Checking，失败后保留 Available(0.2.0)
+        mode.store(1, Ordering::SeqCst);
+        let after_12h = updater.schedule.lock().last_success_ms.unwrap()
+            + AUTO_CHECK_INTERVAL.as_millis() as u64;
+        assert!(updater.maybe_auto_check_at(&state, after_12h));
+        assert!(
+            matches!(updater.snapshot(), UpdateState::Available(r) if r.version == "0.2.0"),
+            "后台重查在途期间不得闪切 Checking"
+        );
+        wait_until(|| updater.schedule.lock().consecutive_failures == 1).await;
+        assert!(
+            matches!(updater.snapshot(), UpdateState::Available(r) if r.version == "0.2.0"),
+            "后台重查失败必须保留已有 Available 状态"
+        );
+
+        // 5 分钟退避到期后发现 0.2.1：平滑升级至 0.2.1 并清零失败计数
+        mode.store(2, Ordering::SeqCst);
+        let after_backoff = updater.schedule.lock().last_failure_ms.unwrap() + 5 * 60_000;
+        assert!(updater.maybe_auto_check_at(&state, after_backoff));
+        wait_until(
+            || matches!(updater.snapshot(), UpdateState::Available(r) if r.version == "0.2.1"),
+        )
+        .await;
+        assert_eq!(updater.schedule.lock().consecutive_failures, 0);
+        assert_eq!(
+            host.tray_updates.lock().last(),
+            Some(&Some("0.2.1".to_string()))
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn manual_check_and_download_cancel_in_flight_auto_check() {
+        let slow_first = Arc::new(AtomicUsize::new(0));
+        let slow_clone = slow_first.clone();
+        let payload = b"setup-bytes".to_vec();
+        let payload_clone = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_slow = make_manifest_json("0.2.0", format!("http://{addr}/setup.exe"), &payload);
+        let body_fast = make_manifest_json("0.2.2", format!("http://{addr}/setup.exe"), &payload);
+        let app = Router::new()
+            .route(
+                "/latest.json",
+                get(move || {
+                    let count = slow_clone.fetch_add(1, Ordering::SeqCst);
+                    let slow = body_slow.clone();
+                    let fast = body_fast.clone();
+                    async move {
+                        if count == 0 {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            slow
+                        } else {
+                            fast
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/setup.exe",
+                get(move || {
+                    let data = payload_clone.clone();
+                    async move { data }
+                }),
+            );
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            single_endpoint(format!("http://{addr}/latest.json")),
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        shell.set_installer_launch_outcome(Ok(InstallerLaunchResult::Cancelled));
+        let (state, _) = build_test_state(updater.clone(), shell);
+
+        // 在途 Auto 检查会被 Manual 立即接管，且慢 Auto 响应不得覆盖 Manual 结果
+        updater.check_for_updates(&state, CheckTrigger::Auto);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        updater.check_for_updates(&state, CheckTrigger::Manual);
+        assert!(matches!(updater.snapshot(), UpdateState::Checking));
+        wait_until(
+            || matches!(updater.snapshot(), UpdateState::Available(r) if r.version == "0.2.2"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        // 同样验证在途 Auto 检查会被 download_and_install 立即取消，不会覆盖下载/安装态。
+        let after_12h = updater.schedule.lock().last_success_ms.unwrap()
+            + AUTO_CHECK_INTERVAL.as_millis() as u64;
+        slow_first.store(0, Ordering::SeqCst);
+        assert!(updater.maybe_auto_check_at(&state, after_12h));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        updater.download_and_install(&state);
+        assert!(
+            updater.check_cancel.lock().is_none(),
+            "启动下载时必须取消在途后台自动检查"
+        );
+        wait_until(
+            || matches!(updater.snapshot(), UpdateState::Available(r) if r.version == "0.2.2"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert!(
+            matches!(updater.snapshot(), UpdateState::Available(r) if r.version == "0.2.2"),
+            "被下载取消的慢 Auto 检查不得回写覆盖"
+        );
         server.abort();
     }
 
@@ -1541,8 +2249,8 @@ mod tests {
         let locales_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("locales");
         let i18n = I18nManager::load(locales_dir);
         let keys = [
-            "components.general-config.fields.check_update_on_startup.label",
-            "components.general-config.fields.check_update_on_startup.note",
+            "components.general-config.fields.auto_check_updates.label",
+            "components.general-config.fields.auto_check_updates.note",
             "components.general-config.fields.update_channel.label",
             "components.general-config.fields.update_channel.note",
             "components.general-config.options.update_channel.auto",
@@ -1550,17 +2258,29 @@ mod tests {
             "components.general-config.options.update_channel.github",
             "tray.checkUpdate",
             "tray.updateAvailable",
-            "updater.notifyTitle",
-            "updater.notifyBody",
+            "updater.installIncomplete",
             "updater.searchBadgeLabel",
             "updater.searchBadgeDownloading",
             "updater.searchBadgeInstalling",
-            "updater.searchBadgeFailed",
-            "updater.searchBadgeTooltip",
+            "updater.searchBadgeDownloadFailed",
+            "updater.searchBadgeInstallFailed",
+            "updater.searchBadgeUacCancelled",
+            "updater.searchBadgeJustUpdated",
+            "updater.searchBadgeInstallTooltip",
+            "updater.searchBadgeManualTooltip",
             "updater.searchBadgeDownloadingTooltip",
+            "updater.searchBadgeCancelTooltip",
             "updater.searchBadgeInstallingTooltip",
             "updater.searchBadgeFailedTooltip",
+            "updater.searchBadgeJustUpdatedTooltip",
             "updater.searchBadgeDismissTooltip",
+            "updater.searchStripPortableHint",
+            "updater.searchStripLinuxHint",
+            "updater.searchStripAssetMissingHint",
+            "updater.searchStripOpenDownload",
+            "updater.searchStripReleaseNotes",
+            "updater.searchStripRetry",
+            "updater.searchStripManualDownload",
             "settings.aboutPage.editionInstaller",
             "settings.aboutPage.editionPortable",
             "settings.aboutPage.editionStandard",
@@ -1568,6 +2288,7 @@ mod tests {
             "settings.aboutPage.updateIdleHint",
             "settings.aboutPage.updateChecking",
             "settings.aboutPage.updateUpToDate",
+            "settings.aboutPage.updateJustUpdated",
             "settings.aboutPage.updateCheck",
             "settings.aboutPage.updateRecheck",
             "settings.aboutPage.updateInstallerHint",
@@ -1605,5 +2326,255 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn download_and_install_ready_writes_pending_marker_and_uac_cancel_does_not() {
+        let payload = b"installer-payload-marker".to_vec();
+        let payload_clone = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest_body =
+            make_manifest_json("0.2.0", format!("http://{addr}/setup.exe"), &payload);
+        let app = Router::new()
+            .route(
+                "/latest.json",
+                get(move || {
+                    let body = manifest_body.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/setup.exe",
+                get(move || {
+                    let data = payload_clone.clone();
+                    async move { data }
+                }),
+            );
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            single_endpoint(format!("http://{addr}/latest.json")),
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        let (state, host) = build_test_state(updater.clone(), shell.clone());
+
+        updater.check_for_updates(&state, CheckTrigger::Manual);
+        wait_until(|| matches!(updater.snapshot(), UpdateState::Available(_))).await;
+
+        // UAC 取消时不应写入待核验标记
+        shell.set_installer_launch_outcome(Ok(InstallerLaunchResult::Cancelled));
+        updater.download_and_install(&state);
+        wait_until(|| {
+            !shell.installer_launches.lock().is_empty()
+                && matches!(updater.snapshot(), UpdateState::Available(_))
+        })
+        .await;
+        let marker_path = dir.path().join(PENDING_UPDATE_MARKER_FILE);
+        assert!(
+            !marker_path.exists(),
+            "用户取消权限确认后不应写入待核验更新标记"
+        );
+
+        // 握手通过准备退出时应写入待核验更新标记
+        shell.set_installer_launch_outcome(Ok(InstallerLaunchResult::ReadyForHostExit));
+        updater.download_and_install(&state);
+        wait_until(|| host.exits.load(Ordering::SeqCst) == 1).await;
+        assert!(marker_path.exists(), "退出前应写入 pending-update.json");
+        let raw = std::fs::read_to_string(&marker_path).unwrap();
+        let marker: PendingUpdateMarker = serde_json::from_str(&raw).unwrap();
+        assert_eq!(marker.from_version, "0.1.3");
+        assert_eq!(marker.target_version, "0.2.0");
+        assert_eq!(
+            marker.release_url,
+            "https://github.com/1gcat/Hare/releases/tag/v0.2.0"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reconcile_pending_update_marks_just_updated_and_preserves_across_auto_up_to_date() {
+        let payload = b"setup-bytes".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest_body =
+            make_manifest_json("0.2.0", format!("http://{addr}/setup.exe"), &payload);
+        let app = Router::new().route(
+            "/latest.json",
+            get(move || {
+                let body = manifest_body.clone();
+                async move { body }
+            }),
+        );
+        let server = crate::runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let stale_exe = dir.path().join("Hare-0.2.0-windows-x64-setup.exe");
+        std::fs::write(&stale_exe, b"old-installer").unwrap();
+        let marker = PendingUpdateMarker {
+            from_version: "0.1.3".to_string(),
+            target_version: "0.2.0".to_string(),
+            release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.0".to_string(),
+            source: "github".to_string(),
+            initiated_at_ms: unix_now_ms(),
+        };
+        let marker_path = dir.path().join(PENDING_UPDATE_MARKER_FILE);
+        std::fs::write(&marker_path, serde_json::to_string(&marker).unwrap()).unwrap();
+
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.2.0",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            single_endpoint(format!("http://{addr}/latest.json")),
+            dir.path().to_path_buf(),
+        ));
+        let shell = Arc::new(StubShellExecutor::default());
+        let (state, host) = build_test_state(updater.clone(), shell);
+
+        updater.reconcile_pending_update(&state);
+        assert!(!marker_path.exists(), "待核验标记必须一次性消费删除");
+        assert!(!stale_exe.exists(), "升级确认后应清理残留安装包");
+        assert!(!updater.has_available_update());
+        assert_eq!(
+            updater.snapshot(),
+            UpdateState::JustUpdated {
+                from_version: "0.1.3".to_string(),
+                version: "0.2.0".to_string(),
+                release_url: Some("https://github.com/1gcat/Hare/releases/tag/v0.2.0".to_string()),
+            }
+        );
+
+        // 启动 20s 后的后台 Auto 检查返回 UpToDate 时，不得吞掉尚未向用户展示的 JustUpdated，但仍应记下成功时间戳
+        let now = unix_now_ms();
+        assert!(updater.maybe_auto_check_at(&state, now));
+        wait_until(|| updater.schedule.lock().last_success_ms.is_some()).await;
+        assert!(
+            matches!(updater.snapshot(), UpdateState::JustUpdated { ref version, .. } if version == "0.2.0"),
+            "后台 Auto 检查返回 UpToDate 不得覆盖未确认的 JustUpdated 状态"
+        );
+
+        // 确认后回到 Idle 并广播事件
+        let before_events = host.state_events.load(Ordering::SeqCst);
+        updater.acknowledge_just_updated(&state);
+        assert_eq!(updater.snapshot(), UpdateState::Idle);
+        assert!(host.state_events.load(Ordering::SeqCst) > before_events);
+        server.abort();
+    }
+
+    #[test]
+    fn reconcile_pending_update_detects_incomplete_install_sanitizes_url_and_drops_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker_path = dir.path().join(PENDING_UPDATE_MARKER_FILE);
+
+        // 1. 当前版本仍低于目标版本且链接指向非白名单域名 → 报告安装未完成并净化恶意 URL
+        let incomplete = PendingUpdateMarker {
+            from_version: "0.1.3".to_string(),
+            target_version: "0.2.0".to_string(),
+            release_url: "https://evil.example/hijack".to_string(),
+            source: "cnb".to_string(),
+            initiated_at_ms: unix_now_ms(),
+        };
+        std::fs::write(&marker_path, serde_json::to_string(&incomplete).unwrap()).unwrap();
+
+        let updater = Arc::new(UpdateManager::new_for_test(
+            "0.1.3",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            Vec::new(),
+            dir.path().to_path_buf(),
+        ));
+        let (state, _) = build_test_state(updater.clone(), Arc::new(StubShellExecutor::default()));
+        updater.reconcile_pending_update(&state);
+        assert!(!marker_path.exists());
+        match updater.snapshot() {
+            UpdateState::Failed {
+                stage: UpdateFailureStage::Install,
+                message,
+                release: Some(release),
+            } => {
+                assert!(message.contains("0.2.0") && message.contains("0.1.3"));
+                assert_eq!(release.version, "0.2.0");
+                assert!(
+                    release.release_url.is_empty(),
+                    "非白名单 release_url 必须被净化为空"
+                );
+                assert!(release.installer_asset.is_none());
+            }
+            other => panic!("期望安装未完成失败态，实际: {other:?}"),
+        }
+
+        // 2. 超过 24 小时的过期标记应直接丢弃并删除，保持 Idle
+        let expired = PendingUpdateMarker {
+            from_version: "0.1.3".to_string(),
+            target_version: "0.2.0".to_string(),
+            release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.0".to_string(),
+            source: "github".to_string(),
+            initiated_at_ms: unix_now_ms().saturating_sub(PENDING_UPDATE_MAX_AGE_MS + 60_000),
+        };
+        std::fs::write(&marker_path, serde_json::to_string(&expired).unwrap()).unwrap();
+        let updater2 = Arc::new(UpdateManager::new_for_test(
+            "0.2.0",
+            InstallKind::WindowsInstaller,
+            Some("x64"),
+            Vec::new(),
+            dir.path().to_path_buf(),
+        ));
+        let (state2, _) =
+            build_test_state(updater2.clone(), Arc::new(StubShellExecutor::default()));
+        updater2.reconcile_pending_update(&state2);
+        assert!(!marker_path.exists());
+        assert_eq!(updater2.snapshot(), UpdateState::Idle);
+
+        // 3. 伪造远未来时间戳（u64::MAX）同样应被拒绝并删除
+        let future_marker = PendingUpdateMarker {
+            from_version: "0.1.3".to_string(),
+            target_version: "0.2.0".to_string(),
+            release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.0".to_string(),
+            source: "github".to_string(),
+            initiated_at_ms: u64::MAX,
+        };
+        std::fs::write(&marker_path, serde_json::to_string(&future_marker).unwrap()).unwrap();
+        updater2.reconcile_pending_update(&state2);
+        assert!(!marker_path.exists());
+        assert_eq!(
+            updater2.snapshot(),
+            UpdateState::Idle,
+            "远未来时间戳标记不得绕过过期校验"
+        );
+
+        // 4. 空或非法的 from_version 不得误报升级成功
+        let missing_from = PendingUpdateMarker {
+            from_version: String::new(),
+            target_version: "0.2.0".to_string(),
+            release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.0".to_string(),
+            source: "github".to_string(),
+            initiated_at_ms: unix_now_ms(),
+        };
+        std::fs::write(&marker_path, serde_json::to_string(&missing_from).unwrap()).unwrap();
+        updater2.reconcile_pending_update(&state2);
+        assert!(!marker_path.exists());
+        assert_eq!(
+            updater2.snapshot(),
+            UpdateState::Idle,
+            "缺失合法 from_version 的标记不得误判为升级成功"
+        );
+    }
+
+    #[test]
+    fn format_byte_size_formats_units_consistently() {
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(2048), "2 KB");
+        assert_eq!(format_byte_size(5 * 1024 * 1024 + 512 * 1024), "5.5 MB");
+        assert_eq!(format_byte_size(2 * 1024 * 1024 * 1024), "2.00 GB");
     }
 }

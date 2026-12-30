@@ -108,9 +108,9 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
 
 /// 清理更新目录中不属于当前目标版本的残留 `.exe` / `.part` / `.sig` 文件，不触碰子目录。
 ///
-/// 参数：`update_dir` - 更新临时目录；`keep_filename` - 需要保留用于校验复用的当前目标文件名。
+/// 参数：`update_dir` - 更新临时目录；`keep_filename` - 需要保留用于校验复用的当前目标文件名（空字符串表示清理全部受管产物）。
 /// 返回：无（单项删除失败仅记告警日志）。
-fn cleanup_stale_update_files(update_dir: &Path, keep_filename: &str) {
+pub(super) fn cleanup_stale_update_files(update_dir: &Path, keep_filename: &str) {
     let Ok(entries) = std::fs::read_dir(update_dir) else {
         return;
     };
@@ -381,6 +381,10 @@ pub(crate) async fn download_verified_installer<F>(
 where
     F: FnMut(DownloadProgress),
 {
+    if cancel.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+
     let Some(primary_mirror) = asset.download_urls.first() else {
         return Err(DownloadError::Network(
             "缺少可用的安装包下载地址".to_string(),

@@ -22,6 +22,7 @@ use hare_core::logging::export_log_archive;
 use hare_core::runtime;
 use hare_core::updater::{
     CheckTrigger, InstallKind, UpdateChannel, UpdateFailureStage, UpdateSource, UpdateState,
+    format_byte_size,
 };
 use hare_plugin_api::host::OpenTarget;
 
@@ -389,17 +390,27 @@ impl SettingsShell {
         let snapshot = updater.snapshot();
 
         match snapshot {
-            UpdateState::Idle | UpdateState::Checking | UpdateState::UpToDate { .. } => {
+            UpdateState::Idle
+            | UpdateState::Checking
+            | UpdateState::UpToDate { .. }
+            | UpdateState::JustUpdated { .. } => {
                 let is_checking = matches!(snapshot, UpdateState::Checking);
                 let matched_source = match snapshot {
                     UpdateState::UpToDate { source, .. } => Some(source),
                     _ => None,
                 };
-                let hint = match snapshot {
+                let just_updated_url = match &snapshot {
+                    UpdateState::JustUpdated { release_url, .. } => release_url.clone(),
+                    _ => None,
+                };
+                let hint = match &snapshot {
                     UpdateState::Checking => self.tr("settings.aboutPage.updateChecking"),
                     UpdateState::UpToDate { .. } => self
                         .tr("settings.aboutPage.updateUpToDate")
                         .replace("{version}", self.version()),
+                    UpdateState::JustUpdated { version, .. } => self
+                        .tr("settings.aboutPage.updateJustUpdated")
+                        .replace("{version}", version),
                     _ => self.tr("settings.aboutPage.updateIdleHint"),
                 };
                 h_flex()
@@ -430,7 +441,19 @@ impl SettingsShell {
                                         this.child(Tag::secondary().small().child(label))
                                     }),
                             )
-                            .child(div().text_xs().text_color(muted).child(hint)),
+                            .child(div().text_xs().text_color(muted).child(hint))
+                            .when_some(just_updated_url, |this, url| {
+                                this.child(
+                                    Link::new("about-just-updated-release-link")
+                                        .text_xs()
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.open_url(&url);
+                                        }))
+                                        .child(
+                                            self.tr("settings.aboutPage.updateViewReleaseNotes"),
+                                        ),
+                                )
+                            }),
                     )
                     .child(
                         Button::new("about-check-update")
@@ -722,7 +745,10 @@ impl SettingsShell {
                         .as_ref()
                         .and_then(|r| r.installer_asset.as_ref())
                         .is_some();
-                let manual_url = release.as_ref().map(|r| r.release_url.clone());
+                let manual_url = release
+                    .as_ref()
+                    .map(|r| r.release_url.clone())
+                    .filter(|url| !url.is_empty());
 
                 h_flex()
                     .py_3()
@@ -883,25 +909,6 @@ fn should_open_release_note_link_click(event: &ClickEvent) -> bool {
         }
         ClickEvent::Keyboard(_) => true,
         ClickEvent::Touch(click) => !click.long_press,
-    }
-}
-
-/// 将字节数格式化为易读的单位字符串（B / KB / MB / GB）。
-/// 参数：`bytes` - 字节总数。
-/// 返回：用于下载进度展示的紧凑人类可读文本。
-fn format_byte_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let value = bytes as f64;
-    if value >= GB {
-        format!("{:.2} GB", value / GB)
-    } else if value >= MB {
-        format!("{:.1} MB", value / MB)
-    } else if value >= KB {
-        format!("{:.0} KB", value / KB)
-    } else {
-        format!("{bytes} B")
     }
 }
 
@@ -1401,6 +1408,24 @@ mod tests {
                     stage: UpdateFailureStage::Download,
                     message: "network timeout".to_string(),
                     release: Some(installer_release),
+                },
+            ),
+            (
+                InstallKind::WindowsInstaller,
+                UpdateState::JustUpdated {
+                    from_version: "0.2.0".to_string(),
+                    version: "0.2.1".to_string(),
+                    release_url: Some(
+                        "https://github.com/1gcat/Hare/releases/tag/v0.2.1".to_string(),
+                    ),
+                },
+            ),
+            (
+                InstallKind::WindowsInstaller,
+                UpdateState::JustUpdated {
+                    from_version: "0.2.0".to_string(),
+                    version: "0.2.1".to_string(),
+                    release_url: None,
                 },
             ),
         ];

@@ -51,9 +51,9 @@ pub struct GeneralSettings {
     /// 启用本机 CLI HTTP 服务（`hare` 只读接口），默认启用。
     #[serde(rename = "enable_cli_server", default = "default_true")]
     pub enable_cli_server: bool,
-    /// 启动时是否自动检查新版本（默认启用）。
-    #[serde(rename = "check_update_on_startup", default = "default_true")]
-    pub check_update_on_startup: bool,
+    /// 是否自动检查新版本（默认启用：启动延迟与唤起搜索窗时按墙钟周期静默检测）。
+    #[serde(rename = "auto_check_updates", default = "default_true")]
+    pub auto_check_updates: bool,
     /// 软件更新通道，取值 `auto`（自动竞速择优）/ `cnb`（CNB 国内镜像）/ `github`（GitHub）。
     #[serde(rename = "update_channel", default = "default_update_channel")]
     pub update_channel: String,
@@ -69,7 +69,7 @@ impl Default for GeneralSettings {
             is_show_tray_icon: true,
             language: default_language(),
             enable_cli_server: true,
-            check_update_on_startup: true,
+            auto_check_updates: true,
             update_channel: default_update_channel(),
         }
     }
@@ -126,22 +126,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn general_settings_defaults_check_update_on_startup_to_true_for_legacy_json() {
+    fn general_settings_defaults_auto_check_updates_to_true_for_legacy_json() {
         let legacy: GeneralSettings = serde_json::from_value(serde_json::json!({
             "is_auto_start": false,
             "log_level": "info"
         }))
         .expect("老版本 JSON 应成功反序列化");
-        assert!(legacy.check_update_on_startup);
+        assert!(legacy.auto_check_updates);
         assert_eq!(legacy.update_channel, DEFAULT_UPDATE_CHANNEL);
         assert_eq!(settings_to_update_channel(&legacy), UpdateChannel::Auto);
 
         let disabled: GeneralSettings = serde_json::from_value(serde_json::json!({
-            "check_update_on_startup": false,
+            "auto_check_updates": false,
             "update_channel": "cnb"
         }))
         .expect("显式关闭配置应成功反序列化");
-        assert!(!disabled.check_update_on_startup);
+        assert!(!disabled.auto_check_updates);
         assert_eq!(settings_to_update_channel(&disabled), UpdateChannel::Cnb);
 
         let gh: GeneralSettings = serde_json::from_value(serde_json::json!({

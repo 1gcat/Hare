@@ -3,10 +3,11 @@
 use std::ops::Range;
 
 use gpui_kit::component::input::Input;
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, ThemeStyled as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, Size, ThemeStyled as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -19,7 +20,9 @@ use gpui_kit::{
 
 use hare_core::core::config::exclusion_settings::ExclusionKind;
 use hare_core::state::app_state::AppState;
-use hare_core::updater::UpdateState;
+use hare_core::updater::{
+    InstallKind, UpdateFailureStage, UpdateSource, UpdateState, format_byte_size,
+};
 
 use crate::builtin_icons::{BuiltinPluginIcon, FILE_SEARCH_SVG, tinted_badge_alphas};
 use crate::corner::{LauncherFrameGeometry, launcher_frame_for_window, launcher_row_radius};
@@ -28,6 +31,7 @@ use crate::platform;
 use super::Mode;
 use super::drag::should_arm_input_slot_drag;
 use super::input::format_shortcut_for_display;
+use super::metrics::INLINE_UPDATE_STRIP_HEIGHT;
 use super::model::{
     ActionInfo, FileSearchIcon, PanelInputMatch, ParamState, SYNTAX_FILTER_SVG, SearchItem,
     SearchItemIcon, actionable_result_count, truncate_left_with_highlights,
@@ -41,32 +45,57 @@ const RESULTS_ROW_OUTER_INSET: Pixels = px(7.0);
 /// 搜索栏更新胶囊的向上箭头矢量 SVG（24×24 Lucide `arrow-up` 风格，`currentColor` 自动适配主题）。
 const UPDATE_ARROW_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>"#;
 
-/// 搜索栏与底栏版本更新提示的纯展示投影（由后端 `UpdateState` 与会话忽略版本号实时派生）。
+/// 搜索栏、底沿进度线与紧凑内联条的版本更新纯展示投影（由后端 `UpdateState` 与会话忽略版本号实时派生）。
 ///
-/// 仅限 `app/src/search/render.rs` 渲染与单元测试使用，不持久化且不复制后端状态机权威。
+/// 仅限 `app/src/search/` 渲染与单元测试使用，不持久化且不复制后端状态机权威。
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SearchUpdateBadge {
-    /// 检测到可升级的新稳定版，支持点击直达关于页或会话级忽略。
+pub(super) enum SearchUpdateBadge {
+    /// 检测到可升级的新稳定版（安装版一键就地下载安装，便携/Linux 展开紧凑引导条）。
     Available {
         /// 规范化语义版本号（不含 `v` 前缀，如 `0.2.1`）。
         version: String,
+        /// 当前运行形态与清单资产是否支持就地自动下载安装。
+        can_auto_install: bool,
+        /// 发布页受信任链接。
+        release_url: String,
     },
-    /// 正在后台流式下载安装包（活跃任务态不可忽略，实时反映百分比进度）。
+    /// 正在后台流式下载安装包（支持就地取消下载，实时反映进度与字节数）。
     Downloading {
         /// 目标版本号（不含 `v` 前缀）。
         version: String,
+        /// 当前实际传输的分发源。
+        active_source: UpdateSource,
+        /// 已下载字节数。
+        downloaded_bytes: u64,
+        /// 预期总字节数（可选）。
+        total_bytes: Option<u64>,
         /// 已下载百分比（`0..=100`；总字节未知时为 `None`）。
         percent: Option<u8>,
     },
-    /// 安装包已就绪并正在等待系统权限确认或交接安装程序（活跃任务态不可忽略）。
+    /// 安装包已就绪并正在等待系统权限确认或交接安装程序（不可取消或忽略）。
     Installing {
         /// 目标版本号（不含 `v` 前缀）。
         version: String,
     },
-    /// 下载或启动安装失败，仍保留已知发布信息供用户点击前往关于页重试，支持会话级忽略。
+    /// 下载或启动/完成安装失败，支持在搜索栏下方展开紧凑内联错误条展示原因与就地重试。
     Failed {
+        /// 失败阶段（下载失败或安装失败）。
+        stage: UpdateFailureStage,
+        /// 可读失败原因。
+        message: String,
         /// 目标版本号（不含 `v` 前缀）。
         version: String,
+        /// 受信任发布页链接（供手动下载，缺失或被净化时为 `None`）。
+        release_url: Option<String>,
+        /// 是否支持直接就地重新下载并安装。
+        can_retry_install: bool,
+    },
+    /// 刚升级并重启核验成功的绿色一次性反馈态。
+    JustUpdated {
+        /// 当前已生效的新版本号（不含 `v` 前缀）。
+        version: String,
+        /// 目标版本发布页链接（可选）。
+        release_url: Option<String>,
     },
 }
 
@@ -74,25 +103,23 @@ impl SearchUpdateBadge {
     /// 读取当前投影对应的版本号（不含 `v` 前缀）。
     fn version(&self) -> &str {
         match self {
-            Self::Available { version }
+            Self::Available { version, .. }
             | Self::Downloading { version, .. }
             | Self::Installing { version }
-            | Self::Failed { version } => version,
+            | Self::Failed { version, .. }
+            | Self::JustUpdated { version, .. } => version,
         }
-    }
-
-    /// 判断当前投影是否允许显示会话级「×」忽略按钮（仅静息提示态可忽略，下载/安装进行中不可忽略）。
-    const fn is_dismissible(&self) -> bool {
-        matches!(self, Self::Available { .. } | Self::Failed { .. })
     }
 }
 
-/// 根据后端 `UpdateState` 单一权威快照与当前会话忽略版本号，派生搜索窗应展示的更新提示投影。
+/// 根据后端 `UpdateState` 单一权威快照、当前发行形态与会话忽略版本号，派生搜索窗应展示的更新提示投影。
 ///
-/// 参数：`state` - 后端 `UpdateManager::snapshot()` 状态快照；`dismissed_version` - 本次会话已忽略的版本号。
+/// 参数：`state` - 后端 `UpdateManager::snapshot()` 状态快照；`install_kind` - 当前发行形态；
+///       `dismissed_version` - 本次会话已忽略的版本号。
 /// 返回：需要提示时返回 `Some(SearchUpdateBadge)`，无可用更新或已被同版本忽略时返回 `None`。
 fn project_search_update_badge(
     state: &UpdateState,
+    install_kind: InstallKind,
     dismissed_version: Option<&str>,
 ) -> Option<SearchUpdateBadge> {
     match state {
@@ -106,20 +133,26 @@ fn project_search_update_badge(
             } else {
                 Some(SearchUpdateBadge::Available {
                     version: release.version.clone(),
+                    can_auto_install: install_kind.supports_auto_install()
+                        && release.installer_asset.is_some(),
+                    release_url: release.release_url.clone(),
                 })
             }
         }
         UpdateState::Downloading {
             release,
+            active_source,
             downloaded_bytes,
             total_bytes,
-            ..
         } => {
             let percent = total_bytes
                 .filter(|&total| total > 0)
                 .map(|total| (downloaded_bytes.saturating_mul(100) / total).min(100) as u8);
             Some(SearchUpdateBadge::Downloading {
                 version: release.version.clone(),
+                active_source: *active_source,
+                downloaded_bytes: *downloaded_bytes,
+                total_bytes: *total_bytes,
                 percent,
             })
         }
@@ -127,40 +160,112 @@ fn project_search_update_badge(
             version: release.version.clone(),
         }),
         UpdateState::Failed {
+            stage,
+            message,
             release: Some(release),
-            ..
         } => {
             if dismissed_version == Some(release.version.as_str()) {
                 None
             } else {
+                let release_url =
+                    (!release.release_url.is_empty()).then(|| release.release_url.clone());
+                let can_retry_install = *stage != UpdateFailureStage::Check
+                    && install_kind.supports_auto_install()
+                    && release.installer_asset.is_some();
                 Some(SearchUpdateBadge::Failed {
+                    stage: *stage,
+                    message: message.clone(),
                     version: release.version.clone(),
+                    release_url,
+                    can_retry_install,
                 })
             }
         }
+        UpdateState::JustUpdated {
+            version,
+            release_url,
+            ..
+        } => Some(SearchUpdateBadge::JustUpdated {
+            version: version.clone(),
+            release_url: release_url.clone(),
+        }),
     }
 }
 
 /// 计算搜索栏右端与底栏设置入口的更新提示呈现位（两者互斥，保证单一视觉焦点且不干扰输入）。
 ///
-/// 参数：`has_badge` - 当前是否存在有效更新投影；`mode` - 搜索窗当前模式；`has_exclude` - 是否打开排除面板；
+/// 参数：`badge` - 当前更新投影；`mode` - 搜索窗当前模式；`has_exclude` - 是否打开排除面板；
 ///       `has_status` - 是否正在展示错误状态文本；`query_empty` - 搜索框输入是否为空。
 /// 返回：`(是否展示搜索栏胶囊, 是否展示底栏设置提示圆点)`。
 fn resolve_update_prompt_slots(
-    has_badge: bool,
+    badge: Option<&SearchUpdateBadge>,
     mode: Mode,
     has_exclude: bool,
     has_status: bool,
     query_empty: bool,
 ) -> (bool, bool) {
-    if !has_badge || mode != Mode::Search || has_exclude {
+    let Some(badge) = badge else {
+        return (false, false);
+    };
+    if mode != Mode::Search || has_exclude {
         return (false, false);
     }
     if query_empty && !has_status {
         (true, false)
+    } else if matches!(badge, SearchUpdateBadge::JustUpdated { .. }) {
+        (false, false)
     } else {
         (false, true)
     }
+}
+
+/// 判断搜索栏底沿 2px 贯穿进度/错误细线是否应展示（即使用户键入查询词仍持续可见）。
+///
+/// 参数：`badge` - 当前更新投影；`mode` - 搜索窗模式；`has_exclude` - 是否打开排除面板。
+/// 返回：处于 `Downloading` / `Installing` / `Failed` 且在搜索模式非排除态时返回 `true`。
+pub(super) fn should_show_update_progress_bar(
+    badge: Option<&SearchUpdateBadge>,
+    mode: Mode,
+    has_exclude: bool,
+) -> bool {
+    mode == Mode::Search
+        && !has_exclude
+        && matches!(
+            badge,
+            Some(
+                SearchUpdateBadge::Downloading { .. }
+                    | SearchUpdateBadge::Installing { .. }
+                    | SearchUpdateBadge::Failed { .. }
+            )
+        )
+}
+
+/// 判断搜索栏下方紧凑内联更新条是否应展开渲染（仅用于失败报错重试与非自动安装形态引导）。
+///
+/// 参数：`expanded` - 内联条展开标志；`badge` - 当前更新投影；`mode` - 搜索窗模式；
+///       `has_exclude` - 是否打开排除面板；`query_empty` - 输入框是否为空。
+/// 返回：满足展开条件且处于失败或非自动安装可用态时返回 `true`。
+pub(super) fn should_show_inline_update_strip(
+    expanded: bool,
+    badge: Option<&SearchUpdateBadge>,
+    mode: Mode,
+    has_exclude: bool,
+    query_empty: bool,
+) -> bool {
+    expanded
+        && mode == Mode::Search
+        && !has_exclude
+        && query_empty
+        && matches!(
+            badge,
+            Some(
+                SearchUpdateBadge::Failed { .. }
+                    | SearchUpdateBadge::Available {
+                        can_auto_install: false,
+                        ..
+                    }
+            )
+        )
 }
 
 impl Render for SearchView {
@@ -184,6 +289,14 @@ impl Render for SearchView {
             cx.theme().radius,
         );
 
+        let update_badge = self.current_update_badge();
+        let show_update_strip = should_show_inline_update_strip(
+            self.update_strip_expanded,
+            update_badge.as_ref(),
+            self.mode,
+            self.exclude.is_some(),
+            self.query.is_empty(),
+        );
         let bg_fit = self.metrics.bg_object_fit();
         let bg_opacity = self.metrics.bg_opacity;
         let track_drag_events = self.drag_enabled || self.needs_drag_pointer_tracking();
@@ -282,11 +395,23 @@ impl Render for SearchView {
                         this.child(self.render_immersive(frame, cx))
                     })
                     .when(!immersive, |this| {
-                        this.child(self.render_search_bar(!collapsed, window, cx))
-                            .when(!collapsed, |this| {
-                                this.child(self.render_body(frame, row_radius, cx))
-                                    .child(self.render_footer(frame, window, cx))
-                            })
+                        this.child(self.render_search_bar(
+                            !collapsed || show_update_strip,
+                            window,
+                            cx,
+                        ))
+                        .when_some(
+                            show_update_strip.then_some(update_badge).flatten(),
+                            |this, badge| {
+                                this.child(self.render_inline_update_strip(
+                                    badge, collapsed, frame, window, cx,
+                                ))
+                            },
+                        )
+                        .when(!collapsed, |this| {
+                            this.child(self.render_body(frame, row_radius, cx))
+                                .child(self.render_footer(frame, window, cx))
+                        })
                     }),
             )
     }
@@ -324,12 +449,18 @@ impl SearchView {
         let active_capsule = inline_capsule.or(locked_capsule);
         let update_badge = self.current_update_badge();
         let (show_update_pill, _) = resolve_update_prompt_slots(
-            update_badge.is_some(),
+            update_badge.as_ref(),
             self.mode,
             self.exclude.is_some(),
             self.status.is_some(),
             self.query.is_empty(),
         );
+        let show_progress_bar = should_show_update_progress_bar(
+            update_badge.as_ref(),
+            self.mode,
+            self.exclude.is_some(),
+        );
+        let progress_badge = show_progress_bar.then(|| update_badge.clone()).flatten();
         let actionable_count = actionable_result_count(&self.results);
         let count_text = (self.mode == Mode::Search
             && self.exclude.is_none()
@@ -352,6 +483,7 @@ impl SearchView {
         );
 
         h_flex()
+            .relative()
             .h(px(self.metrics.search_bar_height))
             .flex_shrink_0()
             .px(px(16.0))
@@ -548,31 +680,124 @@ impl SearchView {
                         .child(count),
                 )
             })
+            .when_some(progress_badge, |this, badge| {
+                this.child(self.render_search_bar_progress_line(&badge))
+            })
             .into_any_element()
     }
 
     /// 读取当前后端更新快照并派生搜索窗展示投影（单一权威直读，不复制状态）。
-    fn current_update_badge(&self) -> Option<SearchUpdateBadge> {
-        let snapshot = self.state.updater().snapshot();
-        project_search_update_badge(&snapshot, self.dismissed_update_version.as_deref())
+    pub(super) fn current_update_badge(&self) -> Option<SearchUpdateBadge> {
+        let updater = self.state.updater();
+        let snapshot = updater.snapshot();
+        project_search_update_badge(
+            &snapshot,
+            updater.install_kind(),
+            self.dismissed_update_version.as_deref(),
+        )
+    }
+
+    /// 将后端分发源枚举转换为本地化短名称（供下载悬浮提示使用）。
+    fn update_source_label(&self, source: UpdateSource) -> String {
+        let key = match source {
+            UpdateSource::Github => "settings.aboutPage.updateSourceGithub",
+            UpdateSource::Cnb => "settings.aboutPage.updateSourceCnb",
+        };
+        tr(&self.state, key)
     }
 
     /// 格式化更新提示的本地化悬浮说明（供搜索栏胶囊与底栏提示圆点共用）。
     fn update_badge_tooltip(&self, badge: &SearchUpdateBadge) -> String {
-        let key = match badge {
-            SearchUpdateBadge::Available { .. } => "updater.searchBadgeTooltip",
-            SearchUpdateBadge::Downloading { .. } => "updater.searchBadgeDownloadingTooltip",
-            SearchUpdateBadge::Installing { .. } => "updater.searchBadgeInstallingTooltip",
-            SearchUpdateBadge::Failed { .. } => "updater.searchBadgeFailedTooltip",
-        };
-        tr(&self.state, key).replace("{version}", badge.version())
+        match badge {
+            SearchUpdateBadge::Available {
+                version,
+                can_auto_install,
+                ..
+            } => {
+                let key = if *can_auto_install {
+                    "updater.searchBadgeInstallTooltip"
+                } else {
+                    "updater.searchBadgeManualTooltip"
+                };
+                tr(&self.state, key).replace("{version}", version)
+            }
+            SearchUpdateBadge::Downloading {
+                version,
+                active_source,
+                downloaded_bytes,
+                total_bytes,
+                percent,
+            } => {
+                let progress = match (total_bytes, percent) {
+                    (Some(total), Some(pct)) => format!(
+                        "{} / {} ({pct}%)",
+                        format_byte_size(*downloaded_bytes),
+                        format_byte_size(*total)
+                    ),
+                    _ => format_byte_size(*downloaded_bytes),
+                };
+                tr(&self.state, "updater.searchBadgeDownloadingTooltip")
+                    .replace("{source}", &self.update_source_label(*active_source))
+                    .replace("{version}", version)
+                    .replace("{progress}", &progress)
+            }
+            SearchUpdateBadge::Installing { version } => {
+                tr(&self.state, "updater.searchBadgeInstallingTooltip")
+                    .replace("{version}", version)
+            }
+            SearchUpdateBadge::Failed { version, .. } => {
+                tr(&self.state, "updater.searchBadgeFailedTooltip").replace("{version}", version)
+            }
+            SearchUpdateBadge::JustUpdated { version, .. } => {
+                tr(&self.state, "updater.searchBadgeJustUpdatedTooltip")
+                    .replace("{version}", version)
+            }
+        }
     }
 
-    /// 渲染搜索栏右端「朱砂微光」版本更新胶囊：
-    /// - 自适应浅/深色主题、自定义 `SearchPalette` 与背景图片；
-    /// - 使用 `.rounded_full_style(cx)` 跟随主题方化系统；
-    /// - 静息态（Available / Failed）内置轻分割线与会话级「×」忽略按钮，下载态附带柔和进度底纹与底沿进度细线；
-    /// - 显式排除拖窗热区，确保开启拖窗时点击直达关于页或忽略按钮均可靠响应。
+    /// 渲染搜索栏底沿 2px 贯穿进度/错误细线（复用 `gpui_kit::component::progress::Progress`，
+    /// 原生支持平滑插值、不定长滑动动画与 `reduce_motion` 降级；用户开始打字搜索时依然持久可见）。
+    fn render_search_bar_progress_line(&self, badge: &SearchUpdateBadge) -> AnyElement {
+        let palette = self.palette;
+        let bar = match badge {
+            SearchUpdateBadge::Downloading {
+                percent: Some(pct), ..
+            } => Progress::new("search-update-progress")
+                .with_size(Size::Size(px(2.0)))
+                .rounded_none()
+                .color(palette.accent)
+                .value(*pct as f32),
+            SearchUpdateBadge::Downloading { percent: None, .. }
+            | SearchUpdateBadge::Installing { .. } => Progress::new("search-update-progress")
+                .with_size(Size::Size(px(2.0)))
+                .rounded_none()
+                .color(palette.accent)
+                .loading(true),
+            SearchUpdateBadge::Failed { .. } => Progress::new("search-update-progress")
+                .with_size(Size::Size(px(2.0)))
+                .rounded_none()
+                .color(palette.danger)
+                .value(100.0),
+            SearchUpdateBadge::Available { .. } | SearchUpdateBadge::JustUpdated { .. } => {
+                return div().into_any_element();
+            }
+        };
+        div()
+            .id("search-bar-update-progress-line")
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .child(bar)
+            .into_any_element()
+    }
+
+    /// 渲染搜索栏右端 5 态版本更新胶囊：
+    /// - `Available`：安装版点击就地下载安装，便携/Linux 版点击展开紧凑引导条；UAC 取消后短时展示温和提示；
+    /// - `Downloading`：展示进度洗色、百分比与已下载大小，右侧内置就地「×」取消下载按钮；
+    /// - `Installing`：非跳转状态胶囊，提示等待系统权限确认并重启；
+    /// - `Failed`：语义红胶囊明确区分「下载失败 / 安装失败」，点击展开/收起错误条；
+    /// - `JustUpdated`：重启核验成功后的语义绿胶囊，点击可去关于页，右侧「×」立即收敛。
     fn render_search_bar_update_pill(
         &self,
         badge: SearchUpdateBadge,
@@ -585,22 +810,44 @@ impl SearchView {
         let mono_font = cx.theme().mono_font_family.clone();
         let (bg_alpha, border_alpha) = tinted_badge_alphas(self.is_dark);
         let hover_bg_alpha = if self.is_dark { 0.27 } else { 0.18 };
-        let is_failed = matches!(badge, SearchUpdateBadge::Failed { .. });
-        let tone = if is_failed {
-            palette.danger
-        } else {
-            palette.accent
+        let show_uac_cancelled = self.update_uac_cancelled_notice
+            && matches!(badge, SearchUpdateBadge::Available { .. });
+
+        let (base_bg, base_border, divider_color, hover_fill, fg, progress_tone) = match &badge {
+            SearchUpdateBadge::Failed { .. } => (
+                palette.danger.opacity(bg_alpha),
+                palette.danger.opacity(border_alpha),
+                palette.danger.opacity(border_alpha * 0.85),
+                palette.danger.opacity(hover_bg_alpha),
+                palette.danger,
+                palette.danger,
+            ),
+            SearchUpdateBadge::JustUpdated { .. } => (
+                palette.success.opacity(bg_alpha),
+                palette.success.opacity(border_alpha),
+                palette.success.opacity(border_alpha * 0.85),
+                palette.success.opacity(hover_bg_alpha),
+                palette.success,
+                palette.success,
+            ),
+            SearchUpdateBadge::Available { .. } if show_uac_cancelled => (
+                palette.bg_secondary,
+                palette.border,
+                palette.border,
+                palette.hover_bg,
+                palette.text_secondary,
+                palette.accent,
+            ),
+            _ => (
+                palette.accent.opacity(bg_alpha),
+                palette.accent.opacity(border_alpha),
+                palette.accent.opacity(border_alpha * 0.85),
+                palette.accent.opacity(hover_bg_alpha),
+                palette.match_highlight,
+                palette.accent,
+            ),
         };
-        let fg = if is_failed {
-            palette.danger
-        } else {
-            palette.match_highlight
-        };
-        let base_bg = tone.opacity(bg_alpha);
-        let base_border = tone.opacity(border_alpha);
-        let divider_color = tone.opacity(border_alpha * 0.85);
-        let hover_fill = tone.opacity(hover_bg_alpha);
-        let dismissible = badge.is_dismissible();
+
         let progress_fraction = match &badge {
             SearchUpdateBadge::Downloading {
                 percent: Some(pct), ..
@@ -608,11 +855,42 @@ impl SearchView {
             _ => None,
         };
         let action_tooltip = self.update_badge_tooltip(&badge);
-        let dismiss_tooltip = tr(&self.state, "updater.searchBadgeDismissTooltip");
+        let has_trailing_button = !matches!(badge, SearchUpdateBadge::Installing { .. });
+        let is_downloading = matches!(badge, SearchUpdateBadge::Downloading { .. });
+        let is_just_updated = matches!(badge, SearchUpdateBadge::JustUpdated { .. });
+        let trailing_tooltip = if is_downloading {
+            tr(&self.state, "updater.searchBadgeCancelTooltip")
+        } else {
+            tr(&self.state, "updater.searchBadgeDismissTooltip")
+        };
         let dismiss_version = badge.version().to_string();
 
         let action_content = match &badge {
-            SearchUpdateBadge::Available { version } => h_flex()
+            SearchUpdateBadge::Available { version, .. } if show_uac_cancelled => h_flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    Icon::empty()
+                        .data(UPDATE_ARROW_UP_SVG)
+                        .size(px(12.0))
+                        .text_color(fg),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(tr(&self.state, "updater.searchBadgeUacCancelled")),
+                )
+                .child(
+                    div()
+                        .font_family(mono_font)
+                        .text_size(px(11.0))
+                        .text_color(fg.opacity(0.85))
+                        .child(format!("v{version}")),
+                )
+                .into_any_element(),
+            SearchUpdateBadge::Available { version, .. } => h_flex()
                 .items_center()
                 .gap(px(5.0))
                 .child(
@@ -636,12 +914,17 @@ impl SearchView {
                         .child(format!("v{version}")),
                 )
                 .into_any_element(),
-            SearchUpdateBadge::Downloading { version, percent } => {
+            SearchUpdateBadge::Downloading {
+                downloaded_bytes,
+                percent,
+                ..
+            } => {
                 let status_text = match percent {
-                    Some(pct) => format!("v{version} · {pct}%"),
+                    Some(pct) => format!("{pct}% · {}", format_byte_size(*downloaded_bytes)),
                     None => format!(
-                        "{} v{version}",
-                        tr(&self.state, "updater.searchBadgeDownloading")
+                        "{} · {}",
+                        tr(&self.state, "updater.searchBadgeDownloading"),
+                        format_byte_size(*downloaded_bytes)
                     ),
                 };
                 h_flex()
@@ -670,26 +953,58 @@ impl SearchView {
                         .child(tr(&self.state, "updater.searchBadgeInstalling")),
                 )
                 .into_any_element(),
-            SearchUpdateBadge::Failed { .. } => h_flex()
+            SearchUpdateBadge::Failed { stage, .. } => {
+                let label_key = match stage {
+                    UpdateFailureStage::Install => "updater.searchBadgeInstallFailed",
+                    _ => "updater.searchBadgeDownloadFailed",
+                };
+                h_flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(12.0))
+                            .text_color(fg),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(tr(&self.state, label_key)),
+                    )
+                    .into_any_element()
+            }
+            SearchUpdateBadge::JustUpdated { version, .. } => h_flex()
                 .items_center()
                 .gap(px(5.0))
-                .child(
-                    Icon::new(IconName::TriangleAlert)
-                        .size(px(12.0))
-                        .text_color(fg),
-                )
+                .child(Icon::new(IconName::Check).size(px(12.0)).text_color(fg))
                 .child(
                     div()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
-                        .child(tr(&self.state, "updater.searchBadgeFailed")),
+                        .child(
+                            tr(&self.state, "updater.searchBadgeJustUpdated")
+                                .replace("{version}", version),
+                        ),
                 )
                 .into_any_element(),
         };
 
         let progress_wash_alpha = if self.is_dark { 0.16 } else { 0.10 };
-        let action_right_pad = if dismissible { px(7.5) } else { px(9.5) };
+        let action_right_pad = if has_trailing_button {
+            px(7.5)
+        } else {
+            px(9.5)
+        };
+        let action_clickable = matches!(
+            badge,
+            SearchUpdateBadge::Available { .. }
+                | SearchUpdateBadge::Failed { .. }
+                | SearchUpdateBadge::JustUpdated { .. }
+        );
+        let badge_for_click = badge.clone();
 
         h_flex()
             .id("search-bar-update-pill")
@@ -711,16 +1026,7 @@ impl SearchView {
                         .bottom_0()
                         .left_0()
                         .w(relative(fraction))
-                        .bg(tone.opacity(progress_wash_alpha)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .h(px(2.0))
-                        .w(relative(fraction))
-                        .bg(tone),
+                        .bg(progress_tone.opacity(progress_wash_alpha)),
                 )
             })
             .child(
@@ -731,24 +1037,56 @@ impl SearchView {
                     .pl(px(9.0))
                     .pr(action_right_pad)
                     .items_center()
-                    .hover(move |style| style.bg(hover_fill))
-                    .map(|this| {
-                        exclude_clickable_from_drag(
-                            this,
-                            drag_enabled,
-                            hit_test_drag,
-                            non_hit_test_drag,
-                        )
+                    .when(action_clickable, |this| {
+                        this.hover(move |style| style.bg(hover_fill))
+                            .map(|el| {
+                                exclude_clickable_from_drag(
+                                    el,
+                                    drag_enabled,
+                                    hit_test_drag,
+                                    non_hit_test_drag,
+                                )
+                            })
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| match &badge_for_click {
+                                    SearchUpdateBadge::Available {
+                                        can_auto_install: true,
+                                        ..
+                                    } => this.start_update_install(window, cx),
+                                    SearchUpdateBadge::Available {
+                                        can_auto_install: false,
+                                        ..
+                                    }
+                                    | SearchUpdateBadge::Failed { .. } => {
+                                        this.toggle_update_strip(window, cx)
+                                    }
+                                    SearchUpdateBadge::JustUpdated { .. } => {
+                                        this.acknowledge_just_updated(true, window, cx)
+                                    }
+                                    SearchUpdateBadge::Downloading { .. }
+                                    | SearchUpdateBadge::Installing { .. } => {}
+                                },
+                            ))
+                    })
+                    .when(drag_enabled && !action_clickable, |this| {
+                        this.cursor_default()
+                    })
+                    .when(!action_clickable && non_hit_test_drag, |this| {
+                        this.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                     })
                     .tooltip(move |window, cx| {
                         Tooltip::new(action_tooltip.clone()).build(window, cx)
                     })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings_about(window, cx);
-                    }))
                     .child(action_content),
             )
-            .when(dismissible, |this| {
+            .when(has_trailing_button, |this| {
+                let trailing_id = if is_downloading {
+                    "search-bar-update-cancel"
+                } else {
+                    "search-bar-update-dismiss"
+                };
                 this.child(
                     div()
                         .relative()
@@ -759,7 +1097,7 @@ impl SearchView {
                 )
                 .child(
                     div()
-                        .id("search-bar-update-dismiss")
+                        .id(trailing_id)
                         .relative()
                         .h_full()
                         .pl(px(5.5))
@@ -778,15 +1116,287 @@ impl SearchView {
                             )
                         })
                         .tooltip(move |window, cx| {
-                            Tooltip::new(dismiss_tooltip.clone()).build(window, cx)
+                            Tooltip::new(trailing_tooltip.clone()).build(window, cx)
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.dismiss_update_prompt(dismiss_version.clone(), window, cx);
+                            if is_downloading {
+                                this.cancel_update_download(window, cx);
+                            } else if is_just_updated {
+                                this.acknowledge_just_updated(false, window, cx);
+                            } else {
+                                this.dismiss_update_prompt(dismiss_version.clone(), window, cx);
+                            }
                         }))
                         .child(Icon::new(IconName::Close).size(px(10.5))),
                 )
             })
             .into_any_element()
+    }
+
+    /// 渲染搜索栏下方紧凑内联更新条（44px 固定高度）：
+    /// - `Failed` 态展示失败阶段、可读错误原因、就地「重试」与「手动下载」；
+    /// - 非自动安装 `Available` 态（便携版/Linux/缺失资产）展示版本指引、「前往下载」与「更新说明」；
+    /// - 当下方无结果列表时显式闭合底两角内壁圆角，避免直角外溢。
+    fn render_inline_update_strip(
+        &self,
+        badge: SearchUpdateBadge,
+        is_bottom_edge: bool,
+        frame: LauncherFrameGeometry,
+        window: &Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let btn_radius = cx.theme().radius;
+        let drag_enabled = self.drag_window_enabled();
+        let hit_test_drag = drag_enabled && platform::supports_hit_test_drag(window);
+        let non_hit_test_drag = drag_enabled && !hit_test_drag;
+        let (tint_bg_alpha, tint_border_alpha) = tinted_badge_alphas(self.is_dark);
+
+        let container = h_flex()
+            .id("search-inline-update-strip")
+            .px(px(16.0))
+            .gap(px(10.0))
+            .items_center()
+            .bg(palette.bg_secondary)
+            .when(is_bottom_edge, |this| {
+                this.flex_1()
+                    .min_h(px(INLINE_UPDATE_STRIP_HEIGHT))
+                    .rounded_bl(frame.inner_radii.bottom_left)
+                    .rounded_br(frame.inner_radii.bottom_right)
+            })
+            .when(!is_bottom_edge, |this| {
+                this.h(px(INLINE_UPDATE_STRIP_HEIGHT))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(palette.border)
+            })
+            .when(hit_test_drag, |this| this.occlude());
+
+        match badge {
+            SearchUpdateBadge::Failed {
+                stage,
+                message,
+                release_url,
+                can_retry_install,
+                ..
+            } => {
+                let stage_label = match stage {
+                    UpdateFailureStage::Install => {
+                        tr(&self.state, "updater.searchBadgeInstallFailed")
+                    }
+                    _ => tr(&self.state, "updater.searchBadgeDownloadFailed"),
+                };
+                let summary = if message.trim().is_empty() {
+                    stage_label
+                } else {
+                    format!("{stage_label} · {}", message.trim())
+                };
+                let summary_tooltip = summary.clone();
+                let retry_label = tr(&self.state, "updater.searchStripRetry");
+                let manual_label = tr(&self.state, "updater.searchStripManualDownload");
+
+                container
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(14.0))
+                            .text_color(palette.danger)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .id("search-update-strip-message")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(palette.text_primary)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(summary_tooltip.clone()).build(window, cx)
+                            })
+                            .child(summary),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("search-update-strip-retry")
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(btn_radius)
+                                    .bg(palette.danger.opacity(tint_bg_alpha))
+                                    .border_1()
+                                    .border_color(palette.danger.opacity(tint_border_alpha))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.danger)
+                                    .hover(move |style| {
+                                        style.bg(palette.danger.opacity(tint_bg_alpha + 0.08))
+                                    })
+                                    .map(|this| {
+                                        exclude_clickable_from_drag(
+                                            this,
+                                            drag_enabled,
+                                            hit_test_drag,
+                                            non_hit_test_drag,
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.retry_failed_update(can_retry_install, window, cx);
+                                    }))
+                                    .child(retry_label),
+                            )
+                            .when_some(release_url, |this, url| {
+                                this.child(
+                                    div()
+                                        .id("search-update-strip-manual")
+                                        .h(px(26.0))
+                                        .px(px(9.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(btn_radius)
+                                        .bg(palette.bg_primary)
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_secondary)
+                                        .hover(move |style| {
+                                            style
+                                                .bg(palette.hover_bg)
+                                                .text_color(palette.text_primary)
+                                        })
+                                        .map(|this| {
+                                            exclude_clickable_from_drag(
+                                                this,
+                                                drag_enabled,
+                                                hit_test_drag,
+                                                non_hit_test_drag,
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_update_release_url(url.clone(), window, cx);
+                                        }))
+                                        .child(manual_label),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
+            SearchUpdateBadge::Available {
+                version,
+                can_auto_install: false,
+                release_url,
+            } => {
+                let install_kind = self.state.updater().install_kind();
+                let hint_key = if install_kind.is_portable() {
+                    "updater.searchStripPortableHint"
+                } else if install_kind == InstallKind::WindowsInstaller {
+                    "updater.searchStripAssetMissingHint"
+                } else {
+                    "updater.searchStripLinuxHint"
+                };
+                let hint = tr(&self.state, hint_key).replace("{version}", &version);
+                let hint_tooltip = hint.clone();
+                let open_label = tr(&self.state, "updater.searchStripOpenDownload");
+                let notes_label = tr(&self.state, "updater.searchStripReleaseNotes");
+                let download_url = (!release_url.is_empty()).then_some(release_url);
+
+                container
+                    .child(
+                        Icon::empty()
+                            .data(UPDATE_ARROW_UP_SVG)
+                            .size(px(13.0))
+                            .text_color(palette.accent)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .id("search-update-strip-message")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(palette.text_primary)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(hint_tooltip.clone()).build(window, cx)
+                            })
+                            .child(hint),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when_some(download_url, |this, url| {
+                                this.child(
+                                    div()
+                                        .id("search-update-strip-open-download")
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(btn_radius)
+                                        .bg(palette.accent.opacity(tint_bg_alpha))
+                                        .border_1()
+                                        .border_color(palette.accent.opacity(tint_border_alpha))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.match_highlight)
+                                        .hover(move |style| {
+                                            style.bg(palette.accent.opacity(tint_bg_alpha + 0.08))
+                                        })
+                                        .map(|this| {
+                                            exclude_clickable_from_drag(
+                                                this,
+                                                drag_enabled,
+                                                hit_test_drag,
+                                                non_hit_test_drag,
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_update_release_url(url.clone(), window, cx);
+                                        }))
+                                        .child(open_label),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("search-update-strip-release-notes")
+                                    .h(px(26.0))
+                                    .px(px(9.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(btn_radius)
+                                    .bg(palette.bg_primary)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_secondary)
+                                    .hover(move |style| {
+                                        style.bg(palette.hover_bg).text_color(palette.text_primary)
+                                    })
+                                    .map(|this| {
+                                        exclude_clickable_from_drag(
+                                            this,
+                                            drag_enabled,
+                                            hit_test_drag,
+                                            non_hit_test_drag,
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings_about(window, cx);
+                                    }))
+                                    .child(notes_label),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            _ => div().into_any_element(),
+        }
     }
 
     /// 主内容区：排除选择器 / 参数面板 / 插件面板 / 行内参数提示 / 结果列表。
@@ -1666,12 +2276,17 @@ impl SearchView {
             .unwrap_or_default();
         let update_badge = self.current_update_badge();
         let (_, show_footer_update_dot) = resolve_update_prompt_slots(
-            update_badge.is_some(),
+            update_badge.as_ref(),
             self.mode,
             self.exclude.is_some(),
             self.status.is_some(),
             self.query.is_empty(),
         );
+        let footer_dot_color = if matches!(update_badge, Some(SearchUpdateBadge::Failed { .. })) {
+            palette.danger
+        } else {
+            palette.accent
+        };
         let footer_update_tooltip = show_footer_update_dot
             .then(|| update_badge.as_ref().map(|b| self.update_badge_tooltip(b)))
             .flatten();
@@ -1775,7 +2390,7 @@ impl SearchView {
                                 .flex_shrink_0()
                                 .size_1p5()
                                 .rounded_full_style(cx)
-                                .bg(palette.accent),
+                                .bg(footer_dot_color),
                         )
                     })
                     .child(tr(&self.state, "footer.settings"))
@@ -1940,6 +2555,7 @@ mod tests {
     use super::{
         SearchUpdateBadge, UPDATE_ARROW_UP_SVG, footer_action_element_id,
         project_search_update_badge, resolve_update_prompt_slots, search_result_element_ids,
+        should_show_inline_update_strip, should_show_update_progress_bar,
     };
     use crate::search::model::{ActionInfo, Mode, SearchItem};
 
@@ -2279,21 +2895,41 @@ mod tests {
 
     #[test]
     fn project_search_update_badge_covers_all_states_and_session_dismissal() {
-        use hare_core::updater::{ReleaseInfo, UpdateFailureStage, UpdateSource, UpdateState};
+        use hare_core::updater::{
+            DownloadMirror, InstallKind, InstallerAsset, ReleaseInfo, UpdateFailureStage,
+            UpdateSource, UpdateState,
+        };
 
-        let sample_release = |version: &str| ReleaseInfo {
+        let sample_release = |version: &str, with_asset: bool| ReleaseInfo {
             version: version.to_string(),
             tag_name: format!("v{version}"),
             source: UpdateSource::Cnb,
             release_url: format!("https://cnb.cool/0o00o0/Hare/-/releases/tag/v{version}"),
             published_at: None,
             notes: String::new(),
-            installer_asset: None,
+            installer_asset: with_asset.then(|| InstallerAsset {
+                name: format!("Hare-{version}-windows-x64-setup.exe"),
+                download_urls: vec![DownloadMirror {
+                    source: UpdateSource::Cnb,
+                    url: format!(
+                        "https://cnb.cool/0o00o0/Hare/-/releases/download/v{version}/setup.exe"
+                    ),
+                }],
+                size: 1024,
+                sha256: "a".repeat(64),
+            }),
         };
 
-        assert_eq!(project_search_update_badge(&UpdateState::Idle, None), None);
         assert_eq!(
-            project_search_update_badge(&UpdateState::Checking, None),
+            project_search_update_badge(&UpdateState::Idle, InstallKind::WindowsInstaller, None),
+            None
+        );
+        assert_eq!(
+            project_search_update_badge(
+                &UpdateState::Checking,
+                InstallKind::WindowsInstaller,
+                None
+            ),
             None
         );
         assert_eq!(
@@ -2302,6 +2938,7 @@ mod tests {
                     checked_at_ms: 1,
                     source: UpdateSource::Cnb,
                 },
+                InstallKind::WindowsInstaller,
                 None,
             ),
             None
@@ -2313,102 +2950,128 @@ mod tests {
                     message: "err".to_string(),
                     release: None,
                 },
+                InstallKind::WindowsInstaller,
                 None,
             ),
             None
         );
 
-        let avail = UpdateState::Available(sample_release("0.2.1"));
+        let avail_auto = UpdateState::Available(sample_release("0.2.1", true));
         assert_eq!(
-            project_search_update_badge(&avail, None),
+            project_search_update_badge(&avail_auto, InstallKind::WindowsInstaller, None),
             Some(SearchUpdateBadge::Available {
-                version: "0.2.1".to_string()
+                version: "0.2.1".to_string(),
+                can_auto_install: true,
+                release_url: "https://cnb.cool/0o00o0/Hare/-/releases/tag/v0.2.1".to_string(),
             })
         );
         assert_eq!(
-            project_search_update_badge(&avail, Some("0.2.1")),
+            project_search_update_badge(&avail_auto, InstallKind::WindowsPortable, None),
+            Some(SearchUpdateBadge::Available {
+                version: "0.2.1".to_string(),
+                can_auto_install: false,
+                release_url: "https://cnb.cool/0o00o0/Hare/-/releases/tag/v0.2.1".to_string(),
+            })
+        );
+        assert_eq!(
+            project_search_update_badge(&avail_auto, InstallKind::WindowsInstaller, Some("0.2.1")),
             None,
             "同版本忽略后应隐藏提示"
         );
         assert_eq!(
             project_search_update_badge(
-                &UpdateState::Available(sample_release("0.2.2")),
+                &UpdateState::Available(sample_release("0.2.2", true)),
+                InstallKind::WindowsInstaller,
                 Some("0.2.1")
             ),
             Some(SearchUpdateBadge::Available {
-                version: "0.2.2".to_string()
+                version: "0.2.2".to_string(),
+                can_auto_install: true,
+                release_url: "https://cnb.cool/0o00o0/Hare/-/releases/tag/v0.2.2".to_string(),
             }),
             "更高版本到达时应自动重新提示"
         );
 
         let downloading = UpdateState::Downloading {
-            release: sample_release("0.2.1"),
+            release: sample_release("0.2.1", true),
             active_source: UpdateSource::Cnb,
             downloaded_bytes: 64,
             total_bytes: Some(100),
         };
         assert_eq!(
-            project_search_update_badge(&downloading, Some("0.2.1")),
+            project_search_update_badge(&downloading, InstallKind::WindowsInstaller, Some("0.2.1")),
             Some(SearchUpdateBadge::Downloading {
                 version: "0.2.1".to_string(),
+                active_source: UpdateSource::Cnb,
+                downloaded_bytes: 64,
+                total_bytes: Some(100),
                 percent: Some(64),
             }),
             "活跃下载态不受旧版本忽略标记屏蔽"
         );
-        assert!(
-            !project_search_update_badge(&downloading, None)
-                .unwrap()
-                .is_dismissible()
-        );
 
         let downloading_unknown = UpdateState::Downloading {
-            release: sample_release("0.2.1"),
+            release: sample_release("0.2.1", true),
             active_source: UpdateSource::Github,
             downloaded_bytes: 512,
             total_bytes: None,
         };
         assert_eq!(
-            project_search_update_badge(&downloading_unknown, None),
+            project_search_update_badge(&downloading_unknown, InstallKind::WindowsInstaller, None),
             Some(SearchUpdateBadge::Downloading {
                 version: "0.2.1".to_string(),
+                active_source: UpdateSource::Github,
+                downloaded_bytes: 512,
+                total_bytes: None,
                 percent: None,
             })
         );
 
         let installing = UpdateState::Installing {
-            release: sample_release("0.2.1"),
+            release: sample_release("0.2.1", true),
         };
         assert_eq!(
-            project_search_update_badge(&installing, Some("0.2.1")),
+            project_search_update_badge(&installing, InstallKind::WindowsInstaller, Some("0.2.1")),
             Some(SearchUpdateBadge::Installing {
                 version: "0.2.1".to_string()
             })
-        );
-        assert!(
-            !project_search_update_badge(&installing, None)
-                .unwrap()
-                .is_dismissible()
         );
 
         let failed_download = UpdateState::Failed {
             stage: UpdateFailureStage::Download,
             message: "timeout".to_string(),
-            release: Some(sample_release("0.2.1")),
+            release: Some(sample_release("0.2.1", true)),
         };
         assert_eq!(
-            project_search_update_badge(&failed_download, None),
+            project_search_update_badge(&failed_download, InstallKind::WindowsInstaller, None),
             Some(SearchUpdateBadge::Failed {
-                version: "0.2.1".to_string()
+                stage: UpdateFailureStage::Download,
+                message: "timeout".to_string(),
+                version: "0.2.1".to_string(),
+                release_url: Some("https://cnb.cool/0o00o0/Hare/-/releases/tag/v0.2.1".to_string()),
+                can_retry_install: true,
             })
         );
-        assert!(
-            project_search_update_badge(&failed_download, None)
-                .unwrap()
-                .is_dismissible()
-        );
         assert_eq!(
-            project_search_update_badge(&failed_download, Some("0.2.1")),
+            project_search_update_badge(
+                &failed_download,
+                InstallKind::WindowsInstaller,
+                Some("0.2.1")
+            ),
             None
+        );
+
+        let just_updated = UpdateState::JustUpdated {
+            from_version: "0.2.0".to_string(),
+            version: "0.2.1".to_string(),
+            release_url: Some("https://github.com/1gcat/Hare/releases/tag/v0.2.1".to_string()),
+        };
+        assert_eq!(
+            project_search_update_badge(&just_updated, InstallKind::WindowsInstaller, None),
+            Some(SearchUpdateBadge::JustUpdated {
+                version: "0.2.1".to_string(),
+                release_url: Some("https://github.com/1gcat/Hare/releases/tag/v0.2.1".to_string()),
+            })
         );
 
         let svg = std::str::from_utf8(UPDATE_ARROW_UP_SVG).expect("SVG 须为合法 UTF-8");
@@ -2417,33 +3080,121 @@ mod tests {
 
     #[test]
     fn resolve_update_prompt_slots_hands_off_cleanly_between_search_bar_and_footer() {
+        use hare_core::updater::{UpdateFailureStage, UpdateSource};
+
+        let avail = SearchUpdateBadge::Available {
+            version: "0.2.1".to_string(),
+            can_auto_install: true,
+            release_url: String::new(),
+        };
+        let manual_avail = SearchUpdateBadge::Available {
+            version: "0.2.1".to_string(),
+            can_auto_install: false,
+            release_url: "https://github.com/1gcat/Hare/releases/tag/v0.2.1".to_string(),
+        };
+        let downloading = SearchUpdateBadge::Downloading {
+            version: "0.2.1".to_string(),
+            active_source: UpdateSource::Cnb,
+            downloaded_bytes: 50,
+            total_bytes: Some(100),
+            percent: Some(50),
+        };
+        let failed = SearchUpdateBadge::Failed {
+            stage: UpdateFailureStage::Download,
+            message: "err".to_string(),
+            version: "0.2.1".to_string(),
+            release_url: None,
+            can_retry_install: true,
+        };
+        let just_updated = SearchUpdateBadge::JustUpdated {
+            version: "0.2.1".to_string(),
+            release_url: None,
+        };
+
         assert_eq!(
-            resolve_update_prompt_slots(false, Mode::Search, false, false, true),
+            resolve_update_prompt_slots(None, Mode::Search, false, false, true),
             (false, false)
         );
         assert_eq!(
-            resolve_update_prompt_slots(true, Mode::Search, false, false, true),
+            resolve_update_prompt_slots(Some(&avail), Mode::Search, false, false, true),
             (true, false),
             "空输入且无错误时由搜索栏胶囊承担单一视觉焦点"
         );
         assert_eq!(
-            resolve_update_prompt_slots(true, Mode::Search, false, false, false),
+            resolve_update_prompt_slots(Some(&avail), Mode::Search, false, false, false),
             (false, true),
             "开始输入后搜索栏胶囊退让，由底栏设置圆点承接余光提示"
         );
         assert_eq!(
-            resolve_update_prompt_slots(true, Mode::Search, false, true, true),
+            resolve_update_prompt_slots(Some(&just_updated), Mode::Search, false, false, false),
+            (false, false),
+            "刚更新完成态打字时不应点亮底栏待更新圆点"
+        );
+        assert_eq!(
+            resolve_update_prompt_slots(Some(&avail), Mode::Search, false, true, true),
             (false, true),
             "存在错误状态文本时搜索栏优先让位给错误提示，底栏圆点兜底"
         );
         assert_eq!(
-            resolve_update_prompt_slots(true, Mode::Search, true, false, true),
+            resolve_update_prompt_slots(Some(&avail), Mode::Search, true, false, true),
             (false, false)
         );
         assert_eq!(
-            resolve_update_prompt_slots(true, Mode::PluginPanel, false, false, true),
+            resolve_update_prompt_slots(Some(&avail), Mode::PluginPanel, false, false, true),
             (false, false)
         );
+
+        // 2px 进度线在 Downloading / Installing / Failed 态即使打字也保持可见
+        assert!(should_show_update_progress_bar(
+            Some(&downloading),
+            Mode::Search,
+            false
+        ));
+        assert!(should_show_update_progress_bar(
+            Some(&failed),
+            Mode::Search,
+            false
+        ));
+        assert!(!should_show_update_progress_bar(
+            Some(&avail),
+            Mode::Search,
+            false
+        ));
+        assert!(!should_show_update_progress_bar(
+            Some(&just_updated),
+            Mode::Search,
+            false
+        ));
+
+        // 紧凑内联条仅在空输入且处于 Failed 或非自动安装 Available 时展示
+        assert!(should_show_inline_update_strip(
+            true,
+            Some(&failed),
+            Mode::Search,
+            false,
+            true
+        ));
+        assert!(should_show_inline_update_strip(
+            true,
+            Some(&manual_avail),
+            Mode::Search,
+            false,
+            true
+        ));
+        assert!(!should_show_inline_update_strip(
+            true,
+            Some(&avail),
+            Mode::Search,
+            false,
+            true
+        ));
+        assert!(!should_show_inline_update_strip(
+            true,
+            Some(&failed),
+            Mode::Search,
+            false,
+            false
+        ));
     }
 
     #[gpui_kit::test]
@@ -2458,23 +3209,27 @@ mod tests {
         use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
         use hare_core::core::agent::AgentHistoryStore;
         use hare_core::core::config::ConfigManager;
+        use hare_core::core::host::Host as _;
         use hare_core::core::i18n::I18nManager;
         use hare_core::plugin_framework::plugin_manager::PluginManager;
         use hare_core::sdk::HostApi;
         use hare_core::state::app_state::AppState;
         use hare_core::updater::{
-            InstallKind, ReleaseInfo, UpdateFailureStage, UpdateManager, UpdateSource, UpdateState,
+            DownloadMirror, InstallKind, InstallerAsset, ReleaseInfo, UpdateFailureStage,
+            UpdateManager, UpdateSource, UpdateState,
         };
-        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::host::{OpenTarget, PluginHandle};
         use hare_plugin_api::mock::helpers::mock_platform_services;
         use hare_plugin_api::mock::{
-            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+            StubModelService, StubParameterResolver, StubShellExecutor, StubStorageService,
+            StubThemeProvider,
         };
         use hare_plugin_api::services::resource::AppResourceService;
         use hare_plugin_api::services::storage::storage_service::StorageService;
         use hare_plugin_api::services::timer::TokioTimerManager;
 
         use crate::host::{GpuiHost, HostEvent};
+        use crate::search::metrics::INLINE_UPDATE_STRIP_HEIGHT;
         use crate::search::view::SearchView;
         use crate::theme::apply_global_theme;
 
@@ -2486,19 +3241,31 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
+        let isolated_update_dir = dir.join("updates");
 
-        let make_release = |version: &str| ReleaseInfo {
+        let make_release = |version: &str, with_asset: bool| ReleaseInfo {
             version: version.to_string(),
             tag_name: format!("v{version}"),
             source: UpdateSource::Cnb,
             release_url: format!("https://cnb.cool/0o00o0/Hare/-/releases/tag/v{version}"),
             published_at: None,
             notes: "## 更新记录\n- 优化体验".to_string(),
-            installer_asset: None,
+            installer_asset: with_asset.then(|| InstallerAsset {
+                name: format!("Hare-{version}-windows-x64-setup.exe"),
+                download_urls: vec![DownloadMirror {
+                    source: UpdateSource::Cnb,
+                    // 仅指向本地无效回环端口，杜绝单测发起外网连接
+                    url: "https://127.0.0.1:1/setup.exe".to_string(),
+                }],
+                size: 1024,
+                sha256: "a".repeat(64),
+            }),
         };
 
         let state = Arc::new(AppState::new());
+        let shell = Arc::new(StubShellExecutor::default());
         let mut platform = mock_platform_services();
+        platform.shell_executor = shell.clone();
         platform.theme_provider = Arc::new(StubThemeProvider);
         let caps = platform.capabilities.clone();
         let host_api = Arc::new(
@@ -2531,9 +3298,10 @@ mod tests {
         state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
         state.set_plugin_manager(Arc::new(PluginManager::new()));
         state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
-        state.set_updater(Arc::new(UpdateManager::with_initial_state(
+        state.set_updater(Arc::new(UpdateManager::with_initial_state_in_dir(
             InstallKind::WindowsInstaller,
-            UpdateState::Available(make_release("0.2.1")),
+            UpdateState::Available(make_release("0.2.1", true)),
+            isolated_update_dir.clone(),
         )));
 
         cx.executor().allow_parking();
@@ -2574,24 +3342,107 @@ mod tests {
         let (window, view) = open_task.await.expect("open search window");
 
         cx.update_window(window, |_, window, cx| {
-            // 1. 折叠单栏态 + Available 渲染
+            // 1. 折叠单栏态 + Windows 安装版 Available 渲染，点击就地开下且不跳关于页
             window.render_frame(cx);
             assert_eq!(
                 view.read(cx).current_update_badge(),
                 Some(SearchUpdateBadge::Available {
-                    version: "0.2.1".to_string()
+                    version: "0.2.1".to_string(),
+                    can_auto_install: true,
+                    release_url: "https://cnb.cool/0o00o0/Hare/-/releases/tag/v0.2.1".to_string(),
                 })
             );
+            view.update(cx, |search, cx| {
+                search.start_update_install(window, cx);
+            });
+            assert!(
+                !host.take_pending_settings_about(),
+                "安装版点击搜索栏更新胶囊应就地开始下载，不得跳去设置关于页"
+            );
+            assert!(
+                matches!(state.updater().snapshot(), UpdateState::Downloading { .. }),
+                "就地触发更新后后端状态应立即进入 Downloading"
+            );
+            view.update(cx, |search, cx| {
+                search.cancel_update_download(window, cx);
+            });
 
-            // 2. 展开主页态 + Downloading（含底部进度条）渲染
-            state.set_updater(Arc::new(UpdateManager::with_initial_state(
+            // 2. 便携版 Available：点击切换展开紧凑引导条（验证窗口高度增长），Escape 优先收起条且不隐藏窗口
+            state.set_updater(Arc::new(UpdateManager::with_initial_state_in_dir(
+                InstallKind::WindowsPortable,
+                UpdateState::Available(make_release("0.2.1", false)),
+                isolated_update_dir.clone(),
+            )));
+            view.update(cx, |search, cx| {
+                search.on_host_event(HostEvent::UpdateStateChanged, window, cx);
+            });
+            let base_height = view
+                .read(cx)
+                .last_requested_height()
+                .expect("初始折叠态应已记录下发窗口高度");
+            host.show_main_window();
+            view.update(cx, |search, cx| {
+                search.toggle_update_strip(window, cx);
+            });
+            window.render_frame(cx);
+            assert!(view.read(cx).is_inline_update_strip_visible());
+            let expanded_height = view
+                .read(cx)
+                .last_requested_height()
+                .expect("展开内联条后应已记录下发窗口高度");
+            assert!(
+                (expanded_height - (base_height + INLINE_UPDATE_STRIP_HEIGHT)).abs() < 0.5,
+                "展开内联条后窗口高度应增加 {INLINE_UPDATE_STRIP_HEIGHT}px，实际 {base_height} -> {expanded_height}"
+            );
+            view.update(cx, |search, cx| {
+                search.handle_key(
+                    &gpui_kit::KeyDownEvent {
+                        keystroke: gpui_kit::Keystroke::parse("escape").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            assert!(
+                !view.read(cx).is_inline_update_strip_visible(),
+                "Escape 应优先收起已展开的内联更新条"
+            );
+            assert!(
+                host.is_main_window_visible_flag(),
+                "Escape 收起内联更新条时不得顺带隐藏搜索窗"
+            );
+            let restored_height = view
+                .read(cx)
+                .last_requested_height()
+                .expect("收起内联条后应已记录下发窗口高度");
+            assert!(
+                (restored_height - base_height).abs() < 0.5,
+                "收起内联条后窗口高度应恢复原值，实际 {restored_height} vs {base_height}"
+            );
+
+            // 便携版打开外部下载页应收起内联条并经 core_handle 调用外部打开
+            view.update(cx, |search, cx| {
+                search.toggle_update_strip(window, cx);
+                search.open_update_release_url(
+                    "https://cnb.cool/0o00o0/Hare/-/releases/tag/v0.2.1".to_string(),
+                    window,
+                    cx,
+                );
+            });
+            assert!(!view.read(cx).is_inline_update_strip_visible());
+
+            // 3. 展开主页态 + Downloading（含 2px 进度线）渲染
+            state.set_updater(Arc::new(UpdateManager::with_initial_state_in_dir(
                 InstallKind::WindowsInstaller,
                 UpdateState::Downloading {
-                    release: make_release("0.2.1"),
+                    release: make_release("0.2.1", true),
                     active_source: UpdateSource::Cnb,
                     downloaded_bytes: 640,
                     total_bytes: Some(1000),
                 },
+                isolated_update_dir.clone(),
             )));
             view.update(cx, |search, cx| {
                 search.home_enabled = true;
@@ -2599,42 +3450,151 @@ mod tests {
             });
             window.render_frame(cx);
 
-            // 3. Installing 与 Failed(Some(release)) 渲染
-            state.set_updater(Arc::new(UpdateManager::with_initial_state(
+            // 4. Installing → Available 触发 UAC 取消短暂提示
+            state.set_updater(Arc::new(UpdateManager::with_initial_state_in_dir(
                 InstallKind::WindowsInstaller,
                 UpdateState::Installing {
-                    release: make_release("0.2.1"),
+                    release: make_release("0.2.1", true),
                 },
+                isolated_update_dir.clone(),
             )));
             view.update(cx, |search, cx| {
                 search.on_host_event(HostEvent::UpdateStateChanged, window, cx);
             });
             window.render_frame(cx);
 
-            state.set_updater(Arc::new(UpdateManager::with_initial_state(
+            state.set_updater(Arc::new(UpdateManager::with_initial_state_in_dir(
+                InstallKind::WindowsInstaller,
+                UpdateState::Available(make_release("0.2.1", true)),
+                isolated_update_dir.clone(),
+            )));
+            view.update(cx, |search, cx| {
+                search.on_host_event(HostEvent::UpdateStateChanged, window, cx);
+            });
+            assert!(
+                view.read(cx).update_uac_cancelled_notice,
+                "Installing 回退到 Available 时应显示 UAC 取消短时提示"
+            );
+            window.render_frame(cx);
+
+            // 5. Failed(Download) 到达自动展开内联错误条；经真实输入变更收起条且 2px 红线仍保底可见
+            state.set_updater(Arc::new(UpdateManager::with_initial_state_in_dir(
                 InstallKind::WindowsInstaller,
                 UpdateState::Failed {
                     stage: UpdateFailureStage::Download,
                     message: "network error".to_string(),
-                    release: Some(make_release("0.2.1")),
+                    release: Some(make_release("0.2.1", true)),
                 },
+                isolated_update_dir.clone(),
+            )));
+            view.update(cx, |search, cx| {
+                search.home_enabled = false;
+                search.on_host_event(HostEvent::UpdateStateChanged, window, cx);
+            });
+            assert!(
+                view.read(cx).is_inline_update_strip_visible(),
+                "首次进入下载失败态时应自动展开紧凑错误条"
+            );
+            window.render_frame(cx);
+
+            let input_entity = view.read(cx).input.clone();
+            input_entity.update(cx, |input_state, cx| {
+                input_state.set_value("hare", window, cx);
+            });
+            view.update(cx, |search, cx| {
+                search.on_input_changed(&input_entity, window, cx);
+            });
+            assert!(
+                !view.read(cx).update_strip_expanded,
+                "开始键入查询词时 on_input_changed 应自动收起 update_strip_expanded"
+            );
+            assert!(!view.read(cx).is_inline_update_strip_visible());
+            assert!(should_show_update_progress_bar(
+                view.read(cx).current_update_badge().as_ref(),
+                view.read(cx).mode,
+                false,
+            ));
+            window.render_frame(cx);
+
+            // 清空输入并重新展开，验证失焦隐藏自动收起内联条且恢复折叠高度
+            input_entity.update(cx, |input_state, cx| {
+                input_state.set_value("", window, cx);
+            });
+            view.update(cx, |search, cx| {
+                search.query.clear();
+                search.results.clear();
+                search.active = true;
+                search.toggle_update_strip(window, cx);
+            });
+            assert!(view.read(cx).is_inline_update_strip_visible());
+            host.disarm_deactivate_guard();
+            view.update(cx, |search, cx| {
+                search.on_deactivated(window, cx);
+            });
+            assert!(
+                !view.read(cx).update_strip_expanded,
+                "窗口失焦隐藏时必须同步收起已展开的内联更新条"
+            );
+            let deactivated_height = view
+                .read(cx)
+                .last_requested_height()
+                .expect("失焦收起后应已记录下发窗口高度");
+            assert!(
+                (deactivated_height - base_height).abs() < 0.5,
+                "失焦收起内联条后窗口高度应恢复折叠基准，实际 {deactivated_height} vs {base_height}"
+            );
+
+            // 6. 重试路径：有资产时就地进入 Downloading；无资产（如上次安装未完成）打开关于页并立即重新检查
+            view.update(cx, |search, cx| {
+                search.retry_failed_update(true, window, cx);
+            });
+            assert!(
+                !host.take_pending_settings_about(),
+                "持有安装包资产的重试应就地下载，不跳去关于页"
+            );
+            assert!(matches!(
+                state.updater().snapshot(),
+                UpdateState::Downloading { .. }
+            ));
+            view.update(cx, |search, cx| {
+                search.cancel_update_download(window, cx);
+            });
+
+            state.set_updater(Arc::new(UpdateManager::with_initial_state_in_dir(
+                InstallKind::WindowsInstaller,
+                UpdateState::Failed {
+                    stage: UpdateFailureStage::Install,
+                    message: "install incomplete".to_string(),
+                    release: Some(make_release("0.2.1", false)),
+                },
+                isolated_update_dir.clone(),
             )));
             view.update(cx, |search, cx| {
                 search.on_host_event(HostEvent::UpdateStateChanged, window, cx);
+                search.retry_failed_update(false, window, cx);
             });
-            window.render_frame(cx);
+            assert!(
+                host.take_pending_settings_about(),
+                "无安装包资产的失败重试应打开关于页"
+            );
+            assert!(
+                matches!(
+                    state.updater().snapshot(),
+                    UpdateState::Checking
+                        | UpdateState::Failed {
+                            stage: UpdateFailureStage::Check,
+                            release: None,
+                            ..
+                        }
+                ),
+                "无安装包资产的失败重试应立即发起手动检查，不能滞留在旧 Install 失败态"
+            );
 
-            // 4. 输入查询词时退让到底栏圆点渲染
-            view.update(cx, |search, cx| {
-                search.query = "hare".to_string();
-                cx.notify();
-            });
-            window.render_frame(cx);
-
-            // 5. 会话级忽略 0.2.1 后胶囊与圆点均隐藏；升至 0.2.2 时自动重新出现
-            state.set_updater(Arc::new(UpdateManager::with_initial_state(
+            // 7. 会话级忽略 0.2.1 后胶囊隐藏；升至 0.2.2 时自动重新出现
+            state.set_updater(Arc::new(UpdateManager::with_initial_state_in_dir(
                 InstallKind::WindowsInstaller,
-                UpdateState::Available(make_release("0.2.1")),
+                UpdateState::Available(make_release("0.2.1", true)),
+                isolated_update_dir.clone(),
             )));
             view.update(cx, |search, cx| {
                 search.query.clear();
@@ -2643,9 +3603,10 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(view.read(cx).current_update_badge(), None);
 
-            state.set_updater(Arc::new(UpdateManager::with_initial_state(
+            state.set_updater(Arc::new(UpdateManager::with_initial_state_in_dir(
                 InstallKind::WindowsInstaller,
-                UpdateState::Available(make_release("0.2.2")),
+                UpdateState::Available(make_release("0.2.2", true)),
+                isolated_update_dir.clone(),
             )));
             view.update(cx, |search, cx| {
                 search.on_host_event(HostEvent::UpdateStateChanged, window, cx);
@@ -2654,20 +3615,67 @@ mod tests {
             assert_eq!(
                 view.read(cx).current_update_badge(),
                 Some(SearchUpdateBadge::Available {
-                    version: "0.2.2".to_string()
+                    version: "0.2.2".to_string(),
+                    can_auto_install: true,
+                    release_url: "https://cnb.cool/0o00o0/Hare/-/releases/tag/v0.2.2".to_string(),
                 })
             );
 
-            // 6. 点击更新入口直达设置「关于」页
+            // 8. JustUpdated 态在窗口未激活时不提前倒计时，经真实显示事件激活后启动自动收敛，确认后立即回到 Idle
+            state.set_updater(Arc::new(UpdateManager::with_initial_state_in_dir(
+                InstallKind::WindowsInstaller,
+                UpdateState::JustUpdated {
+                    from_version: "0.2.1".to_string(),
+                    version: "0.2.2".to_string(),
+                    release_url: Some(
+                        "https://cnb.cool/0o00o0/Hare/-/releases/tag/v0.2.2".to_string(),
+                    ),
+                },
+                isolated_update_dir,
+            )));
             view.update(cx, |search, cx| {
-                search.open_settings_about(window, cx);
+                search.active = false;
+                search.on_host_event(HostEvent::UpdateStateChanged, window, cx);
             });
             assert!(
+                view.read(cx).just_updated_ack_task.is_none(),
+                "后台隐藏态不得提前启动 JustUpdated 自动收敛倒计时"
+            );
+            window.render_frame(cx);
+
+            host.attach(0, true);
+            host.show_main_window();
+            view.update(cx, |search, cx| {
+                search.on_host_event(HostEvent::ApplyMainWindowVisibility(true), window, cx);
+            });
+            assert!(
+                view.read(cx).just_updated_ack_task.is_some(),
+                "经真实显示事件激活后应启动 JustUpdated 自动收敛倒计时"
+            );
+            view.update(cx, |search, cx| {
+                search.acknowledge_just_updated(true, window, cx);
+            });
+            assert_eq!(state.updater().snapshot(), UpdateState::Idle);
+            assert!(
                 host.take_pending_settings_about(),
-                "点击搜索栏更新胶囊应置位直达设置「关于」页标志"
+                "点击成功胶囊确认并跳转关于页应置位直达标志"
             );
         })
         .expect("render and verify search update prompt lifecycle");
+
+        for _ in 0..40 {
+            if !shell.opens.lock().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            shell.opens.lock().iter().any(|target| matches!(
+                target,
+                OpenTarget::Url(url) if url == "https://cnb.cool/0o00o0/Hare/-/releases/tag/v0.2.1"
+            )),
+            "点击内联条前往下载应经 core_handle 打开受信任发布页链接"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

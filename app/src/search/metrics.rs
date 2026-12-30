@@ -96,12 +96,17 @@ pub(super) fn parse_bg_fit(value: &str) -> ObjectFit {
     }
 }
 
+/// 搜索栏下方紧凑内联更新条固定高度（逻辑像素，用于失败报错重试与非自动安装形态引导）。
+pub(super) const INLINE_UPDATE_STRIP_HEIGHT: f32 = 44.0;
+
 /// 按模式与内容精确计算搜索窗口高度（不含任何冗余留白或裁切）。
 ///
 /// 参数：`mode` - 当前会话形态；`metrics` - 当前尺寸快照；`result_count` - 候选条数；
 ///       `query_empty` - 搜索框是否为空；`home_enabled` - 空查询是否展示主页；
-///       `has_exclude` - 是否正显示隐藏规则选择面板；`param_fields` - 参数面板字段数量。
+///       `has_exclude` - 是否正显示隐藏规则选择面板；`param_fields` - 参数面板字段数量；
+///       `has_update_strip` - 搜索栏下方是否展开了紧凑内联更新条。
 /// 返回：窗口逻辑高度（像素）。
+#[allow(clippy::too_many_arguments)] // 窗口高度由 8 项独立布局布尔/尺寸输入纯函数确定，避免为单次调用额外包装 DTO。
 pub(super) fn compute_window_height(
     mode: Mode,
     metrics: &Metrics,
@@ -110,11 +115,17 @@ pub(super) fn compute_window_height(
     home_enabled: bool,
     has_exclude: bool,
     param_fields: usize,
+    has_update_strip: bool,
 ) -> f32 {
     let min_height = metrics.search_bar_height + 2.0;
     if has_exclude {
         return (2.0 + metrics.search_bar_height + 1.0 + 236.0).max(min_height);
     }
+    let update_strip_block = if has_update_strip && mode == Mode::Search {
+        INLINE_UPDATE_STRIP_HEIGHT
+    } else {
+        0.0
+    };
     let show_footer = mode == Mode::Search
         && metrics.footer_height > 0.0
         && (!query_empty || home_enabled || result_count > 0);
@@ -126,14 +137,15 @@ pub(super) fn compute_window_height(
     let height = match mode {
         Mode::Search => {
             if result_count == 0 && query_empty && !home_enabled {
-                min_height
+                min_height + update_strip_block
             } else if result_count == 0 {
-                // 1px 顶底边框 + 搜索栏 + 1px 分隔线 + 紧凑空态 + 底栏
-                2.0 + metrics.search_bar_height + 1.0 + 72.0 + footer_block
+                // 1px 顶底边框 + 搜索栏 + 可选内联更新条 + 1px 分隔线 + 紧凑空态 + 底栏
+                2.0 + metrics.search_bar_height + update_strip_block + 1.0 + 72.0 + footer_block
             } else {
                 let rows = result_count.min(metrics.max_visible_results);
-                // 1px 顶底边框 + 搜索栏 + 1px 分隔线 + 列表上下 6px 内边距 + 行高与 2px 间距 + 底栏
+                // 1px 顶底边框 + 搜索栏 + 可选内联更新条 + 1px 分隔线 + 列表上下 6px 内边距 + 行高与 2px 间距 + 底栏
                 2.0 + metrics.search_bar_height
+                    + update_strip_block
                     + 1.0
                     + 12.0
                     + rows as f32 * (metrics.item_height + 2.0)
@@ -315,7 +327,7 @@ mod tests {
         assert_eq!(metrics.icon_size, 28.0);
         assert_eq!(metrics.footer_height, 36.0);
         assert!(metrics.show_subtitle);
-        assert_eq!(metrics.corner_radius, 8.0);
+        assert_eq!(metrics.corner_radius, 10.0);
         assert!(matches!(parse_bg_fit("cover"), ObjectFit::Cover));
         assert!(matches!(parse_bg_fit("contain"), ObjectFit::Contain));
         assert!(matches!(parse_bg_fit("auto"), ObjectFit::None));
@@ -329,7 +341,7 @@ mod tests {
     fn window_height_collapses_on_idle_empty_query() {
         let config = ConfigManager::new(std::path::PathBuf::new());
         let metrics = Metrics::from_config(&config);
-        let h = compute_window_height(Mode::Search, &metrics, 0, true, false, false, 0);
+        let h = compute_window_height(Mode::Search, &metrics, 0, true, false, false, 0, false);
         assert_eq!(h, metrics.search_bar_height + 2.0);
     }
 
@@ -338,7 +350,7 @@ mod tests {
         let config = ConfigManager::new(std::path::PathBuf::new());
         let mut metrics = Metrics::from_config(&config);
         metrics.footer_height = 0.0;
-        let h = compute_window_height(Mode::Search, &metrics, 3, false, false, false, 0);
+        let h = compute_window_height(Mode::Search, &metrics, 3, false, false, false, 0, false);
         let expected =
             2.0 + metrics.search_bar_height + 1.0 + 12.0 + 3.0 * (metrics.item_height + 2.0);
         assert_eq!(h, expected);
@@ -348,9 +360,29 @@ mod tests {
     fn window_height_shows_compact_empty_state_for_unmatched_query() {
         let config = ConfigManager::new(std::path::PathBuf::new());
         let metrics = Metrics::from_config(&config);
-        let h = compute_window_height(Mode::Search, &metrics, 0, false, false, false, 0);
+        let h = compute_window_height(Mode::Search, &metrics, 0, false, false, false, 0, false);
         let expected = 2.0 + metrics.search_bar_height + 1.0 + 72.0 + 1.0 + metrics.footer_height;
         assert_eq!(h, expected);
+    }
+
+    #[test]
+    fn window_height_accounts_for_inline_update_strip_when_collapsed_and_expanded() {
+        let config = ConfigManager::new(std::path::PathBuf::new());
+        let metrics = Metrics::from_config(&config);
+        let collapsed_without =
+            compute_window_height(Mode::Search, &metrics, 0, true, false, false, 0, false);
+        let collapsed_with =
+            compute_window_height(Mode::Search, &metrics, 0, true, false, false, 0, true);
+        assert_eq!(
+            collapsed_with,
+            collapsed_without + INLINE_UPDATE_STRIP_HEIGHT
+        );
+
+        let expanded_without =
+            compute_window_height(Mode::Search, &metrics, 3, true, true, false, 0, false);
+        let expanded_with =
+            compute_window_height(Mode::Search, &metrics, 3, true, true, false, 0, true);
+        assert_eq!(expanded_with, expanded_without + INLINE_UPDATE_STRIP_HEIGHT);
     }
 
     #[test]

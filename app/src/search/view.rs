@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -21,7 +22,7 @@ use hare_core::core::host::Host as _;
 use hare_core::kernel;
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
-use hare_core::updater::UpdateState;
+use hare_core::updater::{UpdateFailureStage, UpdateState};
 use hare_plugin_api::services::IconRequest;
 use hare_plugin_api::{PanelInteraction, PanelQueryTrigger, PluginRuntimeState};
 use tokio::sync::broadcast;
@@ -42,6 +43,43 @@ use super::model::{
     ExcludeState, InlineState, Mode, PanelInputMatch, PanelState, ParamState, SearchItem,
     SearchItemIcon, decode_icon, decode_image_bytes,
 };
+use super::render::{SearchUpdateBadge, should_show_inline_update_strip};
+
+/// 上一次观测到的后端更新阶段（仅用于视图层边沿转换检测：UAC 取消回退提示与失败自动展开）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ObservedUpdateStage {
+    /// 空闲、检查中或已是最新。
+    Other,
+    /// 发现可用新版本。
+    Available,
+    /// 正在下载安装包。
+    Downloading,
+    /// 正在启动安装程序并等待权限确认。
+    Installing,
+    /// 下载或安装失败（持有版本信息）。
+    Failed,
+    /// 刚升级重启核验成功。
+    JustUpdated,
+}
+
+/// 将后端 `UpdateState` 映射为视图边沿检测阶段。
+///
+/// 参数：`state` - 后端更新状态快照。
+/// 返回：对应的 `ObservedUpdateStage`。
+pub(super) fn classify_update_stage(state: &UpdateState) -> ObservedUpdateStage {
+    match state {
+        UpdateState::Available(_) => ObservedUpdateStage::Available,
+        UpdateState::Downloading { .. } => ObservedUpdateStage::Downloading,
+        UpdateState::Installing { .. } => ObservedUpdateStage::Installing,
+        UpdateState::Failed {
+            stage: UpdateFailureStage::Download | UpdateFailureStage::Install,
+            release: Some(_),
+            ..
+        } => ObservedUpdateStage::Failed,
+        UpdateState::JustUpdated { .. } => ObservedUpdateStage::JustUpdated,
+        _ => ObservedUpdateStage::Other,
+    }
+}
 
 /// 搜索主视图（负责搜索窗生命周期、状态持有、宿主事件与第三方脚本桥接）。
 ///
@@ -108,6 +146,16 @@ pub struct SearchView {
     pub(super) status: Option<String>,
     /// 用户在本次运行会话中点击忽略的新版本号（不含 `v` 前缀）；`None` 表示未忽略，检测到更高版本时自动失效。
     pub(super) dismissed_update_version: Option<String>,
+    /// 搜索栏下方紧凑内联更新条（失败错误/非自动安装引导）是否展开。
+    pub(super) update_strip_expanded: bool,
+    /// 用户取消系统 UAC 权限确认后回退至 `Available` 的短时温和提示标记（2.5 秒后自动清除）。
+    pub(super) update_uac_cancelled_notice: bool,
+    /// 最近一次观测到的后端更新阶段（用于边沿触发自动展开与 UAC 取消提示）。
+    pub(super) last_update_stage: ObservedUpdateStage,
+    /// UAC 取消短时提示自动清除定时任务。
+    pub(super) update_notice_task: Option<Task<()>>,
+    /// 首次可见激活展示 `JustUpdated` 成功胶囊后的 10 秒自动收敛单飞任务。
+    pub(super) just_updated_ack_task: Option<Task<()>>,
     /// 空查询是否加载主页。
     pub(super) home_enabled: bool,
     /// 空格是否等同 Enter。
@@ -263,6 +311,7 @@ impl SearchView {
             }
         });
 
+        let initial_update_stage = classify_update_stage(&state.updater().snapshot());
         let mut view = Self {
             state,
             host,
@@ -294,6 +343,11 @@ impl SearchView {
             confirm_in_flight: false,
             status: None,
             dismissed_update_version: None,
+            update_strip_expanded: initial_update_stage == ObservedUpdateStage::Failed,
+            update_uac_cancelled_notice: false,
+            last_update_stage: initial_update_stage,
+            update_notice_task: None,
+            just_updated_ack_task: None,
             home_enabled: false,
             space_is_enter: false,
             esc_hide_priority: false,
@@ -366,7 +420,7 @@ impl SearchView {
     }
 
     /// 窗口失焦：隐藏并复位会话。
-    fn on_deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.active {
             return;
         }
@@ -388,6 +442,11 @@ impl SearchView {
         }
         self.active = false;
         self.cancel_drag_state();
+        if self.update_strip_expanded {
+            self.update_strip_expanded = false;
+            self.resize(window);
+            cx.notify();
+        }
         let already_clean = is_search_state_clean(
             self.mode,
             &self.query,
@@ -419,6 +478,7 @@ impl SearchView {
         }
         let was_active = self.active;
         self.active = true;
+        self.arm_just_updated_timer_if_visible(window, cx);
         self.ensure_valid_focus(window, cx);
         cx.defer_in(window, |this, window, cx| {
             if window.is_window_active() {
@@ -641,6 +701,7 @@ impl SearchView {
                 self.supports_alpha_compositing =
                     platform::supports_transparent_compositing(window);
                 self.active = window.is_window_active();
+                self.arm_just_updated_timer_if_visible(window, cx);
                 self.ensure_valid_focus(window, cx);
                 cx.defer_in(window, |this, window, cx| {
                     this.ensure_valid_focus(window, cx);
@@ -668,6 +729,7 @@ impl SearchView {
                         platform::supports_transparent_compositing(window);
                     window.activate_window();
                     self.active = true;
+                    self.arm_just_updated_timer_if_visible(window, cx);
                     self.ensure_valid_focus(window, cx);
                     cx.defer_in(window, |this, window, cx| {
                         this.ensure_valid_focus(window, cx);
@@ -817,8 +879,7 @@ impl SearchView {
             }
             HostEvent::PluginToast { .. } => {}
             HostEvent::UpdateStateChanged => {
-                self.reconcile_dismissed_update_version();
-                cx.notify();
+                self.sync_update_state_transition(window, cx);
             }
             HostEvent::InspectorStateUpdated | HostEvent::NavigateSettingsAbout => {}
             HostEvent::SystemThemeChanged => {
@@ -835,7 +896,6 @@ impl SearchView {
     fn resync_after_lag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_settings();
         self.sync_appearance(window, cx);
-        self.reconcile_dismissed_update_version();
         let snapshot = self
             .state
             .get_session_dispatcher()
@@ -850,6 +910,7 @@ impl SearchView {
             self.ensure_valid_focus(window, cx);
             self.host.complete_show_main_window(expected_gen);
         }
+        self.sync_update_state_transition(window, cx);
         if should_resubmit_query_after_lag(
             self.mode,
             self.panel_query_dirty,
@@ -953,6 +1014,108 @@ impl SearchView {
         }
     }
 
+    /// 同步后端 `UpdateState` 边沿转换：清理过期忽略版本、处理失败自动展开与 UAC 取消回退提示，并重算窗口高度。
+    ///
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn sync_update_state_transition(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reconcile_dismissed_update_version();
+        let snapshot = self.state.updater().snapshot();
+        let prev_stage = self.last_update_stage;
+        let next_stage = classify_update_stage(&snapshot);
+        self.last_update_stage = next_stage;
+
+        if prev_stage == ObservedUpdateStage::Installing
+            && next_stage == ObservedUpdateStage::Available
+        {
+            self.update_uac_cancelled_notice = true;
+            self.update_notice_task = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(2500))
+                    .await;
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.update_uac_cancelled_notice = false;
+                    this.update_notice_task = None;
+                    cx.notify();
+                });
+            }));
+        } else if next_stage != ObservedUpdateStage::Available {
+            self.update_uac_cancelled_notice = false;
+            self.update_notice_task = None;
+        }
+
+        if next_stage == ObservedUpdateStage::Failed && prev_stage != ObservedUpdateStage::Failed {
+            self.update_strip_expanded = true;
+        } else if !matches!(
+            next_stage,
+            ObservedUpdateStage::Failed | ObservedUpdateStage::Available
+        ) || matches!(
+            self.current_update_badge(),
+            Some(SearchUpdateBadge::Available {
+                can_auto_install: true,
+                ..
+            })
+        ) {
+            self.update_strip_expanded = false;
+        }
+
+        if next_stage != ObservedUpdateStage::JustUpdated {
+            self.just_updated_ack_task = None;
+        } else {
+            self.arm_just_updated_timer_if_visible(window, cx);
+        }
+
+        self.resize(window);
+        cx.notify();
+    }
+
+    /// 仅在搜索窗已实际可见激活且处于 `JustUpdated` 态时启动一次 10 秒自动收敛倒计时。
+    ///
+    /// 静默重启后窗口尚处隐藏态时不会提前倒计时，确保用户首次唤起搜索窗一定能看到更新成功反馈。
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn arm_just_updated_timer_if_visible(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.active || self.just_updated_ack_task.is_some() {
+            return;
+        }
+        if !matches!(
+            self.state.updater().snapshot(),
+            UpdateState::JustUpdated { .. }
+        ) {
+            return;
+        }
+        self.just_updated_ack_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(10))
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.just_updated_ack_task = None;
+                this.state.updater().acknowledge_just_updated(&this.state);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 当前搜索栏下方紧凑内联更新条是否实际处于可见渲染态（驱动高度计算与 `Escape` 优先收起）。
+    pub(super) fn is_inline_update_strip_visible(&self) -> bool {
+        let badge = self.current_update_badge();
+        should_show_inline_update_strip(
+            self.update_strip_expanded,
+            badge.as_ref(),
+            self.mode,
+            self.exclude.is_some(),
+            self.query.is_empty(),
+        )
+    }
+
     /// 返回当前选中的可执行候选项；无选中项、下标越界或对应条目无动作时返回 `None`。
     ///
     /// 参数：无。
@@ -1001,6 +1164,7 @@ impl SearchView {
             self.home_enabled,
             self.exclude.is_some(),
             param_fields,
+            self.is_inline_update_strip_visible(),
         );
         let (outer_w, outer_h) = platform::csd_outer_size(window, self.metrics.width, height);
         let next = (outer_w, outer_h, window.scale_factor());
@@ -1009,6 +1173,12 @@ impl SearchView {
         }
         self.last_outer_size = Some(next);
         window.resize(size(px(outer_w), px(outer_h)));
+    }
+
+    /// 返回最近一次通过 `window.resize` 下发的外框高度（用于无头窗口测试校验尺寸变更）。
+    #[cfg(test)]
+    pub(super) fn last_requested_height(&self) -> Option<f32> {
+        self.last_outer_size.map(|(_, h, _)| h)
     }
 }
 

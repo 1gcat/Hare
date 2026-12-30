@@ -73,7 +73,7 @@ pub const DEFAULT_WINDOW_WIDTH: f64 = 680.0;
 pub const WINDOW_WIDTH_RANGE: (f64, f64) = (400.0, 1200.0);
 
 /// 搜索窗口默认圆角半径（px）。
-pub const DEFAULT_WINDOW_CORNER_RADIUS: f64 = 8.0;
+pub const DEFAULT_WINDOW_CORNER_RADIUS: f64 = 10.0;
 /// 搜索窗口圆角半径允许范围（px）。
 pub const WINDOW_CORNER_RADIUS_RANGE: (f64, f64) = (0.0, 24.0);
 

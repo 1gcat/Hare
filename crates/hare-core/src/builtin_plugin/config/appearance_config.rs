@@ -745,7 +745,7 @@ mod tests {
     fn defaults_use_monochrome_ink_and_vermilion_palette() {
         let s = AppearanceSettings::default();
         assert_eq!(s.window_width, 680.0);
-        assert_eq!(s.window_corner_radius, 8.0);
+        assert_eq!(s.window_corner_radius, 10.0);
         assert_eq!(s.vertical_position_ratio, 0.30);
         assert_eq!(s.search_bar_height, 58.0);
         assert_eq!(s.result_item_height, 48.0);

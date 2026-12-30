@@ -288,9 +288,9 @@ impl AppState {
         self.load_general_settings().is_show_tray_icon
     }
 
-    /// 启动时是否自动检查新版本（直接读取 `GeneralSettings.check_update_on_startup`）。
-    pub fn is_check_update_on_startup(&self) -> bool {
-        self.load_general_settings().check_update_on_startup
+    /// 是否自动检查新版本（直接读取 `GeneralSettings.auto_check_updates`）。
+    pub fn is_auto_check_updates(&self) -> bool {
+        self.load_general_settings().auto_check_updates
     }
 
     /// 当前软件更新通道策略（直接读取 `GeneralSettings.update_channel`，单一权威）。

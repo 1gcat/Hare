@@ -569,6 +569,7 @@
       "updateIdleHint": "Check for a newer stable release",
       "updateChecking": "Checking for updates…",
       "updateUpToDate": "Up to date (v{version})",
+      "updateJustUpdated": "Updated to v{version}",
       "updateCheck": "Check for updates",
       "updateRecheck": "Check again",
       "updateInstallerHint": "Downloads the installer, installs silently after UAC confirmation, and restarts Hare automatically.",
@@ -1086,17 +1087,29 @@
     "exitProgram": "Exit"
   },
   "updater": {
-    "notifyTitle": "Hare v{version} is available",
-    "notifyBody": "Open Settings → About or use the tray menu to review and update.",
+    "installIncomplete": "Update to v{target} did not complete (still running v{current}). Retry or download the installer manually.",
     "searchBadgeLabel": "Update",
     "searchBadgeDownloading": "Downloading",
     "searchBadgeInstalling": "Installing…",
-    "searchBadgeFailed": "Update failed",
-    "searchBadgeTooltip": "Hare v{version} is available — click to review and update",
-    "searchBadgeDownloadingTooltip": "Downloading v{version} — click to view progress",
-    "searchBadgeInstallingTooltip": "Launching v{version} installer — click for details",
-    "searchBadgeFailedTooltip": "Update to v{version} failed — click to retry",
-    "searchBadgeDismissTooltip": "Dismiss for this session"
+    "searchBadgeDownloadFailed": "Download failed",
+    "searchBadgeInstallFailed": "Install failed",
+    "searchBadgeUacCancelled": "Install cancelled · Retry",
+    "searchBadgeJustUpdated": "Updated to v{version}",
+    "searchBadgeInstallTooltip": "Hare v{version} is available — click to download and install",
+    "searchBadgeManualTooltip": "Hare v{version} is available — click for download options",
+    "searchBadgeDownloadingTooltip": "Downloading v{version} from {source} ({progress})",
+    "searchBadgeCancelTooltip": "Cancel download",
+    "searchBadgeInstallingTooltip": "Launching v{version} installer — confirm the system permission prompt to restart and finish",
+    "searchBadgeFailedTooltip": "Update to v{version} failed — click to show or hide details",
+    "searchBadgeJustUpdatedTooltip": "Updated to v{version} — click to view details in About",
+    "searchBadgeDismissTooltip": "Dismiss for this session",
+    "searchStripPortableHint": "v{version} available · Portable edition requires manual archive download",
+    "searchStripLinuxHint": "v{version} available · Download the archive manually to update on Linux",
+    "searchStripAssetMissingHint": "v{version} available · No installer found for this architecture; download manually",
+    "searchStripOpenDownload": "Open download",
+    "searchStripReleaseNotes": "Release notes",
+    "searchStripRetry": "Retry",
+    "searchStripManualDownload": "Manual download"
   },
   "components": {
     "appearance-config": {
@@ -1399,9 +1412,9 @@
           "desc": "Allow the hare CLI to query sessions and settings",
           "note": "Read-only HTTP API on 127.0.0.1 with a random port; token is saved to cli-token.json and applies immediately."
         },
-        "check_update_on_startup": {
-          "label": "Check for updates on startup",
-          "note": "Fetches a read-only release manifest with no personal data; manual checks remain available in About and the tray menu."
+        "auto_check_updates": {
+          "label": "Automatically check for updates",
+          "note": "Fetches a read-only release manifest with no personal data. Checks silently after startup and on search wake every 12 hours without OS popups; manual checks remain available anytime."
         },
         "update_channel": {
           "label": "Update channel",

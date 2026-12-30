@@ -143,10 +143,19 @@ impl SearchView {
             return;
         }
         let raw = input.read(cx).value().to_string();
+        let collapsed_update_strip = if !raw.is_empty() && self.update_strip_expanded {
+            self.update_strip_expanded = false;
+            true
+        } else {
+            false
+        };
         let is_paste = detect_paste_input(&self.query, &raw);
         if should_keep_panel_interaction(self.mode, self.list_plugin_id.as_deref())
             && self.input_belongs_to_panel(&raw)
         {
+            if collapsed_update_strip {
+                self.resize(window);
+            }
             match panel_input_dispatch(self.panel_interaction.as_ref()) {
                 PanelInputDispatch::WaitForEnter => {
                     self.query = raw;
@@ -1012,6 +1021,7 @@ impl SearchView {
         self.panel_debounce_task = None;
         self.exclude = None;
         self.status = None;
+        self.update_strip_expanded = false;
         self.set_input_text("", window, cx);
         if self.host.is_main_window_visible() && window.is_window_active() {
             self.focus_input(window, cx);

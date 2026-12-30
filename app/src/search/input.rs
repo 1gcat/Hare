@@ -4,6 +4,9 @@ use gpui_kit::{
     App, Context, Focusable as _, KeyDownEvent, Keystroke, Modifiers, ScrollStrategy, Window,
 };
 use hare_core::core::host::Host as _;
+use hare_core::runtime;
+use hare_core::updater::CheckTrigger;
+use hare_plugin_api::host::OpenTarget;
 use hare_plugin_api::{PanelInteraction, PanelKeyAction};
 
 use crate::hotkey::{keystroke_to_canonical_hotkey, normalize_key};
@@ -28,6 +31,10 @@ impl SearchView {
     /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
     /// 返回：无。
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_strip_expanded {
+            self.update_strip_expanded = false;
+            self.resize(window);
+        }
         self.hide_and_blur(window, cx);
         self.cancel_drag_state();
         self.host.show_settings_window();
@@ -37,6 +44,10 @@ impl SearchView {
     /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
     /// 返回：无。
     pub(super) fn open_settings_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_strip_expanded {
+            self.update_strip_expanded = false;
+            self.resize(window);
+        }
         self.hide_and_blur(window, cx);
         self.cancel_drag_state();
         self.host.show_settings_about();
@@ -52,8 +63,103 @@ impl SearchView {
         cx: &mut Context<Self>,
     ) {
         self.dismissed_update_version = Some(version);
+        self.update_strip_expanded = false;
+        self.update_uac_cancelled_notice = false;
+        self.update_notice_task = None;
+        self.resize(window);
         self.focus_input(window, cx);
         cx.notify();
+    }
+
+    /// 在搜索窗内就地发起 Windows 安装版的下载、校验与静默安装（不隐藏窗口、不跳转设置页）。
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn start_update_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_strip_expanded = false;
+        self.update_uac_cancelled_notice = false;
+        self.update_notice_task = None;
+        self.state.updater().download_and_install(&self.state);
+        self.resize(window);
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    /// 在搜索窗内就地取消正在进行的安装包下载，并保持输入框焦点。
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn cancel_update_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.updater().cancel_download();
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    /// 切换搜索栏下方紧凑内联更新条（失败详情或便携/Linux 引导）的展开与收起。
+    /// 参数：`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn toggle_update_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_strip_expanded = !self.update_strip_expanded;
+        self.resize(window);
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    /// 在搜索窗内重试失败的更新：持有安装包资产时直接就地重新下载安装，否则打开关于页并立即发起手动重查。
+    /// 参数：`can_retry_install` - 当前是否支持直接就地下载安装；`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn retry_failed_update(
+        &mut self,
+        can_retry_install: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if can_retry_install {
+            self.start_update_install(window, cx);
+        } else {
+            self.open_settings_about(window, cx);
+            self.state
+                .updater()
+                .check_for_updates(&self.state, CheckTrigger::Manual);
+        }
+    }
+
+    /// 通过后端 `core_handle` 用系统浏览器打开更新发布页链接，并收起内联条。
+    /// 参数：`url` - 经清单或待核验标记白名单校验后的发布页链接；`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn open_update_release_url(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_strip_expanded = false;
+        self.resize(window);
+        let handle = self.state.get_core_handle();
+        runtime::spawn(async move {
+            if let Err(error) = handle.shell_open(OpenTarget::Url(url)).await {
+                tracing::warn!("打开更新下载页失败: {error}");
+            }
+        });
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    /// 确认并收起「已更新至 vX.Y.Z」成功胶囊；可选同时前往设置「关于」页查看详情。
+    /// 参数：`open_about` - 是否同时打开设置「关于」页；`window`/`cx` - GPUI 窗口与视图上下文。
+    /// 返回：无。
+    pub(super) fn acknowledge_just_updated(
+        &mut self,
+        open_about: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.just_updated_ack_task = None;
+        self.state.updater().acknowledge_just_updated(&self.state);
+        if open_about {
+            self.open_settings_about(window, cx);
+        } else {
+            self.focus_input(window, cx);
+            cx.notify();
+        }
     }
 
     /// 键盘入口：搜索/参数/面板/排除面板共用。
@@ -333,6 +439,13 @@ impl SearchView {
             Mode::Search => {
                 if matches!(self.panel_input_match, Some(PanelInputMatch::Locked { .. })) {
                     self.exit_plugin_panel(window, cx);
+                    return;
+                }
+                if self.is_inline_update_strip_visible() {
+                    self.update_strip_expanded = false;
+                    self.resize(window);
+                    self.focus_input(window, cx);
+                    cx.notify();
                     return;
                 }
                 if self.esc_hide_priority || self.query.is_empty() {
