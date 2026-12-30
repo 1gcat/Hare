@@ -201,11 +201,11 @@ cargo test -p hare-core --test host_api_exposure
 ## Star 趋势
 
 <p align="center">
-  <a href="https://www.star-history.com/#1gcat/Hare&Date">
+  <a href="https://github.com/1gcat/Hare/stargazers">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=1gcat/Hare&type=Date&theme=dark">
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=1gcat/Hare&type=Date">
-      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=1gcat/Hare&type=Date">
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/1gcat/Hare/star-history/star-history-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/1gcat/Hare/star-history/star-history-light.svg" />
+      <img alt="Star History Chart" src="https://raw.githubusercontent.com/1gcat/Hare/star-history/star-history-light.svg" width="800" />
     </picture>
   </a>
 </p>
