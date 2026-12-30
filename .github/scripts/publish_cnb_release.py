@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import time
@@ -17,7 +18,7 @@ from pathlib import Path
 
 CNB_API_BASE = "https://api.cnb.cool"
 CNB_ACCEPT = "application/vnd.cnb.api+json"
-MAX_RETRIES = 3
+MAX_RETRIES = 4
 
 
 def cnb_api_request(
@@ -41,7 +42,7 @@ def cnb_api_request(
     for attempt in range(1, MAX_RETRIES + 1):
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 raw = resp.read()
                 data = json.loads(raw.decode("utf-8")) if raw.strip() else None
                 if resp.status not in expected_statuses:
@@ -52,14 +53,14 @@ def cnb_api_request(
             if allow_not_found and err.code == 404:
                 return 404, None
             if err.code >= 500 and attempt < MAX_RETRIES:
-                wait = attempt * 3
+                wait = attempt * 4
                 print(f"::warning::CNB API {method} {url} 返回 HTTP {err.code}，{wait}s 后重试 ({attempt}/{MAX_RETRIES})")
                 time.sleep(wait)
                 continue
             raise SystemExit(f"CNB API {method} {url} 失败 (HTTP {err.code}): {err_body}") from err
-        except urllib.error.URLError as err:
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as err:
             if attempt < MAX_RETRIES:
-                wait = attempt * 3
+                wait = attempt * 4
                 print(f"::warning::CNB API {method} {url} 网络异常 ({err})，{wait}s 后重试 ({attempt}/{MAX_RETRIES})")
                 time.sleep(wait)
                 continue
@@ -84,7 +85,13 @@ def put_file_to_presigned_url(upload_url: str, file_path: Path) -> None:
                     if 200 <= resp.status < 300:
                         return
                     raise RuntimeError(f"预签名上传返回异常状态 HTTP {resp.status}")
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as err:
+        except (
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+        ) as err:
             if attempt < MAX_RETRIES:
                 wait = attempt * 5
                 print(

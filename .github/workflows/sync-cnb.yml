@@ -1,0 +1,141 @@
+name: Sync Release to CNB Mirror
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要补传到 CNB 的 GitHub Release 标签（如 v0.2.1；留空默认同步最新正式版）"
+        required: false
+        type: string
+      update_latest:
+        description: "是否将本次版本更新为 CNB 最新清单 latest.json（补传历史旧版本时请关闭）"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-cnb-${{ inputs.tag || 'latest' }}
+  cancel-in-progress: false
+
+jobs:
+  sync-cnb:
+    name: Sync GitHub Release to CNB Mirror
+    runs-on: ubuntu-latest
+    env:
+      CNB_REPO: "0o00o0/Hare"
+      CNB_BRANCH: "main"
+    steps:
+      - name: Check CNB credentials
+        shell: bash
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          if [ -z "$CNB_TOKEN" ]; then
+            echo "::error::未配置 CNB_TOKEN，无法同步到 CNB 镜像"
+            exit 1
+          fi
+
+      - name: Checkout release scripts
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Resolve GitHub Release metadata and download assets
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          if [ -n "$INPUT_TAG" ]; then
+            TARGET_TAG="$INPUT_TAG"
+          else
+            TARGET_TAG="$(gh release view --repo "$REPO" --json tagName --jq '.tagName')"
+          fi
+
+          meta_json="$(gh release view "$TARGET_TAG" --repo "$REPO" --json tagName,name,body,isPrerelease)"
+          python3 - "$meta_json" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+
+          meta = json.loads(sys.argv[1])
+          tag = meta["tagName"].strip()
+          version = tag[1:] if tag.startswith(("v", "V")) else tag
+          title = (meta.get("name") or tag).strip()
+          is_prerelease = "true" if meta.get("isPrerelease") else "false"
+          body = meta.get("body") or ""
+
+          Path("dist/release_notes.txt").write_text(body.rstrip() + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"release_title={title}\n")
+              fh.write(f"is_prerelease={is_prerelease}\n")
+          print(f"已解析 GitHub Release: tag={tag}, version={version}, title={title}, prerelease={is_prerelease}")
+          PY
+
+          echo "从 GitHub Release ${TARGET_TAG} 拉取已发布产物…"
+          gh release download "$TARGET_TAG" \
+            --repo "$REPO" \
+            --dir dist \
+            --pattern '*.exe' \
+            --pattern '*.zip' \
+            --pattern '*.tar.gz' \
+            --clobber
+          ls -lh dist
+
+      - name: Generate latest.json manifest (CNB)
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          TAG: ${{ steps.release.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.release.outputs.is_prerelease }}
+        run: |
+          python3 .github/scripts/generate_manifest.py \
+            --dist-dir dist \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --prerelease "$IS_PRERELEASE" \
+            --release-base-url "https://cnb.cool/${CNB_REPO}/-/releases" \
+            --output dist/latest.json
+
+      - name: Ensure CNB mirror anchor branch exists
+        shell: bash
+        env:
+          CNB_USERNAME: ${{ secrets.CNB_USERNAME }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: bash .github/scripts/cnb_git_sync.sh ensure-branch "$CNB_REPO" "$CNB_BRANCH"
+
+      - name: Publish CNB Release and upload artifacts via OpenAPI
+        shell: bash
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TITLE: ${{ steps.release.outputs.release_title }}
+          IS_PRERELEASE: ${{ steps.release.outputs.is_prerelease }}
+        run: |
+          python3 .github/scripts/publish_cnb_release.py \
+            --repo "$CNB_REPO" \
+            --tag "$TAG" \
+            --title "$RELEASE_TITLE" \
+            --notes-file dist/release_notes.txt \
+            --dist-dir dist \
+            --manifest dist/latest.json \
+            --target-branch "$CNB_BRANCH" \
+            --prerelease "$IS_PRERELEASE"
+
+      - name: Atomically publish latest.json to CNB raw channel (stable only)
+        if: steps.release.outputs.is_prerelease == 'false' && inputs.update_latest != false
+        shell: bash
+        env:
+          CNB_USERNAME: ${{ secrets.CNB_USERNAME }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: bash .github/scripts/cnb_git_sync.sh publish-manifest "$CNB_REPO" "$CNB_BRANCH" dist/latest.json "$TAG"

@@ -544,31 +544,7 @@ jobs:
         env:
           CNB_USERNAME: ${{ secrets.CNB_USERNAME }}
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
-        run: |
-          set -euo pipefail
-          CNB_USER="${CNB_USERNAME:-cnb}"
-          askpass="$RUNNER_TEMP/cnb-askpass"
-          printf '%s\n' '#!/bin/sh' 'case "$1" in *Username*) printf "%s\n" "$CNB_USER" ;; *) printf "%s\n" "$CNB_TOKEN" ;; esac' > "$askpass"
-          chmod 700 "$askpass"
-          export CNB_USER GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
-
-          repo_url="https://cnb.cool/${CNB_REPO}.git"
-          if ! git ls-remote --exit-code --heads "$repo_url" "$CNB_BRANCH" >/dev/null 2>&1; then
-            echo "CNB 镜像仓库缺少 ${CNB_BRANCH} 分支，初始化极简产物镜像锚点分支（不含源码）…"
-            init_dir="$RUNNER_TEMP/cnb-init"
-            rm -rf "$init_dir"
-            git init -b "$CNB_BRANCH" "$init_dir"
-            git -C "$init_dir" config user.name "hare-release-bot"
-            git -C "$init_dir" config user.email "hare-release-bot@users.noreply.github.com"
-            cat > "$init_dir/README.md" <<'EOF'
-          # Hare Release Mirror
-
-          本仓库仅作为 [1gcat/Hare](https://github.com/1gcat/Hare) 的发版产物与更新清单镜像，不同步源码。
-          EOF
-            git -C "$init_dir" add README.md
-            git -C "$init_dir" commit -m "chore: initialize release mirror branch"
-            git -C "$init_dir" push "$repo_url" "HEAD:refs/heads/${CNB_BRANCH}"
-          fi
+        run: bash .github/scripts/cnb_git_sync.sh ensure-branch "$CNB_REPO" "$CNB_BRANCH"
 
       - name: Publish CNB Release and upload artifacts via OpenAPI
         if: steps.cnb_check.outputs.enabled == 'true'
@@ -596,25 +572,4 @@ jobs:
           CNB_USERNAME: ${{ secrets.CNB_USERNAME }}
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          set -euo pipefail
-          CNB_USER="${CNB_USERNAME:-cnb}"
-          askpass="$RUNNER_TEMP/cnb-askpass"
-          printf '%s\n' '#!/bin/sh' 'case "$1" in *Username*) printf "%s\n" "$CNB_USER" ;; *) printf "%s\n" "$CNB_TOKEN" ;; esac' > "$askpass"
-          chmod 700 "$askpass"
-          export CNB_USER GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
-
-          repo_url="https://cnb.cool/${CNB_REPO}.git"
-          mirror_dir="$RUNNER_TEMP/cnb-mirror"
-          rm -rf "$mirror_dir"
-          git clone --depth=1 --branch "$CNB_BRANCH" "$repo_url" "$mirror_dir"
-          cp dist/latest.json "$mirror_dir/latest.json"
-          git -C "$mirror_dir" config user.name "hare-release-bot"
-          git -C "$mirror_dir" config user.email "hare-release-bot@users.noreply.github.com"
-          git -C "$mirror_dir" add latest.json
-          if ! git -C "$mirror_dir" diff --cached --quiet; then
-            git -C "$mirror_dir" commit -m "chore(release): update latest.json for ${TAG}"
-            git -C "$mirror_dir" push "$repo_url" "HEAD:refs/heads/${CNB_BRANCH}"
-          else
-            echo "CNB latest.json 无变化，跳过提交"
-          fi
+        run: bash .github/scripts/cnb_git_sync.sh publish-manifest "$CNB_REPO" "$CNB_BRANCH" dist/latest.json "$TAG"
