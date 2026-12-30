@@ -23,7 +23,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 authors = ["1gcat"]
 license-file = "LICENSE"
@@ -124,9 +124,9 @@ crossbeam-deque = "0.8.8"
 inventory = "0.3.29"
 dirs = "7.0.0"
 
-hare-plugin-api = { path = "crates/plugin-api", version = "0.1.4" }
+hare-plugin-api = { path = "crates/plugin-api", version = "0.1.5" }
 hare-plugin-host = { path = "crates/plugin-host", version = "0.1.4" }
-hare-plugin-protocol = { path = "crates/plugin-protocol", version = "0.1.1" }
+hare-plugin-protocol = { path = "crates/plugin-protocol", version = "0.1.2" }
 hare-plugin-sdk-rust = { path = "crates/plugin-sdk-rust", version = "0.1.2" }
 hare-platform-windows = { path = "crates/platform-windows" }
 hare-platform-linux = { path = "crates/platform-linux" }
