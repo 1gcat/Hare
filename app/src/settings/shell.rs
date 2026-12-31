@@ -824,11 +824,19 @@ impl SettingsShell {
                     .update(cx, |input, cx| input.focus(window, cx));
             }
             Some(SettingsNavigationTarget::PluginSettings(plugin_id)) => {
-                view.navigate_to_external_target(
-                    SettingsNavigationTarget::PluginSettings(plugin_id),
-                    window,
-                    cx,
-                );
+                // `gpui_kit::open_window` 先执行视图构造再包裹 `base::Root::new` 注册 `WindowState`；
+                // 延后到本轮 effect 刷新（`Root::new` 与 `WindowState` 均已就绪）再执行外部插件路由，
+                // 避免 `has_active_dialog` / `push_notification` 在根状态就绪前触发 panic。
+                let weak = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.navigate_to_external_target(
+                            SettingsNavigationTarget::PluginSettings(plugin_id),
+                            window,
+                            cx,
+                        );
+                    });
+                });
             }
             Some(SettingsNavigationTarget::About)
             | Some(SettingsNavigationTarget::Default)
@@ -6850,6 +6858,200 @@ mod tests {
             );
         })
         .expect("verify external settings navigation");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn cold_start_plugin_settings_external_navigation_does_not_panic_before_root_mounts(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::builtin_plugin::triggerable::cmd_run_plugin::{
+            CMD_RUN_PLUGIN_ID, CmdRunPlugin,
+        };
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::host::{Host as _, SettingsNavigationTarget};
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::config::Configurable;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+        use hare_plugin_api::{PluginKind, PluginMetadata, PluginMode};
+
+        let dir = std::env::temp_dir().join(format!(
+            "hare-cold-start-plugin-nav-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build test HostApi"),
+        );
+        let core_handle = host_api.register("core", Default::default());
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        let locales = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/hare-core/locales");
+        let i18n = I18nManager::load(locales);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
+
+        let cm = Arc::new(ConfigManager::new(dir.join("config")));
+        let cmd_run = Arc::new(CmdRunPlugin::new());
+        let configurable: Arc<dyn Configurable> = cmd_run.clone();
+        hare_core::runtime::block_on(async {
+            cm.register(configurable).await.unwrap();
+        });
+        state.get_session_dispatcher().plugin_registry().register(
+            cmd_run,
+            Arc::new(PluginMetadata {
+                id: CMD_RUN_PLUGIN_ID.to_string(),
+                name: "plugins.cmd-run.name".to_string(),
+                version: "1.0.0".to_string(),
+                description: "plugins.cmd-run.description".to_string(),
+                author: "Hare".to_string(),
+                trigger_keywords: vec![">".to_string()],
+                trigger_description: None,
+                supported_os: vec!["windows".to_string(), "linux".to_string()],
+                priority: 30,
+                kind: PluginKind::Builtin,
+                hotkey: None,
+                icon: None,
+                mode: PluginMode::Inline,
+                match_rules: Vec::new(),
+            }),
+        );
+        let pm = Arc::new(PluginManager::new());
+        pm.init_host_manager(&dir, std::collections::HashSet::new());
+        state.set_plugin_manager(pm);
+        state.set_config_manager(cm.clone());
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(crate::host::GpuiHost::new(
+            tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let open_with_target = |cx: &mut gpui_kit::TestAppContext,
+                                target: SettingsNavigationTarget| {
+            host.show_settings_target(target);
+            let state_c = state.clone();
+            let host_c = host.clone();
+            let open_task = cx.update(|cx| {
+                // 与生产入口 app/src/main.rs:531 完全一致：直接返回 SettingsShell，由 gpui_kit::open_window 包装 base::Root。
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Point::default(),
+                            size: size(px(960.), px(680.)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        cx.new(|cx| super::SettingsShell::new(state_c, host_c, None, window, cx))
+                    },
+                )
+            });
+            cx.foreground_executor()
+                .block_test(open_task)
+                .expect("cold-start open settings window with PluginSettings must not panic")
+        };
+
+        // 1. 冷启动直达启用态可配置插件：不得在 Root 挂载前读 WindowState 触发 panic。
+        let (win_enabled, view_enabled) = open_with_target(
+            cx,
+            SettingsNavigationTarget::PluginSettings(CMD_RUN_PLUGIN_ID.to_string()),
+        );
+        cx.update_window(win_enabled, |_, window, cx| {
+            view_enabled.read_with(cx, |shell, _| {
+                assert_eq!(shell.category(), Category::Plugins);
+                assert_eq!(shell.page(), Page::Component);
+                assert_eq!(
+                    shell
+                        .form
+                        .plugin_component_scope
+                        .as_ref()
+                        .map(|s| s.plugin_id.as_str()),
+                    Some(CMD_RUN_PLUGIN_ID)
+                );
+            });
+            window.remove_window();
+        })
+        .expect("verify enabled cold start");
+
+        // 2. 冷启动禁用态插件：不得 panic，且落地插件管理页并激活高光与滚入标记。
+        cm.set_enabled(CMD_RUN_PLUGIN_ID, false).unwrap();
+        let (win_disabled, view_disabled) = open_with_target(
+            cx,
+            SettingsNavigationTarget::PluginSettings(CMD_RUN_PLUGIN_ID.to_string()),
+        );
+        cx.update_window(win_disabled, |_, window, cx| {
+            view_disabled.read_with(cx, |shell, _| {
+                assert_eq!(shell.category(), Category::Plugins);
+                assert_eq!(shell.page(), Page::Plugins);
+                assert_eq!(
+                    shell.plugins.revealed_plugin_id.as_deref(),
+                    Some(CMD_RUN_PLUGIN_ID)
+                );
+            });
+            window.remove_window();
+        })
+        .expect("verify disabled cold start");
+
+        // 3. 冷启动已卸载/不存在插件：推送 pluginNotFound 通知时不得因 WindowState 缺失 panic。
+        let (win_missing, view_missing) = open_with_target(
+            cx,
+            SettingsNavigationTarget::PluginSettings("com.ext.uninstalled".to_string()),
+        );
+        cx.update_window(win_missing, |_, window, cx| {
+            view_missing.read_with(cx, |shell, _| {
+                assert_eq!(shell.category(), Category::Plugins);
+                assert_eq!(shell.page(), Page::Plugins);
+            });
+            assert_eq!(window.notifications(cx).len(), 1);
+            window.remove_window();
+        })
+        .expect("verify missing plugin cold start");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
