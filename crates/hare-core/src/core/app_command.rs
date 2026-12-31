@@ -28,9 +28,13 @@ use tracing::warn;
 /// 插件配置类内置命令的载荷前缀（后接非空 `plugin_id`）。
 const OPEN_PLUGIN_SETTINGS_PREFIX: &str = "OpenPluginSettings:";
 
-/// 禁用/未运行态插件在搜索结果中的副标题翻译键。
+/// 禁用态插件在搜索结果中的副标题翻译键。
 pub const OPEN_PLUGIN_SETTINGS_DISABLED_SUBTITLE_KEY: &str =
     "builtinCommands.openPluginSettings.disabledSubtitle";
+
+/// 未运行/异常态第三方插件在搜索结果中的副标题翻译键。
+pub const OPEN_PLUGIN_SETTINGS_UNAVAILABLE_SUBTITLE_KEY: &str =
+    "builtinCommands.openPluginSettings.unavailableSubtitle";
 
 /// 跨层共享的内置命令目标枚举（L2 权威协议）：
 /// 供 `BuiltinCommandSource`（L4）、`BuiltinCommandExecutor`（L4）、`SessionDispatcher`（L3）

@@ -2582,16 +2582,29 @@ mod tests {
         // 突发 10 次更新应只触发 1 次防抖落盘，并写入最终值 10。
         for i in 1..=10 {
             counter.store(i, Ordering::SeqCst);
-            cm.schedule_runtime_state_flush_with_delay(std::time::Duration::from_millis(80));
+            cm.schedule_runtime_state_flush_with_delay(std::time::Duration::from_millis(120));
         }
         assert!(cm.inner.runtime_state_dirty.load(Ordering::SeqCst));
         assert_eq!(calls.load(Ordering::SeqCst), 0, "防抖窗口未到期前不应写盘");
 
-        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        // 等待防抖任务完整走完 spawn_blocking 写盘并释放 timer_active，避免在 sync_all/rename 完成前读盘竞态。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cm.inner.runtime_state_timer_active.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "等待防抖运行态落盘超时"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 1, "突发写入应合并为 1 次落盘");
         assert!(!cm.inner.runtime_state_dirty.load(Ordering::SeqCst));
         let disk = ConfigStore::new(dir.path().to_path_buf()).load_runtime_state();
-        assert_eq!(disk["counting-runtime"]["counter"], 10);
+        assert_eq!(
+            disk.get("counting-runtime")
+                .and_then(|v| v.get("counter"))
+                .and_then(|v| v.as_u64()),
+            Some(10)
+        );
 
         // 等待期间调用 flush_runtime_state_async 应立即落盘并清零脏标记，定时器到期不再补刷。
         counter.store(42, Ordering::SeqCst);
@@ -2602,9 +2615,21 @@ mod tests {
         assert!(!cm.inner.runtime_state_dirty.load(Ordering::SeqCst));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let disk = ConfigStore::new(dir.path().to_path_buf()).load_runtime_state();
-        assert_eq!(disk["counting-runtime"]["counter"], 42);
+        assert_eq!(
+            disk.get("counting-runtime")
+                .and_then(|v| v.get("counter"))
+                .and_then(|v| v.as_u64()),
+            Some(42)
+        );
 
-        tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+        let expire_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cm.inner.runtime_state_timer_active.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < expire_deadline,
+                "等待已过期防抖任务退出超时"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,

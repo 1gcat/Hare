@@ -1204,11 +1204,11 @@ impl SettingsShell {
         self.plugins.release_script_view();
     }
 
-    /// 关闭插件脚本设置页并返回插件管理列表。
+    /// 关闭插件脚本设置页并返回插件管理列表（同步刷新插件投影，防止冷启动直达返回时列表为空）。
     pub(super) fn close_plugin_settings(&mut self, cx: &mut Context<Self>) {
         self.release_plugin_settings_view();
         self.page = Page::Plugins;
-        cx.notify();
+        self.reload_plugins(cx);
     }
 
     /// 重载当前正打开的第三方插件脚本设置页（用于插件重载/覆盖安装后刷新视图）。
@@ -2418,6 +2418,7 @@ impl SettingsShell {
             self.plugins.pending_reveal_scroll = false;
             return v_flex()
                 .size_full()
+                .min_h_0()
                 .child(header)
                 .child(
                     v_flex()
@@ -2495,6 +2496,7 @@ impl SettingsShell {
             self.plugins.pending_reveal_scroll = false;
             return v_flex()
                 .size_full()
+                .min_h_0()
                 .child(header)
                 .child(
                     v_flex()
@@ -2798,9 +2800,6 @@ impl SettingsShell {
                         this.rounded_bl(header_radius).rounded_br(header_radius)
                     })
                 })
-                .when(!is_last && !is_revealed, |this| {
-                    this.border_b_1().border_color(border)
-                })
                 .child(
                     h_flex()
                         .flex_1()
@@ -2945,6 +2944,7 @@ impl SettingsShell {
                 .w_full()
                 .border_x_1()
                 .border_color(border)
+                .when(!is_last && !is_revealed, |this| this.border_b_1())
                 .when(is_last, |this| {
                     this.border_b_1().rounded_b(radius_lg).overflow_hidden()
                 })
@@ -2968,6 +2968,7 @@ impl SettingsShell {
 
         v_flex()
             .size_full()
+            .min_h_0()
             .child(header)
             .child(
                 v_flex()
@@ -3058,6 +3059,7 @@ impl SettingsShell {
         let copy_err = err_detail.clone();
         v_flex()
             .size_full()
+            .min_h_0()
             .child(header)
             .child(
                 v_flex()

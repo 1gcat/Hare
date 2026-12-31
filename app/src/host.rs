@@ -137,6 +137,8 @@ struct SettingsWindowState {
     active_token: u64,
     /// 当前活跃设置窗是否为原生 Wayland 后端。
     wayland: bool,
+    /// 下次创建或重同步设置窗时的待消费外部跳转目标（与 `alive`/`visible` 共锁，消除跨锁 TOCTOU）。
+    pending_target: Option<SettingsNavigationTarget>,
 }
 
 /// GPUI 宿主：窗口操作经 GPUI 前台执行器延迟到主线程执行，跨线程事件走广播通道。
@@ -179,8 +181,6 @@ pub struct GpuiHost {
     game_mode: AtomicBool,
     /// 后端翻译服务；用于托盘菜单文案。
     i18n: Mutex<Option<Arc<I18nManager>>>,
-    /// 下次创建或激活设置窗时的待消费外部跳转目标。
-    pending_settings_target: Mutex<Option<SettingsNavigationTarget>>,
     /// 托盘当前记忆的新版本版本号（语言切换时据此重译托盘菜单项）。
     update_available_version: Mutex<Option<String>>,
 }
@@ -214,7 +214,6 @@ impl GpuiHost {
             tray_icon: Mutex::new(String::new()),
             game_mode: AtomicBool::new(false),
             i18n: Mutex::new(None),
-            pending_settings_target: Mutex::new(None),
             update_available_version: Mutex::new(None),
         }
     }
@@ -295,10 +294,24 @@ impl GpuiHost {
     /// 取出并复位设置窗的一次性待处理外部跳转目标。
     /// 返回：若存在待消费的外部跳转目标返回 `Some(target)`，否则返回 `None`。
     pub fn take_pending_settings_target(&self) -> Option<SettingsNavigationTarget> {
-        self.pending_settings_target
+        self.settings_state
             .lock()
-            .expect("pending settings target lock poisoned")
+            .expect("settings state lock poisoned")
+            .pending_target
             .take()
+    }
+
+    /// 仅当待处理外部跳转目标与已消费的 `target` 一致时才清空，避免处理旧事件时误清更新的并发跳转目标。
+    /// 参数：`target` - 本次已由设置窗消费的外部跳转目标。
+    /// 返回：无。
+    pub fn clear_pending_settings_target_if(&self, target: &SettingsNavigationTarget) {
+        let mut state = self
+            .settings_state
+            .lock()
+            .expect("settings state lock poisoned");
+        if state.pending_target.as_ref() == Some(target) {
+            state.pending_target = None;
+        }
     }
 
     /// 标记搜索主窗口已销毁（Wayland remove_window 前调用）。
@@ -327,6 +340,7 @@ impl GpuiHost {
         }
         state.alive = false;
         state.active_token = 0;
+        state.pending_target = None;
         state.visibility_gen = state.visibility_gen.wrapping_add(1);
         self.settings_visibility_gen
             .store(state.visibility_gen, Ordering::Release);
@@ -348,6 +362,7 @@ impl GpuiHost {
         }
         state.alive = false;
         state.active_token = 0;
+        state.pending_target = None;
         state.visibility_gen = state.visibility_gen.wrapping_add(1);
         self.settings_visibility_gen
             .store(state.visibility_gen, Ordering::Release);
@@ -383,15 +398,16 @@ impl GpuiHost {
             .visible
     }
 
-    /// 在状态锁内原子切换设置窗期望可见态为 `true`，按当前存活态决定新建或复用窗口。
+    /// 在状态锁内原子更新设置窗期望可见态与待跳转目标，按当前存活态决定按需新建或复用并通知切页。
     ///
-    /// 返回：复用了已存活设置窗返回 `true`；已发送 `OpenSettingsWindow` 按需建窗返回 `false`。
-    fn show_settings_window_inner(&self) -> bool {
+    /// 参数：`target` - 外部请求打开设置窗的目标路由。
+    /// 返回：无。
+    fn show_settings_window_with_target(&self, target: SettingsNavigationTarget) {
         // 打开设置窗时主动收起仍可见的浮动搜索窗，避免 X11 override-redirect 弹窗滞留在设置窗上方遮挡交互。
         if self.visible.load(Ordering::Acquire) {
             self.hide_main_window();
         }
-        let (expected_gen, alive, wayland) = {
+        let (expected_gen, alive, wayland, publish_target) = {
             let mut state = self
                 .settings_state
                 .lock()
@@ -401,34 +417,49 @@ impl GpuiHost {
             self.settings_visibility_gen
                 .store(expected_gen, Ordering::Release);
             state.visible = true;
-            (expected_gen, state.alive, state.wayland)
+            let publish_target = match target {
+                SettingsNavigationTarget::Default => {
+                    // 窗口未存活时 Default 清空残留具名目标（最新请求胜出）；窗口已存活时保持当前页。
+                    if !state.alive {
+                        state.pending_target = None;
+                    }
+                    None
+                }
+                named => {
+                    state.pending_target = Some(named.clone());
+                    state.alive.then_some(named)
+                }
+            };
+            (expected_gen, state.alive, state.wayland, publish_target)
         };
         if !alive {
             tracing::info!("show_settings_window: 按需创建设置窗");
             let _ = self.commands.send(HostCommand::OpenSettingsWindow);
-            return false;
+            return;
         }
         if wayland {
             tracing::info!("show_settings_window: Wayland 窗口仍存活，请求 activate");
             self.publish(HostEvent::ApplySettingsWindowVisibility(true));
-            return true;
-        }
-        let hwnd = self.settings_hwnd.clone();
-        let settings_state = self.settings_state.clone();
-        self.run_on_foreground(move || {
-            let h = {
-                let state = settings_state.lock().expect("settings state lock poisoned");
-                if state.visibility_gen != expected_gen || !state.alive {
-                    return;
+        } else {
+            let hwnd = self.settings_hwnd.clone();
+            let settings_state = self.settings_state.clone();
+            self.run_on_foreground(move || {
+                let h = {
+                    let state = settings_state.lock().expect("settings state lock poisoned");
+                    if state.visibility_gen != expected_gen || !state.alive {
+                        return;
+                    }
+                    hwnd.load(Ordering::Acquire)
+                };
+                if !platform::is_window_visible(h) {
+                    platform::center_window_on_active_monitor(h);
                 }
-                hwnd.load(Ordering::Acquire)
-            };
-            if !platform::is_window_visible(h) {
-                platform::center_window_on_active_monitor(h);
-            }
-            platform::show_window(h);
-        });
-        true
+                platform::show_window(h);
+            });
+        }
+        if let Some(target) = publish_target {
+            self.publish(HostEvent::NavigateSettings(target));
+        }
     }
 
     /// 通知搜索视图主窗口已显示（重建后补焦点）。
@@ -596,7 +627,7 @@ impl GpuiHost {
     /// 参数：`hwnd` - 设置窗口顶层 X11/Win32 句柄（Wayland 为 `0`）；`wayland` - 是否为原生 Wayland 窗口。
     /// 返回：仍期望可见时返回新分配的非零实例令牌 `Some(token)`；若建窗期间已被隐藏则返回 `None`。
     pub fn attach_settings(&self, hwnd: isize, wayland: bool) -> Option<u64> {
-        let token = {
+        let (token, late_target) = {
             let mut state = self
                 .settings_state
                 .lock()
@@ -605,6 +636,7 @@ impl GpuiHost {
             if !state.visible {
                 state.alive = false;
                 state.active_token = 0;
+                state.pending_target = None;
                 self.settings_hwnd.store(0, Ordering::Release);
                 tracing::info!(hwnd, wayland, "绑定设置窗前已被隐藏：放弃绑定并销毁");
                 return None;
@@ -614,8 +646,13 @@ impl GpuiHost {
             state.alive = true;
             state.active_token = token;
             self.settings_hwnd.store(hwnd, Ordering::Release);
-            token
+            // 若在 SettingsShell::new 消费完冷启动目标后、attach 完成前又到达新的外部跳转目标，
+            // 在此处补发 NavigateSettings，避免被主循环去重丢弃。
+            (token, state.pending_target.clone())
         };
+        if let Some(target) = late_target {
+            self.publish(HostEvent::NavigateSettings(target));
+        }
         tracing::info!(hwnd, wayland, token, "绑定设置窗");
         if wayland {
             tracing::info!("设置窗绑定为 Wayland 后端：显隐将销毁/重建 toplevel");
@@ -886,17 +923,7 @@ impl Host for GpuiHost {
     }
 
     fn show_settings_target(&self, target: SettingsNavigationTarget) {
-        if target == SettingsNavigationTarget::Default {
-            let _ = self.show_settings_window_inner();
-            return;
-        }
-        *self
-            .pending_settings_target
-            .lock()
-            .expect("pending settings target lock poisoned") = Some(target.clone());
-        if self.show_settings_window_inner() {
-            self.publish(HostEvent::NavigateSettings(target));
-        }
+        self.show_settings_window_with_target(target);
     }
 
     fn hide_settings_window(&self) {
@@ -909,6 +936,9 @@ impl Host for GpuiHost {
             self.settings_visibility_gen
                 .store(state.visibility_gen, Ordering::Release);
             state.visible = false;
+            if !state.alive {
+                state.pending_target = None;
+            }
             state.alive
         };
         if should_publish {
@@ -1532,6 +1562,64 @@ mod tests {
             received,
             HostEvent::NavigateSettings(SettingsNavigationTarget::PluginSettings(ref id))
                 if id == "file-search"
+        ));
+
+        // 3. 条件清空：收到旧目标回执不得误清已更新的待跳转目标。
+        host.show_settings_target(SettingsNavigationTarget::About);
+        host.show_settings_target(SettingsNavigationTarget::Assistant);
+        host.clear_pending_settings_target_if(&SettingsNavigationTarget::About);
+        assert_eq!(
+            host.take_pending_settings_target(),
+            Some(SettingsNavigationTarget::Assistant)
+        );
+        // 清空广播队列便于后续断言。
+        while events.try_recv().is_ok() {}
+
+        // 4. 存活窗口未消费目标即关闭时，必须清空残留 pending_target，避免劫持下次 Default 打开。
+        host.show_settings_target(SettingsNavigationTarget::Assistant);
+        let _ = events.try_recv();
+        host.hide_settings_window();
+        let _ = events.try_recv();
+        assert_eq!(
+            host.try_begin_close_settings(1),
+            super::SettingsCloseDecision::Close
+        );
+        assert_eq!(
+            host.take_pending_settings_target(),
+            None,
+            "关闭设置窗时必须清空残留的待跳转目标"
+        );
+
+        // 5. 冷启动阶段 Default 应覆盖更早的具名目标（最新请求胜出）。
+        host.show_settings_target(SettingsNavigationTarget::About);
+        host.show_settings_target(SettingsNavigationTarget::Default);
+        assert_eq!(
+            host.take_pending_settings_target(),
+            None,
+            "冷启动收到 Default 时应清空之前排队的具名目标"
+        );
+
+        // 6. 冷启动消费完初始目标后、attach_settings 前到达的新目标，应在 attach 时补发 NavigateSettings。
+        host.show_settings_target(SettingsNavigationTarget::About);
+        assert_eq!(
+            host.take_pending_settings_target(),
+            Some(SettingsNavigationTarget::About)
+        );
+        host.show_settings_target(SettingsNavigationTarget::PluginSettings(
+            "cmd-run".to_string(),
+        ));
+        assert!(
+            events.try_recv().is_err(),
+            "attach 完成前不得提前发出存活态事件"
+        );
+        let _token = host.attach_settings(42, false).expect("attach 应成功");
+        let late = events
+            .try_recv()
+            .expect("attach 完成后应补发建窗期间到达的 NavigateSettings");
+        assert!(matches!(
+            late,
+            HostEvent::NavigateSettings(SettingsNavigationTarget::PluginSettings(ref id))
+                if id == "cmd-run"
         ));
     }
 

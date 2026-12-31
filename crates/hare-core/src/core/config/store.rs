@@ -180,8 +180,8 @@ impl ConfigStore {
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            // 在 Windows 上，rename 在同一卷内是原子操作
-            std::fs::rename(&tmp_path, path)?;
+            // 在 Windows 上，rename 在同一卷内是原子操作，但可能受杀软/索引器短暂占用，需有限次退避重试
+            rename_file_with_retry(&tmp_path, path)?;
             Ok(())
         })();
 
@@ -205,9 +205,41 @@ impl ConfigStore {
         if backup_path.exists() {
             std::fs::remove_file(&backup_path).ok();
         }
-        std::fs::rename(&path, &backup_path)?;
+        rename_file_with_retry(&path, &backup_path)?;
         warn!("已备份损坏配置文件: {:?} → {:?}", path, backup_path);
         Ok(())
+    }
+}
+
+/// 原子替换目标文件；Windows 下遇到瞬态共享冲突/拒绝访问（如 Defender 扫描刚写入的临时文件）时有限次退避重试。
+/// 参数：`from` - 源路径；`to` - 目标路径。
+/// 返回：成功返回 `Ok(())`，超过重试上限或遇非瞬态错误返回底层 `io::Error`。
+fn rename_file_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const RETRY_DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 160];
+        let mut attempt = 0usize;
+        loop {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let transient = err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32));
+                    if transient && attempt < RETRY_DELAYS_MS.len() {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            RETRY_DELAYS_MS[attempt],
+                        ));
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
     }
 }
 

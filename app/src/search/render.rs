@@ -1906,7 +1906,6 @@ impl SearchView {
             .child(
                 div()
                     .id(format!("plugin-settings-badge-{item_id}"))
-                    .aria_label("plugin settings")
                     .test_support()
                     .absolute()
                     .right(px(-2.0))

@@ -669,6 +669,10 @@ impl SettingsShell {
         view.init_models_subscriptions(window, cx);
         view.init_plugins_subscriptions(window, cx);
         view.init_assistant_subscriptions(window, cx);
+        if view.category == Category::Plugins {
+            // 冷启动落到插件分类时预先填充插件列表，确保脚本设置页返回或打开失败回落时列表非空。
+            view.reload_plugins(cx);
+        }
 
         let assistant_subscription = cx.subscribe_in(
             &view.assistant.input,
@@ -900,6 +904,7 @@ impl SettingsShell {
     pub(crate) fn mark_closed_without_attach(&mut self) {
         self.instance_token = None;
         self.closed_by_host = true;
+        self.release_plugin_settings_view();
     }
 
     /// 根视图焦点句柄。
@@ -1891,6 +1896,13 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if target == SettingsNavigationTarget::Default {
+            return;
+        }
+        // 当前页无未保存编辑时先收起可能遮挡目标页的右侧抽屉（如日志/助手设置抽屉），避免旧抽屉覆盖新页面。
+        if !self.active_subview().has_pending_edits() && window.has_active_sheet(cx) {
+            window.close_sheet(cx);
+        }
         match target {
             SettingsNavigationTarget::Default => return,
             SettingsNavigationTarget::About => {
@@ -1929,8 +1941,8 @@ impl SettingsShell {
                 }
             }
         }
-        // 未被未保存更改弹窗拦截时同步清除侧栏全局搜索遮罩，确保目标页或禁用插件高光立即可见。
-        if !window.has_active_dialog(cx) {
+        // 未被未保存更改弹窗或活跃抽屉拦截时同步清除侧栏全局搜索遮罩，确保目标页或禁用插件高光立即可见。
+        if !window.has_active_dialog(cx) && !window.has_active_sheet(cx) {
             self.clear_global_search(window, cx);
         }
     }
@@ -2708,7 +2720,7 @@ impl SettingsShell {
                 cx.notify();
             }
             HostEvent::NavigateSettings(target) => {
-                let _ = self.host.take_pending_settings_target();
+                self.host.clear_pending_settings_target_if(&target);
                 self.navigate_to_external_target(target, window, cx);
             }
             _ => {}
@@ -2770,6 +2782,9 @@ impl SettingsShell {
             self.load_component(window, cx);
         }
         self.refresh_inspector(cx);
+        if let Some(target) = self.host.take_pending_settings_target() {
+            self.navigate_to_external_target(target, window, cx);
+        }
         cx.notify();
     }
 
@@ -6997,7 +7012,8 @@ mod tests {
                 .expect("cold-start open settings window with PluginSettings must not panic")
         };
 
-        // 1. 冷启动直达启用态可配置插件：不得在 Root 挂载前读 WindowState 触发 panic。
+        // 1. 冷启动直达启用态可配置插件：不得在 Root 挂载前读 WindowState 触发 panic，
+        //    同时插件管理列表已预加载，避免返回插件管理页后展示空列表。
         let (win_enabled, view_enabled) = open_with_target(
             cx,
             SettingsNavigationTarget::PluginSettings(CMD_RUN_PLUGIN_ID.to_string()),
@@ -7006,6 +7022,10 @@ mod tests {
             view_enabled.read_with(cx, |shell, _| {
                 assert_eq!(shell.category(), Category::Plugins);
                 assert_eq!(shell.page(), Page::Component);
+                assert!(
+                    !shell.plugins().is_empty(),
+                    "冷启动直达插件配置时应同步预加载插件列表"
+                );
                 assert_eq!(
                     shell
                         .form
@@ -7014,6 +7034,52 @@ mod tests {
                         .map(|s| s.plugin_id.as_str()),
                     Some(CMD_RUN_PLUGIN_ID)
                 );
+            });
+            // 模拟从脚本设置页返回插件列表：close_plugin_settings 应确保插件列表非空。
+            view_enabled.update(cx, |shell, cx| {
+                shell.plugins.plugins.clear();
+                shell.close_plugin_settings(cx);
+                assert_eq!(shell.page(), Page::Plugins);
+                assert!(
+                    !shell.plugins().is_empty(),
+                    "close_plugin_settings 返回插件管理页后必须刷新插件列表"
+                );
+            });
+            // 模拟干净页打开 Sheet 时收到外部导航：应先收起旧 Sheet 再跳转目标页。
+            window.open_sheet(cx, |sheet, _, _| sheet.title("temp"));
+            assert!(window.has_active_sheet(cx));
+            view_enabled.update(cx, |shell, cx| {
+                shell.navigate_to_external_target(SettingsNavigationTarget::About, window, cx);
+                assert_eq!(shell.category(), Category::About);
+                assert_eq!(shell.page(), Page::About);
+            });
+            assert!(
+                !window.has_active_sheet(cx),
+                "干净页收到外部导航时应自动收起旧 Sheet，避免覆盖新目标页"
+            );
+            // 模拟脏页叠加活跃 Sheet 时收到外部导航：不得误清全局搜索。
+            window.open_sheet(cx, |sheet, _, _| sheet.title("blocking-sheet"));
+            view_enabled.update(cx, |shell, cx| {
+                shell.page = Page::Component;
+                shell.category = Category::Core;
+                shell.form.dirty = true;
+                shell.form.schema = None;
+                shell.filter_query = "外观".to_string();
+                shell.navigate_to_external_target(SettingsNavigationTarget::Assistant, window, cx);
+                assert_eq!(shell.category(), Category::Core);
+                assert_eq!(
+                    shell.filter_query, "外观",
+                    "活跃 Sheet 阻止导航时不得误清全局搜索"
+                );
+                shell.form.dirty = false;
+            });
+            window.close_sheet(cx);
+            // 模拟 broadcast 丢包后的重同步：应补消费残留的 pending_settings_target。
+            host.show_settings_target(SettingsNavigationTarget::Assistant);
+            view_enabled.update(cx, |shell, cx| {
+                shell.resync_after_lag(window, cx);
+                assert_eq!(shell.category(), Category::Assistant);
+                assert_eq!(shell.page(), Page::Assistant);
             });
             window.remove_window();
         })

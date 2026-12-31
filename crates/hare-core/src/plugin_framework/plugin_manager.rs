@@ -576,17 +576,6 @@ impl PluginManager {
         ))
     }
 
-    /// 无 panic 读取第三方插件的完整 manifest（`host_manager` 尚未初始化或未安装时返回 `None`）。
-    /// 参数：`plugin_id` - 插件 ID。
-    /// 返回：命中已安装插件时返回 `Some(Manifest)`，否则返回 `None`。
-    pub fn get_manifest_opt(&self, plugin_id: &str) -> Option<Manifest> {
-        self.host_manager
-            .read()
-            .as_ref()?
-            .installed(plugin_id)
-            .map(|installed| installed.manifest.clone())
-    }
-
     /// 判断插件当前是否具备可打开的配置页（单一权威：供设置页与搜索候选共用）。
     ///
     /// - 第三方插件仅在运行且启用态（`Running && enabled`）下可打开配置页（含 `[ui].settingsEntry` 与可配置 schema）；
@@ -600,7 +589,7 @@ impl PluginManager {
                 return false;
             }
             let has_settings_entry = self
-                .get_manifest_opt(&plugin.plugin_id)
+                .get_manifest(&plugin.plugin_id)
                 .and_then(|manifest| manifest.ui)
                 .and_then(|ui| ui.settings_entry)
                 .is_some_and(|entry| !entry.trim().is_empty());
@@ -673,9 +662,13 @@ impl PluginManager {
             .map(|installed| installed.dir.clone())
     }
 
-    /// 获取第三方插件的完整 manifest（运行中取注册快照，未加载取内存安装快照）。
+    /// 获取第三方插件的完整 manifest（运行中取注册快照，未加载取内存安装快照；`host_manager` 未初始化或未安装时安全返回 `None`）。
+    /// 参数：`plugin_id` - 插件 ID。
+    /// 返回：命中已安装第三方插件时返回 `Some(Manifest)`，否则返回 `None`。
     pub fn get_manifest(&self, plugin_id: &str) -> Option<Manifest> {
-        self.host_manager()
+        self.host_manager
+            .read()
+            .as_ref()?
             .installed(plugin_id)
             .map(|installed| installed.manifest.clone())
     }
@@ -4063,6 +4056,10 @@ provides = ["plugin"]
             pm_no_host
                 .get_plugin_info("com.example.missing", cm.as_ref(), &dispatcher)
                 .is_none()
+        );
+        assert!(
+            pm_no_host.get_manifest("com.example.missing").is_none(),
+            "host_manager 未初始化时 get_manifest 不得 panic"
         );
 
         // 2. host_manager 已初始化时：第三方与内置插件单点查询结果均与 list_plugins 投影一致。

@@ -1119,7 +1119,8 @@
     "openPluginSettings": {
       "title": "開啟「{name}」插件設定",
       "subtitle": "前往「{name}」插件的設定頁面",
-      "disabledSubtitle": "插件已停用，前往插件管理頁定位「{name}」"
+      "disabledSubtitle": "插件已停用，前往插件管理頁定位「{name}」",
+      "unavailableSubtitle": "插件未執行，前往插件管理頁定位「{name}」"
     }
   },
   "updater": {

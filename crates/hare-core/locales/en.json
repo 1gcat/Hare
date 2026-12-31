@@ -1119,7 +1119,8 @@
     "openPluginSettings": {
       "title": "Open {name} plugin settings",
       "subtitle": "Configure settings for the {name} plugin",
-      "disabledSubtitle": "Plugin is disabled — locate {name} in Plugins"
+      "disabledSubtitle": "Plugin is disabled — locate {name} in Plugins",
+      "unavailableSubtitle": "Plugin is not running — locate {name} in Plugins"
     }
   },
   "updater": {

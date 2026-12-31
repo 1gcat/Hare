@@ -494,21 +494,18 @@ impl SessionDispatcher {
     fn resolve_builtin_command_subtitle(&self, payload: &str) -> String {
         use crate::core::app_command::{
             BuiltinCommandTarget, OPEN_PLUGIN_SETTINGS_DISABLED_SUBTITLE_KEY,
+            OPEN_PLUGIN_SETTINGS_UNAVAILABLE_SUBTITLE_KEY,
         };
+        use hare_plugin_api::PluginRuntimeState;
 
         let Some(target) = BuiltinCommandTarget::parse(payload) else {
             return payload.to_string();
         };
-        let i18n = self.i18n.read().clone();
-        let translate = |key: &str| -> String {
-            match &i18n {
-                Some(mgr) => {
-                    let lang = mgr.current_language();
-                    mgr.t(&lang, key)
-                }
-                None => key.to_string(),
-            }
+        let Some(mgr) = self.i18n.read().clone() else {
+            return payload.to_string();
         };
+        let lang = mgr.current_language();
+        let translate = |key: &str| -> String { mgr.t(&lang, key) };
         match target {
             BuiltinCommandTarget::OpenPluginSettings(plugin_id) => {
                 let pm = self.plugin_manager.read().upgrade();
@@ -535,17 +532,19 @@ impl SessionDispatcher {
                 };
                 let key = if direct {
                     "builtinCommands.openPluginSettings.subtitle"
+                } else if plugin_info.as_ref().is_some_and(|info| {
+                    !matches!(
+                        info.state,
+                        PluginRuntimeState::Running | PluginRuntimeState::Disabled
+                    )
+                }) {
+                    OPEN_PLUGIN_SETTINGS_UNAVAILABLE_SUBTITLE_KEY
                 } else {
                     OPEN_PLUGIN_SETTINGS_DISABLED_SUBTITLE_KEY
                 };
                 translate(key).replace("{name}", &display_name)
             }
-            other => {
-                if i18n.is_none() {
-                    return payload.to_string();
-                }
-                translate(other.subtitle_key())
-            }
+            other => translate(other.subtitle_key()),
         }
     }
 
@@ -1498,6 +1497,45 @@ mod tests {
         assert_eq!(
             disabled_item.subtitle,
             format!("插件已禁用，前往插件管理页定位「{cmd_run_label}」")
+        );
+
+        // 未运行/Error 态第三方插件应展示 unavailableSubtitle 而非「插件已禁用」。
+        let tp_dir = dir.path().join("plugins").join("com.ext.broken");
+        std::fs::create_dir_all(&tp_dir).unwrap();
+        std::fs::write(
+            tp_dir.join("manifest.toml"),
+            r#"
+[plugin]
+id = "com.ext.broken"
+name = "Broken Plugin"
+version = "1.0.0"
+description = "desc"
+author = "tester"
+mode = "panel"
+triggerKeywords = ["brk"]
+supportedOs = ["windows", "linux"]
+priority = 100
+
+[runtime]
+command = "./bin/broken"
+
+[components]
+provides = ["plugin"]
+"#,
+        )
+        .unwrap();
+        pm.init_host_manager(dir.path(), std::collections::HashSet::new());
+        assert_eq!(
+            dispatcher.resolve_builtin_command_subtitle("OpenPluginSettings:com.ext.broken"),
+            "插件未运行，前往插件管理页定位「Broken Plugin」"
+        );
+
+        // 未注入 i18n 时，OpenPluginSettings 也应与其他命令一致回退原始载荷。
+        let no_i18n_dispatcher = SessionDispatcher::new(Arc::new(PluginRegistry::new()));
+        assert_eq!(
+            no_i18n_dispatcher
+                .resolve_builtin_command_subtitle("OpenPluginSettings:com.ext.broken"),
+            "OpenPluginSettings:com.ext.broken"
         );
 
         // 刷新候选项后全局单调版本号必然递增，使用旧响应携带的 candidate_version 反查必须返回 None，彻底消除 TOCTOU 错配。
