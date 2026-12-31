@@ -50,7 +50,8 @@ impl SearchView {
         }
         self.hide_and_blur(window, cx);
         self.cancel_drag_state();
-        self.host.show_settings_about();
+        self.host
+            .show_settings_target(hare_core::core::host::SettingsNavigationTarget::About);
     }
 
     /// 在本次运行会话中忽略指定版本的搜索框更新提示，并保持输入框焦点不中断键入。

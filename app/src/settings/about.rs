@@ -1019,7 +1019,7 @@ mod tests {
             UpdateState::Idle,
         ));
         let (state, host, dir) = make_test_state(cx, updater);
-        host.show_settings_about();
+        host.show_settings_target(hare_core::core::host::SettingsNavigationTarget::About);
 
         let state_for_init = state.clone();
         let host_for_init = host.clone();
@@ -1158,7 +1158,7 @@ mod tests {
             UpdateState::Available(safe_release),
         ));
         let (state, host, dir) = make_test_state_with_shell(cx, updater, Some(shell.clone()));
-        host.show_settings_about();
+        host.show_settings_target(hare_core::core::host::SettingsNavigationTarget::About);
 
         let state_for_init = state.clone();
         let host_for_init = host.clone();
@@ -1236,7 +1236,7 @@ mod tests {
         ));
         let (unsafe_state, unsafe_host, unsafe_dir) =
             make_test_state_with_shell(cx, unsafe_updater, Some(unsafe_shell.clone()));
-        unsafe_host.show_settings_about();
+        unsafe_host.show_settings_target(hare_core::core::host::SettingsNavigationTarget::About);
 
         let unsafe_open = cx.update(|cx| {
             let bounds = Bounds {
@@ -1292,7 +1292,7 @@ mod tests {
             UpdateState::Available(release),
         ));
         let (state, host, dir) = make_test_state(cx, updater);
-        host.show_settings_about();
+        host.show_settings_target(hare_core::core::host::SettingsNavigationTarget::About);
 
         let state_for_init = state.clone();
         let host_for_init = host.clone();
@@ -1433,7 +1433,7 @@ mod tests {
         for (kind, update_state) in cases {
             let updater = Arc::new(UpdateManager::with_initial_state(kind, update_state));
             let (state, host, dir) = make_test_state(cx, updater);
-            host.show_settings_about();
+            host.show_settings_target(hare_core::core::host::SettingsNavigationTarget::About);
 
             let state_for_init = state.clone();
             let host_for_init = host.clone();

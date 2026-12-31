@@ -36,7 +36,7 @@ use hare_core::core::config::{
     ConfigManager, GENERAL_CONFIG_ID, HOTKEY_CONFIG_ID, SMART_TRIGGER_CONFIG_ID,
     WINDOW_BEHAVIOR_CONFIG_ID,
 };
-use hare_core::core::host::Host as _;
+use hare_core::core::host::{Host as _, SettingsNavigationTarget};
 use hare_core::core::model::MODEL_CONFIG_ID;
 use hare_core::runtime;
 use hare_core::state::app_state::AppState;
@@ -488,6 +488,8 @@ pub(super) enum PendingNavigation {
     PluginSettings(Box<PluginInfo>),
     /// 跳转到插件管理页并按查询词预填插件筛选框。
     PluginsWithFilter(String),
+    /// 跳转到插件管理页并高亮滚动定位到指定插件行。
+    RevealPlugin(String),
     /// 在插件原生 schema 子页内切换所属组件页签。
     PluginScopeComponent(String),
     /// 退出插件原生 schema 子页并返回插件管理列表。
@@ -621,7 +623,13 @@ impl SettingsShell {
 
         let form = ComponentForm::new(state.clone());
         let models = ModelsPage::new(state.clone(), window, cx);
-        let open_about = host.take_pending_settings_about();
+        let pending_target = host.take_pending_settings_target();
+        let (initial_category, initial_page) = match &pending_target {
+            Some(SettingsNavigationTarget::About) => (Category::About, Page::About),
+            Some(SettingsNavigationTarget::Assistant) => (Category::Assistant, Page::Assistant),
+            Some(SettingsNavigationTarget::PluginSettings(_)) => (Category::Plugins, Page::Plugins),
+            None | Some(SettingsNavigationTarget::Default) => (Category::Core, Page::Component),
+        };
         let window_handle = window.window_handle();
         let focus_handle = cx.focus_handle();
         let mut view = Self {
@@ -633,16 +641,8 @@ impl SettingsShell {
             focus_handle,
             ime_escape_consumed: false,
             components,
-            category: if open_about {
-                Category::About
-            } else {
-                Category::Core
-            },
-            page: if open_about {
-                Page::About
-            } else {
-                Page::Component
-            },
+            category: initial_category,
+            page: initial_page,
             filter_input,
             filter_query: String::new(),
             global_search_hits: Vec::new(),
@@ -792,7 +792,11 @@ impl SettingsShell {
         );
         view.subscriptions.push(filter_subscription);
 
-        if !open_about && let Some(component_id) = selected_component {
+        let is_default_start = matches!(
+            pending_target,
+            None | Some(SettingsNavigationTarget::Default)
+        );
+        if is_default_start && let Some(component_id) = selected_component {
             let category = view.category_for_component(&component_id);
             view.form.selected_component = Some(component_id);
             view.category = category;
@@ -810,6 +814,24 @@ impl SettingsShell {
         }
 
         view.focus_handle.focus(window, cx);
+
+        match pending_target {
+            Some(SettingsNavigationTarget::Assistant) => {
+                view.assistant
+                    .input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            Some(SettingsNavigationTarget::PluginSettings(plugin_id)) => {
+                view.navigate_to_external_target(
+                    SettingsNavigationTarget::PluginSettings(plugin_id),
+                    window,
+                    cx,
+                );
+            }
+            Some(SettingsNavigationTarget::About)
+            | Some(SettingsNavigationTarget::Default)
+            | None => {}
+        }
 
         let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() && window.focused(cx).is_none() {
@@ -1731,6 +1753,9 @@ impl SettingsShell {
             PendingNavigation::PluginsWithFilter(query) => {
                 self.navigate_to_plugins_with_filter(query, window, cx);
             }
+            PendingNavigation::RevealPlugin(plugin_id) => {
+                self.reveal_plugin_in_plugins_page(&plugin_id, window, cx);
+            }
             PendingNavigation::PluginScopeComponent(component_id) => {
                 self.select_plugin_scope_component(&component_id, window, cx);
             }
@@ -1778,6 +1803,99 @@ impl SettingsShell {
         }
         self.navigate_to_category_unchecked(Category::Plugins, window, cx);
         self.apply_plugin_filter(query, window, cx);
+    }
+
+    /// 跳转到插件管理页、清空类别与关键词筛选并滚动高亮定位到指定插件行（与 AI 字段定位高光同款，1500ms 后自动消隐）。
+    ///
+    /// 参数：`plugin_id` - 目标插件 ID；`window`/`cx` - GPUI 窗口与视图上下文。
+    pub(super) fn reveal_plugin_in_plugins_page(
+        &mut self,
+        plugin_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.confirm_navigation_or_run(
+            PendingNavigation::RevealPlugin(plugin_id.to_string()),
+            window,
+            cx,
+        ) {
+            return;
+        }
+        self.navigate_to_category_unchecked(Category::Plugins, window, cx);
+        self.apply_plugin_filter(String::new(), window, cx);
+        self.plugins.revealed_plugin_id = Some(plugin_id.to_string());
+        self.plugins.pending_reveal_scroll = true;
+        self.plugins.reveal_revision = self.plugins.reveal_revision.wrapping_add(1);
+        let rev = self.plugins.reveal_revision;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(REVEAL_FIELD_HIGHLIGHT_MS))
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.plugins.reveal_revision == rev {
+                    this.plugins.revealed_plugin_id = None;
+                    this.plugins.pending_reveal_scroll = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 统一处理来自搜索框、托盘或更新器的外部设置窗跳转目标（受未保存更改守卫保护）。
+    ///
+    /// 参数：`target` - 外部路由目标；`window`/`cx` - GPUI 窗口与视图上下文。
+    pub(super) fn navigate_to_external_target(
+        &mut self,
+        target: SettingsNavigationTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            SettingsNavigationTarget::Default => {}
+            SettingsNavigationTarget::About => {
+                self.select_category(Category::About, window, cx);
+            }
+            SettingsNavigationTarget::Assistant => {
+                if self.category != Category::Assistant || self.page != Page::Assistant {
+                    self.select_category(Category::Assistant, window, cx);
+                }
+                if self.category == Category::Assistant && self.page == Page::Assistant {
+                    self.assistant
+                        .input
+                        .update(cx, |input, cx| input.focus(window, cx));
+                }
+            }
+            SettingsNavigationTarget::PluginSettings(plugin_id) => {
+                let config = self.state.get_config_manager();
+                let manager = self.state.get_plugin_manager();
+                let plugin = manager
+                    .list_plugins(config.as_ref(), self.state.get_session_dispatcher())
+                    .into_iter()
+                    .find(|item| item.plugin_id == plugin_id);
+                match plugin {
+                    Some(plugin)
+                        if manager.can_open_settings_directly(&plugin, config.as_ref()) =>
+                    {
+                        self.open_plugin_settings(plugin, window, cx);
+                    }
+                    Some(_) => {
+                        self.reveal_plugin_in_plugins_page(&plugin_id, window, cx);
+                    }
+                    None => {
+                        self.select_category(Category::Plugins, window, cx);
+                        self.push_settings_notice_toast(
+                            format!("missing-plugin-{plugin_id}"),
+                            false,
+                            self.tr("settings.thirdPartyPlugins.noSettings"),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// 切换左侧分类导航。
@@ -2552,9 +2670,9 @@ impl SettingsShell {
             HostEvent::UpdateStateChanged => {
                 cx.notify();
             }
-            HostEvent::NavigateSettingsAbout => {
-                let _ = self.host.take_pending_settings_about();
-                self.select_category(Category::About, window, cx);
+            HostEvent::NavigateSettings(target) => {
+                let _ = self.host.take_pending_settings_target();
+                self.navigate_to_external_target(target, window, cx);
             }
             _ => {}
         }
@@ -2869,7 +2987,11 @@ impl SettingsShell {
         let full_height_page = show_global_search
             || matches!(
                 self.page(),
-                Page::Component | Page::Models | Page::Assistant | Page::PluginSettings
+                Page::Component
+                    | Page::Models
+                    | Page::Plugins
+                    | Page::Assistant
+                    | Page::PluginSettings
             );
         let show_dirty_bar = !show_global_search && self.should_show_dirty_bar();
 
@@ -6398,5 +6520,240 @@ mod tests {
             ]
         );
         assert_eq!(dup_ids.iter().cloned().collect::<HashSet<_>>().len(), 3);
+    }
+
+    #[gpui_kit::test]
+    async fn external_settings_navigation_routes_assistant_enabled_plugin_and_disabled_plugin_reveal(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gpui_kit::component::{Root, WindowExt as _};
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{
+            AppContext as _, Bounds, Focusable as _, Point, WindowBounds, WindowOptions, px, size,
+        };
+        use hare_core::builtin_plugin::triggerable::cmd_run_plugin::{
+            CMD_RUN_PLUGIN_ID, CmdRunPlugin,
+        };
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::host::{Host as _, SettingsNavigationTarget};
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::config::Configurable;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+        use hare_plugin_api::{PluginKind, PluginMetadata, PluginMode};
+
+        use super::super::plugins::PluginKindFilter;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hare-external-nav-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build host api"),
+        );
+        let core_handle = host_api.register("core", Default::default());
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        let locales = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/hare-core/locales");
+        let i18n = I18nManager::load(locales);
+        i18n.set_language("zh-Hans");
+        state.set_i18n_manager(i18n);
+
+        let cm = Arc::new(ConfigManager::new(dir.join("config")));
+        let cmd_run = Arc::new(CmdRunPlugin::new());
+        let configurable: Arc<dyn Configurable> = cmd_run.clone();
+        hare_core::runtime::block_on(async {
+            cm.register(configurable).await.unwrap();
+        });
+        state.get_session_dispatcher().plugin_registry().register(
+            cmd_run,
+            Arc::new(PluginMetadata {
+                id: CMD_RUN_PLUGIN_ID.to_string(),
+                name: "plugins.cmd-run.name".to_string(),
+                version: "1.0.0".to_string(),
+                description: "plugins.cmd-run.description".to_string(),
+                author: "Hare".to_string(),
+                trigger_keywords: vec![">".to_string()],
+                trigger_description: None,
+                supported_os: vec!["windows".to_string(), "linux".to_string()],
+                priority: 30,
+                kind: PluginKind::Builtin,
+                hotkey: None,
+                icon: None,
+                mode: PluginMode::Inline,
+                match_rules: Vec::new(),
+            }),
+        );
+        let pm = Arc::new(PluginManager::new());
+        pm.init_host_manager(&dir, std::collections::HashSet::new());
+        state.set_plugin_manager(pm);
+        state.set_config_manager(cm.clone());
+
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(crate::host::GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        // 冷启动预设外部跳转目标为 Assistant。
+        host.show_settings_target(SettingsNavigationTarget::Assistant);
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::settings::register_keybindings(cx);
+            crate::theme::apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let shell_slot: Rc<RefCell<Option<gpui_kit::Entity<super::SettingsShell>>>> =
+            Rc::new(RefCell::new(None));
+        let shell_capture = shell_slot.clone();
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(960.), px(680.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let shell = cx.new(|cx| {
+                        super::SettingsShell::new(state.clone(), host.clone(), None, window, cx)
+                    });
+                    *shell_capture.borrow_mut() = Some(shell.clone());
+                    cx.new(|cx| Root::new(shell, window, cx))
+                },
+            )
+        });
+        let (window, _root) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open settings window");
+        let view = shell_slot.borrow().clone().expect("captured shell view");
+
+        cx.update_window(window, |_, window, cx| {
+            // 1. 冷启动 Assistant 目标：落在问 AI 页并聚焦提问输入框。
+            view.read_with(cx, |shell, cx| {
+                assert_eq!(shell.category(), Category::Assistant);
+                assert_eq!(shell.page(), Page::Assistant);
+                assert!(
+                    shell
+                        .assistant
+                        .input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window),
+                    "冷启动进入问 AI 页后应聚焦提问输入框"
+                );
+            });
+
+            // 2. 启用态可配置插件：直达插件原生 schema 配置页。
+            view.update(cx, |shell, cx| {
+                shell.navigate_to_external_target(
+                    SettingsNavigationTarget::PluginSettings(CMD_RUN_PLUGIN_ID.to_string()),
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.category(), Category::Plugins);
+                assert_eq!(shell.page(), Page::Component);
+                assert_eq!(
+                    shell
+                        .form
+                        .plugin_component_scope
+                        .as_ref()
+                        .map(|s| s.plugin_id.as_str()),
+                    Some(CMD_RUN_PLUGIN_ID)
+                );
+            });
+
+            // 3. 禁用态插件（即使插件页先前被筛选为第三方+旧查询词）：跳插件管理页、清筛选并高亮滚动定位。
+            cm.set_enabled(CMD_RUN_PLUGIN_ID, false).unwrap();
+            view.update(cx, |shell, cx| {
+                shell.plugins.kind_filter = PluginKindFilter::ThirdParty;
+                shell.plugins.filter_query = "unrelated".to_string();
+                if let Some(input) = shell.plugins.filter_input.clone() {
+                    input.update(cx, |s, cx| s.set_value("unrelated", window, cx));
+                }
+                shell.navigate_to_external_target(
+                    SettingsNavigationTarget::PluginSettings(CMD_RUN_PLUGIN_ID.to_string()),
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.category(), Category::Plugins);
+                assert_eq!(shell.page(), Page::Plugins);
+                assert_eq!(shell.plugins.kind_filter, PluginKindFilter::All);
+                assert!(shell.plugins.filter_query.is_empty());
+                assert_eq!(
+                    shell.plugins.revealed_plugin_id.as_deref(),
+                    Some(CMD_RUN_PLUGIN_ID)
+                );
+                assert!(shell.plugins.pending_reveal_scroll);
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |shell, _| {
+                assert!(
+                    !shell.plugins.pending_reveal_scroll,
+                    "渲染帧后 pending_reveal_scroll 应已执行滚入视口并复位"
+                );
+            });
+
+            // 4. 脏态手动保存页收到外部跳转时，应弹出未保存确认对话框而非静默丢弃。
+            view.update(cx, |shell, cx| {
+                shell.page = Page::Component;
+                shell.category = Category::Core;
+                shell.form.dirty = true;
+                shell.form.schema = None;
+                shell.navigate_to_external_target(
+                    SettingsNavigationTarget::PluginSettings(CMD_RUN_PLUGIN_ID.to_string()),
+                    window,
+                    cx,
+                );
+                assert!(window.has_active_dialog(cx));
+                assert_eq!(shell.category(), Category::Core);
+            });
+        })
+        .expect("verify external settings navigation");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

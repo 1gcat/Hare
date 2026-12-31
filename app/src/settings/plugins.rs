@@ -29,8 +29,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext as _, Context, Entity, Focusable as _, Hsla, Image,
     ImageSource, InteractiveElement as _, IntoElement, ObjectFit, ParentElement, Render,
-    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription,
-    WeakEntity, Window, div, img, rems,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _,
+    Subscription, WeakEntity, Window, div, img, rems,
 };
 use hare_core::core::config::{ConfigManager, SMART_TRIGGER_CONFIG_ID, SmartTriggerSettings};
 use hare_core::core::host::Host;
@@ -586,6 +586,14 @@ pub(super) struct PluginsPage {
     pub(super) filter_query: String,
     /// 插件列表筛选输入框实体（在 `SettingsShell::new` 中初始化一次）。
     pub(super) filter_input: Option<Entity<InputState>>,
+    /// 当前通过搜索框禁用态跳转定位高亮的插件 ID（1500ms 后自动消隐）。
+    pub(super) revealed_plugin_id: Option<String>,
+    /// 插件定位高光自动消隐定时器修订号（防止旧定时器误清除新一轮高亮）。
+    pub(super) reveal_revision: u64,
+    /// 是否需要在下次渲染时将 `revealed_plugin_id` 对应行滚入视口。
+    pub(super) pending_reveal_scroll: bool,
+    /// 插件管理页滚动容器句柄（用于定位滚动到目标插件行）。
+    pub(super) scroll_handle: ScrollHandle,
     /// 当前打开的插件日志抽屉 `(plugin_id, 日志全文)`；未打开时为 `None`。
     pub(super) plugin_logs: Option<(String, String)>,
     /// 单调递增的插件日志加载序号，用于丢弃切换插件或关闭抽屉后迟到的异步回调。
@@ -2344,8 +2352,8 @@ impl SettingsShell {
         });
     }
 
-    /// 插件管理页：安装下拉菜单 + 类别与关键词筛选条 + 4 列清爽表格（日志与诊断统一收口右侧 `Sheet`）。
-    pub(super) fn render_plugins(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// 插件管理页：固定顶栏 + 独立滚动列表容器（支持与 AI 定位同款的插件行高光与滚动定位）。
+    pub(super) fn render_plugins(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let danger_fg = cx.theme().danger;
@@ -2405,20 +2413,27 @@ impl SettingsShell {
             Some(header_actions),
             cx,
         );
-        let page = v_flex().w_full().px_6().pt_4().pb_6().gap_4();
 
         if self.plugins().is_empty() {
+            self.plugins.pending_reveal_scroll = false;
             return v_flex()
-                .w_full()
+                .size_full()
                 .child(header)
                 .child(
-                    page.child(
-                        div()
-                            .py_6()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(self.tr("settings.thirdPartyPlugins.empty")),
-                    ),
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px_6()
+                        .pt_4()
+                        .pb_6()
+                        .child(
+                            div()
+                                .py_6()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(self.tr("settings.thirdPartyPlugins.empty")),
+                        ),
                 )
                 .into_any_element();
         }
@@ -2477,70 +2492,85 @@ impl SettingsShell {
                 .collect();
 
         if filtered.is_empty() {
+            self.plugins.pending_reveal_scroll = false;
             return v_flex()
-                .w_full()
+                .size_full()
                 .child(header)
                 .child(
-                    page.child(filter_bar).child(
-                        div()
-                            .py_6()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(self.tr("settings.pluginsPage.emptyFiltered")),
-                    ),
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px_6()
+                        .pt_4()
+                        .pb_6()
+                        .gap_4()
+                        .child(filter_bar)
+                        .child(
+                            div()
+                                .py_6()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(self.tr("settings.pluginsPage.emptyFiltered")),
+                        ),
                 )
                 .into_any_element();
         }
 
         let header_radius = border_inner_radius(radius_lg);
-        let mut table = v_flex()
-            .border_1()
+        let mut scroll_children: Vec<AnyElement> = Vec::with_capacity(filtered.len() + 2);
+        scroll_children.push(
+            div()
+                .w_full()
+                .px_6()
+                .pt_4()
+                .pb_4()
+                .child(filter_bar)
+                .into_any_element(),
+        );
+        let table_header = h_flex()
+            .h_9()
+            .px_3()
+            .gap_3()
+            .items_center()
+            .rounded_t(radius_lg)
+            .border_t_1()
+            .border_x_1()
+            .border_b_1()
             .border_color(border)
-            .rounded(radius_lg)
-            .overflow_hidden()
+            .bg(secondary)
+            .text_xs()
+            .font_semibold()
+            .text_color(muted)
             .child(
-                h_flex()
-                    .h_9()
-                    .px_3()
-                    .gap_3()
-                    .items_center()
-                    .rounded_tl(header_radius)
-                    .rounded_tr(header_radius)
-                    .bg(secondary)
-                    .border_b_1()
-                    .border_color(border)
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(muted)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.tr("settings.pluginsPage.colPlugin")),
-                    )
-                    .child(
-                        div()
-                            .w(rems(5.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.tr("settings.thirdPartyPlugins.colSmartTrigger")),
-                    )
-                    .child(
-                        div()
-                            .w_12()
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.tr("settings.thirdPartyPlugins.colEnabled")),
-                    )
-                    .child(
-                        div()
-                            .w(rems(7.5))
-                            .flex_shrink_0()
-                            .text_right()
-                            .truncate()
-                            .child(self.tr("settings.thirdPartyPlugins.colActions")),
-                    ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.tr("settings.pluginsPage.colPlugin")),
+            )
+            .child(
+                div()
+                    .w(rems(5.))
+                    .flex_shrink_0()
+                    .truncate()
+                    .child(self.tr("settings.thirdPartyPlugins.colSmartTrigger")),
+            )
+            .child(
+                div()
+                    .w_12()
+                    .flex_shrink_0()
+                    .truncate()
+                    .child(self.tr("settings.thirdPartyPlugins.colEnabled")),
+            )
+            .child(
+                div()
+                    .w(rems(7.5))
+                    .flex_shrink_0()
+                    .text_right()
+                    .truncate()
+                    .child(self.tr("settings.thirdPartyPlugins.colActions")),
             );
+        scroll_children.push(div().w_full().px_6().child(table_header).into_any_element());
 
         let config_label = self.tr("settings.thirdPartyPlugins.config");
         let menu_labels = PluginRowMenuLabels {
@@ -2553,6 +2583,8 @@ impl SettingsShell {
         let conflict_badge_label = self.tr("settings.pluginsPage.hotkeyConflictBadge");
         let shell_weak = cx.entity().downgrade();
         let total = filtered.len();
+        let revealed_id = self.plugins.revealed_plugin_id.as_deref();
+        let mut reveal_scroll_index: Option<usize> = None;
 
         for (idx, (plugin, name, description)) in filtered.into_iter().enumerate() {
             let id = plugin.plugin_id.as_str();
@@ -2742,6 +2774,12 @@ impl SettingsShell {
                 });
 
             let has_conflict = hotkey_conflict.is_some();
+            let is_last = idx + 1 == total;
+            let is_revealed = revealed_id == Some(id);
+            let reveal_bg = primary.opacity(0.10);
+            if is_revealed {
+                reveal_scroll_index = Some(scroll_children.len());
+            }
             let row = h_flex()
                 .id(format!("plugin-row-{id}"))
                 .min_h_12()
@@ -2749,7 +2787,18 @@ impl SettingsShell {
                 .py_2()
                 .gap_3()
                 .items_center()
-                .when(idx + 1 < total, |this| {
+                .border_l_2()
+                .border_color(if is_revealed {
+                    primary
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .when(is_revealed, |this| {
+                    this.bg(reveal_bg).when(is_last, |this| {
+                        this.rounded_bl(header_radius).rounded_br(header_radius)
+                    })
+                })
+                .when(!is_last && !is_revealed, |this| {
                     this.border_b_1().border_color(border)
                 })
                 .child(
@@ -2892,13 +2941,45 @@ impl SettingsShell {
                 row.into_any_element()
             };
 
-            table = table.child(row);
+            let row_frame = div()
+                .w_full()
+                .border_x_1()
+                .border_color(border)
+                .when(is_last, |this| {
+                    this.border_b_1().rounded_b(radius_lg).overflow_hidden()
+                })
+                .child(row);
+            scroll_children.push(
+                div()
+                    .w_full()
+                    .px_6()
+                    .when(is_last, |this| this.pb_6())
+                    .child(row_frame)
+                    .into_any_element(),
+            );
+        }
+
+        if self.plugins.pending_reveal_scroll {
+            if let Some(ix) = reveal_scroll_index {
+                self.plugins.scroll_handle.scroll_to_item(ix);
+            }
+            self.plugins.pending_reveal_scroll = false;
         }
 
         v_flex()
-            .w_full()
+            .size_full()
             .child(header)
-            .child(page.child(filter_bar).child(table))
+            .child(
+                v_flex()
+                    .id("settings-plugins-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.plugins.scroll_handle)
+                    .vertical_scrollbar(&self.plugins.scroll_handle)
+                    .children(scroll_children),
+            )
             .into_any_element()
     }
 

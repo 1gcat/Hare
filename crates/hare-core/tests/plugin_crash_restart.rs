@@ -1902,11 +1902,8 @@ impl Host for RecordingStateHost {
     fn monitor_info(&self) -> Vec<hare_plugin_api::services::window::MonitorInfo> {
         self.inner.monitor_info()
     }
-    fn show_settings_window(&self) {
-        self.inner.show_settings_window();
-    }
-    fn show_settings_about(&self) {
-        self.inner.show_settings_about();
+    fn show_settings_target(&self, target: hare_core::core::host::SettingsNavigationTarget) {
+        self.inner.show_settings_target(target);
     }
     fn hide_settings_window(&self) {
         self.inner.hide_settings_window();

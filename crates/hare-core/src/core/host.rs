@@ -8,6 +8,19 @@ use hare_plugin_api::{CandidateId, PluginRuntimeState};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
+/// 外部入口请求打开设置窗口时的目标路由。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsNavigationTarget {
+    /// 打开设置窗口（新建落常规页；已打开则激活并保持当前页）。
+    Default,
+    /// 打开设置窗口并直达「关于」页。
+    About,
+    /// 打开设置窗口并直达「问 AI」页。
+    Assistant,
+    /// 打开设置窗口并路由至指定插件（启用且具备配置页时直达配置页；禁用/未运行态跳插件管理页并高亮定位）。
+    PluginSettings(String),
+}
+
 /// 宿主能力端口：窗口、通知、托盘与前端事件出口。
 pub trait Host: Send + Sync {
     /// 隐藏主窗口（含旧前端需要的失焦通知）。
@@ -22,10 +35,12 @@ pub trait Host: Send + Sync {
     fn main_window_position(&self) -> Option<(i32, i32)>;
     /// 收集显示器信息供窗口定位。
     fn monitor_info(&self) -> Vec<MonitorInfo>;
-    /// 显示并聚焦设置窗口。
-    fn show_settings_window(&self);
-    /// 显示并聚焦设置窗口的「关于」页（若设置窗尚未创建则首次即落到关于页）。
-    fn show_settings_about(&self);
+    /// 按目标路由显示并聚焦设置窗口（唯一必需的设置窗口打开入口）。
+    fn show_settings_target(&self, target: SettingsNavigationTarget);
+    /// 显示并聚焦设置窗口（默认路由至 `SettingsNavigationTarget::Default`）。
+    fn show_settings_window(&self) {
+        self.show_settings_target(SettingsNavigationTarget::Default);
+    }
     /// 隐藏设置窗口。
     fn hide_settings_window(&self);
     /// 更新设置窗口标题。
@@ -93,9 +108,7 @@ impl Host for NoopHost {
         Vec::new()
     }
 
-    fn show_settings_window(&self) {}
-
-    fn show_settings_about(&self) {}
+    fn show_settings_target(&self, _target: SettingsNavigationTarget) {}
 
     fn hide_settings_window(&self) {}
 

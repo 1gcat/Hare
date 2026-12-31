@@ -1150,7 +1150,9 @@ enum CheckPostAction {
 /// 参数：`state` - 应用状态。
 /// 返回：无。
 pub fn handle_check_for_updates_command(state: &Arc<AppState>) {
-    state.get_host().show_settings_about();
+    state
+        .get_host()
+        .show_settings_target(crate::core::host::SettingsNavigationTarget::About);
     let updater = state.updater();
     let should_trigger = matches!(
         updater.snapshot(),
@@ -1243,9 +1245,10 @@ mod tests {
         fn monitor_info(&self) -> Vec<MonitorInfo> {
             Vec::new()
         }
-        fn show_settings_window(&self) {}
-        fn show_settings_about(&self) {
-            self.about_opens.fetch_add(1, Ordering::SeqCst);
+        fn show_settings_target(&self, target: crate::core::host::SettingsNavigationTarget) {
+            if matches!(target, crate::core::host::SettingsNavigationTarget::About) {
+                self.about_opens.fetch_add(1, Ordering::SeqCst);
+            }
         }
         fn hide_settings_window(&self) {}
         fn set_settings_window_title(&self, _title: &str) {}

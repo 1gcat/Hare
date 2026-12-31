@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use gpui_kit::SendForegroundExecutor;
-use hare_core::core::host::Host;
+use hare_core::core::host::{Host, SettingsNavigationTarget};
 use hare_core::core::i18n::I18nManager;
 use hare_core::core::session_state::SessionStateEvent;
 use hare_core::runtime;
@@ -99,8 +99,8 @@ pub enum HostEvent {
     InspectorStateUpdated,
     /// 版本更新状态变化（视图直读 `AppState::updater().snapshot()`）。
     UpdateStateChanged,
-    /// 请求设置窗口跳转到「关于」页。
-    NavigateSettingsAbout,
+    /// 请求设置窗口按外部目标跳转（关于 / 问 AI / 插件配置或插件定位）。
+    NavigateSettings(SettingsNavigationTarget),
     /// Windows 系统深浅色主题变化。
     SystemThemeChanged,
     /// Wayland 下请求销毁搜索窗（false）或在仍存活时激活（true）。
@@ -179,8 +179,8 @@ pub struct GpuiHost {
     game_mode: AtomicBool,
     /// 后端翻译服务；用于托盘菜单文案。
     i18n: Mutex<Option<Arc<I18nManager>>>,
-    /// 下次创建或激活设置窗时是否应直接落到「关于」页。
-    pending_settings_about: AtomicBool,
+    /// 下次创建或激活设置窗时的待消费外部跳转目标。
+    pending_settings_target: Mutex<Option<SettingsNavigationTarget>>,
     /// 托盘当前记忆的新版本版本号（语言切换时据此重译托盘菜单项）。
     update_available_version: Mutex<Option<String>>,
 }
@@ -214,7 +214,7 @@ impl GpuiHost {
             tray_icon: Mutex::new(String::new()),
             game_mode: AtomicBool::new(false),
             i18n: Mutex::new(None),
-            pending_settings_about: AtomicBool::new(false),
+            pending_settings_target: Mutex::new(None),
             update_available_version: Mutex::new(None),
         }
     }
@@ -292,10 +292,13 @@ impl GpuiHost {
             .alive
     }
 
-    /// 取出并复位「打开设置窗后直达关于页」的一次性待处理标志。
-    /// 返回：需要跳转关于页返回 `true`，否则返回 `false`。
-    pub fn take_pending_settings_about(&self) -> bool {
-        self.pending_settings_about.swap(false, Ordering::AcqRel)
+    /// 取出并复位设置窗的一次性待处理外部跳转目标。
+    /// 返回：若存在待消费的外部跳转目标返回 `Some(target)`，否则返回 `None`。
+    pub fn take_pending_settings_target(&self) -> Option<SettingsNavigationTarget> {
+        self.pending_settings_target
+            .lock()
+            .expect("pending settings target lock poisoned")
+            .take()
     }
 
     /// 标记搜索主窗口已销毁（Wayland remove_window 前调用）。
@@ -882,14 +885,17 @@ impl Host for GpuiHost {
         platform::monitor_info()
     }
 
-    fn show_settings_window(&self) {
-        let _ = self.show_settings_window_inner();
-    }
-
-    fn show_settings_about(&self) {
-        self.pending_settings_about.store(true, Ordering::Release);
+    fn show_settings_target(&self, target: SettingsNavigationTarget) {
+        if target == SettingsNavigationTarget::Default {
+            let _ = self.show_settings_window_inner();
+            return;
+        }
+        *self
+            .pending_settings_target
+            .lock()
+            .expect("pending settings target lock poisoned") = Some(target.clone());
         if self.show_settings_window_inner() {
-            self.publish(HostEvent::NavigateSettingsAbout);
+            self.publish(HostEvent::NavigateSettings(target));
         }
     }
 
@@ -1469,35 +1475,64 @@ mod tests {
     }
 
     #[test]
-    fn show_settings_about_sets_pending_flag_and_emits_navigation_when_alive() {
+    fn show_settings_target_handles_cold_start_latest_wins_default_and_live_events() {
+        use hare_core::core::host::SettingsNavigationTarget;
+
         let dispatcher = QueueDispatcher::new();
         let foreground = ForegroundExecutor::new(dispatcher).to_send();
         let (command_tx, mut command_rx) = mpsc::unbounded_channel();
         let host = GpuiHost::new(command_tx, foreground);
         let mut events = host.subscribe();
 
-        // 1. 设置窗未存活时：置位待跳转标志并按需建窗。
-        host.show_settings_about();
-        assert!(host.take_pending_settings_about());
-        assert!(
-            !host.take_pending_settings_about(),
-            "消费后待跳转标志应复位"
+        // 1. 冷启动连续指定目标：最后一次非默认目标胜出，消费后清空，并按需建窗。
+        host.show_settings_target(SettingsNavigationTarget::PluginSettings(
+            "file-search".to_string(),
+        ));
+        host.show_settings_target(SettingsNavigationTarget::Assistant);
+        assert_eq!(
+            host.take_pending_settings_target(),
+            Some(SettingsNavigationTarget::Assistant)
+        );
+        assert_eq!(
+            host.take_pending_settings_target(),
+            None,
+            "消费后待跳转目标应复位"
         );
         assert!(matches!(
             command_rx.try_recv(),
             Ok(super::HostCommand::OpenSettingsWindow)
         ));
 
-        // 2. 设置窗已存活时：既置位标志又广播 NavigateSettingsAbout 事件。
+        // 2. 设置窗已存活时：Default 不写入覆盖目标、不广播切页事件；具名目标同时置位并广播 NavigateSettings。
         {
             let mut state = host.settings_state.lock().unwrap();
             state.alive = true;
             state.active_token = 1;
         }
-        host.show_settings_about();
-        assert!(host.take_pending_settings_about());
-        let received = events.try_recv().expect("已存活设置窗应收到跳转关于页事件");
-        assert!(matches!(received, HostEvent::NavigateSettingsAbout));
+        host.show_settings_target(SettingsNavigationTarget::Default);
+        assert_eq!(host.take_pending_settings_target(), None);
+        assert!(
+            events.try_recv().is_err(),
+            "存活设置窗收到 Default 不应广播切页事件"
+        );
+
+        host.show_settings_target(SettingsNavigationTarget::PluginSettings(
+            "file-search".to_string(),
+        ));
+        assert_eq!(
+            host.take_pending_settings_target(),
+            Some(SettingsNavigationTarget::PluginSettings(
+                "file-search".to_string()
+            ))
+        );
+        let received = events
+            .try_recv()
+            .expect("已存活设置窗应收到 NavigateSettings 事件");
+        assert!(matches!(
+            received,
+            HostEvent::NavigateSettings(SettingsNavigationTarget::PluginSettings(ref id))
+                if id == "file-search"
+        ));
     }
 
     #[test]

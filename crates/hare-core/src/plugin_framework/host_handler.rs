@@ -2450,8 +2450,7 @@ mod tests {
             fn monitor_info(&self) -> Vec<MonitorInfo> {
                 self.inner.monitor_info()
             }
-            fn show_settings_window(&self) {}
-            fn show_settings_about(&self) {}
+            fn show_settings_target(&self, _target: crate::core::host::SettingsNavigationTarget) {}
             fn hide_settings_window(&self) {}
             fn set_settings_window_title(&self, _title: &str) {}
             fn notify(&self, title: &str, body: &str) {

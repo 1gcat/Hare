@@ -3356,7 +3356,7 @@ mod tests {
                 search.start_update_install(window, cx);
             });
             assert!(
-                !host.take_pending_settings_about(),
+                host.take_pending_settings_target().is_none(),
                 "安装版点击搜索栏更新胶囊应就地开始下载，不得跳去设置关于页"
             );
             assert!(
@@ -3549,7 +3549,7 @@ mod tests {
                 search.retry_failed_update(true, window, cx);
             });
             assert!(
-                !host.take_pending_settings_about(),
+                host.take_pending_settings_target().is_none(),
                 "持有安装包资产的重试应就地下载，不跳去关于页"
             );
             assert!(matches!(
@@ -3573,8 +3573,9 @@ mod tests {
                 search.on_host_event(HostEvent::UpdateStateChanged, window, cx);
                 search.retry_failed_update(false, window, cx);
             });
-            assert!(
-                host.take_pending_settings_about(),
+            assert_eq!(
+                host.take_pending_settings_target(),
+                Some(hare_core::core::host::SettingsNavigationTarget::About),
                 "无安装包资产的失败重试应打开关于页"
             );
             assert!(
@@ -3656,8 +3657,9 @@ mod tests {
                 search.acknowledge_just_updated(true, window, cx);
             });
             assert_eq!(state.updater().snapshot(), UpdateState::Idle);
-            assert!(
-                host.take_pending_settings_about(),
+            assert_eq!(
+                host.take_pending_settings_target(),
+                Some(hare_core::core::host::SettingsNavigationTarget::About),
                 "点击成功胶囊确认并跳转关于页应置位直达标志"
             );
         })

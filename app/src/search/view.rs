@@ -881,7 +881,7 @@ impl SearchView {
             HostEvent::UpdateStateChanged => {
                 self.sync_update_state_transition(window, cx);
             }
-            HostEvent::InspectorStateUpdated | HostEvent::NavigateSettingsAbout => {}
+            HostEvent::InspectorStateUpdated | HostEvent::NavigateSettings(_) => {}
             HostEvent::SystemThemeChanged => {
                 self.sync_appearance(window, cx);
             }
