@@ -548,6 +548,34 @@ impl PluginManager {
         list
     }
 
+    /// 按插件 ID 无 panic 单点查询插件投影信息（不扫描全量列表、不克隆无关插件图标，供热路径副标题与外部跳转使用）。
+    ///
+    /// 内置插件优先按编译期元数据构造；未命中内置时再查询已安装第三方快照，`host_manager` 未初始化时安全返回 `None`。
+    ///
+    /// 参数：`plugin_id` - 目标插件 ID；`config` - 配置只读端口；`dispatcher` - 会话路由器。
+    /// 返回：命中已注册内置插件或已安装第三方插件时返回 `Some(PluginInfo)`，否则返回 `None`。
+    pub fn get_plugin_info(
+        &self,
+        plugin_id: &str,
+        config: &dyn ConfigReader,
+        dispatcher: &SessionDispatcher,
+    ) -> Option<PluginInfo> {
+        if let Some(meta) = dispatcher
+            .plugin_registry()
+            .get_metadata(plugin_id)
+            .filter(|meta| meta.kind == PluginKind::Builtin)
+        {
+            return Some(self.builtin_plugin_info(&meta, config));
+        }
+        let hm = self.host_manager.read().as_ref().cloned()?;
+        let installed = hm.installed(plugin_id)?;
+        Some(hm.to_info(
+            &installed,
+            |id| config.is_enabled(id),
+            |pid| config.is_plugin_persisted_enabled(pid),
+        ))
+    }
+
     /// 无 panic 读取第三方插件的完整 manifest（`host_manager` 尚未初始化或未安装时返回 `None`）。
     /// 参数：`plugin_id` - 插件 ID。
     /// 返回：命中已安装插件时返回 `Some(Manifest)`，否则返回 `None`。
@@ -3946,5 +3974,115 @@ provides = ["plugin"]
 
         bus_task.abort();
         let _ = bus_task.await;
+    }
+
+    #[tokio::test]
+    async fn get_plugin_info_matches_single_builtin_and_third_party_without_full_list() {
+        use crate::plugin_framework::PluginRegistry;
+        use hare_plugin_api::config::{ComponentCore, ComponentType, SettingDefinition};
+        use hare_plugin_api::{
+            Plugin, PluginContext, PluginError, PluginMode, Query, QueryResponse,
+        };
+
+        struct DummyBuiltin(ComponentCore);
+        #[async_trait::async_trait]
+        impl Configurable for DummyBuiltin {
+            fn core(&self) -> &ComponentCore {
+                &self.0
+            }
+            fn setting_schema(&self) -> Vec<SettingDefinition> {
+                Vec::new()
+            }
+        }
+        #[async_trait::async_trait]
+        impl Plugin for DummyBuiltin {
+            async fn init(
+                &self,
+                _ctx: &PluginContext,
+                _handle: Option<Arc<hare_plugin_api::host::PluginHandle>>,
+            ) -> Result<(), PluginError> {
+                Ok(())
+            }
+            async fn query(
+                &self,
+                _ctx: &PluginContext,
+                _query: &Query,
+            ) -> Result<QueryResponse, PluginError> {
+                Ok(QueryResponse::Empty)
+            }
+            async fn execute_action(
+                &self,
+                _ctx: &PluginContext,
+                _action_id: &str,
+                _payload: serde_json::Value,
+            ) -> Result<(), PluginError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cm = Arc::new(ConfigManager::new(dir.path().join("config")));
+        cm.load_from_storage().await.unwrap();
+        let registry = Arc::new(PluginRegistry::new());
+        let dispatcher = SessionDispatcher::new(registry);
+        dispatcher.register_plugin(
+            Arc::new(DummyBuiltin(ComponentCore::new(
+                "file-search".to_string(),
+                "plugins.file-search.name".to_string(),
+                String::new(),
+                ComponentType::Plugin,
+                10,
+            ))),
+            Arc::new(PluginMetadata {
+                id: "file-search".to_string(),
+                name: "plugins.file-search.name".to_string(),
+                description: String::new(),
+                icon: None,
+                author: "Hare".to_string(),
+                version: "1.0.0".to_string(),
+                priority: 10,
+                kind: PluginKind::Builtin,
+                mode: PluginMode::Inline,
+                hotkey: None,
+                trigger_keywords: Vec::new(),
+                trigger_description: None,
+                supported_os: Vec::new(),
+                match_rules: Vec::new(),
+            }),
+            true,
+        );
+
+        // 1. host_manager 未初始化时：内置插件可精确命中，未知/第三方 ID 安全返回 None（不 panic）。
+        let pm_no_host = PluginManager::new();
+        let builtin = pm_no_host
+            .get_plugin_info("file-search", cm.as_ref(), &dispatcher)
+            .expect("内置插件应由单点查询命中");
+        assert_eq!(builtin.plugin_id, "file-search");
+        assert_eq!(builtin.kind, PluginKind::Builtin);
+        assert!(
+            pm_no_host
+                .get_plugin_info("com.example.missing", cm.as_ref(), &dispatcher)
+                .is_none()
+        );
+
+        // 2. host_manager 已初始化时：第三方与内置插件单点查询结果均与 list_plugins 投影一致。
+        let (pm, _tp_dir) = manager_with_installed_plugin();
+        pm.host_manager().refresh_installed();
+        let tp = pm
+            .get_plugin_info("com.example.sample", cm.as_ref(), &dispatcher)
+            .expect("已安装第三方插件应由单点查询命中");
+        let via_list = pm
+            .list_plugins(cm.as_ref(), &dispatcher)
+            .into_iter()
+            .find(|p| p.plugin_id == "com.example.sample")
+            .expect("list_plugins 应包含第三方插件");
+        assert_eq!(tp.plugin_id, via_list.plugin_id);
+        assert_eq!(tp.kind, via_list.kind);
+        assert_eq!(tp.state, via_list.state);
+        assert_eq!(tp.enabled, via_list.enabled);
+        assert!(
+            pm.get_plugin_info("com.example.does-not-exist", cm.as_ref(), &dispatcher)
+                .is_none()
+        );
     }
 }

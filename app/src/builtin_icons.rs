@@ -118,8 +118,8 @@ pub(crate) const CHECK_UPDATE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/200
 /// 刷新数据库主图标双层矢量 SVG（三层圆柱数据库半透顶面 + 右下角融合循环同步弧）。
 pub(crate) const REFRESH_DATABASE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="11" cy="5.5" rx="7" ry="2.75" fill="currentColor" fill-opacity="0.16"/><path d="M4 5.5v11c0 1.4 2.7 2.55 6.2 2.72"/><path d="M18 5.5V11"/><path d="M4 11c0 1.38 2.65 2.52 6.1 2.72"/><path d="M20 15.5a3.7 3.7 0 0 0-6.5-1.6"/><path d="M20 12.8v2.7h-2.7"/><path d="M13 17.5a3.7 3.7 0 0 0 6.5 1.6"/><path d="M13 20.2v-2.7h2.7"/></svg>"#;
 
-/// 重新注册快捷键主图标双层矢量 SVG（圆角实体键帽半透键面 + 快捷指令符 + 右下重绑定循环弧）。
-pub(crate) const REREGISTER_HOTKEYS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="15" height="15" rx="3.2" fill="currentColor" fill-opacity="0.16" stroke="none"/><path d="M18 11.2V7.2A3.2 3.2 0 0 0 14.8 4H6.2A3.2 3.2 0 0 0 3 7.2v8.6A3.2 3.2 0 0 0 6.2 19h5.4"/><path d="M9.2 10.2v2.6m2.6-2.6v2.6m-2.6-2.6a1.15 1.15 0 1 1-1.15-1.15h1.15zm2.6 0a1.15 1.15 0 1 0 1.15-1.15h-1.15zm-2.6 2.6a1.15 1.15 0 1 0-1.15 1.15h1.15zm2.6 0a1.15 1.15 0 1 1 1.15 1.15h-1.15z"/><path d="M20.8 16.6a3.4 3.4 0 1 0-1.1 3.6"/><path d="M20.8 13.8v2.8H18"/></svg>"#;
+/// 重新注册快捷键主图标双层矢量 SVG（圆角实体键帽半透键面 + 闭合四外环 ⌘ 快捷指令符 + 右下重绑定循环弧）。
+pub(crate) const REREGISTER_HOTKEYS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="15" height="15" rx="3.2" fill="currentColor" fill-opacity="0.16" stroke="none"/><path d="M18 11.2V7.2A3.2 3.2 0 0 0 14.8 4H6.2A3.2 3.2 0 0 0 3 7.2v8.6A3.2 3.2 0 0 0 6.2 19h5.4"/><path d="M11.15 8.7v4.6a1.15 1.15 0 1 0 1.15-1.15h-4.6a1.15 1.15 0 1 0 1.15 1.15v-4.6a1.15 1.15 0 1 0-1.15 1.15h4.6a1.15 1.15 0 1 0-1.15-1.15Z"/><path d="M20.9 16.8a3.2 3.2 0 1 0-1 3.4"/><path d="M20.9 14.1v2.7h-2.7"/></svg>"#;
 
 /// 切换游戏模式主图标双层矢量 SVG（流线手柄半透机身 + 左侧十字键 + 右侧错落双按键点）。
 pub(crate) const TOGGLE_GAME_MODE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path fill="currentColor" fill-opacity="0.16" d="M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z"/><line x1="6" x2="10" y1="11" y2="11"/><line x1="8" x2="8" y1="9" y2="13"/><circle cx="15.25" cy="12" r="1.05" fill="currentColor" stroke="none"/><circle cx="17.75" cy="10" r="1.05" fill="currentColor" stroke="none"/></svg>"#;
@@ -130,8 +130,8 @@ pub(crate) const EXIT_PROGRAM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/200
 /// 第三方插件未提供图标或解码失败时的双层拼图模块兜底矢量 SVG。
 pub(crate) const GENERIC_PLUGIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path fill="currentColor" fill-opacity="0.16" d="M6 6h3a2 2 0 1 1 4 0h3a1.5 1.5 0 0 1 1.5 1.5v3a2 2 0 1 1 0 4v3a1.5 1.5 0 0 1-1.5 1.5H6a1.5 1.5 0 0 1-1.5-1.5v-3a2 2 0 1 0 0-4v-3A1.5 1.5 0 0 1 6 6Z"/></svg>"#;
 
-/// 插件配置复合徽章右下角专用的 6 齿精密微齿轮 SVG（面向 9–10px 极小尺寸优化，齿距放大不糊边）。
-pub(crate) const MINI_GEAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.4V5m0 14v2.6"/><path d="m18.1 8.5 2.2-1.3M3.7 16.8l2.2-1.3"/><path d="m18.1 15.5 2.2 1.3M3.7 7.2l2.2 1.3"/></svg>"#;
+/// 插件配置复合徽章右下角专用的 6 齿精密微齿轮 SVG（面向 9–10px 极小尺寸优化，齿根可靠衔接内环且齿距放大不糊边）。
+pub(crate) const MINI_GEAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.6V6.8m0 10.4v4.2"/><path d="M16.5 9.4 20.14 7.3M3.86 16.7 7.5 14.6"/><path d="M16.5 14.6 20.14 16.7M3.86 7.3 7.5 9.4"/></svg>"#;
 
 /// 内置命令图标的语义色调分类（克制色彩预算：常规命令随主题强调色，退出程序用危险语义红）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -325,6 +325,32 @@ mod tests {
                 "file-search".to_string()
             )),
             None
+        );
+    }
+
+    #[test]
+    fn reregister_hotkeys_and_mini_gear_geometry_invariants() {
+        use super::{MINI_GEAR_SVG, REREGISTER_HOTKEYS_SVG};
+
+        // 1. REREGISTER_HOTKEYS_SVG 的 ⌘ 键帽指令符必须为连续闭合四外环路径（4 个 270° 外向圆弧 + 完整纵横边），
+        //    不得缺失上下横边或出现反绕内凹弧。
+        let hotkeys_svg =
+            std::str::from_utf8(REREGISTER_HOTKEYS_SVG).expect("REREGISTER_HOTKEYS_SVG UTF-8");
+        assert!(
+            hotkeys_svg.contains("v4.6a1.15 1.15 0 1 0 1.15-1.15h-4.6a1.15 1.15 0 1 0 1.15 1.15v-4.6a1.15 1.15 0 1 0-1.15 1.15h4.6a1.15 1.15 0 1 0-1.15-1.15Z"),
+            "⌘ 指令符应由完整闭合的四外环路径构成，实际 SVG: {hotkeys_svg}"
+        );
+
+        // 2. MINI_GEAR_SVG 的 6 枚径向轮齿内端必须可靠衔接 r=4.2（stroke=2.2，外缘 5.3）的核心圆环，
+        //    避免 9-10px 极小尺寸下齿与环出现断离空隙。
+        let mini_svg = std::str::from_utf8(MINI_GEAR_SVG).expect("MINI_GEAR_SVG UTF-8");
+        assert!(
+            mini_svg.contains("M12 2.6V6.8m0 10.4v4.2"),
+            "微齿轮上下轮齿内端应延伸至 y=6.8 / y=17.2（r=5.2）与内环外缘衔接，实际 SVG: {mini_svg}"
+        );
+        assert!(
+            mini_svg.contains("M16.5 9.4 20.14 7.3") && mini_svg.contains("M16.5 14.6 20.14 16.7"),
+            "微齿轮斜向轮齿内端应落在 r≈5.2 处避免与内环脱节，实际 SVG: {mini_svg}"
         );
     }
 }

@@ -42,6 +42,8 @@ pub struct RoutedQuery {
     pub response: QueryResponse,
     /// 路由完成后的会话代际。
     pub generation: u64,
+    /// 本次查询求值时读取的静态候选缓存全局单调版本号（仅默认静态搜索分支为 `Some`，供视图层安全反查内置命令目标，消除刷新竞态）。
+    pub candidate_version: Option<u64>,
     /// 实际处理本次查询的会话归属（None = 宿主默认搜索）。
     pub plugin_id: Option<String>,
     /// 规范化面板类型（仅 `CustomPanel` 响应为 `Some`，第三方统一为 `third-party:<id>`）。
@@ -77,6 +79,8 @@ struct EvaluatedQuery {
     search_confidence: Option<&'static str>,
     /// 本次查询命中的动态触发规则列表（`<plugin_id>:<rule_id>`）。
     matched_triggers: Vec<String>,
+    /// 默认搜索分支求值时读取的静态候选缓存全局单调版本号；非默认搜索或过期响应为 `None`。
+    candidate_version: Option<u64>,
     /// 待写入 UI 路由表的动态第一候选项快照；仅默认搜索返回列表时为 `Some`。
     dynamic_triggers: Option<DynamicTriggerSnapshot>,
 }
@@ -509,11 +513,10 @@ impl SessionDispatcher {
             BuiltinCommandTarget::OpenPluginSettings(plugin_id) => {
                 let pm = self.plugin_manager.read().upgrade();
                 let reader = self.config_reader();
-                let plugin_info = pm.as_ref().zip(reader.as_ref()).and_then(|(pm, cfg)| {
-                    pm.list_plugins(cfg.as_ref(), self)
-                        .into_iter()
-                        .find(|p| p.plugin_id == plugin_id)
-                });
+                let plugin_info = pm
+                    .as_ref()
+                    .zip(reader.as_ref())
+                    .and_then(|(pm, cfg)| pm.get_plugin_info(&plugin_id, cfg.as_ref(), self));
                 let raw_name = plugin_info
                     .as_ref()
                     .map(|p| p.name.clone())
@@ -722,6 +725,7 @@ impl SessionDispatcher {
                             match_model,
                             search_confidence: None,
                             matched_triggers: Vec::new(),
+                            candidate_version: None,
                             dynamic_triggers: None,
                         });
                     }
@@ -738,6 +742,7 @@ impl SessionDispatcher {
                         match_model,
                         search_confidence: None,
                         matched_triggers: Vec::new(),
+                        candidate_version: None,
                         dynamic_triggers: None,
                     })
                 }
@@ -766,6 +771,7 @@ impl SessionDispatcher {
                     match_model: None,
                     search_confidence: None,
                     matched_triggers: Vec::new(),
+                    candidate_version: None,
                     dynamic_triggers: None,
                 });
             };
@@ -802,6 +808,7 @@ impl SessionDispatcher {
                     match_model: None,
                     search_confidence: None,
                     matched_triggers: Vec::new(),
+                    candidate_version: None,
                     dynamic_triggers: None,
                 });
             };
@@ -813,6 +820,7 @@ impl SessionDispatcher {
                     match_model: None,
                     search_confidence: None,
                     matched_triggers: Vec::new(),
+                    candidate_version: None,
                     dynamic_triggers: None,
                 });
             }
@@ -849,6 +857,7 @@ impl SessionDispatcher {
                             match_model: None,
                             search_confidence: None,
                             matched_triggers: Vec::new(),
+                            candidate_version: Some(cached.version()),
                             dynamic_triggers: None,
                         });
                     }
@@ -920,6 +929,7 @@ impl SessionDispatcher {
                 match_model: None,
                 search_confidence,
                 matched_triggers,
+                candidate_version: Some(cached.version()),
                 dynamic_triggers: Some(dynamic_snapshot),
             })
         }
@@ -965,6 +975,10 @@ impl SessionDispatcher {
         RoutedQuery {
             response: evaluated.response,
             generation: committed_generation.unwrap_or_else(|| self.current_generation()),
+            candidate_version: evaluated
+                .current
+                .then_some(evaluated.candidate_version)
+                .flatten(),
             plugin_id: evaluated.owner,
             panel_type,
             interaction,
@@ -1094,6 +1108,7 @@ impl SessionDispatcher {
             let routed = RoutedQuery {
                 response: QueryResponse::Empty,
                 generation: self.current_generation(),
+                candidate_version: None,
                 plugin_id: None,
                 panel_type: None,
                 interaction: None,
@@ -1410,7 +1425,6 @@ mod tests {
         dispatcher.set_search_pipeline(SearchPipeline::without_engine(Vec::new(), 20));
         dispatcher.refresh_candidates().await;
 
-        let candidate_gen = dispatcher.get_candidates_generation();
         let routed = dispatcher
             .route_query_cli(
                 "trace-sub",
@@ -1424,6 +1438,7 @@ mod tests {
             )
             .await
             .unwrap();
+        let candidate_ver = routed.candidate_version.expect("静态搜索应携带候选版本号");
         let QueryResponse::List { results } = routed.response else {
             panic!("expected list response");
         };
@@ -1435,14 +1450,14 @@ mod tests {
         assert_eq!(settings_item.subtitle, "打开 Hare 应用设置窗口");
         assert_eq!(
             dispatcher
-                .builtin_command_target(settings_item.id, candidate_gen)
+                .builtin_command_target(settings_item.id, candidate_ver)
                 .as_deref(),
             Some("ShowSettings")
         );
         assert_eq!(
-            dispatcher.builtin_command_target(settings_item.id, candidate_gen + 1),
+            dispatcher.builtin_command_target(settings_item.id, candidate_ver + 1),
             None,
-            "过期 candidate_generation 查询必须返回 None"
+            "过期 candidate_version 查询必须返回 None"
         );
 
         let cmd_run_label = i18n.t("zh-Hans", "plugins.cmd-run.name");
@@ -1483,6 +1498,14 @@ mod tests {
         assert_eq!(
             disabled_item.subtitle,
             format!("插件已禁用，前往插件管理页定位「{cmd_run_label}」")
+        );
+
+        // 刷新候选项后全局单调版本号必然递增，使用旧响应携带的 candidate_version 反查必须返回 None，彻底消除 TOCTOU 错配。
+        dispatcher.refresh_candidates().await;
+        assert_eq!(
+            dispatcher.builtin_command_target(settings_item.id, candidate_ver),
+            None,
+            "全量刷新重建缓存后，使用旧响应携带的 candidate_version 反查必须返回 None"
         );
 
         host_api.unregister("builtin-command-source");

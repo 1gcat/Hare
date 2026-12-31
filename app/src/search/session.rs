@@ -331,7 +331,7 @@ impl SearchView {
                 }
                 self.clear_icon_tasks();
                 for item in &self.results {
-                    if let Some(SearchItemIcon::Raster(ref image)) = item.icon {
+                    if let Some(image) = item.icon.as_ref().and_then(SearchItemIcon::raster_image) {
                         BoundedImageRegistry::register_icon(Arc::clone(image), cx);
                     }
                 }
@@ -1243,6 +1243,7 @@ async fn query_backend(
         .await
         .map_err(|error| error.to_string())?;
     let generation = routed.generation;
+    let routed_candidate_version = routed.candidate_version;
     let candidate_generation = dispatcher.get_candidates_generation();
     let list_owner = routed.plugin_id.clone();
     let list_interaction = routed.interaction;
@@ -1260,8 +1261,9 @@ async fn query_backend(
                 let icon = if let Some(kind) = resolve_file_search_icon(&item.target_type) {
                     Some(SearchItemIcon::FileSearch(kind))
                 } else if item.target_type == TargetType::BuiltinCommand.as_str()
+                    && let Some(candidate_version) = routed_candidate_version
                     && let Some(payload) =
-                        dispatcher.builtin_command_target(item.id, candidate_generation)
+                        dispatcher.builtin_command_target(item.id, candidate_version)
                     && let Some(target) = BuiltinCommandTarget::parse(&payload)
                 {
                     Some(resolve_builtin_command_icon(&target, &item.icon))

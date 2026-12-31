@@ -575,17 +575,20 @@ impl SessionDispatcher {
         *self.plugin_manager.write() = plugin_manager;
     }
 
-    /// 按候选 ID 与缓存世代只读查询内置命令原始载荷（供搜索窗精确映射主题自适应图标，不污染 `plugin-api`）。
+    /// 按候选 ID 与全局单调缓存版本号只读查询内置命令原始载荷（供搜索窗精确映射主题自适应图标，不污染 `plugin-api`）。
     ///
-    /// 参数：`id` - 候选项 ID；`candidate_generation` - 发起查询时的候选缓存世代。
-    /// 返回：缓存世代匹配且目标为 `ExecutionTarget::BuiltinCommand` 时返回载荷字符串，否则返回 `None`。
+    /// 使用 `CachedCandidateData::version()`（进程级单调递增）而非实例局部 `generation()`，
+    /// 确保每次全量刷新重建缓存后版本号严格递增，杜绝旧列表 ID 错配新候选图标。
+    ///
+    /// 参数：`id` - 候选项 ID；`candidate_version` - `RoutedQuery::candidate_version` 携带的缓存快照版本号。
+    /// 返回：版本号匹配且目标为 `ExecutionTarget::BuiltinCommand` 时返回载荷字符串，否则返回 `None`。
     pub fn builtin_command_target(
         &self,
         id: CandidateId,
-        candidate_generation: u64,
+        candidate_version: u64,
     ) -> Option<String> {
         let cached = self.cached_candidates.read();
-        if cached.generation() != candidate_generation {
+        if cached.version() != candidate_version {
             return None;
         }
         match &cached.get_candidate(id)?.target {

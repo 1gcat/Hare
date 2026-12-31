@@ -490,6 +490,8 @@ pub(super) enum PendingNavigation {
     PluginsWithFilter(String),
     /// 跳转到插件管理页并高亮滚动定位到指定插件行。
     RevealPlugin(String),
+    /// 目标插件已卸载或不存在：切回插件管理页并弹出缺失提示。
+    MissingPlugin(String),
     /// 在插件原生 schema 子页内切换所属组件页签。
     PluginScopeComponent(String),
     /// 退出插件原生 schema 子页并返回插件管理列表。
@@ -1756,6 +1758,9 @@ impl SettingsShell {
             PendingNavigation::RevealPlugin(plugin_id) => {
                 self.reveal_plugin_in_plugins_page(&plugin_id, window, cx);
             }
+            PendingNavigation::MissingPlugin(plugin_id) => {
+                self.navigate_to_missing_plugin(plugin_id, window, cx);
+            }
             PendingNavigation::PluginScopeComponent(component_id) => {
                 self.select_plugin_scope_component(&component_id, window, cx);
             }
@@ -1843,6 +1848,32 @@ impl SettingsShell {
         cx.notify();
     }
 
+    /// 外部跳转的目标插件不存在或已卸载时，经未保存更改守卫切回插件管理页并推送缺失通知。
+    ///
+    /// 参数：`plugin_id` - 未命中的插件 ID；`window`/`cx` - GPUI 窗口与视图上下文。
+    fn navigate_to_missing_plugin(
+        &mut self,
+        plugin_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.confirm_navigation_or_run(
+            PendingNavigation::MissingPlugin(plugin_id.clone()),
+            window,
+            cx,
+        ) {
+            return;
+        }
+        self.navigate_to_category_unchecked(Category::Plugins, window, cx);
+        self.push_settings_notice_toast(
+            format!("missing-plugin-{plugin_id}"),
+            false,
+            self.tr("settings.thirdPartyPlugins.pluginNotFound"),
+            window,
+            cx,
+        );
+    }
+
     /// 统一处理来自搜索框、托盘或更新器的外部设置窗跳转目标（受未保存更改守卫保护）。
     ///
     /// 参数：`target` - 外部路由目标；`window`/`cx` - GPUI 窗口与视图上下文。
@@ -1853,7 +1884,7 @@ impl SettingsShell {
         cx: &mut Context<Self>,
     ) {
         match target {
-            SettingsNavigationTarget::Default => {}
+            SettingsNavigationTarget::Default => return,
             SettingsNavigationTarget::About => {
                 self.select_category(Category::About, window, cx);
             }
@@ -1870,10 +1901,11 @@ impl SettingsShell {
             SettingsNavigationTarget::PluginSettings(plugin_id) => {
                 let config = self.state.get_config_manager();
                 let manager = self.state.get_plugin_manager();
-                let plugin = manager
-                    .list_plugins(config.as_ref(), self.state.get_session_dispatcher())
-                    .into_iter()
-                    .find(|item| item.plugin_id == plugin_id);
+                let plugin = manager.get_plugin_info(
+                    &plugin_id,
+                    config.as_ref(),
+                    self.state.get_session_dispatcher(),
+                );
                 match plugin {
                     Some(plugin)
                         if manager.can_open_settings_directly(&plugin, config.as_ref()) =>
@@ -1884,17 +1916,14 @@ impl SettingsShell {
                         self.reveal_plugin_in_plugins_page(&plugin_id, window, cx);
                     }
                     None => {
-                        self.select_category(Category::Plugins, window, cx);
-                        self.push_settings_notice_toast(
-                            format!("missing-plugin-{plugin_id}"),
-                            false,
-                            self.tr("settings.thirdPartyPlugins.noSettings"),
-                            window,
-                            cx,
-                        );
+                        self.navigate_to_missing_plugin(plugin_id, window, cx);
                     }
                 }
             }
+        }
+        // 未被未保存更改弹窗拦截时同步清除侧栏全局搜索遮罩，确保目标页或禁用插件高光立即可见。
+        if !window.has_active_dialog(cx) {
+            self.clear_global_search(window, cx);
         }
     }
 
@@ -6737,20 +6766,88 @@ mod tests {
                 );
             });
 
-            // 4. 脏态手动保存页收到外部跳转时，应弹出未保存确认对话框而非静默丢弃。
+            // 4. 侧栏全局搜索打开时收到外部导航（问 AI / 禁用插件定位 / 关于），必须自动清掉全局搜索遮罩。
+            view.update(cx, |shell, cx| {
+                shell.filter_query = "外观".to_string();
+                shell
+                    .filter_input
+                    .update(cx, |input, cx| input.set_value("外观", window, cx));
+                shell.navigate_to_external_target(SettingsNavigationTarget::Assistant, window, cx);
+                assert_eq!(shell.category(), Category::Assistant);
+                assert_eq!(shell.page(), Page::Assistant);
+                assert!(
+                    shell.filter_query.is_empty(),
+                    "外部导航到问 AI 后必须清空设置窗全局搜索，避免搜索结果遮罩挡住目标页"
+                );
+
+                shell.filter_query = "主题".to_string();
+                shell
+                    .filter_input
+                    .update(cx, |input, cx| input.set_value("主题", window, cx));
+                shell.navigate_to_external_target(
+                    SettingsNavigationTarget::PluginSettings(CMD_RUN_PLUGIN_ID.to_string()),
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.category(), Category::Plugins);
+                assert_eq!(shell.page(), Page::Plugins);
+                assert!(
+                    shell.filter_query.is_empty(),
+                    "外部导航到禁用插件高亮定位后必须清空设置窗全局搜索"
+                );
+            });
+
+            // 5. 脏态手动保存页收到外部跳转（包括已卸载插件）时，应弹出未保存确认对话框且不得提前推送找不到插件的 toast。
+            let notes_before_dirty = window.notifications(cx).len();
             view.update(cx, |shell, cx| {
                 shell.page = Page::Component;
                 shell.category = Category::Core;
                 shell.form.dirty = true;
                 shell.form.schema = None;
                 shell.navigate_to_external_target(
-                    SettingsNavigationTarget::PluginSettings(CMD_RUN_PLUGIN_ID.to_string()),
+                    SettingsNavigationTarget::PluginSettings("com.ext.uninstalled".to_string()),
                     window,
                     cx,
                 );
                 assert!(window.has_active_dialog(cx));
                 assert_eq!(shell.category(), Category::Core);
             });
+            assert_eq!(
+                window.notifications(cx).len(),
+                notes_before_dirty,
+                "未保存确认弹窗拦截导航时不得提前推送缺失插件通知"
+            );
+
+            // 6. 干净态跳转到已卸载/不存在插件时，切换至插件管理页并推送专属 pluginNotFound 通知（区别于 noSettings）。
+            window.close_dialog(cx);
+            let notes_before_missing = window.notifications(cx).len();
+            view.update(cx, |shell, cx| {
+                shell.form.dirty = false;
+                shell.filter_query = "旧搜索".to_string();
+                let not_found_text = shell.tr("settings.thirdPartyPlugins.pluginNotFound");
+                let no_settings_text = shell.tr("settings.thirdPartyPlugins.noSettings");
+                assert_ne!(
+                    not_found_text, "settings.thirdPartyPlugins.pluginNotFound",
+                    "pluginNotFound 翻译键必须在语言包中存在"
+                );
+                assert_ne!(
+                    not_found_text, no_settings_text,
+                    "缺失插件提示文案应与无配置项提示区分"
+                );
+                shell.navigate_to_external_target(
+                    SettingsNavigationTarget::PluginSettings("com.ext.uninstalled".to_string()),
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.category(), Category::Plugins);
+                assert_eq!(shell.page(), Page::Plugins);
+                assert!(shell.filter_query.is_empty());
+            });
+            assert_eq!(
+                window.notifications(cx).len(),
+                notes_before_missing + 1,
+                "跳转到不存在的插件后应推送一条提示通知"
+            );
         })
         .expect("verify external settings navigation");
 

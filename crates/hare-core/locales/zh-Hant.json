@@ -881,6 +881,7 @@
       "hotkeyConflictHint": "與 {winner} 衝突，未生效",
       "schemaFallback": "插件無腳本設定介面，已回退到 schema 表單",
       "noSettings": "該插件沒有可設定項",
+      "pluginNotFound": "找不到該插件，可能已被解除安裝",
       "shellUnavailable": "插件腳本宿主不可用",
       "logs": "日誌",
       "reload": "重新載入",

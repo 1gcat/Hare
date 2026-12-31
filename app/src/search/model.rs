@@ -155,6 +155,24 @@ impl SearchItemIcon {
                 | Self::FileSearch(_)
         )
     }
+
+    /// 提取图标内部持有的 GPUI 位图句柄（含普通位图及第三方插件配置复合徽章底层位图），供 `BoundedImageRegistry` 统一托管与 LRU 淘汰。
+    ///
+    /// 参数：无。
+    /// 返回：持有 `Arc<Image>` 时返回 `Some(&Arc<Image>)`，纯矢量徽章返回 `None`。
+    pub(crate) fn raster_image(&self) -> Option<&Arc<Image>> {
+        match self {
+            Self::Raster(image) | Self::PluginSettings(PluginSettingsIconBase::Raster(image)) => {
+                Some(image)
+            }
+            Self::BuiltinPlugin(_)
+            | Self::BuiltinCommand(_)
+            | Self::PluginSettings(
+                PluginSettingsIconBase::Builtin(_) | PluginSettingsIconBase::GenericPlugin,
+            )
+            | Self::FileSearch(_) => None,
+        }
+    }
 }
 
 /// 根据已解析的内置命令目标与图标请求构造主题自适应系统命令徽章或插件配置复合徽章。
@@ -1166,5 +1184,35 @@ mod tests {
                 "非法/空图标输入 {bad:?} 应退化为 GenericPlugin 复合徽章"
             );
         }
+    }
+
+    #[test]
+    fn search_item_icon_raster_image_covers_plain_and_plugin_settings_raster() {
+        use std::sync::Arc;
+
+        use super::{PluginSettingsIconBase, resolve_builtin_command_icon};
+        use crate::builtin_icons::BuiltinCommandIcon;
+        use hare_core::core::app_command::BuiltinCommandTarget;
+
+        let valid_png_data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        let tp_icon = resolve_builtin_command_icon(
+            &BuiltinCommandTarget::OpenPluginSettings("com.ext.custom".to_string()),
+            &IconRequest::Data(valid_png_data.to_string()),
+        );
+        let tp_img = tp_icon
+            .raster_image()
+            .expect("PluginSettings(Raster) 必须暴露底层 Image 以便注册到 BoundedImageRegistry");
+        let plain_raster = SearchItemIcon::Raster(Arc::clone(tp_img));
+        assert!(plain_raster.raster_image().is_some());
+        assert!(
+            SearchItemIcon::BuiltinCommand(BuiltinCommandIcon::AskAi)
+                .raster_image()
+                .is_none()
+        );
+        assert!(
+            SearchItemIcon::PluginSettings(PluginSettingsIconBase::GenericPlugin)
+                .raster_image()
+                .is_none()
+        );
     }
 }

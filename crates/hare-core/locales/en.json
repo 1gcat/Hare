@@ -881,6 +881,7 @@
       "hotkeyConflictHint": "Conflicts with {winner} (inactive)",
       "schemaFallback": "No script settings UI; showing schema form",
       "noSettings": "This plugin has no configurable settings",
+      "pluginNotFound": "Plugin not found. It may have been uninstalled.",
       "shellUnavailable": "Plugin script host is unavailable",
       "logs": "Logs",
       "reload": "Reload",
