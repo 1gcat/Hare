@@ -153,7 +153,7 @@ impl BuiltinCommandSource {
     }
 
     /// 翻译指定键；未注入 `I18nManager` 或键缺失时回退给定默认文本。
-    fn translate_or<'a>(&self, key: &str, fallback: &'a str) -> String {
+    fn translate_or(&self, key: &str, fallback: &str) -> String {
         let Some(i18n) = self.i18n.as_ref() else {
             return fallback.to_string();
         };

@@ -563,6 +563,7 @@ impl PluginManager {
     ///
     /// - 第三方插件仅在运行且启用态（`Running && enabled`）下可打开配置页（含 `[ui].settingsEntry` 与可配置 schema）；
     /// - 内置插件只要声明了非空 schema 字段即具备配置页。
+    ///
     /// 参数：`plugin` - 插件信息投影；`config` - 配置只读端口。
     /// 返回：具备可打开配置页返回 `true`，否则返回 `false`。
     pub fn has_openable_settings(&self, plugin: &PluginInfo, config: &dyn ConfigReader) -> bool {
@@ -602,6 +603,7 @@ impl PluginManager {
     /// 纳入口径：
     /// - 内置插件：具备配置页的插件（无论启用或禁用均展示，零配置项的内置插件不生成）；
     /// - 第三方插件：启用且运行中时需具备可打开配置页；禁用或未运行态始终展示，供确认后跳转插件管理页高亮定位。
+    ///
     /// 参数：`config` - 配置只读端口；`dispatcher` - 会话路由器。
     /// 返回：按插件优先级与 ID 排序的 `PluginInfo` 列表。
     pub fn list_search_plugin_settings_entries(
