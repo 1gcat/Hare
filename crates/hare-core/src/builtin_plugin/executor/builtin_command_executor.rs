@@ -86,18 +86,34 @@ impl ActionExecutor for BuiltinCommandExecutor {
 
         match action_id {
             ACTION_EXECUTE => {
-                let app_cmd = match command {
-                    "ShowSettings" => app_command::AppCommand::ShowSettings,
-                    "CheckUpdate" => app_command::AppCommand::CheckForUpdates,
-                    "RefreshDatabase" => app_command::AppCommand::RefreshCandidates,
-                    "ReregisterHotkeys" => app_command::AppCommand::ReregisterHotkeys,
-                    "ToggleGameMode" => app_command::AppCommand::ToggleGameMode,
-                    "ExitProgram" => app_command::AppCommand::ExitProgram,
-                    _ => {
-                        return Err(ExecutionError::Failed(format!(
-                            "Unknown builtin command: {}",
-                            command
-                        )));
+                let target =
+                    app_command::BuiltinCommandTarget::parse(command).ok_or_else(|| {
+                        ExecutionError::Failed(format!("Unknown builtin command: {}", command))
+                    })?;
+                let app_cmd = match target {
+                    app_command::BuiltinCommandTarget::ShowSettings => {
+                        app_command::AppCommand::ShowSettings
+                    }
+                    app_command::BuiltinCommandTarget::AskAi => {
+                        app_command::AppCommand::ShowAssistant
+                    }
+                    app_command::BuiltinCommandTarget::CheckUpdate => {
+                        app_command::AppCommand::CheckForUpdates
+                    }
+                    app_command::BuiltinCommandTarget::RefreshDatabase => {
+                        app_command::AppCommand::RefreshCandidates
+                    }
+                    app_command::BuiltinCommandTarget::ReregisterHotkeys => {
+                        app_command::AppCommand::ReregisterHotkeys
+                    }
+                    app_command::BuiltinCommandTarget::ToggleGameMode => {
+                        app_command::AppCommand::ToggleGameMode
+                    }
+                    app_command::BuiltinCommandTarget::ExitProgram => {
+                        app_command::AppCommand::ExitProgram
+                    }
+                    app_command::BuiltinCommandTarget::OpenPluginSettings(plugin_id) => {
+                        app_command::AppCommand::ShowPluginSettings(plugin_id)
                     }
                 };
 

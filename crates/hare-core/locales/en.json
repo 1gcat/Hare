@@ -1086,6 +1086,41 @@
     "gameMode": "Game Mode",
     "exitProgram": "Exit"
   },
+  "builtinCommands": {
+    "showSettings": {
+      "title": "Open settings",
+      "subtitle": "Open Hare application settings"
+    },
+    "askAi": {
+      "title": "Ask AI",
+      "subtitle": "Open the AI assistant in settings to ask questions or find options"
+    },
+    "checkUpdate": {
+      "title": "Check for updates",
+      "subtitle": "Open About and check for new Hare releases"
+    },
+    "refreshDatabase": {
+      "title": "Refresh index",
+      "subtitle": "Rescan and refresh all cached search candidates"
+    },
+    "reregisterHotkeys": {
+      "title": "Reregister hotkeys",
+      "subtitle": "Rebind global hotkeys using current shortcut settings"
+    },
+    "toggleGameMode": {
+      "title": "Toggle game mode",
+      "subtitle": "Pause or resume global hotkeys during fullscreen games"
+    },
+    "exitProgram": {
+      "title": "Quit Hare",
+      "subtitle": "Close and exit Hare"
+    },
+    "openPluginSettings": {
+      "title": "Open {name} plugin settings",
+      "subtitle": "Configure settings for the {name} plugin",
+      "disabledSubtitle": "Plugin is disabled — locate {name} in Plugins"
+    }
+  },
   "updater": {
     "installIncomplete": "Update to v{target} did not complete (still running v{current}). Retry or download the installer manually.",
     "searchBadgeLabel": "Update",
@@ -1803,6 +1838,10 @@
       "groups": {
         "bookmarkSource": "Bookmark Sources"
       }
+    },
+    "builtin-command-source": {
+      "name": "Built-in Command Source",
+      "description": "Provides Hare built-in commands such as Open settings, Ask AI, plugin settings, and Refresh index"
     },
     "command-source": {
       "name": "Custom Command Source",

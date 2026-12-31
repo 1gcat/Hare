@@ -186,6 +186,8 @@ pub struct SessionDispatcher {
     host_api: RwLock<Option<Arc<HostApi>>>,
     /// 后端翻译服务（查询上下文填充当前语言用；CLI 场景不注入时为空串）。
     i18n: RwLock<Option<Arc<I18nManager>>>,
+    /// 可选 `PluginManager` 弱引用（供内置插件配置候选项投影可读副标题，避免 `Arc` 引用环）。
+    plugin_manager: RwLock<std::sync::Weak<super::plugin_manager::PluginManager>>,
     /// 默认搜索子状态（行内参数/参数面板）。
     search_state: RwLock<SearchSubState>,
     /// 当前会话的系统参数快照（唤醒时捕获，执行动作时消费）。
@@ -257,6 +259,7 @@ impl SessionDispatcher {
             runtime_state_flusher: RwLock::new(None),
             host_api: RwLock::new(None),
             i18n: RwLock::new(None),
+            plugin_manager: RwLock::new(std::sync::Weak::new()),
             search_state: RwLock::new(SearchSubState::Search),
             parameter_snapshot: Arc::new(Mutex::new(ParameterSnapshot::empty())),
             components: PluginComponentRegistry::new(),
@@ -561,6 +564,34 @@ impl SessionDispatcher {
     /// 注入后端翻译服务（kernel 注入；CLI 场景不注入，locale 降级为空串）。
     pub fn set_i18n_manager(&self, i18n: Arc<I18nManager>) {
         *self.i18n.write() = Some(i18n);
+    }
+
+    /// 注入 `PluginManager` 弱引用（供投影内置插件配置候选项的可读副标题）。
+    /// 参数：`plugin_manager` - 插件管理器弱引用。
+    pub fn set_plugin_manager(
+        &self,
+        plugin_manager: std::sync::Weak<super::plugin_manager::PluginManager>,
+    ) {
+        *self.plugin_manager.write() = plugin_manager;
+    }
+
+    /// 按候选 ID 与缓存世代只读查询内置命令原始载荷（供搜索窗精确映射主题自适应图标，不污染 `plugin-api`）。
+    ///
+    /// 参数：`id` - 候选项 ID；`candidate_generation` - 发起查询时的候选缓存世代。
+    /// 返回：缓存世代匹配且目标为 `ExecutionTarget::BuiltinCommand` 时返回载荷字符串，否则返回 `None`。
+    pub fn builtin_command_target(
+        &self,
+        id: CandidateId,
+        candidate_generation: u64,
+    ) -> Option<String> {
+        let cached = self.cached_candidates.read();
+        if cached.generation() != candidate_generation {
+            return None;
+        }
+        match &cached.get_candidate(id)?.target {
+            hare_plugin_api::ExecutionTarget::BuiltinCommand(payload) => Some(payload.clone()),
+            _ => None,
+        }
     }
 
     /// 当前界面语言；未注入翻译服务时返回空串（远端插件兼容空串）。

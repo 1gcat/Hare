@@ -17,7 +17,7 @@ use hare_plugin_api::{
 };
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 // ============================================================================
 // Entry 类型定义 — 每种组件类别一个
@@ -239,6 +239,7 @@ pub struct InventoryContext {
     host_api: Arc<HostApi>,
     session_dispatcher: Arc<super::SessionDispatcher>,
     i18n_manager: Arc<I18nManager>,
+    plugin_manager: Weak<super::plugin_manager::PluginManager>,
     handle_cache: RwLock<HashMap<&'static str, Arc<PluginHandle>>>,
 }
 
@@ -255,8 +256,26 @@ impl InventoryContext {
             host_api,
             session_dispatcher,
             i18n_manager,
+            plugin_manager: Weak::new(),
             handle_cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// 链式附加 `PluginManager` 弱引用（供内置命令数据源拉取可配置/禁用插件快照，避免 `Arc` 引用环）。
+    ///
+    /// 参数：`plugin_manager` - 插件管理器弱引用。
+    /// 返回：写入弱引用后的自身实例。
+    pub fn with_plugin_manager(
+        mut self,
+        plugin_manager: Weak<super::plugin_manager::PluginManager>,
+    ) -> Self {
+        self.plugin_manager = plugin_manager;
+        self
+    }
+
+    /// 返回可选 `PluginManager` 弱引用。
+    pub fn plugin_manager(&self) -> Weak<super::plugin_manager::PluginManager> {
+        self.plugin_manager.clone()
     }
 
     pub fn session_dispatcher(&self) -> &Arc<super::SessionDispatcher> {

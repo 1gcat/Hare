@@ -432,7 +432,7 @@ impl SessionDispatcher {
             .executor_registry
             .read()
             .get_actions(search_candidate.target.target_type());
-        // 副标题：插件候选展示插件描述，描述缺失时兜底插件 id
+        // 副标题：插件候选展示插件描述；内置命令展示本地化可读说明；其余展示执行载荷。
         let subtitle = match &search_candidate.target {
             ExecutionTarget::Plugin(plugin_id) => self
                 .plugin_registry
@@ -440,6 +440,9 @@ impl SessionDispatcher {
                 .map(|m| m.description.clone())
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| format!("plugin id: {}", plugin_id)),
+            ExecutionTarget::BuiltinCommand(payload) => {
+                self.resolve_builtin_command_subtitle(payload)
+            }
             _ => search_candidate.target.payload().to_string(),
         };
         let template_str = search_candidate.target.payload();
@@ -478,6 +481,69 @@ impl SessionDispatcher {
             title_highlights,
             subtitle_highlights: Vec::new(),
         })
+    }
+
+    /// 按当前语言解析 `ExecutionTarget::BuiltinCommand` 的可读副标题。
+    ///
+    /// 参数：`payload` - 内置命令原始载荷。
+    /// 返回：本地化后的可读功能说明；未注入翻译服务或未知命令时回退原始载荷。
+    fn resolve_builtin_command_subtitle(&self, payload: &str) -> String {
+        use crate::core::app_command::{
+            BuiltinCommandTarget, OPEN_PLUGIN_SETTINGS_DISABLED_SUBTITLE_KEY,
+        };
+
+        let Some(target) = BuiltinCommandTarget::parse(payload) else {
+            return payload.to_string();
+        };
+        let i18n = self.i18n.read().clone();
+        let translate = |key: &str| -> String {
+            match &i18n {
+                Some(mgr) => {
+                    let lang = mgr.current_language();
+                    mgr.t(&lang, key)
+                }
+                None => key.to_string(),
+            }
+        };
+        match target {
+            BuiltinCommandTarget::OpenPluginSettings(plugin_id) => {
+                let pm = self.plugin_manager.read().upgrade();
+                let reader = self.config_reader();
+                let plugin_info = pm.as_ref().zip(reader.as_ref()).and_then(|(pm, cfg)| {
+                    pm.list_plugins(cfg.as_ref(), self)
+                        .into_iter()
+                        .find(|p| p.plugin_id == plugin_id)
+                });
+                let raw_name = plugin_info
+                    .as_ref()
+                    .map(|p| p.name.clone())
+                    .or_else(|| {
+                        self.plugin_registry
+                            .get_metadata(&plugin_id)
+                            .map(|m| m.name.clone())
+                    })
+                    .unwrap_or_else(|| plugin_id.clone());
+                let display_name = translate(&raw_name);
+                let direct = match (pm.as_ref(), reader.as_ref(), plugin_info.as_ref()) {
+                    (Some(pm), Some(cfg), Some(info)) => {
+                        pm.can_open_settings_directly(info, cfg.as_ref())
+                    }
+                    _ => self.is_plugin_enabled(&plugin_id),
+                };
+                let key = if direct {
+                    "builtinCommands.openPluginSettings.subtitle"
+                } else {
+                    OPEN_PLUGIN_SETTINGS_DISABLED_SUBTITLE_KEY
+                };
+                translate(key).replace("{name}", &display_name)
+            }
+            other => {
+                if i18n.is_none() {
+                    return payload.to_string();
+                }
+                translate(other.subtitle_key())
+            }
+        }
     }
 
     /// 将动态第一候选项映射为 `ListItem`（填充 `source_badge`、`plugin_trigger` 与动作标志位）。
@@ -1256,5 +1322,169 @@ mod tests {
             .expect("cli query succeeds");
         assert_eq!(inspector.snapshot(&cm).total_queries_logged, 1);
         assert_eq!(host.inspector_updates.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn builtin_command_list_items_have_localized_subtitles_and_generation_guarded_target_lookup()
+     {
+        use crate::builtin_plugin::data_source::builtin_command_source::BuiltinCommandSource;
+        use crate::builtin_plugin::triggerable::cmd_run_plugin::{CMD_RUN_PLUGIN_ID, CmdRunPlugin};
+        use crate::core::i18n::I18nManager;
+        use crate::plugin_framework::CandidatePipeline;
+        use crate::plugin_framework::plugin_manager::PluginManager;
+        use crate::sdk::{HostApi, PluginSdkConfig};
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+        use hare_plugin_api::{PluginKind, PluginMetadata, PluginMode, QueryResponse};
+
+        let dir = tempfile::tempdir().unwrap();
+        let locales = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("locales");
+        let i18n = I18nManager::load(locales);
+        i18n.set_language("zh-Hans");
+
+        let cm = Arc::new(ConfigManager::new(dir.path().join("config")));
+        let cmd_run = Arc::new(CmdRunPlugin::new());
+        cm.register(cmd_run.clone()).await.unwrap();
+
+        let dispatcher = Arc::new(SessionDispatcher::new(Arc::new(PluginRegistry::new())));
+        dispatcher.set_config_reader(cm.clone());
+        dispatcher.set_i18n_manager(i18n.clone());
+        dispatcher.register_plugin(
+            cmd_run,
+            Arc::new(PluginMetadata {
+                id: CMD_RUN_PLUGIN_ID.to_string(),
+                name: "plugins.cmd-run.name".to_string(),
+                version: "1.0.0".to_string(),
+                description: String::new(),
+                author: "Hare".to_string(),
+                trigger_keywords: vec![">".to_string()],
+                trigger_description: None,
+                supported_os: vec!["windows".to_string(), "linux".to_string()],
+                priority: 30,
+                kind: PluginKind::Builtin,
+                hotkey: None,
+                icon: None,
+                mode: PluginMode::Inline,
+                match_rules: Vec::new(),
+            }),
+            true,
+        );
+
+        let pm = Arc::new(PluginManager::new());
+        pm.set_config_reader(cm.clone());
+        pm.set_i18n_manager(i18n.clone());
+        dispatcher.set_plugin_manager(Arc::downgrade(&pm));
+
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build mock HostApi"),
+        );
+        let handle = host_api.register("builtin-command-source", PluginSdkConfig::default());
+        let source = Arc::new(BuiltinCommandSource::with_context(
+            handle,
+            i18n.clone(),
+            Arc::downgrade(&pm),
+            Arc::downgrade(&dispatcher),
+        ));
+        let mut pipeline = CandidatePipeline::new();
+        pipeline.add_source(source);
+        dispatcher.set_candidate_pipeline(pipeline);
+        dispatcher.set_search_pipeline(SearchPipeline::without_engine(Vec::new(), 20));
+        dispatcher.refresh_candidates().await;
+
+        let candidate_gen = dispatcher.get_candidates_generation();
+        let routed = dispatcher
+            .route_query_cli(
+                "trace-sub",
+                &Query {
+                    id: "q1".to_string(),
+                    raw_query: "设置".to_string(),
+                    search_term: "设置".to_string(),
+                    confirm: false,
+                    is_paste: false,
+                },
+            )
+            .await
+            .unwrap();
+        let QueryResponse::List { results } = routed.response else {
+            panic!("expected list response");
+        };
+
+        let settings_item = results
+            .iter()
+            .find(|item| item.title == "打开设置")
+            .expect("应包含打开设置条目");
+        assert_eq!(settings_item.subtitle, "打开 Hare 应用设置窗口");
+        assert_eq!(
+            dispatcher
+                .builtin_command_target(settings_item.id, candidate_gen)
+                .as_deref(),
+            Some("ShowSettings")
+        );
+        assert_eq!(
+            dispatcher.builtin_command_target(settings_item.id, candidate_gen + 1),
+            None,
+            "过期 candidate_generation 查询必须返回 None"
+        );
+
+        let cmd_run_label = i18n.t("zh-Hans", "plugins.cmd-run.name");
+        let plugin_item = results
+            .iter()
+            .find(|item| item.title == format!("打开「{cmd_run_label}」插件配置"))
+            .expect("应包含命令运行插件配置条目");
+        assert_eq!(
+            plugin_item.subtitle,
+            format!("前往「{cmd_run_label}」插件的配置页面")
+        );
+
+        // 禁用插件后，副标题必须如实告知将跳转插件管理页定位。
+        cm.set_enabled(CMD_RUN_PLUGIN_ID, false).unwrap();
+        let routed_disabled = dispatcher
+            .route_query_cli(
+                "trace-sub-disabled",
+                &Query {
+                    id: "q2".to_string(),
+                    raw_query: "设置".to_string(),
+                    search_term: "设置".to_string(),
+                    confirm: false,
+                    is_paste: false,
+                },
+            )
+            .await
+            .unwrap();
+        let QueryResponse::List {
+            results: disabled_results,
+        } = routed_disabled.response
+        else {
+            panic!("expected list response");
+        };
+        let disabled_item = disabled_results
+            .iter()
+            .find(|item| item.title == format!("打开「{cmd_run_label}」插件配置"))
+            .expect("禁用插件仍应出现在结果中");
+        assert_eq!(
+            disabled_item.subtitle,
+            format!("插件已禁用，前往插件管理页定位「{cmd_run_label}」")
+        );
+
+        host_api.unregister("builtin-command-source");
     }
 }

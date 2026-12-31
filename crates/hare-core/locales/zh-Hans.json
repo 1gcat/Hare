@@ -1086,6 +1086,41 @@
     "gameMode": "游戏模式",
     "exitProgram": "退出程序"
   },
+  "builtinCommands": {
+    "showSettings": {
+      "title": "打开设置",
+      "subtitle": "打开 Hare 应用设置窗口"
+    },
+    "askAi": {
+      "title": "问 AI",
+      "subtitle": "打开设置中的 AI 助手，提问或查找配置项"
+    },
+    "checkUpdate": {
+      "title": "检查更新",
+      "subtitle": "打开关于页并检查 Hare 新版本"
+    },
+    "refreshDatabase": {
+      "title": "刷新数据库",
+      "subtitle": "重新扫描并刷新所有搜索候选项缓存"
+    },
+    "reregisterHotkeys": {
+      "title": "重新注册快捷键",
+      "subtitle": "按当前快捷键配置重新绑定全局热键"
+    },
+    "toggleGameMode": {
+      "title": "切换游戏模式",
+      "subtitle": "暂停或恢复全局快捷键，避免全屏游戏误触发"
+    },
+    "exitProgram": {
+      "title": "退出程序",
+      "subtitle": "关闭并退出 Hare"
+    },
+    "openPluginSettings": {
+      "title": "打开「{name}」插件配置",
+      "subtitle": "前往「{name}」插件的配置页面",
+      "disabledSubtitle": "插件已禁用，前往插件管理页定位「{name}」"
+    }
+  },
   "updater": {
     "installIncomplete": "上次更新至 v{target} 未完成（当前仍为 v{current}），请重试或手动下载安装包。",
     "searchBadgeLabel": "更新",
@@ -1803,6 +1838,10 @@
       "groups": {
         "bookmarkSource": "书签来源"
       }
+    },
+    "builtin-command-source": {
+      "name": "内置命令数据源",
+      "description": "提供 Hare 内置命令，如打开设置、问 AI、插件配置与刷新数据库"
     },
     "command-source": {
       "name": "自定义命令数据源",

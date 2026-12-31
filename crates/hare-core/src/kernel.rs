@@ -375,12 +375,21 @@ pub async fn init(
     plugin_manager.set_inspector(state.get_inspector());
     plugin_manager.set_feedback_store(state.get_session_dispatcher().feedback_store());
     let weak_dispatcher = Arc::downgrade(state.get_session_dispatcher());
+    let weak_dispatcher_for_refresh = weak_dispatcher.clone();
     plugin_manager.set_snapshot_provider(Arc::new(move || {
         weak_dispatcher
             .upgrade()
             .map(|dispatcher| dispatcher.current_parameter_snapshot())
             .unwrap_or_else(ParameterSnapshot::empty)
     }));
+    plugin_manager.set_candidates_refresh_callback(Arc::new(move || {
+        if let Some(dispatcher) = weak_dispatcher_for_refresh.upgrade() {
+            dispatcher.schedule_candidates_refresh();
+        }
+    }));
+    state
+        .get_session_dispatcher()
+        .set_plugin_manager(Arc::downgrade(&plugin_manager));
     state.set_plugin_manager(plugin_manager.clone());
 
     // 将 config_manager 保存到 AppState（必须在 PluginManager 之后，因为 clone 语义）
@@ -506,6 +515,8 @@ fn sync_backend_language(state: &Arc<AppState>, config_manager: &ConfigManager) 
         state.get_host().tray_update_language();
         // 设置窗口标题是后端生成的原生标题，与托盘菜单同一时刻跟随语言
         apply_setting_window_title(state);
+        // 内置命令标题与动态插件配置候选项依赖当前界面语言，语言切换后经合并闸门异步重建。
+        state.get_session_dispatcher().schedule_candidates_refresh();
     }
 }
 
@@ -1038,7 +1049,19 @@ fn spawn_app_command_consumer(
                     toggle_search_bar(&state).await;
                 }
                 app_command::AppCommand::ShowSettings => {
-                    state.get_host().show_settings_window();
+                    state
+                        .get_host()
+                        .show_settings_target(crate::core::host::SettingsNavigationTarget::Default);
+                }
+                app_command::AppCommand::ShowAssistant => {
+                    state.get_host().show_settings_target(
+                        crate::core::host::SettingsNavigationTarget::Assistant,
+                    );
+                }
+                app_command::AppCommand::ShowPluginSettings(plugin_id) => {
+                    state.get_host().show_settings_target(
+                        crate::core::host::SettingsNavigationTarget::PluginSettings(plugin_id),
+                    );
                 }
                 app_command::AppCommand::CheckForUpdates => {
                     handle_check_for_updates_command(&state);

@@ -238,6 +238,8 @@ pub struct PluginManager {
     config_reader: RwLock<Option<Arc<dyn ConfigReader>>>,
     /// 运行态快照落盘回调（卸载清理反馈记录时触发）
     runtime_state_flusher: RwLock<Option<RuntimeStateFlusher>>,
+    /// 候选项异步刷新回调（安装/卸载/重载/启停变更后通知 `SessionDispatcher` 重建内置命令与插件候选）
+    candidates_refresh_callback: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// 当前会话系统参数快照提供器（由 kernel 从 `SessionDispatcher` 注入；未注入时为 `None`）。
     snapshot_provider: RwLock<Option<SnapshotProvider>>,
     /// 共享的第一候选项隐式反馈内存存储（供卸载插件时同步清除反馈记录）。
@@ -259,6 +261,7 @@ impl PluginManager {
             host_manager: RwLock::new(None),
             config_reader: RwLock::new(None),
             runtime_state_flusher: RwLock::new(None),
+            candidates_refresh_callback: RwLock::new(None),
             snapshot_provider: RwLock::new(None),
             feedback_store: RwLock::new(None),
             inspector: Arc::new(RwLock::new(None)),
@@ -295,6 +298,20 @@ impl PluginManager {
     /// 返回：无。
     pub fn set_runtime_state_flusher(&self, flusher: RuntimeStateFlusher) {
         *self.runtime_state_flusher.write() = Some(flusher);
+    }
+
+    /// 注入候选项异步刷新回调（由装配层弱引用绑定 `SessionDispatcher::schedule_candidates_refresh`）。
+    /// 参数：`callback` - 触发异步候选刷新的无参回调。
+    pub fn set_candidates_refresh_callback(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        *self.candidates_refresh_callback.write() = Some(callback);
+    }
+
+    /// 触发一次异步候选项刷新（未注入回调时静默跳过）。
+    fn trigger_candidates_refresh(&self) {
+        let cb = self.candidates_refresh_callback.read().as_ref().cloned();
+        if let Some(cb) = cb {
+            cb();
+        }
     }
 
     /// 注入会话参数快照提供器（供 `host/parameter.resolve` 在 `snapshot == None` 时读取当前会话快照）。
@@ -337,7 +354,7 @@ impl PluginManager {
 
     /// 获取配置只读端口（未注入时返回 `None`）。
     /// 返回：已注入的 `Arc<dyn ConfigReader>`，否则 `None`。
-    fn config_reader(&self) -> Option<Arc<dyn ConfigReader>> {
+    pub(crate) fn config_reader(&self) -> Option<Arc<dyn ConfigReader>> {
         self.config_reader.read().as_ref().cloned()
     }
 
@@ -443,12 +460,13 @@ impl PluginManager {
     /// 返回 `CollectedBuiltins`，调用方负责将各部分注册到 ConfigManager / SessionDispatcher，
     /// 并从中提取内置组件 id 集合传给 init_host_manager（plugin-host 冲突预检数据源）。
     pub(crate) fn init_builtins(
-        &self,
+        self: &Arc<Self>,
         session_dispatcher: Arc<SessionDispatcher>,
     ) -> CollectedBuiltins {
         let host_api = self.host_api();
         let i18n_manager = self.i18n_manager();
-        let ctx = InventoryContext::new(host_api.clone(), session_dispatcher, i18n_manager);
+        let ctx = InventoryContext::new(host_api.clone(), session_dispatcher, i18n_manager)
+            .with_plugin_manager(Arc::downgrade(self));
         builtin_registry::collect_all_builtin_entries(&ctx)
     }
 
@@ -1001,6 +1019,7 @@ impl PluginManager {
 
         info!("Installed plugin {}", plugin_id);
         hm.refresh_installed();
+        self.trigger_candidates_refresh();
 
         let enabled = !component_ids.is_empty()
             && if let Some(reader) = self.config_reader() {
@@ -1114,6 +1133,7 @@ impl PluginManager {
             })
         {
             self.invalidate_inspector(Some(host.as_ref()));
+            self.trigger_candidates_refresh();
             return Err(e);
         }
 
@@ -1154,6 +1174,7 @@ impl PluginManager {
         }
 
         self.invalidate_inspector(Some(host.as_ref()));
+        self.trigger_candidates_refresh();
         info!("Plugin {} reloaded successfully", plugin_id);
         Ok(())
     }
@@ -1255,6 +1276,7 @@ impl PluginManager {
         }
 
         self.invalidate_inspector(Some(host.as_ref()));
+        self.trigger_candidates_refresh();
         host.emit_plugin_uninstalled(plugin_id);
 
         info!("Plugin {} uninstalled successfully", plugin_id);
@@ -1362,6 +1384,7 @@ impl PluginManager {
             self.teardown_and_emit(plugin_id, false, "disable").await;
             self.host_api().unregister(plugin_id);
             self.invalidate_inspector(Some(host.as_ref()));
+            self.trigger_candidates_refresh();
             host.emit_plugin_state_changed(plugin_id, PluginRuntimeState::Disabled, false);
             info!(plugin_id = %plugin_id, "第三方插件已禁用并停止子进程");
             return Ok(());
@@ -1404,6 +1427,7 @@ impl PluginManager {
             })
             .await?;
         self.invalidate_inspector(Some(host.as_ref()));
+        self.trigger_candidates_refresh();
         host.emit_plugin_state_changed(plugin_id, PluginRuntimeState::Running, final_enabled);
         info!(plugin_id = %plugin_id, "第三方插件已启用");
         Ok(())
@@ -3874,6 +3898,48 @@ provides = ["plugin"]
             i18n.t("zh-Hans", "plugin.com.ext.i18n-stay.meta.name"),
             "plugin.com.ext.i18n-stay.meta.name",
             "卸载插件后必须移除其翻译目录"
+        );
+
+        bus_task.abort();
+        let _ = bus_task.await;
+    }
+
+    #[tokio::test]
+    async fn uninstalling_disabled_third_party_plugin_triggers_candidates_refresh() {
+        use crate::core::host::NoopHost;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (pm, dir) = manager_with_installed_plugin();
+        let config_dir = dir.path().join("config");
+        let cm = Arc::new(ConfigManager::new(config_dir));
+        cm.load_from_storage().await.unwrap();
+
+        let (tx, bus_task) = cm.spawn_test_plugin_event_bus();
+        pm.set_plugin_event_tx(tx);
+        pm.set_host_api(build_test_host_api());
+        pm.set_i18n_manager(I18nManager::load(dir.path().join("nonexistent-locales")));
+        pm.set_config_reader(cm.clone());
+
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&refresh_count);
+        pm.set_candidates_refresh_callback(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let host: Arc<dyn Host> = Arc::new(NoopHost::default());
+        pm.set_third_party_enabled("com.example.sample", false, host.clone())
+            .await
+            .unwrap();
+        assert!(
+            refresh_count.load(Ordering::SeqCst) >= 1,
+            "禁用第三方插件后应触发候选项刷新"
+        );
+
+        refresh_count.store(0, Ordering::SeqCst);
+        pm.uninstall("com.example.sample", host).await.unwrap();
+        assert!(
+            refresh_count.load(Ordering::SeqCst) >= 1,
+            "卸载已禁用的第三方插件后必须触发候选项刷新以移除残留入口"
         );
 
         bus_task.abort();
