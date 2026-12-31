@@ -400,6 +400,12 @@ impl PluginManager {
         if let Err(e) = hm.start_installed_watcher() {
             warn!("插件目录监听启动失败，安装事实将只在安装/卸载/重载后刷新: {e}");
         }
+        // 为所有已安装第三方插件预先注册 i18n 目录（含禁用与未启动插件），确保插件管理页与搜索候选均能本地化显示。
+        if let Some(i18n) = self.i18n.read().as_ref().cloned() {
+            for installed in hm.installed_snapshot() {
+                i18n.register_plugin_catalog(&installed.metadata.id, &installed.dir);
+            }
+        }
         *self.host_manager.write() = Some(hm);
     }
 
@@ -507,20 +513,95 @@ impl PluginManager {
 
         // 第三方：安装事实的唯一权威是磁盘清单（内存快照），运行态按 id 关联；
         // 未加载（启动/重载失败或持久化禁用）的条目照常出现，状态分别为 error 或 disabled。
-        // 快照由启动扫描与目录监听维护，此处只读内存，不扫盘。
-        let hm = self.host_manager();
-        for installed in hm.installed_snapshot() {
-            if list.iter().any(|i| i.plugin_id == installed.metadata.id) {
-                continue;
+        // 快照由启动扫描与目录监听维护，此处只读内存，不扫盘；host_manager 尚未初始化时安全跳过。
+        if let Some(hm) = self.host_manager.read().as_ref().cloned() {
+            for installed in hm.installed_snapshot() {
+                if list.iter().any(|i| i.plugin_id == installed.metadata.id) {
+                    continue;
+                }
+                list.push(hm.to_info(
+                    &installed,
+                    |id| config.is_enabled(id),
+                    |pid| config.is_plugin_persisted_enabled(pid),
+                ));
             }
-            list.push(hm.to_info(
-                &installed,
-                |id| config.is_enabled(id),
-                |pid| config.is_plugin_persisted_enabled(pid),
-            ));
         }
         list.sort_by_key(|p| (p.priority, p.plugin_id.clone()));
         list
+    }
+
+    /// 无 panic 读取第三方插件的完整 manifest（`host_manager` 尚未初始化或未安装时返回 `None`）。
+    /// 参数：`plugin_id` - 插件 ID。
+    /// 返回：命中已安装插件时返回 `Some(Manifest)`，否则返回 `None`。
+    pub fn get_manifest_opt(&self, plugin_id: &str) -> Option<Manifest> {
+        self.host_manager
+            .read()
+            .as_ref()?
+            .installed(plugin_id)
+            .map(|installed| installed.manifest.clone())
+    }
+
+    /// 判断插件当前是否具备可打开的配置页（单一权威：供设置页与搜索候选共用）。
+    ///
+    /// - 第三方插件仅在运行且启用态（`Running && enabled`）下可打开配置页（含 `[ui].settingsEntry` 与可配置 schema）；
+    /// - 内置插件只要声明了非空 schema 字段即具备配置页。
+    /// 参数：`plugin` - 插件信息投影；`config` - 配置只读端口。
+    /// 返回：具备可打开配置页返回 `true`，否则返回 `false`。
+    pub fn has_openable_settings(&self, plugin: &PluginInfo, config: &dyn ConfigReader) -> bool {
+        if plugin.kind == PluginKind::ThirdParty {
+            if plugin.state != PluginRuntimeState::Running || !plugin.enabled {
+                return false;
+            }
+            let has_settings_entry = self
+                .get_manifest_opt(&plugin.plugin_id)
+                .and_then(|manifest| manifest.ui)
+                .and_then(|ui| ui.settings_entry)
+                .is_some_and(|entry| !entry.trim().is_empty());
+            if has_settings_entry {
+                return true;
+            }
+        }
+        plugin
+            .component_ids
+            .iter()
+            .any(|component_id| config.has_configurable_fields(component_id))
+    }
+
+    /// 判断从搜索框确认插件配置入口时，是否可直接进入该插件专属配置页（启用态直达配置页，禁用/未运行态跳插件管理页高亮定位）。
+    ///
+    /// 参数：`plugin` - 插件信息投影；`config` - 配置只读端口。
+    /// 返回：启用且具备可打开配置页时返回 `true`，否则返回 `false`。
+    pub fn can_open_settings_directly(
+        &self,
+        plugin: &PluginInfo,
+        config: &dyn ConfigReader,
+    ) -> bool {
+        plugin.enabled && self.has_openable_settings(plugin, config)
+    }
+
+    /// 返回应出现在搜索框中的「打开插件配置」候选项插件列表（单一权威）。
+    ///
+    /// 纳入口径：
+    /// - 内置插件：具备配置页的插件（无论启用或禁用均展示，零配置项的内置插件不生成）；
+    /// - 第三方插件：启用且运行中时需具备可打开配置页；禁用或未运行态始终展示，供确认后跳转插件管理页高亮定位。
+    /// 参数：`config` - 配置只读端口；`dispatcher` - 会话路由器。
+    /// 返回：按插件优先级与 ID 排序的 `PluginInfo` 列表。
+    pub fn list_search_plugin_settings_entries(
+        &self,
+        config: &dyn ConfigReader,
+        dispatcher: &SessionDispatcher,
+    ) -> Vec<PluginInfo> {
+        self.list_plugins(config, dispatcher)
+            .into_iter()
+            .filter(|plugin| match plugin.kind {
+                PluginKind::Builtin => self.has_openable_settings(plugin, config),
+                PluginKind::ThirdParty => {
+                    self.has_openable_settings(plugin, config)
+                        || !plugin.enabled
+                        || plugin.state != PluginRuntimeState::Running
+                }
+            })
+            .collect()
     }
 
     /// 已安装插件的插件级元数据（已加载取注册快照，未加载由内存安装快照派生）。
@@ -772,6 +853,8 @@ impl PluginManager {
                 ));
                 if let Err(e) = rename_dir_with_retry(&old_dir, &backup).await {
                     let _ = remove_dir_with_retry(&staging_dir).await;
+                    self.i18n_manager()
+                        .register_plugin_catalog(&plugin_id, &old_dir);
                     if was_running
                         && let Err(restore_err) =
                             self.load_single_plugin(&old_dir, host.clone()).await
@@ -807,6 +890,8 @@ impl PluginManager {
                     );
                 } else {
                     self.host_manager().refresh_installed();
+                    self.i18n_manager()
+                        .register_plugin_catalog(&plugin_id, &old_dir);
                     if was_running {
                         let _ = self.load_single_plugin(&old_dir, host.clone()).await;
                     }
@@ -837,6 +922,8 @@ impl PluginManager {
                 match rename_dir_with_retry(&backup, &old_dir).await {
                     Ok(()) => {
                         self.host_manager().refresh_installed();
+                        self.i18n_manager()
+                            .register_plugin_catalog(&plugin_id, &old_dir);
                         if (was_running || prev_persisted_enabled)
                             && let Err(restore_err) =
                                 self.load_single_plugin(&old_dir, host.clone()).await
@@ -1011,6 +1098,10 @@ impl PluginManager {
 
         // 预检数据源为 plugin-host 内部（已加载插件 + 内置组件），
         // unload 已移除自身组件，无需豁免集。
+        // 先刷新已安装插件目录的 i18n 资源，确保即使重载启动失败也能保留最新本地化名称。
+        self.i18n_manager().unregister_plugin_catalog(plugin_id);
+        self.i18n_manager()
+            .register_plugin_catalog(plugin_id, &plugin.dir);
         // 若此前处于持久化禁用态，推迟 Running 状态事件至持久化启用态与组件恢复完成后统一发送。
         if let Err(e) = self
             .load_single_plugin_inner(&plugin.dir, host.clone(), !was_disabled)
@@ -1269,7 +1360,6 @@ impl PluginManager {
             })
             .await?;
             self.teardown_and_emit(plugin_id, false, "disable").await;
-            self.i18n_manager().unregister_plugin_catalog(plugin_id);
             self.host_api().unregister(plugin_id);
             self.invalidate_inspector(Some(host.as_ref()));
             host.emit_plugin_state_changed(plugin_id, PluginRuntimeState::Disabled, false);
@@ -1728,7 +1818,6 @@ impl PluginManager {
                         e
                     );
                     error!(plugin_id = %pid, "{reason}");
-                    i18n.unregister_plugin_catalog(&pid);
                     host_api.unregister(&pid);
                     return Err(reason);
                 }
@@ -1752,7 +1841,6 @@ impl PluginManager {
                     );
                     let rollback_bundle = plugin_registration_to_bundle(&new_adapters);
                     Self::send_unloaded_and_wait(&tx, rollback_bundle, "restart_rollback").await;
-                    i18n.unregister_plugin_catalog(&pid);
                     host_api.unregister(&pid);
                     return Err(reason);
                 }
@@ -3489,5 +3577,309 @@ provides = ["data_source"]
             ran_on_different_thread.load(Ordering::SeqCst),
             "刷盘回调必须卸载至 blocking 线程池，不得在当前 async worker 线程同步执行"
         );
+    }
+
+    #[tokio::test]
+    async fn openable_settings_and_search_entries_follow_unified_enabled_disabled_rules() {
+        use crate::core::config::setting_builders::SchemaBuilder;
+        use crate::plugin_framework::{PluginRegistry, SessionDispatcher};
+        use hare_plugin_api::config::{ComponentCore, ComponentType, SettingDefinition};
+        use hare_plugin_api::{
+            Plugin, PluginContext, PluginError, PluginKind, PluginMetadata, PluginMode, Query,
+            QueryResponse,
+        };
+
+        struct FakeBuiltinPlugin {
+            core: ComponentCore,
+            has_schema: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl Configurable for FakeBuiltinPlugin {
+            fn core(&self) -> &ComponentCore {
+                &self.core
+            }
+
+            fn setting_schema(&self) -> Vec<SettingDefinition> {
+                if self.has_schema {
+                    vec![
+                        SchemaBuilder::boolean("enabled_opt", "开关", "")
+                            .default(true)
+                            .build(),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Plugin for FakeBuiltinPlugin {
+            async fn init(
+                &self,
+                _ctx: &PluginContext,
+                _handle: Option<Arc<hare_plugin_api::host::PluginHandle>>,
+            ) -> Result<(), PluginError> {
+                Ok(())
+            }
+
+            async fn query(
+                &self,
+                _ctx: &PluginContext,
+                _query: &Query,
+            ) -> Result<QueryResponse, PluginError> {
+                Ok(QueryResponse::List {
+                    results: Vec::new(),
+                })
+            }
+
+            async fn execute_action(
+                &self,
+                _ctx: &PluginContext,
+                _action_id: &str,
+                _payload: serde_json::Value,
+            ) -> Result<(), PluginError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cm = Arc::new(ConfigManager::new(dir.path().join("config")));
+        let registry = Arc::new(PluginRegistry::new());
+        let dispatcher = Arc::new(SessionDispatcher::new(registry));
+
+        let configurable_builtin = Arc::new(FakeBuiltinPlugin {
+            core: ComponentCore::new(
+                "file-search".to_string(),
+                "文件搜索".to_string(),
+                "".to_string(),
+                ComponentType::Plugin,
+                10,
+            ),
+            has_schema: true,
+        });
+        let zero_schema_builtin = Arc::new(FakeBuiltinPlugin {
+            core: ComponentCore::new(
+                "calculator".to_string(),
+                "计算器".to_string(),
+                "".to_string(),
+                ComponentType::Plugin,
+                20,
+            ),
+            has_schema: false,
+        });
+
+        cm.register(configurable_builtin.clone()).await.unwrap();
+        cm.register(zero_schema_builtin.clone()).await.unwrap();
+
+        let fs_meta = PluginMetadata {
+            id: "file-search".to_string(),
+            name: "文件搜索".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            author: "Hare".to_string(),
+            kind: PluginKind::Builtin,
+            mode: PluginMode::Inline,
+            hotkey: None,
+            icon: None,
+            trigger_keywords: vec!["f".to_string()],
+            trigger_description: None,
+            priority: 10,
+            supported_os: Vec::new(),
+            match_rules: Vec::new(),
+        };
+        let calc_meta = PluginMetadata {
+            id: "calculator".to_string(),
+            name: "计算器".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            author: "Hare".to_string(),
+            kind: PluginKind::Builtin,
+            mode: PluginMode::Inline,
+            hotkey: None,
+            icon: None,
+            trigger_keywords: vec!["=".to_string()],
+            trigger_description: None,
+            priority: 20,
+            supported_os: Vec::new(),
+            match_rules: Vec::new(),
+        };
+        dispatcher.register_plugin(configurable_builtin, Arc::new(fs_meta.clone()), true);
+        dispatcher.register_plugin(zero_schema_builtin, Arc::new(calc_meta.clone()), true);
+
+        let pm = PluginManager::new();
+        // host_manager 尚未初始化时不得 panic，仅返回内置可配置插件。
+        let before_hm = pm.list_search_plugin_settings_entries(cm.as_ref(), &dispatcher);
+        assert_eq!(
+            before_hm
+                .iter()
+                .map(|p| p.plugin_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["file-search"]
+        );
+
+        // 内置可配置插件启用与禁用态检查。
+        let fs_enabled = pm.builtin_plugin_info(&fs_meta, cm.as_ref());
+        assert!(pm.has_openable_settings(&fs_enabled, cm.as_ref()));
+        assert!(pm.can_open_settings_directly(&fs_enabled, cm.as_ref()));
+
+        cm.set_enabled("file-search", false).unwrap();
+        let fs_disabled = pm.builtin_plugin_info(&fs_meta, cm.as_ref());
+        assert!(pm.has_openable_settings(&fs_disabled, cm.as_ref()));
+        assert!(!pm.can_open_settings_directly(&fs_disabled, cm.as_ref()));
+        let after_disable = pm.list_search_plugin_settings_entries(cm.as_ref(), &dispatcher);
+        assert!(
+            after_disable.iter().any(|p| p.plugin_id == "file-search"),
+            "禁用的内置可配置插件仍应出现在搜索框候选中"
+        );
+        assert!(
+            !after_disable.iter().any(|p| p.plugin_id == "calculator"),
+            "无配置项的内置插件不应出现"
+        );
+
+        // 初始化第三方插件目录：写入一个带 [ui].settingsEntry 的已安装未运行插件。
+        let ui_plugin_dir = dir.path().join("plugins").join("com.ext.with-ui");
+        std::fs::create_dir_all(&ui_plugin_dir).unwrap();
+        std::fs::write(
+            ui_plugin_dir.join("manifest.toml"),
+            r#"
+[plugin]
+id = "com.ext.with-ui"
+name = "UI Plugin"
+version = "1.0.0"
+description = "desc"
+author = "tester"
+mode = "panel"
+triggerKeywords = ["ui"]
+supportedOs = ["windows", "linux"]
+priority = 100
+
+[runtime]
+command = "./bin/demo"
+
+[components]
+provides = ["plugin"]
+
+[ui]
+settingsEntry = "ui/settings.js"
+"#,
+        )
+        .unwrap();
+        pm.init_host_manager(dir.path(), HashSet::new());
+
+        let tp_running = PluginInfo {
+            plugin_id: "com.ext.with-ui".to_string(),
+            name: "UI Plugin".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            author: "tester".to_string(),
+            state: PluginRuntimeState::Running,
+            enabled: true,
+            kind: PluginKind::ThirdParty,
+            priority: 100,
+            component_ids: Vec::new(),
+            hotkey: None,
+            icon: None,
+            mode: PluginMode::Panel,
+            match_rules: Vec::new(),
+            diagnostics: None,
+        };
+        assert!(pm.has_openable_settings(&tp_running, cm.as_ref()));
+        assert!(pm.can_open_settings_directly(&tp_running, cm.as_ref()));
+
+        let mut tp_disabled = tp_running.clone();
+        tp_disabled.state = PluginRuntimeState::Disabled;
+        tp_disabled.enabled = false;
+        assert!(!pm.has_openable_settings(&tp_disabled, cm.as_ref()));
+        assert!(!pm.can_open_settings_directly(&tp_disabled, cm.as_ref()));
+
+        let mut tp_error = tp_running.clone();
+        tp_error.state = PluginRuntimeState::Error;
+        tp_error.enabled = false;
+        assert!(!pm.has_openable_settings(&tp_error, cm.as_ref()));
+        assert!(!pm.can_open_settings_directly(&tp_error, cm.as_ref()));
+
+        // 未运行的第三方插件（Error/Disabled）仍纳入搜索列表，供点击跳转插件管理页高亮定位。
+        let search_entries = pm.list_search_plugin_settings_entries(cm.as_ref(), &dispatcher);
+        assert!(
+            search_entries
+                .iter()
+                .any(|p| p.plugin_id == "com.ext.with-ui"),
+            "未运行或禁用的第三方插件应纳入搜索候选以定位到插件管理页"
+        );
+    }
+
+    #[tokio::test]
+    async fn installed_third_party_i18n_catalog_persists_when_disabled_and_clears_on_uninstall() {
+        use crate::core::host::NoopHost;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("plugins").join("com.ext.i18n-stay");
+        std::fs::create_dir_all(plugin_dir.join("i18n")).unwrap();
+        std::fs::write(
+            plugin_dir.join("manifest.toml"),
+            r#"
+[plugin]
+id = "com.ext.i18n-stay"
+name = "plugin.com.ext.i18n-stay.meta.name"
+version = "1.0.0"
+description = "desc"
+author = "tester"
+mode = "panel"
+triggerKeywords = ["demo"]
+supportedOs = ["windows", "linux"]
+priority = 100
+
+[runtime]
+command = "./bin/demo"
+
+[components]
+provides = ["plugin"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("i18n").join("zh-Hans.json"),
+            r#"{"meta":{"name":"示例插件"}}"#,
+        )
+        .unwrap();
+
+        let cm = Arc::new(ConfigManager::new(dir.path().join("config")));
+        cm.load_from_storage().await.unwrap();
+        let (tx, bus_task) = cm.spawn_test_plugin_event_bus();
+        let i18n = I18nManager::load(dir.path().join("nonexistent-locales"));
+
+        let pm = PluginManager::new();
+        pm.set_plugin_event_tx(tx);
+        pm.set_host_api(build_test_host_api());
+        pm.set_i18n_manager(i18n.clone());
+        pm.set_config_reader(cm.clone());
+        pm.init_host_manager(dir.path(), HashSet::new());
+
+        assert_eq!(
+            i18n.t("zh-Hans", "plugin.com.ext.i18n-stay.meta.name"),
+            "示例插件",
+            "init_host_manager 扫描后无需启动子进程即可翻译已安装第三方插件名"
+        );
+
+        let host: Arc<dyn Host> = Arc::new(NoopHost::default());
+        pm.set_third_party_enabled("com.ext.i18n-stay", false, host.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            i18n.t("zh-Hans", "plugin.com.ext.i18n-stay.meta.name"),
+            "示例插件",
+            "禁用第三方插件后必须保留其已安装翻译目录"
+        );
+
+        pm.uninstall("com.ext.i18n-stay", host).await.unwrap();
+        assert_eq!(
+            i18n.t("zh-Hans", "plugin.com.ext.i18n-stay.meta.name"),
+            "plugin.com.ext.i18n-stay.meta.name",
+            "卸载插件后必须移除其翻译目录"
+        );
+
+        bus_task.abort();
+        let _ = bus_task.await;
     }
 }

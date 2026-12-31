@@ -36,6 +36,12 @@ pub trait ConfigReader: Send + Sync {
     /// 参数：`component_id` - 目标组件 ID。
     /// 返回：找到则返回组件句柄，否则返回 `None`。
     fn find_configurable(&self, component_id: &str) -> Option<Arc<dyn Configurable>>;
+
+    /// 查询指定组件是否至少声明了一个可配置 schema 字段。
+    ///
+    /// 参数：`component_id` - 目标组件 ID。
+    /// 返回：组件已注册且存在非空 schema 属性时返回 `true`，否则返回 `false`。
+    fn has_configurable_fields(&self, component_id: &str) -> bool;
 }
 
 /// 运行态刷新回调：由装配层注入，触发配置中心将各组件运行态快照落盘或调度防抖落盘。
@@ -64,6 +70,11 @@ impl ConfigReader for ConfigManager {
     fn find_configurable(&self, component_id: &str) -> Option<Arc<dyn Configurable>> {
         ConfigManager::find_configurable(self, component_id)
     }
+
+    fn has_configurable_fields(&self, component_id: &str) -> bool {
+        ConfigManager::get_component_schema(self, component_id)
+            .is_some_and(|schema| !schema.contribution.properties.is_empty())
+    }
 }
 
 impl<T: ConfigReader + ?Sized> ConfigReader for Arc<T> {
@@ -85,5 +96,9 @@ impl<T: ConfigReader + ?Sized> ConfigReader for Arc<T> {
 
     fn find_configurable(&self, component_id: &str) -> Option<Arc<dyn Configurable>> {
         (**self).find_configurable(component_id)
+    }
+
+    fn has_configurable_fields(&self, component_id: &str) -> bool {
+        (**self).has_configurable_fields(component_id)
     }
 }

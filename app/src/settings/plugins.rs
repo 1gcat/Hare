@@ -117,20 +117,7 @@ pub(super) fn plugin_has_openable_settings(
     manager: &PluginManager,
     config: &ConfigManager,
 ) -> bool {
-    let has_settings_entry = plugin.kind == PluginKind::ThirdParty
-        && manager
-            .get_manifest(&plugin.plugin_id)
-            .and_then(|manifest| manifest.ui)
-            .and_then(|ui| ui.settings_entry)
-            .is_some_and(|entry| !entry.trim().is_empty());
-    if has_settings_entry {
-        return true;
-    }
-    plugin.component_ids.iter().any(|component_id| {
-        config
-            .get_component_schema(component_id)
-            .is_some_and(|schema| !schema.contribution.properties.is_empty())
-    })
+    manager.has_openable_settings(plugin, config)
 }
 
 /// 插件行操作菜单项描述符，便于纯单元测试校验内置与第三方插件菜单可见项。
@@ -589,10 +576,8 @@ pub(super) struct PluginsPage {
     pub(super) plugins: Vec<PluginInfo>,
     /// 已解码的插件图标缓存（按 `plugin_id` 索引，随 `reload_plugins` 刷新）。
     pub(super) plugin_icons: HashMap<String, Option<Arc<Image>>>,
-    /// 声明了非空 `[ui].settingsEntry` 的第三方插件 ID 集合（随 `reload_plugins` 刷新）。
-    pub(super) plugins_with_settings_entry: HashSet<String>,
-    /// 至少包含一个可配置 schema 字段的插件 ID 集合（随 `reload_plugins` 刷新，避免每帧重复校验 schema）。
-    pub(super) plugins_with_configurable_fields: HashSet<String>,
+    /// 当前具备可打开配置页的插件 ID 集合（由后端 `PluginManager::has_openable_settings` 统一派生，随 `reload_plugins` 刷新）。
+    pub(super) plugins_with_openable_settings: HashSet<String>,
     /// 第一候选项智能触发配置缓存（随 `reload_plugins`、`SMART_TRIGGER_CONFIG_ID` 变更与重同步刷新）。
     pub(super) smart_trigger_settings: SmartTriggerSettings,
     /// 当前选中的插件类别筛选条件。
@@ -1019,25 +1004,13 @@ impl SettingsShell {
         window.push_notification(notification, cx);
     }
 
-    /// 判断插件是否至少包含一个带有可配置 schema 字段的组件（读取 `reload_plugins` 维护的缓存集合）。
-    /// 参数：`plugin` - 插件条目（内置或第三方）。
-    /// 返回：存在可配置字段时返回 `true`。
-    pub(super) fn plugin_has_configurable_fields(&self, plugin: &PluginInfo) -> bool {
-        self.plugins
-            .plugins_with_configurable_fields
-            .contains(&plugin.plugin_id)
-    }
-
-    /// 判断插件是否提供设置入口（存在可配置 schema 组件或第三方 `[ui].settingsEntry`）。
+    /// 判断插件当前是否提供可打开的设置入口（读取 `reload_plugins` 由后端 `PluginManager::has_openable_settings` 派生的缓存集合）。
     /// 参数：plugin - 插件条目（内置或第三方）。
     /// 返回：可打开任意设置界面时返回 true。
     pub(super) fn plugin_has_settings(&self, plugin: &PluginInfo) -> bool {
-        self.plugin_has_configurable_fields(plugin)
-            || (plugin.kind == PluginKind::ThirdParty
-                && self
-                    .plugins
-                    .plugins_with_settings_entry
-                    .contains(&plugin.plugin_id))
+        self.plugins
+            .plugins_with_openable_settings
+            .contains(&plugin.plugin_id)
     }
 
     /// 打开插件设置页：第三方有 `[ui].settingsEntry` 时加载 `gpui-shell` 脚本设置页，
@@ -1302,33 +1275,19 @@ impl SettingsShell {
         self.plugins.smart_trigger_settings = load_smart_trigger_settings(&config);
     }
 
-    /// 刷新插件列表，同时刷新解码图标、`settingsEntry`、可配置 schema 集合与智能触发缓存避免每帧重复计算。
+    /// 刷新插件列表，同时刷新解码图标、可打开配置页集合与智能触发缓存避免每帧重复计算。
     pub(super) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
         let manager = self.state.get_plugin_manager();
         let config = self.state.get_config_manager();
         let dispatcher = self.state.get_session_dispatcher();
         self.plugins.plugins = manager.list_plugins(&config, dispatcher);
         let mut icons = HashMap::with_capacity(self.plugins.plugins.len());
-        let mut with_settings_entry = HashSet::new();
-        let mut with_configurable_fields = HashSet::new();
+        let mut with_openable_settings = HashSet::new();
         for plugin in &self.plugins.plugins {
             let decoded = plugin.icon.as_deref().and_then(decode_icon);
             icons.insert(plugin.plugin_id.clone(), decoded);
-            if plugin.component_ids.iter().any(|component_id| {
-                config
-                    .get_component_schema(component_id)
-                    .is_some_and(|schema| !schema.contribution.properties.is_empty())
-            }) {
-                with_configurable_fields.insert(plugin.plugin_id.clone());
-            }
-            if plugin.kind == PluginKind::ThirdParty
-                && manager
-                    .get_manifest(&plugin.plugin_id)
-                    .and_then(|manifest| manifest.ui)
-                    .and_then(|ui| ui.settings_entry)
-                    .is_some_and(|entry| !entry.trim().is_empty())
-            {
-                with_settings_entry.insert(plugin.plugin_id.clone());
+            if manager.has_openable_settings(plugin, config.as_ref()) {
+                with_openable_settings.insert(plugin.plugin_id.clone());
             }
         }
         for (plugin_id, maybe_img) in &icons {
@@ -1345,8 +1304,7 @@ impl SettingsShell {
             }
         }
         self.plugins.plugin_icons = icons;
-        self.plugins.plugins_with_settings_entry = with_settings_entry;
-        self.plugins.plugins_with_configurable_fields = with_configurable_fields;
+        self.plugins.plugins_with_openable_settings = with_openable_settings;
         self.plugins.smart_trigger_settings = load_smart_trigger_settings(&config);
         cx.notify();
     }
