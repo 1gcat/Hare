@@ -14,8 +14,8 @@ use gpui_kit::{
     AnyElement, DispatchPhase, ElementId, FontWeight, HighlightStyle, Hsla, ImageSource,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ObjectFit, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _,
-    Styled, StyledImage as _, StyledText, Window, WindowControlArea, canvas, div, img, px,
-    relative, uniform_list,
+    Styled, StyledImage as _, StyledText, TestSupportExt as _, Window, WindowControlArea, canvas,
+    div, img, px, relative, uniform_list,
 };
 
 use hare_core::core::config::exclusion_settings::ExclusionKind;
@@ -24,7 +24,10 @@ use hare_core::updater::{
     InstallKind, UpdateFailureStage, UpdateSource, UpdateState, format_byte_size,
 };
 
-use crate::builtin_icons::{BuiltinPluginIcon, FILE_SEARCH_SVG, tinted_badge_alphas};
+use crate::builtin_icons::{
+    BuiltinCommandIcon, BuiltinIconTone, BuiltinPluginIcon, FILE_SEARCH_SVG, GENERIC_PLUGIN_SVG,
+    MINI_GEAR_SVG, tinted_badge_alphas,
+};
 use crate::corner::{LauncherFrameGeometry, launcher_frame_for_window, launcher_row_radius};
 use crate::platform;
 
@@ -33,8 +36,9 @@ use super::drag::should_arm_input_slot_drag;
 use super::input::format_shortcut_for_display;
 use super::metrics::INLINE_UPDATE_STRIP_HEIGHT;
 use super::model::{
-    ActionInfo, FileSearchIcon, PanelInputMatch, ParamState, SYNTAX_FILTER_SVG, SearchItem,
-    SearchItemIcon, actionable_result_count, truncate_left_with_highlights,
+    ActionInfo, FileSearchIcon, PanelInputMatch, ParamState, PluginSettingsIconBase,
+    SYNTAX_FILTER_SVG, SearchItem, SearchItemIcon, actionable_result_count,
+    truncate_left_with_highlights,
 };
 use super::translator::render_translator_panel;
 use super::view::{SearchView, tr};
@@ -1560,6 +1564,17 @@ impl SearchView {
             Some(SearchItemIcon::BuiltinPlugin(builtin)) => {
                 self.render_builtin_plugin_icon(builtin, icon_size, icon_radius)
             }
+            Some(SearchItemIcon::BuiltinCommand(cmd)) => {
+                self.render_builtin_command_icon(cmd, icon_size, icon_radius)
+            }
+            Some(SearchItemIcon::PluginSettings(base)) => self.render_plugin_settings_icon(
+                item.id,
+                base,
+                selected,
+                icon_size,
+                icon_radius,
+                cx,
+            ),
             Some(SearchItemIcon::FileSearch(kind)) => {
                 self.render_file_search_icon(kind, icon_size, icon_radius)
             }
@@ -1813,6 +1828,105 @@ impl SearchView {
             palette.accent,
             Icon::empty().data(builtin.svg()),
         )
+    }
+
+    /// 渲染系统级内置命令的主题自适应双层矢量徽章（常规随主题强调色，`ExitProgram` 用 `danger` 语义红）。
+    ///
+    /// 参数：`cmd` - 内置命令图标枚举；`icon_size` - 当前行图标外框尺寸；`icon_radius` - 图标底座圆角半径。
+    /// 返回：带圆角底座、细描边与居中双层矢量字形的 GPUI 元素。
+    fn render_builtin_command_icon(
+        &self,
+        cmd: BuiltinCommandIcon,
+        icon_size: Pixels,
+        icon_radius: Pixels,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let (tint_bg_alpha, tint_border_alpha) = tinted_badge_alphas(self.is_dark);
+        let tone = match cmd.tone() {
+            BuiltinIconTone::Accent => palette.accent,
+            BuiltinIconTone::Danger => palette.danger,
+        };
+        self.render_vector_badge(
+            icon_size,
+            icon_radius,
+            tone.opacity(tint_bg_alpha),
+            tone.opacity(tint_border_alpha),
+            tone,
+            Icon::empty().data(cmd.svg()),
+        )
+    }
+
+    /// 渲染插件配置入口复合徽章：底层展示插件本体图标（或兜底双层拼图徽章），右下角叠加带行底色切口环的微齿轮角标。
+    ///
+    /// 参数：`item_id` - 列表项领域 ID（用于角标稳定 `ElementId`）；`base` - 插件底层图标来源；
+    /// `selected` - 当前行是否处于选中态（用于计算与行背景融合的切口边框色）；
+    /// `icon_size` - 当前行图标外框尺寸；`icon_radius` - 底层图标底座圆角半径；`cx` - GPUI 上下文。
+    /// 返回：带右下角微齿轮设置角标的复合图标元素。
+    fn render_plugin_settings_icon(
+        &self,
+        item_id: u64,
+        base: PluginSettingsIconBase,
+        selected: bool,
+        icon_size: Pixels,
+        icon_radius: Pixels,
+        cx: &gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let (tint_bg_alpha, tint_border_alpha) = tinted_badge_alphas(self.is_dark);
+        let base_el = match base {
+            PluginSettingsIconBase::Builtin(builtin) => {
+                self.render_builtin_plugin_icon(builtin, icon_size, icon_radius)
+            }
+            PluginSettingsIconBase::Raster(image) => img(ImageSource::Image(image))
+                .size(icon_size)
+                .rounded(icon_radius)
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            PluginSettingsIconBase::GenericPlugin => self.render_vector_badge(
+                icon_size,
+                icon_radius,
+                palette.accent.opacity(tint_bg_alpha),
+                palette.accent.opacity(tint_border_alpha),
+                palette.accent,
+                Icon::empty().data(GENERIC_PLUGIN_SVG),
+            ),
+        };
+        let badge_size = px((self.metrics.icon_size * 0.46).clamp(13.0, 16.0));
+        let glyph_size = px((self.metrics.icon_size * 0.28).clamp(8.5, 10.5));
+        let cutout_bg = if selected {
+            palette.hover_bg
+        } else {
+            palette.bg_primary
+        };
+        div()
+            .relative()
+            .size(icon_size)
+            .flex_shrink_0()
+            .child(base_el)
+            .child(
+                div()
+                    .id(format!("plugin-settings-badge-{item_id}"))
+                    .aria_label("plugin settings")
+                    .test_support()
+                    .absolute()
+                    .right(px(-2.0))
+                    .bottom(px(-2.0))
+                    .size(badge_size)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full_style(cx)
+                    .bg(palette.bg_secondary)
+                    .border_1()
+                    .border_color(cutout_bg)
+                    .child(
+                        Icon::empty()
+                            .data(MINI_GEAR_SVG)
+                            .size(glyph_size)
+                            .text_color(palette.text_primary),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// 渲染文件搜索非文件行的主题自适应矢量图标徽章（按当前 `SearchPalette` 与明暗模式实时着色）。
@@ -3678,6 +3792,192 @@ mod tests {
             )),
             "点击内联条前往下载应经 core_handle 打开受信任发布页链接"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn search_view_renders_builtin_command_and_plugin_settings_badges_in_light_and_dark(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use hare_core::core::agent::AgentHistoryStore;
+        use hare_core::core::config::ConfigManager;
+        use hare_core::core::config::appearance_settings::AppearanceSettings;
+        use hare_core::core::i18n::I18nManager;
+        use hare_core::plugin_framework::plugin_manager::PluginManager;
+        use hare_core::sdk::HostApi;
+        use hare_core::state::app_state::AppState;
+        use hare_plugin_api::host::PluginHandle;
+        use hare_plugin_api::mock::helpers::mock_platform_services;
+        use hare_plugin_api::mock::{
+            StubModelService, StubParameterResolver, StubStorageService, StubThemeProvider,
+        };
+        use hare_plugin_api::services::resource::AppResourceService;
+        use hare_plugin_api::services::timer::TokioTimerManager;
+
+        use crate::builtin_icons::{BuiltinCommandIcon, BuiltinPluginIcon};
+        use crate::host::GpuiHost;
+        use crate::search::model::{PluginSettingsIconBase, SearchItemIcon};
+        use crate::search::view::SearchView;
+        use crate::theme::{SearchPalette, apply_global_theme};
+
+        let dir = std::env::temp_dir().join(format!(
+            "hare-search-builtin-icons-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = Arc::new(AppState::new());
+        let mut platform = mock_platform_services();
+        platform.theme_provider = Arc::new(StubThemeProvider);
+        let caps = platform.capabilities.clone();
+        let host_api = Arc::new(
+            HostApi::builder("mock_icons".to_string())
+                .platform(platform)
+                .parameter_resolver(Arc::new(StubParameterResolver))
+                .timer_manager(Arc::new(TokioTimerManager::new()))
+                .storage_service(Arc::new(StubStorageService))
+                .app_resource(Arc::new(AppResourceService::new("mock_icons".to_string())))
+                .model_service(Arc::new(StubModelService))
+                .notify_callback(|_, _| {})
+                .hide_window_callback(|| {})
+                .show_window_callback(|| {})
+                .is_window_visible_callback(|| false)
+                .set_window_position_callback(|_, _| {})
+                .build()
+                .expect("build HostApi"),
+        );
+        let core_handle = Arc::new(PluginHandle::new(
+            "__test-core__".to_string(),
+            Default::default(),
+            caps,
+            host_api.clone(),
+        ));
+        state.set_host_api(host_api);
+        state.set_core_handle(core_handle);
+        let locales_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/hare-core/locales");
+        state.set_i18n_manager(I18nManager::load(locales_dir));
+        state.set_agent_history_store(Arc::new(AgentHistoryStore::in_memory()));
+        state.set_plugin_manager(Arc::new(PluginManager::new()));
+        state.set_config_manager(Arc::new(ConfigManager::new(dir.clone())));
+
+        cx.executor().allow_parking();
+        let (command_tx, _command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(GpuiHost::new(
+            command_tx,
+            cx.foreground_executor().to_send(),
+        ));
+        state.set_host(host.clone());
+
+        let state_init = state.clone();
+        let host_init = host.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            apply_global_theme(&state_init, &host_init, cx);
+        });
+
+        let open_task = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(680.), px(420.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| SearchView::new(state, host, None, window, cx)),
+            )
+        });
+        let (window, view) = open_task.await.expect("open search window");
+
+        let make_row = |id: u64, title: &str, icon: SearchItemIcon| SearchItem {
+            id,
+            title: title.to_string().into(),
+            subtitle: "说明".into(),
+            title_highlights: Vec::new(),
+            subtitle_highlights: Vec::new(),
+            icon: Some(icon),
+            actions: vec![make_action("execute")],
+            target_type: "BuiltinCommand".to_string(),
+            user_arg_count: 0,
+            source_badge: None,
+            plugin_trigger: None,
+        };
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |search, cx| {
+                search.query = "设置".to_string();
+                search.results = vec![
+                    make_row(
+                        101,
+                        "打开设置",
+                        SearchItemIcon::BuiltinCommand(BuiltinCommandIcon::ShowSettings),
+                    ),
+                    make_row(
+                        102,
+                        "问 AI",
+                        SearchItemIcon::BuiltinCommand(BuiltinCommandIcon::AskAi),
+                    ),
+                    make_row(
+                        103,
+                        "退出程序",
+                        SearchItemIcon::BuiltinCommand(BuiltinCommandIcon::ExitProgram),
+                    ),
+                    make_row(
+                        104,
+                        "打开「文件搜索」插件配置",
+                        SearchItemIcon::PluginSettings(PluginSettingsIconBase::Builtin(
+                            BuiltinPluginIcon::FileSearch,
+                        )),
+                    ),
+                    make_row(
+                        105,
+                        "打开「第三方」插件配置",
+                        SearchItemIcon::PluginSettings(PluginSettingsIconBase::GenericPlugin),
+                    ),
+                ];
+                search.selected = Some(3);
+                search.is_dark = false;
+                search.palette =
+                    SearchPalette::from_settings(&AppearanceSettings::default(), false);
+                search.resize(window);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let badge_104 = window.find("plugin-settings-badge-104");
+            assert!(badge_104.bounds().size.width > px(0.0));
+            let badge_105 = window.find("plugin-settings-badge-105");
+            assert!(badge_105.bounds().size.width > px(0.0));
+
+            window.reset_layout_stats();
+            view.update(cx, |search, cx| {
+                search.is_dark = true;
+                search.palette = SearchPalette::from_settings(&AppearanceSettings::default(), true);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("plugin-settings-badge-104").is_some(),
+                "深色模式内置插件配置行应继续渲染右下角微齿轮角标"
+            );
+            assert!(
+                window.layout_stats().nodes_reused > 0,
+                "切换深色模式重绘内置命令与复合角标行应复用布局节点"
+            );
+        })
+        .expect("render builtin command and plugin settings badges");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

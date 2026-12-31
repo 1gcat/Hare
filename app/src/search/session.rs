@@ -7,6 +7,7 @@ use std::time::Duration;
 use futures::stream::{self, StreamExt as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{AppContext as _, Context, Entity, Image, Window};
+use hare_core::core::app_command::BuiltinCommandTarget;
 use hare_core::core::host::Host as _;
 use hare_core::core::session_state::{
     HostView, PluginView as SessionPluginView, SessionStateEvent,
@@ -18,13 +19,16 @@ use hare_core::utils::trace_id::generate_trace_id;
 use hare_plugin_api::host::{CacheLevel, PluginHandle};
 use hare_plugin_api::plugin::ListItem;
 use hare_plugin_api::services::IconRequest;
-use hare_plugin_api::{PanelInteraction, PanelQueryTrigger, PluginHost as _, Query, QueryResponse};
+use hare_plugin_api::{
+    PanelInteraction, PanelQueryTrigger, PluginHost as _, Query, QueryResponse, TargetType,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use super::model::{
     ActionInfo, InlineState, Mode, PanelInputMatch, PanelState, ParamField, ParamState,
     QueryOutcome, SearchItem, SearchItemIcon, decode_image_bytes, first_actionable_index,
-    parse_inline_args, resolve_builtin_plugin_icon, resolve_file_search_icon,
+    parse_inline_args, resolve_builtin_command_icon, resolve_builtin_plugin_icon,
+    resolve_file_search_icon,
 };
 use super::view::{SearchView, tr};
 use crate::image_cache::BoundedImageRegistry;
@@ -1255,6 +1259,12 @@ async fn query_backend(
                 let view_id = resolve_view_item_id(item.id, item.plugin_trigger.is_some(), index);
                 let icon = if let Some(kind) = resolve_file_search_icon(&item.target_type) {
                     Some(SearchItemIcon::FileSearch(kind))
+                } else if item.target_type == TargetType::BuiltinCommand.as_str()
+                    && let Some(payload) =
+                        dispatcher.builtin_command_target(item.id, candidate_generation)
+                    && let Some(target) = BuiltinCommandTarget::parse(&payload)
+                {
+                    Some(resolve_builtin_command_icon(&target, &item.icon))
                 } else if let Some(builtin) = resolve_builtin_plugin_icon(
                     item.plugin_trigger.as_ref(),
                     list_owner.as_deref(),

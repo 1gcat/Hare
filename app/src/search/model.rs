@@ -12,6 +12,7 @@ use hare_core::builtin_plugin::triggerable::cmd_run_plugin::CMD_RUN_PLUGIN_ID;
 use hare_core::builtin_plugin::triggerable::file_search::{
     FILE_SEARCH_TARGET_STATUS, FILE_SEARCH_TARGET_SYNTAX, FILE_SEARCH_TARGET_WARNING,
 };
+use hare_core::core::app_command::BuiltinCommandTarget;
 use hare_core::core::config::exclusion_settings::ExclusionKind;
 use hare_core::core::session_state::{InputMatch, ResultActionDto};
 use hare_core::plugin_framework::CandidateExcludeOptions;
@@ -23,7 +24,7 @@ use hare_plugin_protocol::display_sanitize::{
 };
 use serde_json::Value;
 
-use crate::builtin_icons::BuiltinPluginIcon;
+use crate::builtin_icons::{BuiltinCommandIcon, BuiltinPluginIcon};
 
 /// 当前会话形态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,24 +116,97 @@ pub enum FileSearchIcon {
     Warning,
 }
 
-/// 搜索列表行的图标载荷：区分静态位图与主题自适应矢量徽章。
+/// 插件配置复合徽章的底层图标来源（右下角统一叠加精密微齿轮设置角标）。
+#[derive(Clone)]
+pub enum PluginSettingsIconBase {
+    /// 内置插件复用各自的主题自适应矢量徽章。
+    Builtin(BuiltinPluginIcon),
+    /// 第三方插件复用自身清单解码后的位图/SVG 图标。
+    Raster(Arc<Image>),
+    /// 第三方插件未提供图标或解码失败时的双层拼图模块矢量徽章。
+    GenericPlugin,
+}
+
+/// 搜索列表行的图标载荷：区分静态位图与主题自适应矢量/复合徽章。
 #[derive(Clone)]
 pub enum SearchItemIcon {
     /// 已解码位图图标（应用程序、文件类型、网站 favicon、第三方插件图标）。
     Raster(Arc<Image>),
     /// 内置插件主题自适应矢量徽章（智能触发条目、`cmd-run` 命令结果行，随搜索窗浅/深色与自定义强调色实时着色）。
     BuiltinPlugin(BuiltinPluginIcon),
+    /// 系统级内置命令的主题自适应双层矢量徽章（常规随强调色，退出程序用危险语义红）。
+    BuiltinCommand(BuiltinCommandIcon),
+    /// 插件配置入口复合徽章（底层为插件本体图标或兜底拼图徽章，右下角叠加切口微齿轮设置角标）。
+    PluginSettings(PluginSettingsIconBase),
     /// 文件搜索非文件行的主题自适应矢量图标（随搜索窗浅/深色与自定义色板实时着色，不经磁盘缓存）。
     FileSearch(FileSearchIcon),
 }
 
 impl SearchItemIcon {
-    /// 判断是否为主题自适应矢量图标（由搜索窗实时着色，禁止被异步位图覆写）。
+    /// 判断是否为主题自适应或已封装复合徽章（由搜索窗实时着色，禁止被异步位图覆写）。
     /// 参数：无。
-    /// 返回：命中内置插件图标或文件搜索语义图标时返回 `true`，位图返回 `false`。
+    /// 返回：命中任意主题自适应/复合徽章返回 `true`，普通位图返回 `false`。
     pub fn is_theme_adaptive(&self) -> bool {
-        matches!(self, Self::BuiltinPlugin(_) | Self::FileSearch(_))
+        matches!(
+            self,
+            Self::BuiltinPlugin(_)
+                | Self::BuiltinCommand(_)
+                | Self::PluginSettings(_)
+                | Self::FileSearch(_)
+        )
     }
+}
+
+/// 根据已解析的内置命令目标与图标请求构造主题自适应系统命令徽章或插件配置复合徽章。
+///
+/// 参数：`target` - 已解析的内置命令目标；`item_icon` - 候选项携带的原始图标请求（第三方插件为 `IconRequest::Data`）。
+/// 返回：可直接交由 `SearchView` 渲染的 `SearchItemIcon`（第三方数据图标空或非法时回落 `GenericPlugin`）。
+pub(crate) fn resolve_builtin_command_icon(
+    target: &BuiltinCommandTarget,
+    item_icon: &IconRequest,
+) -> SearchItemIcon {
+    if let Some(cmd_icon) = BuiltinCommandIcon::from_target(target) {
+        return SearchItemIcon::BuiltinCommand(cmd_icon);
+    }
+    match target {
+        BuiltinCommandTarget::OpenPluginSettings(plugin_id) => {
+            if let Some(builtin) = BuiltinPluginIcon::from_plugin_id(plugin_id) {
+                SearchItemIcon::PluginSettings(PluginSettingsIconBase::Builtin(builtin))
+            } else if let Some(image) = decode_icon_request_data(item_icon) {
+                SearchItemIcon::PluginSettings(PluginSettingsIconBase::Raster(image))
+            } else {
+                SearchItemIcon::PluginSettings(PluginSettingsIconBase::GenericPlugin)
+            }
+        }
+        _ => unreachable!("all static variants are handled by BuiltinCommandIcon::from_target"),
+    }
+}
+
+/// 内联解码 `IconRequest::Data`（支持 `data:...;base64,...`、裸 base64 与内联 `<svg>`，并经魔数校验）。
+///
+/// 参数：`icon` - 原始图标请求。
+/// 返回：合法图像返回 `Some(Arc<Image>)`；非 `Data`、空串、非法 base64 或无法识别图像格式返回 `None`。
+pub fn decode_icon_request_data(icon: &IconRequest) -> Option<Arc<Image>> {
+    let IconRequest::Data(raw) = icon else {
+        return None;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg")) {
+        return decode_image_bytes(trimmed.as_bytes().to_vec());
+    }
+    let payload = if let Some((meta, body)) = trimmed.split_once(',') {
+        if !meta.contains("base64") {
+            return None;
+        }
+        body
+    } else {
+        trimmed
+    };
+    let bytes = BASE64.decode(payload.trim()).ok()?;
+    decode_image_bytes(bytes)
 }
 
 /// 根据后端列表项的语义 `target_type` 解析对应的文件搜索内置矢量图标；非语义行返回 `None`。
@@ -1029,5 +1103,68 @@ mod tests {
         assert_eq!(unchanged, "报告/main.rs");
         assert_eq!(unchanged_spans, vec![0..6]);
         assert_eq!(&unchanged[unchanged_spans[0].clone()], "报告");
+    }
+
+    #[test]
+    fn builtin_command_icon_resolution_maps_static_builtin_plugin_and_third_party_fallback() {
+        use super::{PluginSettingsIconBase, resolve_builtin_command_icon};
+        use crate::builtin_icons::BuiltinCommandIcon;
+        use hare_core::core::app_command::BuiltinCommandTarget;
+
+        // 1. 静态内置命令直接映射为双层矢量徽章且标记为主题自适应。
+        let ask_ai = resolve_builtin_command_icon(
+            &BuiltinCommandTarget::AskAi,
+            &IconRequest::Path(String::new()),
+        );
+        assert!(matches!(
+            ask_ai,
+            SearchItemIcon::BuiltinCommand(BuiltinCommandIcon::AskAi)
+        ));
+        assert!(ask_ai.is_theme_adaptive());
+
+        // 2. 内置可配置插件复用各自主题自适应矢量图标 + 设置角标。
+        let fs_cfg = resolve_builtin_command_icon(
+            &BuiltinCommandTarget::OpenPluginSettings("file-search".to_string()),
+            &IconRequest::Path(String::new()),
+        );
+        assert!(matches!(
+            fs_cfg,
+            SearchItemIcon::PluginSettings(PluginSettingsIconBase::Builtin(
+                BuiltinPluginIcon::FileSearch
+            ))
+        ));
+        assert!(fs_cfg.is_theme_adaptive());
+
+        // 3. 第三方插件带合法 PNG 数据时内联解码为 Raster + 设置角标。
+        let valid_png_data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        let tp_raster = resolve_builtin_command_icon(
+            &BuiltinCommandTarget::OpenPluginSettings("com.ext.custom".to_string()),
+            &IconRequest::Data(valid_png_data.to_string()),
+        );
+        assert!(matches!(
+            tp_raster,
+            SearchItemIcon::PluginSettings(PluginSettingsIconBase::Raster(_))
+        ));
+        assert!(tp_raster.is_theme_adaptive());
+
+        // 4. 第三方插件图标为空、非法 base64 或非图像字节时稳定退化为 GenericPlugin 兜底徽章。
+        for bad in [
+            IconRequest::Data(String::new()),
+            IconRequest::Data("not-base64!!!".to_string()),
+            IconRequest::Data("data:image/png;base64,bm90LWEtcG5n".to_string()),
+            IconRequest::Path(String::new()),
+        ] {
+            let fallback = resolve_builtin_command_icon(
+                &BuiltinCommandTarget::OpenPluginSettings("com.ext.broken".to_string()),
+                &bad,
+            );
+            assert!(
+                matches!(
+                    fallback,
+                    SearchItemIcon::PluginSettings(PluginSettingsIconBase::GenericPlugin)
+                ),
+                "非法/空图标输入 {bad:?} 应退化为 GenericPlugin 复合徽章"
+            );
+        }
     }
 }
